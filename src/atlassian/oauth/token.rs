@@ -362,9 +362,11 @@ impl AuthServer {
 fn failed(what: &'static str, error: &RetryError) -> TokenError {
     let detail = match error {
         RetryError::Build(_) => "the request could not be built".to_string(),
-        RetryError::Send(error) if error.is_timeout() => "the request timed out".to_string(),
+        RetryError::Send(error) | RetryError::Read { error, .. } if error.is_timeout() => {
+            "the request timed out".to_string()
+        }
         RetryError::Send(error) if error.is_connect() => "the connection failed".to_string(),
-        RetryError::Send(_) => "the request failed".to_string(),
+        RetryError::Send(_) | RetryError::Read { .. } => "the request failed".to_string(),
         RetryError::WaitTooLong(wait) => wait.to_string(),
         RetryError::NotResent(not_resent) => not_resent.to_string(),
     };

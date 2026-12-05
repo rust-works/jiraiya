@@ -138,6 +138,7 @@ use crate::atlassian::query_literal::cql_literal;
 use crate::atlassian::request_url::{
     confluence_next_url, list_items, path_segment, query_list, query_value, rest_next_url, url_path,
 };
+use crate::atlassian::unconfirmed_create::Create;
 use crate::atlassian::warnings;
 
 mod comment_kind;
@@ -259,6 +260,75 @@ fn confluence_write_error(status: u16, body: String, body_adf: &AdfDocument) -> 
         }
     }
     AtlassianError::ApiRequestFailed { status, body }.into()
+}
+
+/// What a create of a page or blog post that got no answer is checked by.
+/// Confluence lists no drafts, so a draft is looked for in the editor.
+fn new_content_create(
+    content_type: ConfluenceContentType,
+    space_key: &str,
+    title: &str,
+    status: PageStatus,
+) -> Create {
+    if status == PageStatus::Draft {
+        return Create::new(
+            format!(
+                "The draft {content_type} {title:?} may have been created in space {space_key}"
+            ),
+            "among your drafts in Confluence, as jiraiya cannot list drafts",
+        );
+    }
+    let check = match content_type {
+        ConfluenceContentType::Page => format!(
+            "with `confluence space pages {space_key} --sort=-created-date` (MCP: \
+             `confluence_space_pages`)"
+        ),
+        ConfluenceContentType::BlogPost => format!(
+            "with `confluence blog list --space {space_key} --sort=-created-date` (MCP: \
+             `confluence_blog_list`)"
+        ),
+    };
+    Create::new(
+        format!("The {content_type} {title:?} may have been created in space {space_key}"),
+        check,
+    )
+}
+
+/// What a footer or inline comment that got no answer is checked by.
+fn new_comment_create(content_type: ConfluenceContentType, id: &str, kind: CommentKind) -> Create {
+    let (blog_flag, blog_param) = match content_type {
+        ConfluenceContentType::Page => ("", ""),
+        ConfluenceContentType::BlogPost => (" --blog", " with `blog: true`"),
+    };
+    Create::new(
+        format!("The {kind} comment may have been added to {content_type} {id}"),
+        format!(
+            "with `confluence comment list {id}{blog_flag} --kind {kind} --limit 0` (MCP: \
+             `confluence_comment_list`{blog_param})"
+        ),
+    )
+}
+
+/// What a folder create that got no answer is checked by. A folder created
+/// without a parent is under the space's home page, which is one of the roots
+/// of the space.
+fn new_folder_create(folder: &NewFolder) -> Create {
+    let space_key = &folder.space_key;
+    let check = match &folder.parent_id {
+        Some(parent) => format!("with `confluence children {parent}` (MCP: `confluence_children`)"),
+        None => format!(
+            "under the space's home page with `confluence children --space {space_key} \
+             --recursive --max-depth 2` (MCP: `confluence_children` with `recursive: true` and \
+             `max_depth: 2`)"
+        ),
+    };
+    Create::new(
+        format!(
+            "The folder {:?} may have been created in space {space_key}",
+            folder.title
+        ),
+        check,
+    )
 }
 
 /// Reads the new comment's ID from a successful create-comment response.
@@ -2233,11 +2303,16 @@ impl ConfluenceApi {
             content_type.collection()
         );
 
+        let create = new_content_create(content_type, space_key, title, status);
         let response = self
             .client
             .post_json(&url, &request)
             .await
-            .with_context(|| format!("Failed to create Confluence {content_type}"))?;
+            .map_err(|error| {
+                create.send_failed(
+                    error.context(format!("Failed to create Confluence {content_type}")),
+                )
+            })?;
 
         if !response.status().is_success() {
             let status = response.status().as_u16();
@@ -2246,10 +2321,12 @@ impl ConfluenceApi {
             return Err(confluence_write_error(status, body, body_adf));
         }
 
-        let resp: ConfluenceCreateResponse = response
-            .json()
-            .await
-            .context("Failed to parse Confluence create response")?;
+        let resp: ConfluenceCreateResponse = AtlassianClient::parse_created(
+            response,
+            "Failed to parse Confluence create response",
+            &create,
+        )
+        .await?;
 
         Ok(resp.id)
     }
@@ -3230,15 +3307,31 @@ impl ConfluenceApi {
         body.insert("pageTitle".to_string(), new_title.into());
         options.add_to(&mut body);
 
+        let check = match destination {
+            CopyDestination::ParentPage(id) => {
+                format!("with `confluence children {id}` (MCP: `confluence_children`)")
+            }
+            CopyDestination::Space(key) => format!(
+                "with `confluence space pages {key} --sort=-created-date` (MCP: \
+                 `confluence_space_pages`)"
+            ),
+        };
+        let create = Create::new(
+            format!("The copy {new_title:?} of page {page_id} may have been made"),
+            check,
+        );
         let response = self
             .client
             .post_json(&url, &serde_json::Value::Object(body))
             .await
-            .context("Failed to send Confluence copy request")?;
+            .map_err(|error| {
+                create.send_failed(error.context("Failed to send Confluence copy request"))
+            })?;
 
-        let created: ConfluenceCreateResponse = AtlassianClient::parse_json(
+        let created: ConfluenceCreateResponse = AtlassianClient::parse_created(
             AtlassianClient::ensure_success(response).await?,
             "Failed to parse Confluence copy response",
+            &create,
         )
         .await?;
 
@@ -3289,14 +3382,27 @@ impl ConfluenceApi {
             body.insert("titleOptions".to_string(), title_options);
         }
 
+        let create = Create::new(
+            format!("The copy of page {page_id} and its descendants may have been started"),
+            format!(
+                "what is under {dest_parent_id} with `confluence children {dest_parent_id} \
+                 --recursive` (MCP: `confluence_children` with `recursive: true`); Confluence \
+                 copies in the background, so it may still be adding pages"
+            ),
+        );
         let response = self
             .client
             .post_json(&url, &serde_json::Value::Object(body))
             .await
-            .context("Failed to send Confluence page hierarchy copy request")?;
-        let task: ConfluenceLongTaskRef = AtlassianClient::parse_json(
+            .map_err(|error| {
+                create.send_failed(
+                    error.context("Failed to send Confluence page hierarchy copy request"),
+                )
+            })?;
+        let task: ConfluenceLongTaskRef = AtlassianClient::parse_created(
             AtlassianClient::ensure_success(response).await?,
             "Failed to parse Confluence page hierarchy copy response",
+            &create,
         )
         .await?;
         Ok(task.id)
@@ -5297,11 +5403,16 @@ impl ConfluenceApi {
 
         let url = format!("{}/wiki/api/v2/footer-comments", self.client.instance_url());
 
+        let create = new_comment_create(content_type, id, CommentKind::Footer);
         let response = self
             .client
             .post_json(&url, &request)
             .await
-            .with_context(|| format!("Failed to add Confluence {content_type} comment"))?;
+            .map_err(|error| {
+                create.send_failed(
+                    error.context(format!("Failed to add Confluence {content_type} comment")),
+                )
+            })?;
 
         if !response.status().is_success() {
             let status = response.status().as_u16();
@@ -5358,11 +5469,14 @@ impl ConfluenceApi {
 
         let url = format!("{}/wiki/api/v2/inline-comments", self.client.instance_url());
 
+        let create = new_comment_create(content_type, id, CommentKind::Inline);
         let response = self
             .client
             .post_json(&url, &request)
             .await
-            .context("Failed to add Confluence inline comment")?;
+            .map_err(|error| {
+                create.send_failed(error.context("Failed to add Confluence inline comment"))
+            })?;
 
         if !response.status().is_success() {
             let status = response.status().as_u16();
@@ -5445,11 +5559,25 @@ impl ConfluenceApi {
             self.client.instance_url(),
             kind.endpoint_segment()
         );
+        // An inline reply to a reply joins the thread of that reply's parent.
+        let thread = match kind {
+            CommentKind::Footer => parent_id,
+            CommentKind::Inline => parent.parent_comment_id.as_deref().unwrap_or(parent_id),
+        };
+        let create = Create::new(
+            format!("The reply to comment {parent_id} may have been added"),
+            format!(
+                "with `confluence comment replies {thread} --kind {kind} --limit 0` (MCP: \
+                 `confluence_comment_replies`)"
+            ),
+        );
         let response = self
             .client
             .post_json(&url, &request)
             .await
-            .context("Failed to add Confluence comment reply")?;
+            .map_err(|error| {
+                create.send_failed(error.context("Failed to add Confluence comment reply"))
+            })?;
         if !response.status().is_success() {
             let status = response.status().as_u16();
             let body = response.text().await.unwrap_or_default();
@@ -6325,14 +6453,29 @@ impl ConfluenceApi {
         self.ensure_attachment_name_unused(page_id, &name).await?;
 
         let headers = [("X-Atlassian-Token", "no-check")];
-        let response = self.client.post_multipart(&url, &form, &headers).await?;
+        let create = Create::new(
+            format!("The attachment {name:?} may have been uploaded to content {page_id}"),
+            format!(
+                "with `confluence attachment list {page_id} --limit 0` (MCP: \
+                 `confluence_attachment_list`)"
+            ),
+        );
+        let response = self
+            .client
+            .post_multipart(&url, &form, &headers)
+            .await
+            .map_err(|error| create.send_failed(error))?;
         let stored = match AtlassianClient::ensure_success(response).await {
             Err(refused) if is_not_found(&refused) && !self.client.is_confluence_server_dc() => {
                 match self.content_type_and_status(page_id, DRAFT_READS).await {
                     // A 404 stored nothing, so the file can be sent again.
                     Ok((_, status)) if status.as_deref() == Some("draft") => {
                         let url = format!("{url}?status=draft");
-                        let response = self.client.post_multipart(&url, &form, &headers).await?;
+                        let response = self
+                            .client
+                            .post_multipart(&url, &form, &headers)
+                            .await
+                            .map_err(|error| create.send_failed(error))?;
                         AtlassianClient::ensure_success(response).await
                     }
                     Err(unread) if !is_not_found(&unread) => Err(refused.context(format!(
@@ -6345,15 +6488,16 @@ impl ConfluenceApi {
             answered => answered,
         }?;
 
-        let resp: ConfluenceV1AttachmentResponse =
-            AtlassianClient::parse_json(stored, "Failed to parse upload attachment response")
-                .await?;
+        let resp: ConfluenceV1AttachmentResponse = AtlassianClient::parse_created(
+            stored,
+            "Failed to parse upload attachment response",
+            &create,
+        )
+        .await?;
 
-        let entry = resp
-            .results
-            .into_iter()
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("Upload response contained no attachment"))?;
+        let entry = resp.results.into_iter().next().ok_or_else(|| {
+            create.response_unread(anyhow::anyhow!("Upload response contained no attachment"))
+        })?;
         let attachment = ConfluenceAttachment::from(entry);
         check_stored_name(&attachment, &name)?;
         Ok(attachment)
@@ -6436,17 +6580,29 @@ impl ConfluenceApi {
         .await?;
 
         let form = || attachment_form(file_path, &name, comment, minor_edit);
+        let create = Create::new(
+            format!(
+                "A new version of attachment {attachment_id} on content {page_id} may have been \
+                 uploaded"
+            ),
+            format!(
+                "its version with `confluence attachment list {page_id} --limit 0 -o yaml` (MCP: \
+                 `confluence_attachment_list`)"
+            ),
+        );
         let response = self
             .client
             .post_multipart(&url, form, &[("X-Atlassian-Token", "no-check")])
-            .await?;
+            .await
+            .map_err(|error| create.send_failed(error))?;
 
         // The `.../data` endpoint returns the updated attachment as a bare
         // Content object (not the `{results: [...]}` envelope the create
         // endpoint returns).
-        let entry: ConfluenceV1AttachmentEntry = AtlassianClient::parse_json(
+        let entry: ConfluenceV1AttachmentEntry = AtlassianClient::parse_created(
             AtlassianClient::ensure_success(response).await?,
             "Failed to parse update attachment response",
+            &create,
         )
         .await?;
         let attachment = ConfluenceAttachment::from(entry);
@@ -7273,12 +7429,15 @@ impl ConfluenceApi {
     pub async fn create_folder(&self, folder: &NewFolder) -> Result<ConfluenceFolder> {
         self.require_cloud("Creating a Confluence folder", Gap::CloudOnly)?;
         let url = format!("{}{}", self.client.instance_url(), NewFolder::PATH);
+        let create = new_folder_create(folder);
         let response = self
             .client
             .post_json(&url, &folder.body())
             .await
-            .context("Failed to send Confluence folder create request")?;
-        let created: ConfluenceFolderResponse = AtlassianClient::parse_json(
+            .map_err(|error| {
+                create.send_failed(error.context("Failed to send Confluence folder create request"))
+            })?;
+        let created: ConfluenceFolderResponse = AtlassianClient::parse_created(
             AtlassianClient::ensure_success(response)
                 .await
                 .with_context(|| {
@@ -7288,6 +7447,7 @@ impl ConfluenceApi {
                     )
                 })?,
             "Failed to parse Confluence folder response",
+            &create,
         )
         .await?;
         let mut created = self.folder_from(created);

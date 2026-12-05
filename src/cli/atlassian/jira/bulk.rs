@@ -1086,8 +1086,16 @@ impl CreateCommand {
             terminal::stdout_yaml(&report).context("Failed to serialize the report")?
         )?;
         if report.has_failures() {
+            let unconfirmed = match report.may_exist() {
+                0 => String::new(),
+                count => format!(
+                    ". {} reported as failed may have been created (`may_exist` in the report): \
+                     check before creating again",
+                    issue_count(count)
+                ),
+            };
             bail!(
-                "{} of {} and {} of {} failed; the report lists them",
+                "{} of {} and {} of {} failed; the report lists them{unconfirmed}",
                 report.summary.issues_failed,
                 issue_count(batch.issues.len()),
                 report.summary.links_failed,
@@ -2176,6 +2184,37 @@ pub(crate) mod tests {
         assert_eq!(
             err,
             "1 of 2 issues and 0 of 1 link failed; the report lists them"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_says_when_a_failed_issue_may_have_been_created() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue"))
+            .respond_with_err(|_: &wiremock::Request| {
+                std::io::Error::from(std::io::ErrorKind::ConnectionReset)
+            })
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issueLink"))
+            .respond_with(ResponseTemplate::new(201))
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let cmd = create_cmd(true, false);
+        let (result, out) =
+            run_out(async |r, w| cmd.run_with_io(Some(&client), BATCH, r, w).await).await;
+        assert!(out.contains("may_exist: true"), "{out}");
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.ends_with(
+                "the report lists them. 2 issues reported as failed may have been created \
+                 (`may_exist` in the report): check before creating again"
+            ),
+            "{err}"
         );
     }
 

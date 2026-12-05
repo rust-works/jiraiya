@@ -76,5 +76,6 @@ pub(crate) mod rendered_html;
 pub(crate) mod request_url;
 pub mod section_view;
 pub mod transition_fields;
+pub(crate) mod unconfirmed_create;
 pub mod warnings;
 pub(crate) mod worklog_started;

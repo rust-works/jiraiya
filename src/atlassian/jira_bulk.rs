@@ -41,6 +41,7 @@ use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_marks::check_marks;
 use crate::atlassian::jira_types::JiraCreatedIssue;
 use crate::atlassian::request_url::{path_segment, query_list, query_value};
+use crate::atlassian::unconfirmed_create::is_unconfirmed;
 use crate::atlassian::warnings;
 use crate::utils::terminal;
 
@@ -1510,6 +1511,10 @@ pub struct BulkIssueResult {
     /// Why the create failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Whether a create reported as failed may nonetheless have happened,
+    /// its response being lost: `error` says how to check.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub may_exist: bool,
 }
 
 /// Per-link outcome in a [`BulkCreateReport`]. `inward`/`outward` echo the
@@ -1560,6 +1565,12 @@ impl BulkCreateReport {
     #[must_use]
     pub fn has_failures(&self) -> bool {
         self.summary.issues_failed > 0 || self.summary.links_failed > 0
+    }
+
+    /// How many of the issues reported as failed may have been created.
+    #[must_use]
+    pub fn may_exist(&self) -> usize {
+        self.issues.iter().filter(|issue| issue.may_exist).count()
     }
 
     /// What a batch of `issues` issues and `links` links did, and how many of
@@ -1687,7 +1698,8 @@ pub async fn run_bulk_create(
     let mut issue_results: Vec<BulkIssueResult> = Vec::with_capacity(issues.len());
     let mut link_results: Vec<BulkLinkResult> = Vec::with_capacity(links.len());
     let mut alias_to_key: HashMap<&str, String> = HashMap::new();
-    let mut failed_aliases: HashSet<&str> = HashSet::new();
+    // Each alias whose create failed, and whether it may have happened.
+    let mut failed_aliases: HashMap<&str, bool> = HashMap::new();
     let mut summary = BulkSummary {
         issues_created: 0,
         issues_failed: 0,
@@ -1713,12 +1725,14 @@ pub async fn run_bulk_create(
                     key: Some(created.key),
                     self_url: Some(created.self_url),
                     error: None,
+                    may_exist: false,
                 });
             }
             Err(e) => {
                 summary.issues_failed += 1;
+                let may_exist = is_unconfirmed(&e);
                 if let Some(alias) = spec.alias.as_deref() {
-                    failed_aliases.insert(alias);
+                    failed_aliases.insert(alias, may_exist);
                 }
                 issue_results.push(BulkIssueResult {
                     alias: spec.alias.clone(),
@@ -1726,6 +1740,7 @@ pub async fn run_bulk_create(
                     key: None,
                     self_url: None,
                     error: Some(format!("{e:#}")),
+                    may_exist,
                 });
                 if fail_fast {
                     summary.stopped_early = true;
@@ -1741,8 +1756,13 @@ pub async fn run_bulk_create(
         let resolve = |endpoint: &str| -> std::result::Result<String, String> {
             if let Some(key) = alias_to_key.get(endpoint) {
                 Ok(key.clone())
-            } else if failed_aliases.contains(endpoint) {
-                Err(format!("skipped: alias {endpoint:?} was not created"))
+            } else if let Some(&unconfirmed) = failed_aliases.get(endpoint) {
+                let created = if unconfirmed {
+                    "may or may not have been created"
+                } else {
+                    "was not created"
+                };
+                Err(format!("skipped: alias {endpoint:?} {created}"))
             } else {
                 Ok(endpoint.to_string())
             }

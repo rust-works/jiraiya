@@ -132,8 +132,15 @@ const JITTER: std::ops::RangeInclusive<f64> = 0.7..=1.3;
 pub(crate) enum RetryError {
     /// The request could not be built, so that attempt was not sent.
     Build(anyhow::Error),
-    /// Sending it, or reading the response, failed.
+    /// Sending it failed: no response arrived.
     Send(reqwest::Error),
+    /// A response arrived, and reading its body then failed.
+    Read {
+        /// The status of the response.
+        status: u16,
+        /// Why its body could not be read.
+        error: reqwest::Error,
+    },
     /// The server asked to wait longer than the limit before retrying.
     WaitTooLong(WaitTooLong),
     /// A stop was requested before a request that changes the site could be
@@ -453,7 +460,10 @@ where
                         ..answered
                     });
                 }
-                return Err(error.into());
+                return Err(RetryError::Read {
+                    status: status.as_u16(),
+                    error,
+                });
             }
         };
         if capture.bodies {
@@ -1527,7 +1537,10 @@ mod tests {
                     "the client never reached the server: {result:?}"
                 );
                 server.await.unwrap();
-                assert!(matches!(result, Err(RetryError::Send(_))), "{result:?}");
+                assert!(
+                    matches!(&result, Err(RetryError::Read { status: read, .. }) if *read == status),
+                    "{result:?}"
+                );
                 let seen = seen.into_inner().unwrap();
                 assert_eq!(seen.len(), 1, "{seen:?}");
                 assert_eq!(seen[0].status, Some(status));

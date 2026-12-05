@@ -294,6 +294,29 @@ If requests time out on a slow connection, raise
 `JIRAIYA_HTTP_READ_TIMEOUT_SECS` (see
 [HTTP timeouts](configuration.md#http-timeouts)).
 
+## A create whose response is lost
+
+A request that gets no response, because the connection drops or the read times
+out, is not sent again. When it was a create, the content may exist all the
+same, so the error says so and what to check before trying again:
+
+```text
+The folder "Notes" may have been created in space ENG: the request was sent, but no response came back. Before trying again, check with `confluence children 12345` (MCP: `confluence_children`)
+```
+
+It says the same when Atlassian answers with success and the rest of the
+response cannot be read. A failure from before the request could reach
+Atlassian, such as a refused connection or a failed TLS handshake, and a request
+Atlassian refuses are reported as they are.
+
+These creates say it: Jira issues (also by `jira bulk create` and `jira clone`),
+comments, worklogs, sprints, versions, components, filters, attachments and
+remote links without a global ID; and Confluence pages, blog posts, drafts of
+either, folders, footer and inline comments, replies, page copies, attachments
+and new attachment versions. A response with a `5xx` status is reported as it
+came, although behind a gateway the create may have happened then too, so check
+before trying again after one.
+
 ## Installation
 
 - **`jiraiya-mcp: command not found`.** It is built only with the `mcp` feature:

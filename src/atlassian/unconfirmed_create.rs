@@ -1,0 +1,984 @@
+//! A create whose response is lost may have happened, so its failure says so,
+//! and how to check (rust-works/jiraiya#778).
+//!
+//! A create is not sent again to find out: the retry loop (`utils::http`)
+//! sends a `POST` a second time only after an answer that says it was not
+//! processed, never after a request that got no answer.
+//!
+//! A failure from before the request could reach Atlassian (a request that
+//! cannot be built, a connection that is never made, a token that cannot be
+//! refreshed) is left as it is, and so is a refusal.
+
+use std::fmt;
+
+use reqwest::StatusCode;
+
+/// What to say of one create when it is not known to have failed.
+#[derive(Debug)]
+pub(crate) struct Create {
+    /// What may have happened, such as `The comment may have been added to
+    /// PROJ-1`.
+    outcome: String,
+    /// What to check, written to follow "check".
+    check: String,
+}
+
+/// The context of the failure of a create that may have happened.
+#[derive(Debug)]
+pub(crate) struct Unconfirmed(String);
+
+impl fmt::Display for Unconfirmed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// The context of a response whose status arrived and whose body then could
+/// not be read.
+#[derive(Debug)]
+pub(crate) struct UnreadBody {
+    /// The status that arrived.
+    pub(crate) status: u16,
+    /// What names the request, such as `POST`.
+    pub(crate) request: String,
+}
+
+impl fmt::Display for UnreadBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Failed to send {} request to Atlassian API",
+            self.request
+        )
+    }
+}
+
+/// Whether `error` says a create may have happened.
+pub(crate) fn is_unconfirmed(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<Unconfirmed>().is_some()
+}
+
+impl Create {
+    /// A create described by `outcome` and checked as `check` says.
+    pub(crate) fn new(outcome: impl Into<String>, check: impl Into<String>) -> Self {
+        Self {
+            outcome: outcome.into(),
+            check: check.into(),
+        }
+    }
+
+    /// `error`, from sending the create, saying that the create may have
+    /// happened when the request may have reached Atlassian and no whole
+    /// answer to it came back. Any other error is returned as it is.
+    pub(crate) fn send_failed(&self, error: anyhow::Error) -> anyhow::Error {
+        if let Some(unread) = error.downcast_ref::<UnreadBody>() {
+            // Only a success says the create was taken. A refusal whose body
+            // was lost is still a refusal.
+            return if StatusCode::from_u16(unread.status).is_ok_and(|status| status.is_success()) {
+                self.response_unread(error)
+            } else {
+                error
+            };
+        }
+        // A request that was not built or whose connection was never made has
+        // not reached Atlassian, and a redirect is an answer that did not
+        // take it.
+        let unanswered = error.downcast_ref::<reqwest::Error>().is_some_and(|error| {
+            !(error.is_builder() || error.is_connect() || error.is_redirect())
+        });
+        if unanswered {
+            self.unconfirmed(error, "the request was sent, but no response came back")
+        } else {
+            error
+        }
+    }
+
+    /// `error`, from reading a response whose status said the create
+    /// succeeded.
+    pub(crate) fn response_unread(&self, error: anyhow::Error) -> anyhow::Error {
+        self.unconfirmed(
+            error,
+            "Atlassian answered with success, but the response could not be read",
+        )
+    }
+
+    fn unconfirmed(&self, error: anyhow::Error, why: &str) -> anyhow::Error {
+        error.context(Unconfirmed(format!(
+            "{}: {why}. Before trying again, check {}",
+            self.outcome, self.check
+        )))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use std::io;
+    use std::time::Duration;
+
+    use anyhow::{anyhow, Context as _, Result};
+    use clap::Parser as _;
+    use serde_json::json;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::{TcpListener, TcpStream};
+    use wiremock::matchers::{method, path, query_param, query_param_is_missing};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+    use super::*;
+    use crate::atlassian::adf_validated::ValidatedAdfDocument;
+    use crate::atlassian::client::AtlassianClient;
+    use crate::atlassian::confluence_api::ConfluenceApi;
+    use crate::atlassian::confluence_types::{
+        CommentKind, ConfluenceContentType, CopyDestination, CopyOptions, InlineAnchor, NewFolder,
+        PageStatus, TitleOptions,
+    };
+    use crate::atlassian::jira_bulk::{run_bulk_create, BulkIssueSpec, BulkLinkSpec};
+    use crate::atlassian::jira_types::WorklogWriteOptions;
+
+    const NO_RESPONSE: &str = ": the request was sent, but no response came back. Before trying \
+                               again, check ";
+
+    fn create() -> Create {
+        Create::new("The thing may have been created", "with `jira search`")
+    }
+
+    fn client(server: &MockServer) -> AtlassianClient {
+        AtlassianClient::new(&server.uri(), "user@example.com", "token").unwrap()
+    }
+
+    fn confluence(server: &MockServer) -> ConfluenceApi {
+        ConfluenceApi::new(client(server))
+    }
+
+    fn body() -> ValidatedAdfDocument {
+        ValidatedAdfDocument::empty()
+    }
+
+    /// Mocks a `POST` of `at` that is received, and whose connection is then
+    /// dropped with no response. It must be sent once.
+    async fn drop_post(server: &MockServer, at: &str) {
+        Mock::given(method("POST"))
+            .and(path(at))
+            .respond_with_err(|_: &Request| io::Error::from(io::ErrorKind::ConnectionReset))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    /// Checks that `result` failed saying `outcome` may have happened and how
+    /// to check, and that each command and tool it names exists.
+    fn assert_unconfirmed<T: std::fmt::Debug>(result: Result<T>, outcome: &str, check: &str) {
+        let error = result.unwrap_err();
+        assert!(is_unconfirmed(&error), "{error:#}");
+        let text = error.to_string();
+        assert_eq!(text, format!("{outcome}{NO_RESPONSE}{check}"));
+        assert!(
+            format!("{error:#}").contains("request to Atlassian API: error sending request"),
+            "{error:#}"
+        );
+        assert_commands_parse(&text);
+        #[cfg(feature = "mcp")]
+        {
+            assert_tools_exist(&text);
+            let reply = crate::mcp::error::tool_error(error);
+            assert!(reply.message.starts_with(&text), "{}", reply.message);
+        }
+    }
+
+    /// Every `jira …` or `confluence …` command quoted in `text` is one the
+    /// CLI takes.
+    fn assert_commands_parse(text: &str) {
+        for quoted in text.split('`').skip(1).step_by(2) {
+            if !(quoted.starts_with("jira ") || quoted.starts_with("confluence ")) {
+                continue;
+            }
+            let mut argv = vec!["jiraiya".to_string()];
+            argv.extend(shlex::split(quoted).unwrap());
+            if let Err(error) = crate::cli::Cli::try_parse_from(&argv) {
+                panic!("`{quoted}` is not a command: {error}");
+            }
+        }
+    }
+
+    /// Every MCP tool quoted in `text` is one the server has.
+    #[cfg(feature = "mcp")]
+    fn assert_tools_exist(text: &str) {
+        let tools = crate::mcp::server::JiraiyaServer::new()
+            .tool_router
+            .list_all();
+        for named in text.split("(MCP: `").skip(1) {
+            let name = named.split('`').next().unwrap();
+            assert!(tools.iter().any(|tool| tool.name == name), "no tool {name}");
+        }
+    }
+
+    // ── what counts as a lost response ──────────────────────────────────
+
+    #[test]
+    fn an_error_that_is_no_request_failure_is_left_as_it_is() {
+        let error = create().send_failed(anyhow!("the token could not be refreshed"));
+        assert!(!is_unconfirmed(&error));
+        assert_eq!(format!("{error:#}"), "the token could not be refreshed");
+    }
+
+    #[test]
+    fn a_success_whose_body_was_lost_says_the_thing_may_exist() {
+        for status in [200, 201, 204] {
+            let error = anyhow!("reset").context(UnreadBody {
+                status,
+                request: "POST".to_string(),
+            });
+            let error = create().send_failed(error);
+            assert!(is_unconfirmed(&error), "{status}");
+            assert_eq!(
+                format!("{error:#}"),
+                "The thing may have been created: Atlassian answered with success, but the \
+                 response could not be read. Before trying again, check with `jira search`: \
+                 Failed to send POST request to Atlassian API: reset"
+            );
+        }
+    }
+
+    #[test]
+    fn a_failure_whose_body_was_lost_is_left_as_it_is() {
+        for status in [400, 404, 500, 504] {
+            let error = anyhow!("reset").context(UnreadBody {
+                status,
+                request: "POST".to_string(),
+            });
+            let error = create().send_failed(error);
+            assert!(!is_unconfirmed(&error), "{status}");
+        }
+    }
+
+    #[test]
+    fn the_mark_survives_a_caller_adding_context() {
+        let error = create().response_unread(anyhow!("bad body"));
+        let error = Err::<(), _>(error).context("Failed to clone").unwrap_err();
+        assert!(is_unconfirmed(&error));
+    }
+
+    #[tokio::test]
+    async fn a_request_that_cannot_be_built_is_left_as_it_is() {
+        let error = reqwest::Client::new()
+            .post("not a url")
+            .send()
+            .await
+            .unwrap_err();
+        assert!(error.is_builder(), "{error:?}");
+        let error = create().send_failed(error.into());
+        assert!(!is_unconfirmed(&error), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn a_request_that_times_out_waiting_for_the_response_may_have_happened() {
+        // Never accepted, but the system completes the connection and takes
+        // the request.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let error = reqwest::Client::new()
+            .post(format!("http://{}/x", listener.local_addr().unwrap()))
+            .timeout(Duration::from_millis(500))
+            .body("{}")
+            .send()
+            .await
+            .unwrap_err();
+        assert!(error.is_timeout() && !error.is_connect(), "{error:?}");
+        let error = create().send_failed(error.into());
+        assert!(is_unconfirmed(&error), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn a_refused_connection_is_reported_as_it_was() {
+        // A port that was just free, so nothing is listening on it.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let client = AtlassianClient::new(&url, "user@example.com", "token").unwrap();
+        let error = client
+            .add_comment("PROJ-1", &body(), None)
+            .await
+            .unwrap_err();
+        assert!(!is_unconfirmed(&error), "{error:#}");
+        assert_eq!(
+            error.to_string(),
+            "Failed to send POST request to Atlassian API"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_tls_handshake_is_reported_as_it_was() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("https://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            drop(socket);
+        });
+        let client = AtlassianClient::new(&url, "user@example.com", "token").unwrap();
+        let error = client
+            .add_comment("PROJ-1", &body(), None)
+            .await
+            .unwrap_err();
+        server.await.unwrap();
+        assert!(!is_unconfirmed(&error), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_is_no_success_is_reported_as_it_was_and_not_sent_again() {
+        for (status, retry_after) in [
+            (400, None),
+            (429, Some("86400")),
+            (500, None),
+            (502, Some("0")),
+            (503, Some("0")),
+            (504, Some("0")),
+        ] {
+            let server = MockServer::start().await;
+            let mut answer = ResponseTemplate::new(status);
+            if let Some(seconds) = retry_after {
+                answer = answer.insert_header("Retry-After", seconds);
+            }
+            Mock::given(method("POST"))
+                .respond_with(answer)
+                .expect(1)
+                .mount(&server)
+                .await;
+            let error = client(&server)
+                .add_comment("PROJ-1", &body(), None)
+                .await
+                .unwrap_err();
+            assert!(!is_unconfirmed(&error), "{status}: {error:#}");
+        }
+    }
+
+    // ── a server that reads the request and hangs up ────────────────────
+
+    /// Reads one request, headers and body, from `socket`.
+    async fn read_request(socket: &mut TcpStream) -> String {
+        let mut read = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let text = String::from_utf8_lossy(&read).into_owned();
+            if let Some((head, rest)) = text.split_once("\r\n\r\n") {
+                let length = head
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                    .map_or(0, |(_, value)| value.trim().parse::<usize>().unwrap());
+                if rest.len() >= length {
+                    return text;
+                }
+            }
+            let count = socket.read(&mut chunk).await.unwrap();
+            assert!(count > 0, "the request ended early: {text}");
+            read.extend_from_slice(&chunk[..count]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_create_on_a_reused_connection_that_hangs_up_is_sent_once() {
+        let test = async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                assert!(read_request(&mut socket).await.starts_with("GET "));
+                socket
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}")
+                    .await
+                    .unwrap();
+                assert!(read_request(&mut socket).await.starts_with("POST "));
+                drop(socket);
+                listener
+            });
+            let client = AtlassianClient::new(&url, "user@example.com", "token").unwrap();
+            let response = client.get_json(&format!("{url}/x")).await.unwrap();
+            response.bytes().await.unwrap();
+            let result = client.add_comment("PROJ-1", &body(), None).await;
+            let listener = server.await.unwrap();
+            assert!(is_unconfirmed(&result.unwrap_err()));
+            // A second send would have opened another connection.
+            let again = tokio::time::timeout(Duration::from_millis(200), listener.accept()).await;
+            assert!(again.is_err(), "the create was sent again");
+        };
+        tokio::time::timeout(Duration::from_secs(30), test)
+            .await
+            .expect("the test timed out");
+    }
+
+    /// The error of creating a version against a server that answers
+    /// `status` and hangs up part of the way through the body.
+    async fn create_with_a_cut_off_response(status: u16) -> anyhow::Error {
+        let test = async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                read_request(&mut socket).await;
+                let head = format!("HTTP/1.1 {status} X\r\ncontent-length: 100\r\n\r\n{{");
+                socket.write_all(head.as_bytes()).await.unwrap();
+            });
+            let client = AtlassianClient::new(&url, "user@example.com", "token").unwrap();
+            let result = client.create_component("PROJ", "API", None).await;
+            server.await.unwrap();
+            result.unwrap_err()
+        };
+        tokio::time::timeout(Duration::from_secs(30), test)
+            .await
+            .expect("the test timed out")
+    }
+
+    #[tokio::test]
+    async fn a_success_cut_off_part_way_says_the_thing_may_exist() {
+        let error = create_with_a_cut_off_response(201).await;
+        assert!(is_unconfirmed(&error), "{error:#}");
+        assert!(
+            error.to_string().starts_with(
+                "The component \"API\" may have been created in project PROJ: Atlassian \
+                 answered with success, but the response could not be read."
+            ),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refusal_cut_off_part_way_is_reported_as_it_was() {
+        let error = create_with_a_cut_off_response(400).await;
+        assert!(!is_unconfirmed(&error), "{error:#}");
+        assert_eq!(
+            error.to_string(),
+            "Failed to send POST request to Atlassian API"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_success_that_cannot_be_read_says_the_thing_may_exist() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(201).set_body_string("<html>"))
+            .mount(&server)
+            .await;
+        let client = client(&server);
+        let api = confluence(&server);
+        for error in [
+            client
+                .create_issue("PROJ", "Task", "S", None, &[])
+                .await
+                .unwrap_err(),
+            client
+                .create_sprint(7, "Sprint 1", None, None, None)
+                .await
+                .unwrap_err(),
+            client
+                .create_project_version("PROJ", "1.0", None, None, None, false, false)
+                .await
+                .unwrap_err(),
+            client
+                .create_filter("Bugs", "type = Bug", None, false, &[], &[])
+                .await
+                .unwrap_err(),
+            client
+                .create_remote_issue_link("PROJ-1", "https://example.com", "t", None, None, None)
+                .await
+                .unwrap_err(),
+            api.create_folder(&folder(None)).await.unwrap_err(),
+            api.copy_page(
+                "12345",
+                &CopyDestination::ParentPage("100".to_string()),
+                "Copy",
+                CopyOptions::default(),
+            )
+            .await
+            .unwrap_err(),
+        ] {
+            assert!(is_unconfirmed(&error), "{error:#}");
+            assert!(
+                error
+                    .to_string()
+                    .contains("Atlassian answered with success"),
+                "{error:#}"
+            );
+        }
+    }
+
+    // ── each Jira create ────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn a_lost_issue_create_says_how_to_look_for_the_issue() {
+        let server = MockServer::start().await;
+        drop_post(&server, "/rest/api/3/issue").await;
+        assert_unconfirmed(
+            client(&server)
+                .create_issue("PROJ", "Task", "Fix it", None, &[])
+                .await,
+            "The issue \"Fix it\" may have been created in project PROJ",
+            "with `jira search --jql 'project = \"PROJ\" ORDER BY created DESC'` (MCP: \
+             `jira_search`), where a new issue can take a moment to appear",
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lost_comment_or_worklog_says_how_to_list_them() {
+        let server = MockServer::start().await;
+        drop_post(&server, "/rest/api/3/issue/PROJ-1/comment").await;
+        drop_post(&server, "/rest/api/3/issue/PROJ-1/worklog").await;
+        let client = client(&server);
+        assert_unconfirmed(
+            client.add_comment("PROJ-1", &body(), None).await,
+            "The comment may have been added to PROJ-1",
+            "with `jira comment list PROJ-1` (MCP: `jira_comment` with `action: list`)",
+        );
+        assert_unconfirmed(
+            client
+                .add_worklog("PROJ-1", "1h", None, None, &WorklogWriteOptions::default())
+                .await,
+            "The worklog may have been added to PROJ-1",
+            "with `jira worklog list PROJ-1 --limit 0` (MCP: `jira_worklog_list`)",
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lost_sprint_version_component_or_filter_says_how_to_list_them() {
+        let server = MockServer::start().await;
+        drop_post(&server, "/rest/agile/1.0/sprint").await;
+        drop_post(&server, "/rest/api/3/version").await;
+        drop_post(&server, "/rest/api/3/component").await;
+        drop_post(&server, "/rest/api/3/filter").await;
+        let client = client(&server);
+        assert_unconfirmed(
+            client.create_sprint(7, "Sprint 1", None, None, None).await,
+            "The sprint \"Sprint 1\" may have been created on board 7",
+            "with `jira sprint list --board-id 7 --state future --limit 0` (MCP: \
+             `jira_sprint_list`)",
+        );
+        assert_unconfirmed(
+            client
+                .create_project_version("PROJ", "1.0", None, None, None, false, false)
+                .await,
+            "The version \"1.0\" may have been created in project PROJ",
+            "with `jira version list --project PROJ` (MCP: `jira_version_list`)",
+        );
+        assert_unconfirmed(
+            client.create_component("PROJ", "API", None).await,
+            "The component \"API\" may have been created in project PROJ",
+            "with `jira component list --project PROJ` (MCP: `jira_component_list`)",
+        );
+        assert_unconfirmed(
+            client
+                .create_filter("Bugs", "type = Bug", None, false, &[], &[])
+                .await,
+            "The filter \"Bugs\" may have been created",
+            "with `jira filter list --mine --limit 0` (MCP: `jira_filter_list` with \
+             `mine: true`)",
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lost_remote_link_or_attachment_says_how_to_list_them() {
+        let server = MockServer::start().await;
+        drop_post(&server, "/rest/api/3/issue/PROJ-1/remotelink").await;
+        drop_post(&server, "/rest/api/3/issue/PROJ-1/attachments").await;
+        let client = client(&server);
+        assert_unconfirmed(
+            client
+                .create_remote_issue_link("PROJ-1", "https://example.com", "t", None, None, None)
+                .await,
+            "The remote link to \"https://example.com\" may have been added to PROJ-1",
+            "with `jira link remote list PROJ-1` (MCP: `jira_link_remote_list`)",
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let files = [dir.path().join("a.txt"), dir.path().join("b.txt")];
+        for file in &files {
+            std::fs::write(file, "x").unwrap();
+        }
+        assert_unconfirmed(
+            client.upload_attachments("PROJ-1", &files).await,
+            "The attachment(s) \"a.txt\", \"b.txt\" may have been added to PROJ-1",
+            "with `jira attachment list PROJ-1` (MCP: `jira_attachment_list`)",
+        );
+    }
+
+    #[tokio::test]
+    async fn a_remote_link_with_a_global_id_can_be_repeated_so_is_reported_as_it_was() {
+        for answer in [
+            None,
+            Some(ResponseTemplate::new(200).set_body_string("<html>")),
+        ] {
+            let server = MockServer::start().await;
+            let post = Mock::given(method("POST"));
+            let mock = match answer {
+                Some(answer) => post.respond_with(answer),
+                None => post.respond_with_err(|_: &Request| {
+                    io::Error::from(io::ErrorKind::ConnectionReset)
+                }),
+            };
+            mock.expect(1).mount(&server).await;
+            let error = client(&server)
+                .create_remote_issue_link(
+                    "PROJ-1",
+                    "https://example.com",
+                    "t",
+                    None,
+                    None,
+                    Some("id"),
+                )
+                .await
+                .unwrap_err();
+            assert!(!is_unconfirmed(&error), "{error:#}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bulk_create_marks_the_issue_that_may_exist() {
+        let server = MockServer::start().await;
+        drop_post(&server, "/rest/api/3/issue").await;
+        let spec = |summary: &str, alias: &str| BulkIssueSpec {
+            project: "PROJ".to_string(),
+            summary: summary.to_string(),
+            description: None,
+            issue_type: None,
+            alias: Some(alias.to_string()),
+        };
+        let link = BulkLinkSpec {
+            link_type: "Blocks".to_string(),
+            inward: "a".to_string(),
+            outward: "PROJ-2".to_string(),
+        };
+        let report = run_bulk_create(&client(&server), &[spec("One", "a")], &[link], false).await;
+        assert!(report.issues[0].may_exist);
+        assert_eq!(report.may_exist(), 1);
+        assert!(report.issues[0]
+            .error
+            .as_deref()
+            .unwrap()
+            .starts_with("The issue \"One\" may have been created in project PROJ"));
+        assert_eq!(
+            report.links[0].error.as_deref(),
+            Some("skipped: alias \"a\" may or may not have been created")
+        );
+        let yaml = serde_norway::to_string(&report).unwrap();
+        assert!(yaml.contains("may_exist: true"), "{yaml}");
+    }
+
+    // ── each Confluence create ──────────────────────────────────────────
+
+    fn folder(parent: Option<&str>) -> NewFolder {
+        NewFolder {
+            space_key: "ENG".to_string(),
+            space_id: "98765".to_string(),
+            title: "Plans".to_string(),
+            parent_id: parent.map(str::to_string),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lost_folder_create_says_where_to_look_for_the_folder() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(NewFolder::PATH))
+            .respond_with_err(|_: &Request| io::Error::from(io::ErrorKind::ConnectionReset))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let api = confluence(&server);
+        for (parent, check) in [
+            (
+                Some("100"),
+                "with `confluence children 100` (MCP: `confluence_children`)",
+            ),
+            (
+                None,
+                "under the space's home page with `confluence children --space ENG --recursive \
+                 --max-depth 2` (MCP: `confluence_children` with `recursive: true` and \
+                 `max_depth: 2`)",
+            ),
+        ] {
+            let error = api.create_folder(&folder(parent)).await.unwrap_err();
+            assert!(
+                format!("{error:#}").contains("Failed to send Confluence folder create request"),
+                "{error:#}"
+            );
+            assert_unconfirmed::<()>(
+                Err(error),
+                "The folder \"Plans\" may have been created in space ENG",
+                check,
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lost_page_blog_post_or_draft_create_says_how_to_look_for_it() {
+        let server = MockServer::start().await;
+        crate::test_support::mount_title_lookup(&server, "98765", json!([])).await;
+        crate::test_support::mount_blog_title_lookup(&server, "98765", json!([])).await;
+        for collection in ["pages", "blogposts"] {
+            Mock::given(method("POST"))
+                .and(path(format!("/wiki/api/v2/{collection}")))
+                .respond_with_err(|_: &Request| io::Error::from(io::ErrorKind::ConnectionReset))
+                .expect(2)
+                .mount(&server)
+                .await;
+        }
+        let api = confluence(&server);
+        let drafts = "among your drafts in Confluence, as jiraiya cannot list drafts";
+        for (content_type, status, outcome, check) in [
+            (
+                ConfluenceContentType::Page,
+                PageStatus::Current,
+                "The page \"Notes\" may have been created in space ENG",
+                "with `confluence space pages ENG --sort=-created-date` (MCP: \
+                 `confluence_space_pages`)",
+            ),
+            (
+                ConfluenceContentType::BlogPost,
+                PageStatus::Current,
+                "The blog post \"Notes\" may have been created in space ENG",
+                "with `confluence blog list --space ENG --sort=-created-date` (MCP: \
+                 `confluence_blog_list`)",
+            ),
+            (
+                ConfluenceContentType::Page,
+                PageStatus::Draft,
+                "The draft page \"Notes\" may have been created in space ENG",
+                drafts,
+            ),
+            (
+                ConfluenceContentType::BlogPost,
+                PageStatus::Draft,
+                "The draft blog post \"Notes\" may have been created in space ENG",
+                drafts,
+            ),
+        ] {
+            let result = api
+                .create_content(content_type, "ENG", "Notes", &body(), None, status)
+                .await;
+            assert_unconfirmed(result, outcome, check);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_create_whose_check_gets_no_response_is_reported_as_it_was() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with_err(|_: &Request| io::Error::from(io::ErrorKind::ConnectionReset))
+            .mount(&server)
+            .await;
+        let error = confluence(&server)
+            .create_content(
+                ConfluenceContentType::Page,
+                "ENG",
+                "Notes",
+                &body(),
+                None,
+                PageStatus::Current,
+            )
+            .await
+            .unwrap_err();
+        assert!(!is_unconfirmed(&error), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn a_lost_footer_or_inline_comment_says_how_to_list_them() {
+        let server = MockServer::start().await;
+        for collection in ["footer-comments", "inline-comments"] {
+            Mock::given(method("POST"))
+                .and(path(format!("/wiki/api/v2/{collection}")))
+                .respond_with_err(|_: &Request| io::Error::from(io::ErrorKind::ConnectionReset))
+                .expect(2)
+                .mount(&server)
+                .await;
+        }
+        let api = confluence(&server);
+        let anchor = InlineAnchor {
+            text: "word".to_string(),
+            match_count: 1,
+            match_index: 0,
+        };
+        for (content_type, noun, flag, param) in [
+            (ConfluenceContentType::Page, "page", "", ""),
+            (
+                ConfluenceContentType::BlogPost,
+                "blog post",
+                " --blog",
+                " with `blog: true`",
+            ),
+        ] {
+            let check = |kind: &str| {
+                format!(
+                    "with `confluence comment list 12345{flag} --kind {kind} --limit 0` (MCP: \
+                     `confluence_comment_list`{param})"
+                )
+            };
+            assert_unconfirmed(
+                api.add_comment_to(content_type, "12345", &body()).await,
+                &format!("The footer comment may have been added to {noun} 12345"),
+                &check("footer"),
+            );
+            assert_unconfirmed(
+                api.add_inline_comment_to(content_type, "12345", &body(), &anchor)
+                    .await,
+                &format!("The inline comment may have been added to {noun} 12345"),
+                &check("inline"),
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lost_reply_says_how_to_list_the_replies_of_its_thread() {
+        let server = MockServer::start().await;
+        for (collection, id, parent) in [
+            ("footer-comments", "555", None),
+            ("inline-comments", "556", Some("500")),
+            ("inline-comments", "500", None),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(format!("/wiki/api/v2/{collection}/{id}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "id": id, "version": {"number": 1}, "parentCommentId": parent,
+                })))
+                .mount(&server)
+                .await;
+        }
+        drop_post(&server, "/wiki/api/v2/footer-comments").await;
+        drop_post(&server, "/wiki/api/v2/inline-comments").await;
+        let api = confluence(&server);
+        for (asked, kind, thread) in [
+            ("555", CommentKind::Footer, "555"),
+            ("556", CommentKind::Inline, "500"),
+        ] {
+            assert_unconfirmed(
+                api.add_comment_reply(asked, kind, &body()).await,
+                &format!("The reply to comment {asked} may have been added"),
+                &format!(
+                    "with `confluence comment replies {thread} --kind {kind} --limit 0` (MCP: \
+                     `confluence_comment_replies`)"
+                ),
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lost_page_copy_says_where_to_look_for_the_copy() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/wiki/rest/api/content/12345/copy"))
+            .respond_with_err(|_: &Request| io::Error::from(io::ErrorKind::ConnectionReset))
+            .expect(2)
+            .mount(&server)
+            .await;
+        drop_post(&server, "/wiki/rest/api/content/12345/pagehierarchy/copy").await;
+        let api = confluence(&server);
+        for (destination, check) in [
+            (
+                CopyDestination::ParentPage("100".to_string()),
+                "with `confluence children 100` (MCP: `confluence_children`)",
+            ),
+            (
+                CopyDestination::Space("ENG".to_string()),
+                "with `confluence space pages ENG --sort=-created-date` (MCP: \
+                 `confluence_space_pages`)",
+            ),
+        ] {
+            assert_unconfirmed(
+                api.copy_page("12345", &destination, "Copy", CopyOptions::default())
+                    .await,
+                "The copy \"Copy\" of page 12345 may have been made",
+                check,
+            );
+        }
+        assert_unconfirmed(
+            api.copy_page_hierarchy(
+                "12345",
+                "100",
+                CopyOptions::default(),
+                &TitleOptions::default(),
+            )
+            .await,
+            "The copy of page 12345 and its descendants may have been started",
+            "what is under 100 with `confluence children 100 --recursive` (MCP: \
+             `confluence_children` with `recursive: true`); Confluence copies in the background, \
+             so it may still be adding pages",
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lost_attachment_upload_says_how_to_list_the_attachments() {
+        let server = MockServer::start().await;
+        crate::test_support::mount_page_attachments(&server, "12345", json!([])).await;
+        drop_post(&server, "/wiki/rest/api/content/12345/child/attachment").await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "x").unwrap();
+        assert_unconfirmed(
+            confluence(&server)
+                .upload_attachment("12345", &file, None, None, false)
+                .await,
+            "The attachment \"a.txt\" may have been uploaded to content 12345",
+            "with `confluence attachment list 12345 --limit 0` (MCP: \
+             `confluence_attachment_list`)",
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lost_upload_to_a_draft_or_an_unread_one_says_the_file_may_be_there() {
+        for answer in [None, Some(json!({"results": []})), Some(json!("?"))] {
+            let server = MockServer::start().await;
+            crate::test_support::mount_page_attachments(&server, "12345", json!([])).await;
+            let upload = "/wiki/rest/api/content/12345/child/attachment";
+            Mock::given(method("POST"))
+                .and(path(upload))
+                .and(query_param_is_missing("status"))
+                .respond_with(ResponseTemplate::new(404))
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/wiki/rest/api/content/12345"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({"id": "12345", "type": "page", "status": "draft"})),
+                )
+                .mount(&server)
+                .await;
+            let post = Mock::given(method("POST"))
+                .and(path(upload))
+                .and(query_param("status", "draft"));
+            let mock = match &answer {
+                Some(answer) => post.respond_with(ResponseTemplate::new(200).set_body_json(answer)),
+                None => post.respond_with_err(|_: &Request| {
+                    io::Error::from(io::ErrorKind::ConnectionReset)
+                }),
+            };
+            mock.expect(1).mount(&server).await;
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("a.txt");
+            std::fs::write(&file, "x").unwrap();
+            let error = confluence(&server)
+                .upload_attachment("12345", &file, None, None, false)
+                .await
+                .unwrap_err();
+            assert!(is_unconfirmed(&error), "{error:#}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lost_attachment_version_says_how_to_read_the_version() {
+        let server = MockServer::start().await;
+        crate::test_support::mount_attachment_on_page(&server, "att7", "12345", "a.txt").await;
+        drop_post(
+            &server,
+            "/wiki/rest/api/content/12345/child/attachment/att7/data",
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "x").unwrap();
+        assert_unconfirmed(
+            confluence(&server)
+                .update_attachment("12345", "att7", &file, None, None, false)
+                .await,
+            "A new version of attachment att7 on content 12345 may have been uploaded",
+            "its version with `confluence attachment list 12345 --limit 0 -o yaml` (MCP: \
+             `confluence_attachment_list`)",
+        );
+    }
+}
