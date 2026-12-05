@@ -1345,6 +1345,58 @@ impl AgileIssueResults {
     }
 }
 
+/// What an edit does with one of a version's dates.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum JiraVersionDateChange<'a> {
+    /// Leaves the date as it is.
+    #[default]
+    Keep,
+    /// Sets the date (ISO 8601, `YYYY-MM-DD`).
+    Set(&'a str),
+    /// Removes the date.
+    Clear,
+}
+
+impl<'a> JiraVersionDateChange<'a> {
+    /// The change a caller asked for with an optional new date and a request
+    /// to clear it, or `None` when it asked for both.
+    pub fn from_request(date: Option<&'a str>, clear: bool) -> Option<Self> {
+        match (date, clear) {
+            (None, false) => Some(Self::Keep),
+            (Some(date), false) => Some(Self::Set(date)),
+            (None, true) => Some(Self::Clear),
+            (Some(_), true) => None,
+        }
+    }
+}
+
+impl<'a> From<Option<&'a str>> for JiraVersionDateChange<'a> {
+    /// `Some` sets the date and `None` keeps it.
+    fn from(date: Option<&'a str>) -> Self {
+        date.map_or(Self::Keep, Self::Set)
+    }
+}
+
+/// The changes [`AtlassianClient::edit_project_version`] makes to a version.
+/// What is left at its default keeps its value.
+///
+/// [`AtlassianClient::edit_project_version`]: crate::atlassian::client::AtlassianClient::edit_project_version
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct JiraVersionEdit<'a> {
+    /// New name.
+    pub name: Option<&'a str>,
+    /// New description.
+    pub description: Option<&'a str>,
+    /// Whether the version is released.
+    pub released: Option<bool>,
+    /// Whether the version is archived.
+    pub archived: Option<bool>,
+    /// What to do with the start date.
+    pub start_date: JiraVersionDateChange<'a>,
+    /// What to do with the release date.
+    pub release_date: JiraVersionDateChange<'a>,
+}
+
 /// A JIRA project version (release version), returned by
 /// `GET /rest/api/3/project/{projectIdOrKey}/version` and created via
 /// `POST /rest/api/3/version`.

@@ -435,6 +435,10 @@ returned and `has_more` says the limit cut the listing. With a Server or Data
 Center personal access token they read the agile 1.0 listings, whose `total` is
 Jira's count.
 
+`jira_version_edit` removes a date with `clear_start_date: true` or
+`clear_release_date: true`, which it refuses beside the date they remove, and
+fails if Jira's answer still has it.
+
 `jira_version_release` counts the version's unresolved issues first and
 replies `{status: ok, unresolved_issues, warning}`; `require_resolved: true`
 refuses the release while any remain. `jira_version_delete` takes

@@ -2,11 +2,13 @@
 
 use std::io::Write;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{ArgGroup, Parser, Subcommand};
 
 use crate::atlassian::client::AtlassianClient;
-use crate::atlassian::jira_types::{JiraProjectVersionList, JiraVersionDetails};
+use crate::atlassian::jira_types::{
+    JiraProjectVersionList, JiraVersionDateChange, JiraVersionDetails, JiraVersionEdit,
+};
 use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::format::{
     print_listing, write_listing, Cell, Column, Listing, OutputFormat, Table,
@@ -34,8 +36,8 @@ pub enum VersionSubcommands {
     Show(ShowCommand),
     /// Creates a new project version (mirrors the `jira_version_create` MCP tool).
     Create(CreateCommand),
-    /// Changes a version's name, description or dates (mirrors the
-    /// `jira_version_edit` MCP tool).
+    /// Changes a version's name, description or dates, or removes a date
+    /// (mirrors the `jira_version_edit` MCP tool).
     Edit(EditCommand),
     /// Marks a version as released (mirrors the `jira_version_release` MCP tool).
     ///
@@ -232,14 +234,21 @@ impl CreateCommand {
     }
 }
 
-/// Changes a version's name, description, start date or release date,
-/// leaving the rest as they are.
+/// Changes a version's name, description, start date or release date, or
+/// removes a date, leaving the rest as they are.
 #[derive(Parser)]
 #[command(group(
     ArgGroup::new("changes")
         .required(true)
         .multiple(true)
-        .args(["name", "description", "start_date", "release_date"])
+        .args([
+            "name",
+            "description",
+            "start_date",
+            "release_date",
+            "clear_start_date",
+            "clear_release_date",
+        ])
 ))]
 pub struct EditCommand {
     /// Version ID (from `version list`).
@@ -260,6 +269,14 @@ pub struct EditCommand {
     /// New release date (ISO 8601, "YYYY-MM-DD").
     #[arg(long)]
     pub release_date: Option<String>,
+
+    /// Removes the start date.
+    #[arg(long, conflicts_with = "start_date")]
+    pub clear_start_date: bool,
+
+    /// Removes the release date.
+    #[arg(long, conflicts_with = "release_date")]
+    pub clear_release_date: bool,
 }
 
 impl EditCommand {
@@ -272,19 +289,41 @@ impl EditCommand {
     async fn execute_with(self, client: Result<(AtlassianClient, String)>) -> Result<()> {
         let (client, _instance_url) = client?;
         client
-            .update_project_version(
-                &self.version_id,
-                self.name.as_deref(),
-                self.description.as_deref(),
-                None,
-                self.release_date.as_deref(),
-                None,
-                self.start_date.as_deref(),
-            )
+            .edit_project_version(&self.version_id, &self.edit()?)
             .await?;
         safe_println!("Updated version {}.", self.version_id);
         Ok(())
     }
+
+    /// The changes the flags ask for.
+    fn edit(&self) -> Result<JiraVersionEdit<'_>> {
+        Ok(JiraVersionEdit {
+            name: self.name.as_deref(),
+            description: self.description.as_deref(),
+            start_date: date_change(
+                self.start_date.as_deref(),
+                self.clear_start_date,
+                "start-date",
+            )?,
+            release_date: date_change(
+                self.release_date.as_deref(),
+                self.clear_release_date,
+                "release-date",
+            )?,
+            ..JiraVersionEdit::default()
+        })
+    }
+}
+
+/// What `--<flag>` and `--clear-<flag>` ask to do with a date. Clap refuses
+/// the two together; this holds for a command built without it.
+fn date_change<'a>(
+    date: Option<&'a str>,
+    clear: bool,
+    flag: &str,
+) -> Result<JiraVersionDateChange<'a>> {
+    JiraVersionDateChange::from_request(date, clear)
+        .with_context(|| format!("Pass --{flag} or --clear-{flag}, not both"))
 }
 
 /// Marks a project version as released.
@@ -1867,6 +1906,8 @@ mod tests {
                 description: Some("Patch".to_string()),
                 start_date: Some("2027-01-01".to_string()),
                 release_date: Some("2027-01-31".to_string()),
+                clear_start_date: false,
+                clear_release_date: false,
             }),
             VersionSubcommands::Unrelease(UnreleaseCommand {
                 version_id: "10000".to_string(),
@@ -1901,6 +1942,8 @@ mod tests {
                 description: Some("d".to_string()),
                 start_date: None,
                 release_date: None,
+                clear_start_date: false,
+                clear_release_date: false,
             }),
             VersionSubcommands::Unrelease(UnreleaseCommand {
                 version_id: "10000".to_string(),
@@ -1915,6 +1958,59 @@ mod tests {
         ] {
             VersionCommand { command }.execute().await.unwrap();
         }
+    }
+
+    fn edit_command(args: &[&str]) -> std::result::Result<EditCommand, clap::Error> {
+        EditCommand::try_parse_from(["edit", "10000"].iter().chain(args))
+    }
+
+    #[test]
+    fn edit_takes_a_clear_flag_as_a_change() {
+        for flag in ["--clear-start-date", "--clear-release-date"] {
+            assert!(edit_command(&[flag]).is_ok(), "{flag}");
+        }
+        // Each date can be removed while the other is set.
+        assert!(edit_command(&["--clear-start-date", "--release-date", "2027-01-31"]).is_ok());
+        assert!(edit_command(&["--clear-release-date", "--start-date", "2027-01-01"]).is_ok());
+    }
+
+    #[test]
+    fn edit_refuses_a_date_and_its_removal() {
+        for field in ["start-date", "release-date"] {
+            let set = format!("--{field}");
+            let clear = format!("--clear-{field}");
+            let err = edit_command(&[&set, "2027-01-01", &clear])
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(err.contains("cannot be used with"), "{err}");
+
+            // And for a command built without clap.
+            let mut command = edit_command(&[&clear]).unwrap();
+            command.start_date = Some("2027-01-01".to_string());
+            command.release_date = Some("2027-01-01".to_string());
+            let err = command.edit().unwrap_err().to_string();
+            assert_eq!(err, format!("Pass --{field} or --clear-{field}, not both"));
+        }
+    }
+
+    #[tokio::test]
+    async fn edit_sends_a_removed_date_as_null() {
+        let server = wiremock::MockServer::start().await;
+        put_with_body(serde_json::json!({
+            "description": "d", "startDate": null, "releaseDate": null
+        }))
+        .mount(&server)
+        .await;
+        let command = edit_command(&[
+            "--description",
+            "d",
+            "--clear-start-date",
+            "--clear-release-date",
+        ])
+        .unwrap();
+        let client = create_client_from(mock_credentials(&server.uri()));
+        command.execute_with(client).await.unwrap();
     }
 
     #[tokio::test]

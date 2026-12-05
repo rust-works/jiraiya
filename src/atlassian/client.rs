@@ -61,11 +61,12 @@ use crate::atlassian::jira_types::{
     JiraRemoteLinkWrite, JiraResolution, JiraSearchResponse, JiraSearchResult, JiraStatus,
     JiraStatusEntry, JiraTransition, JiraTransitionEntry, JiraTransitionToStatus,
     JiraTransitionsResponse, JiraUser, JiraUserGetResults, JiraUserRecord, JiraUserSearchEntry,
-    JiraUserSearchResult, JiraUserSearchResults, JiraVersionCustomFieldCount, JiraVersionDetails,
-    JiraVersionIssueCounts, JiraVersionRelatedCountsResponse, JiraVersionRelease,
-    JiraVersionUnresolvedCount, JiraVisibility, JiraVisibilityChange, JiraVotes, JiraWatcherList,
-    JiraWorklog, JiraWorklogEntry, JiraWorklogList, JiraWorklogResponse, RankPosition,
-    SoftwareIssuePage, TEXTAREA_CUSTOM_TYPE,
+    JiraUserSearchResult, JiraUserSearchResults, JiraVersionCustomFieldCount,
+    JiraVersionDateChange, JiraVersionDetails, JiraVersionEdit, JiraVersionIssueCounts,
+    JiraVersionRelatedCountsResponse, JiraVersionRelease, JiraVersionUnresolvedCount,
+    JiraVisibility, JiraVisibilityChange, JiraVotes, JiraWatcherList, JiraWorklog,
+    JiraWorklogEntry, JiraWorklogList, JiraWorklogResponse, RankPosition, SoftwareIssuePage,
+    TEXTAREA_CUSTOM_TYPE,
 };
 use crate::atlassian::jira_types::{JiraProfileTimeZone, WorklogWrite, WorklogWriteOptions};
 use crate::atlassian::oauth::transport::{OAuthResponse, OAuthTransport};
@@ -676,6 +677,67 @@ fn validate_iso_date(date: Option<&str>, field: &str) -> Result<()> {
     let Some(d) = date else { return Ok(()) };
     jiff::civil::Date::strptime("%Y-%m-%d", d)
         .with_context(|| format!("{field} must be YYYY-MM-DD, got {d:?}"))?;
+    Ok(())
+}
+
+/// The value a version edit sends for one of its dates: `None` to leave it
+/// out, `null` to remove it, or the new date, validated.
+fn version_date_value(
+    change: JiraVersionDateChange<'_>,
+    field: &str,
+) -> Result<Option<serde_json::Value>> {
+    Ok(match change {
+        JiraVersionDateChange::Keep => None,
+        JiraVersionDateChange::Clear => Some(serde_json::Value::Null),
+        // An empty date is refused rather than taken as a removal, so that an
+        // unset variable cannot erase one.
+        JiraVersionDateChange::Set("") => anyhow::bail!(
+            "{field} must be YYYY-MM-DD, got \"\". To remove the date, pass \
+             `--clear-{flag}` (MCP: `clear_{field}: true`).",
+            flag = field.replace('_', "-")
+        ),
+        JiraVersionDateChange::Set(date) => {
+            validate_iso_date(Some(date), field)?;
+            Some(date.into())
+        }
+    })
+}
+
+/// Checks that the version Jira answered an edit with no longer has the dates
+/// the edit removed. Without a date to remove, the answer is not read.
+async fn check_version_dates_cleared(
+    version_id: &str,
+    edit: &JiraVersionEdit<'_>,
+    response: reqwest::Response,
+) -> Result<()> {
+    let clear_start = edit.start_date == JiraVersionDateChange::Clear;
+    let clear_release = edit.release_date == JiraVersionDateChange::Clear;
+    if !clear_start && !clear_release {
+        return Ok(());
+    }
+    let version: JiraProjectVersionEntry = response.json().await.with_context(|| {
+        format!(
+            "Jira accepted the edit of version {version_id}, but its answer could not be read, \
+             so check with `jira version show {version_id}` (MCP: `jira_version_get`) that the \
+             date was removed"
+        )
+    })?;
+    let kept: Vec<String> = [
+        ("start date", clear_start, version.start_date),
+        ("release date", clear_release, version.release_date),
+    ]
+    .into_iter()
+    .filter_map(|(name, cleared, date)| {
+        date.filter(|_| cleared)
+            .map(|date| format!("the {name} {date}"))
+    })
+    .collect();
+    if !kept.is_empty() {
+        anyhow::bail!(
+            "Jira accepted the edit of version {version_id} but did not remove {}",
+            kept.join(" or ")
+        );
+    }
     Ok(())
 }
 
@@ -9846,6 +9908,149 @@ mod tests {
         assert!(err.to_string().contains("release_date"));
     }
 
+    /// A server whose version 10000 answers an edit sending `body` with
+    /// `answer`.
+    async fn server_editing_version(
+        body: serde_json::Value,
+        answer: wiremock::ResponseTemplate,
+    ) -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/rest/api/3/version/10000"))
+            .and(wiremock::matchers::body_json(body))
+            .respond_with(answer)
+            .expect(1)
+            .mount(&server)
+            .await;
+        server
+    }
+
+    async fn edit_version(server: &wiremock::MockServer, edit: JiraVersionEdit<'_>) -> Result<()> {
+        AtlassianClient::new(&server.uri(), "user@test.com", "token")
+            .unwrap()
+            .edit_project_version("10000", &edit)
+            .await
+    }
+
+    fn version_answer(extra: serde_json::Value) -> wiremock::ResponseTemplate {
+        let mut version = serde_json::json!({"id": "10000", "name": "1.0"});
+        for (key, value) in extra.as_object().unwrap() {
+            version[key] = value.clone();
+        }
+        wiremock::ResponseTemplate::new(200).set_body_json(version)
+    }
+
+    #[tokio::test]
+    async fn edit_project_version_removes_a_date_by_sending_null() {
+        // The date kept may still be in the answer.
+        let server = server_editing_version(
+            serde_json::json!({"releaseDate": null}),
+            version_answer(serde_json::json!({"startDate": "2027-01-01"})),
+        )
+        .await;
+        edit_version(
+            &server,
+            JiraVersionEdit {
+                release_date: JiraVersionDateChange::Clear,
+                ..JiraVersionEdit::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // As may one that was just set.
+        let server = server_editing_version(
+            serde_json::json!({"startDate": null, "releaseDate": "2027-01-31", "name": "1.0"}),
+            version_answer(serde_json::json!({"releaseDate": "2027-01-31"})),
+        )
+        .await;
+        edit_version(
+            &server,
+            JiraVersionEdit {
+                name: Some("1.0"),
+                start_date: JiraVersionDateChange::Clear,
+                release_date: JiraVersionDateChange::Set("2027-01-31"),
+                ..JiraVersionEdit::default()
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn edit_project_version_fails_when_jira_keeps_a_removed_date() {
+        let server = server_editing_version(
+            serde_json::json!({"startDate": null, "releaseDate": null}),
+            version_answer(serde_json::json!({
+                "startDate": "2027-01-01", "releaseDate": "2027-01-31"
+            })),
+        )
+        .await;
+        let err = edit_version(
+            &server,
+            JiraVersionEdit {
+                start_date: JiraVersionDateChange::Clear,
+                release_date: JiraVersionDateChange::Clear,
+                ..JiraVersionEdit::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Jira accepted the edit of version 10000 but did not remove the start date \
+             2027-01-01 or the release date 2027-01-31"
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_project_version_fails_when_the_removal_cannot_be_confirmed() {
+        let server = server_editing_version(
+            serde_json::json!({"startDate": null}),
+            wiremock::ResponseTemplate::new(200).set_body_string("<html>"),
+        )
+        .await;
+        let err = edit_version(
+            &server,
+            JiraVersionEdit {
+                start_date: JiraVersionDateChange::Clear,
+                ..JiraVersionEdit::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("Jira accepted the edit of version 10000, but its answer"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_project_version_refuses_an_empty_date_naming_the_removal() {
+        let client = AtlassianClient::new("http://127.0.0.1:1", "u@t.com", "tok").unwrap();
+        let err = client
+            .update_project_version("10000", None, None, None, Some(""), None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "release_date must be YYYY-MM-DD, got \"\". To remove the date, pass \
+             `--clear-release-date` (MCP: `clear_release_date: true`)."
+        );
+        let err = client
+            .edit_project_version(
+                "10000",
+                &JiraVersionEdit {
+                    start_date: JiraVersionDateChange::Set(""),
+                    ..JiraVersionEdit::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("`--clear-start-date`"), "{err}");
+    }
+
     #[tokio::test]
     async fn update_project_version_api_error() {
         let server = wiremock::MockServer::start().await;
@@ -18343,12 +18548,10 @@ impl AtlassianClient {
     }
 
     /// Updates an existing project version — the shared backend for
-    /// release / archive / rename / edit.
+    /// release / archive / rename.
     ///
-    /// Issues `PUT /rest/api/3/version/{id}` with only the `Some` fields;
-    /// omitted fields keep their current value. Any provided dates are
-    /// validated first. Returns `()` (mirroring [`Self::update_sprint`]); the
-    /// caller already knows the mutation it requested.
+    /// Sends only the `Some` fields; omitted fields keep their current value.
+    /// To remove a date, use [`Self::edit_project_version`].
     #[allow(clippy::too_many_arguments)]
     pub async fn update_project_version(
         &self,
@@ -18360,50 +18563,68 @@ impl AtlassianClient {
         archived: Option<bool>,
         start_date: Option<&str>,
     ) -> Result<()> {
-        validate_iso_date(release_date, "release_date")?;
-        validate_iso_date(start_date, "start_date")?;
-        if name.is_some_and(|n| n.trim().is_empty()) {
+        self.edit_project_version(
+            version_id,
+            &JiraVersionEdit {
+                name,
+                description,
+                released,
+                archived,
+                start_date: start_date.into(),
+                release_date: release_date.into(),
+            },
+        )
+        .await
+    }
+
+    /// Makes the changes of `edit` to a project version, in one
+    /// `PUT /rest/api/3/version/{id}`.
+    ///
+    /// Only what `edit` changes is sent, and a date to remove is sent as
+    /// `null`. Any new dates are validated first. Returns `()` (mirroring
+    /// [`Self::update_sprint`]); the caller already knows the mutation it
+    /// requested. When a date was to be removed, the version Jira answers
+    /// with is read, and an answer that still has the date, or cannot be
+    /// read, is an error.
+    pub async fn edit_project_version(
+        &self,
+        version_id: &str,
+        edit: &JiraVersionEdit<'_>,
+    ) -> Result<()> {
+        let release_date = version_date_value(edit.release_date, "release_date")?;
+        let start_date = version_date_value(edit.start_date, "start_date")?;
+        if edit.name.is_some_and(|n| n.trim().is_empty()) {
             anyhow::bail!("A version name cannot be empty");
         }
 
         let url = self.version_url(version_id)?;
 
         let mut body = serde_json::Map::new();
-        if let Some(n) = name {
-            body.insert("name".to_string(), serde_json::Value::String(n.to_string()));
+        if let Some(n) = edit.name {
+            body.insert("name".to_string(), n.into());
         }
-        if let Some(d) = description {
-            body.insert(
-                "description".to_string(),
-                serde_json::Value::String(d.to_string()),
-            );
+        if let Some(d) = edit.description {
+            body.insert("description".to_string(), d.into());
         }
-        if let Some(r) = released {
-            body.insert("released".to_string(), serde_json::Value::Bool(r));
+        if let Some(r) = edit.released {
+            body.insert("released".to_string(), r.into());
         }
         if let Some(rd) = release_date {
-            body.insert(
-                "releaseDate".to_string(),
-                serde_json::Value::String(rd.to_string()),
-            );
+            body.insert("releaseDate".to_string(), rd);
         }
-        if let Some(a) = archived {
-            body.insert("archived".to_string(), serde_json::Value::Bool(a));
+        if let Some(a) = edit.archived {
+            body.insert("archived".to_string(), a.into());
         }
         if let Some(sd) = start_date {
-            body.insert(
-                "startDate".to_string(),
-                serde_json::Value::String(sd.to_string()),
-            );
+            body.insert("startDate".to_string(), sd);
         }
 
         let response = self
             .put_json(&url, &serde_json::Value::Object(body))
             .await?;
+        let response = Self::ensure_success(response).await?;
 
-        Self::ensure_success(response).await?;
-
-        Ok(())
+        check_version_dates_cleared(version_id, edit, response).await
     }
 
     /// Fetches one project version with its issue counts: the version

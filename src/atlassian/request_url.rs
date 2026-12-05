@@ -781,6 +781,14 @@ mod builder_tests {
                 bad,
                 c.update_project_version(bad, Some("n"), None, None, None, None, None)
             );
+            rejects!(
+                s,
+                bad,
+                c.edit_project_version(
+                    bad,
+                    &crate::atlassian::jira_types::JiraVersionEdit::default()
+                )
+            );
             rejects!(s, bad, c.delete_project_version(bad, None, None, &[]));
             rejects!(s, bad, c.get_project_version_details(bad));
             rejects!(s, bad, c.get_version_unresolved_count(bad));
