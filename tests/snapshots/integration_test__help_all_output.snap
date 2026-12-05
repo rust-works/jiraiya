@@ -141,6 +141,7 @@ Commands:
   template     Lists and reads Confluence page templates; `create --template` creates a page from one
   views        Shows how often Confluence pages and blog posts were viewed (mirrors the `confluence_views` MCP tool)
   stale        Finds Confluence pages nobody has changed in a long time, with their views (mirrors the `confluence_stale_pages` MCP tool)
+  bulk         Changes every page or blog post a CQL query matches: labels, moves, deletes, restrictions and watches
   help         Print this message or the help of the given subcommand(s)
 
 Options:
@@ -491,6 +492,170 @@ Options:
       --force                   Skips the confirmation prompt
       --dry-run                 Shows what would change without writing. Reads the blog post to compare it with the document
   -h, --help                    Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya confluence bulk - Changes every page or blog post a CQL query matches: labels, moves, deletes, restrictions and watches
+
+Changes every page or blog post a CQL query matches: labels, moves, deletes, restrictions and watches
+
+Usage: bulk <COMMAND>
+
+Commands:
+  label     Adds or removes labels on every page and blog post a query matches
+  move      Moves every page a query matches under one page or folder (mirrors the `confluence_bulk_move` MCP tool)
+  delete    Moves every page and blog post a query matches to the trash (mirrors the `confluence_bulk_delete` MCP tool)
+  restrict  Restricts viewing or editing of every page and blog post a query matches (mirrors the `confluence_bulk_restrict` MCP tool)
+  watch     Watches every page and blog post a query matches (mirrors the `confluence_bulk_watch` MCP tool)
+  unwatch   Stops watching every page and blog post a query matches (mirrors the `confluence_bulk_unwatch` MCP tool)
+  help      Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya confluence bulk delete - Moves every page and blog post a query matches to the trash (mirrors the `confluence_bulk_delete` MCP tool)
+
+Moves every page and blog post a query matches to the trash (mirrors the `confluence_bulk_delete` MCP tool)
+
+Usage: delete [OPTIONS] --cql <CQL>
+
+Options:
+      --cql <CQL>         CQL query choosing what to change (e.g. `type = page AND label = "stale"`). It may match at most 500 results, and only content the command takes
+      --expect-count <N>  How many results the query is expected to match, as `--dry-run` counts them. Required to change anything: when the query matches another number, nothing is changed
+      --dry-run           Lists every match and what would be done to it, changing nothing
+      --force             Skips the confirmation prompt. `--expect-count` is still required
+  -o, --output <OUTPUT>   Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help              Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya confluence bulk label - Adds or removes labels on every page and blog post a query matches
+
+Adds or removes labels on every page and blog post a query matches
+
+Usage: label <COMMAND>
+
+Commands:
+  add     Adds labels to every page and blog post a query matches (mirrors the `confluence_bulk_label_add` MCP tool)
+  remove  Removes labels from every page and blog post a query matches (mirrors the `confluence_bulk_label_remove` MCP tool)
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+
+
+================================================================================
+
+jiraiya confluence bulk label add - Adds labels to every page and blog post a query matches (mirrors the `confluence_bulk_label_add` MCP tool)
+
+Adds labels to every page and blog post a query matches (mirrors the `confluence_bulk_label_add` MCP tool)
+
+Usage: add [OPTIONS] --labels <LABELS> --cql <CQL>
+
+Options:
+      --labels <LABELS>   Comma-separated list of labels
+      --cql <CQL>         CQL query choosing what to change (e.g. `type = page AND label = "stale"`). It may match at most 500 results, and only content the command takes
+      --expect-count <N>  How many results the query is expected to match, as `--dry-run` counts them. Required to change anything: when the query matches another number, nothing is changed
+      --dry-run           Lists every match and what would be done to it, changing nothing
+      --force             Skips the confirmation prompt. `--expect-count` is still required
+  -o, --output <OUTPUT>   Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help              Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya confluence bulk label remove - Removes labels from every page and blog post a query matches (mirrors the `confluence_bulk_label_remove` MCP tool)
+
+Removes labels from every page and blog post a query matches (mirrors the `confluence_bulk_label_remove` MCP tool)
+
+Usage: remove [OPTIONS] --labels <LABELS> --cql <CQL>
+
+Options:
+      --labels <LABELS>   Comma-separated list of labels
+      --cql <CQL>         CQL query choosing what to change (e.g. `type = page AND label = "stale"`). It may match at most 500 results, and only content the command takes
+      --expect-count <N>  How many results the query is expected to match, as `--dry-run` counts them. Required to change anything: when the query matches another number, nothing is changed
+      --dry-run           Lists every match and what would be done to it, changing nothing
+      --force             Skips the confirmation prompt. `--expect-count` is still required
+  -o, --output <OUTPUT>   Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help              Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya confluence bulk move - Moves every page a query matches under one page or folder (mirrors the `confluence_bulk_move` MCP tool)
+
+Moves every page a query matches under one page or folder (mirrors the `confluence_bulk_move` MCP tool)
+
+Usage: move [OPTIONS] --target <TARGET> --cql <CQL>
+
+Options:
+      --target <TARGET>    The new parent: a page or folder ID. Also takes its URL
+      --allow-cross-space  Allow matches in another space than the target's, which move there, with everything under them, and change their permissions, URLs and search scope
+      --cql <CQL>          CQL query choosing what to change (e.g. `type = page AND label = "stale"`). It may match at most 500 results, and only content the command takes
+      --expect-count <N>   How many results the query is expected to match, as `--dry-run` counts them. Required to change anything: when the query matches another number, nothing is changed
+      --dry-run            Lists every match and what would be done to it, changing nothing
+      --force              Skips the confirmation prompt. `--expect-count` is still required
+  -o, --output <OUTPUT>    Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help               Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya confluence bulk restrict - Restricts viewing or editing of every page and blog post a query matches (mirrors the `confluence_bulk_restrict` MCP tool)
+
+Restricts viewing or editing of every page and blog post a query matches (mirrors the `confluence_bulk_restrict` MCP tool)
+
+Usage: restrict [OPTIONS] --operation <OPERATION> --cql <CQL> <--account-id <ACCOUNT_ID>|--group <GROUP>>
+
+Options:
+      --operation <OPERATION>    Operation the restriction applies to [possible values: read, update]
+      --account-id <ACCOUNT_ID>  Atlassian `accountId` of the user. Mutually exclusive with `--group`
+      --group <GROUP>            Group ID or name; a name is looked up to find its ID (see `confluence group search`). Mutually exclusive with `--account-id`
+      --cql <CQL>                CQL query choosing what to change (e.g. `type = page AND label = "stale"`). It may match at most 500 results, and only content the command takes
+      --expect-count <N>         How many results the query is expected to match, as `--dry-run` counts them. Required to change anything: when the query matches another number, nothing is changed
+      --dry-run                  Lists every match and what would be done to it, changing nothing
+      --force                    Skips the confirmation prompt. `--expect-count` is still required
+  -o, --output <OUTPUT>          Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help                     Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya confluence bulk unwatch - Stops watching every page and blog post a query matches (mirrors the `confluence_bulk_unwatch` MCP tool)
+
+Stops watching every page and blog post a query matches (mirrors the `confluence_bulk_unwatch` MCP tool)
+
+Usage: unwatch [OPTIONS] --cql <CQL>
+
+Options:
+      --cql <CQL>         CQL query choosing what to change (e.g. `type = page AND label = "stale"`). It may match at most 500 results, and only content the command takes
+      --expect-count <N>  How many results the query is expected to match, as `--dry-run` counts them. Required to change anything: when the query matches another number, nothing is changed
+      --dry-run           Lists every match and what would be done to it, changing nothing
+      --force             Skips the confirmation prompt. `--expect-count` is still required
+  -o, --output <OUTPUT>   Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help              Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya confluence bulk watch - Watches every page and blog post a query matches (mirrors the `confluence_bulk_watch` MCP tool)
+
+Watches every page and blog post a query matches (mirrors the `confluence_bulk_watch` MCP tool)
+
+Usage: watch [OPTIONS] --cql <CQL>
+
+Options:
+      --cql <CQL>         CQL query choosing what to change (e.g. `type = page AND label = "stale"`). It may match at most 500 results, and only content the command takes
+      --expect-count <N>  How many results the query is expected to match, as `--dry-run` counts them. Required to change anything: when the query matches another number, nothing is changed
+      --dry-run           Lists every match and what would be done to it, changing nothing
+      --force             Skips the confirmation prompt. `--expect-count` is still required
+  -o, --output <OUTPUT>   Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help              Print help (see more with '--help')
 
 
 ================================================================================

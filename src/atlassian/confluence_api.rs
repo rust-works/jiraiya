@@ -144,6 +144,7 @@ use crate::atlassian::warnings;
 
 mod analytics;
 mod archive;
+mod bulk;
 mod comment_kind;
 mod content_state;
 mod delete_target;
@@ -158,6 +159,12 @@ pub use analytics::{
     StaleType, DEFAULT_SCAN_LIMIT, DEFAULT_STALE_DAYS, DEFAULT_STALE_LIMIT,
 };
 pub use archive::{archive_ids, ArchivePlan, ArchiveSubject, ARCHIVE_PATH, CANNOT_UNARCHIVE};
+#[cfg(test)]
+pub(crate) use bulk::test_site as bulk_test_site;
+pub use bulk::{
+    BulkChange, BulkIds, BulkOutcome, BulkPlan, BulkReport, BulkResult, BulkWording, BULK_CLI,
+    BULK_MCP, MAX_BULK_MATCHES,
+};
 pub use content_state::{
     AvailableState, ContentState, PageState, StateChange, StateRequest, StateSource, StateSpelling,
     StateTarget, STATE_CLI, STATE_MCP,
@@ -3696,14 +3703,23 @@ impl ConfluenceApi {
         group: Option<&str>,
     ) -> Result<ResolvedRestriction> {
         self.require_cloud("Changing Confluence page restrictions", Gap::CloudOnly)?;
-        let base = self.restriction_operation_url(content_id, operation)?;
+        // The page and operation are checked before a group is looked up.
+        self.restriction_operation_url(content_id, operation)?;
+        let subject = self.restriction_subject(account_id, group).await?;
+        self.restriction_on(content_id, operation, subject)
+    }
+
+    /// The user or group a restriction names, a group looked up. Exactly one
+    /// of `account_id` / `group` must be `Some`.
+    async fn restriction_subject(
+        &self,
+        account_id: Option<&str>,
+        group: Option<&str>,
+    ) -> Result<RestrictionSubject> {
         match (account_id, group) {
             (Some(acc), None) => {
                 self.client.require_account_id("The user", acc)?;
-                Ok(ResolvedRestriction {
-                    url: format!("{base}/user?accountId={}", query_value(acc)),
-                    subject: RestrictionSubject::User(acc.to_string()),
-                })
+                Ok(RestrictionSubject::User(acc.to_string()))
             }
             (None, Some(g)) => {
                 // Surrounding whitespace is never part of a group's name or ID.
@@ -3711,11 +3727,7 @@ impl ConfluenceApi {
                 if g.is_empty() {
                     anyhow::bail!("Invalid group: the group name or ID must not be empty");
                 }
-                let group = self.resolve_group(g).await?;
-                Ok(ResolvedRestriction {
-                    url: format!("{base}/byGroupId/{}", path_segment("group ID", &group.id)?),
-                    subject: RestrictionSubject::Group(group),
-                })
+                Ok(RestrictionSubject::Group(self.resolve_group(g).await?))
             }
             (Some(_), Some(_)) => {
                 anyhow::bail!("Specify a user (--account-id) or a group (--group), not both")
@@ -3724,6 +3736,23 @@ impl ConfluenceApi {
                 anyhow::bail!("Specify a user (--account-id) or a group (--group)")
             }
         }
+    }
+
+    /// The restriction of a resolved user or group for an operation on content.
+    fn restriction_on(
+        &self,
+        content_id: &str,
+        operation: &str,
+        subject: RestrictionSubject,
+    ) -> Result<ResolvedRestriction> {
+        let base = self.restriction_operation_url(content_id, operation)?;
+        let url = match &subject {
+            RestrictionSubject::User(acc) => format!("{base}/user?accountId={}", query_value(acc)),
+            RestrictionSubject::Group(group) => {
+                format!("{base}/byGroupId/{}", path_segment("group ID", &group.id)?)
+            }
+        };
+        Ok(ResolvedRestriction { url, subject })
     }
 
     /// Grants a resolved restriction.

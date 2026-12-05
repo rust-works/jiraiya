@@ -359,6 +359,19 @@ pub const TOOLSETS: &[Toolset] = &[
         ],
     },
     Toolset {
+        name: "confluence-bulk",
+        description: "One change to every page a CQL query matches",
+        tools: &[
+            "confluence_bulk_label_add",
+            "confluence_bulk_label_remove",
+            "confluence_bulk_move",
+            "confluence_bulk_delete",
+            "confluence_bulk_restrict",
+            "confluence_bulk_watch",
+            "confluence_bulk_unwatch",
+        ],
+    },
+    Toolset {
         name: "confluence-analytics",
         description: "Page view counts, and finding stale pages",
         tools: &["confluence_views", "confluence_stale_pages"],
