@@ -596,7 +596,7 @@ async fn every_confirm_tool_runs_without_confirm() -> Result<()> {
             args.insert("content_id".to_string(), serde_json::json!("10001"));
         }
         // It takes a user or a group, so neither is required.
-        if name == "confluence_restriction_revoke" {
+        if name == "confluence_restriction_revoke" || name == "confluence_access_revoke" {
             args.insert(
                 "account_id".to_string(),
                 serde_json::json!("123456:00000000-0000-0000-0000-00000000000a"),

@@ -311,7 +311,8 @@ for by default: `manage:confluence-configuration`,
 `read:hierarchical-content:confluence`, `read:content.metadata:confluence`,
 `read:task:confluence`, `write:task:confluence`. Not asked for by default:
 `read:whiteboard:confluence`, `read:database:confluence`,
-`read:embed:confluence`.
+`read:embed:confluence`, `write:whiteboard:confluence`,
+`write:database:confluence`.
 
 ### Jira Service Management: internal comments
 
@@ -360,7 +361,7 @@ jiraiya login --scope "read:jira-work write:jira-work read:jira-user offline_acc
 
 ### Scopes the default set leaves out
 
-An app needs under **Permissions** every scope a login asks for, so these six
+An app needs under **Permissions** every scope a login asks for, so these eight
 are asked for only when `--scope` names them, and an app set up with the default
 set need not have them:
 
@@ -380,7 +381,12 @@ set need not have them:
   folder is still found. `confluence children` of one, a download of a page,
   folder or space that holds one, and moving one are not meant to need these
   scopes: a move that is refused this read takes the title and parent from its
-  other reads, and warns if it cannot.
+  other reads, and warns if it cannot. The two `read:` scopes of whiteboards and
+  databases are also what `confluence access` needs to read theirs.
+- `write:whiteboard:confluence` and `write:database:confluence`, used only by
+  `confluence access set`, `grant` and `revoke` (MCP: `confluence_access_*`) on a
+  whiteboard or database. Pages, blog posts and folders need no scope beyond the
+  default set.
 - `readonly:content.attachment:confluence`, the scope Atlassian's description
   gives `GET /wiki/rest/api/content/{id}/child/attachment/{attachmentId}/download`,
   which attachment downloads follow when Confluence gives that link. A login with

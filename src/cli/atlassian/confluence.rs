@@ -1,5 +1,6 @@
 //! Confluence CLI subcommands.
 
+pub(crate) mod access;
 pub(crate) mod archive;
 pub(crate) mod attachment;
 pub(crate) mod blog;
@@ -295,6 +296,12 @@ pub enum ConfluenceSubcommands {
     Watcher(watcher::WatcherCommand),
     /// Manages read/update restrictions on Confluence pages, blog posts and folders.
     Restriction(restriction::RestrictionCommand),
+    /// Shows and changes the general access and specific access of Confluence content.
+    ///
+    /// General access is whether an item is open, edit-restricted or view-restricted, and specific access lists the users and groups a restriction lets in. Confluence keeps the two apart, so each is changed on its own. Takes a page, blog post, folder, whiteboard or database.
+    ///
+    /// Confluence Cloud only. Content restrictions need Confluence Standard or higher.
+    Access(access::AccessCommand),
     /// Lists, completes and reopens Confluence tasks (action items).
     Task(task::TaskCommand),
     /// Lists and reads Confluence page templates; `create --template` creates a page from one.
@@ -376,6 +383,7 @@ impl ConfluenceCommand {
             ConfluenceSubcommands::Blog(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Watcher(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Restriction(cmd) => cmd.execute().await,
+            ConfluenceSubcommands::Access(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Task(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Template(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Views(cmd) => cmd.execute().await,

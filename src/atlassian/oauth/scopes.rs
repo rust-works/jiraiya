@@ -43,23 +43,28 @@ pub(crate) const OFFLINE_ACCESS: &str = "offline_access";
 ///   one read uses (the site's time zone, for a blog post's title check) and
 ///   the command goes on without.
 /// - `read:whiteboard:confluence`, `read:database:confluence` and
-///   `read:embed:confluence`: each reads one type of content jiraiya has no
-///   command for, as it looks up what an ID is
+///   `read:embed:confluence`: each reads one type of content jiraiya cannot
+///   read as a document, as it looks up what an ID is
 ///   ([`crate::atlassian::confluence_api::ConfluenceApi::find_container`]) and
 ///   reads one back after a move, which both cope without it.
+/// - `write:whiteboard:confluence` and `write:database:confluence`: changing
+///   the general access or specific access of a whiteboard or database
+///   (rust-works/jiraiya#769).
 /// - `readonly:content.attachment:confluence`: the published scope of the REST
 ///   download link of a Confluence attachment, which a login with the default
 ///   set followed on a real site without it.
 /// - `write:servicedesk-request`: the Jira Service Management scope of an
 ///   internal comment. An app must have that API added to it as well
 ///   (rust-works/jiraiya#757).
-const NOT_REQUESTED_BY_DEFAULT: [&str; 6] = [
+const NOT_REQUESTED_BY_DEFAULT: [&str; 8] = [
     "manage:confluence-configuration",
     "read:database:confluence",
     "read:embed:confluence",
     "read:whiteboard:confluence",
     "readonly:content.attachment:confluence",
+    "write:database:confluence",
     "write:servicedesk-request",
+    "write:whiteboard:confluence",
 ];
 
 /// How a refusal of the unpublished development-information endpoints begins.

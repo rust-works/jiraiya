@@ -26,11 +26,11 @@ use crate::atlassian::api::{AtlassianApi, ContentItem};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::comment_body::check_comment_body;
 use crate::atlassian::confluence_api::{
-    former_parent_note, label_names, owner_unchanged_message, partition_labels, request_path,
-    version_restore_path, AttachmentDeleteTarget, ConfluenceApi, ContentRemoval, OnReplies,
-    RestrictionSubject, ATTACHMENTS_MCP, BLOG_FLAG_MCP, DELETE_MCP, DOWNLOAD_MCP, LABELS_MCP,
-    LONG_TASK_WAIT_INTERVAL, OWNER_MCP, PUBLISH_MCP, READ_MCP, READ_TO_FILE_MCP,
-    RESTORED_PAGE_PLACE, RESTORE_MCP, WRITE_MCP,
+    former_parent_note, inactive_entry_note, label_names, owner_unchanged_message,
+    partition_labels, request_path, version_restore_path, AttachmentDeleteTarget, ConfluenceApi,
+    ContentRemoval, OnReplies, RestrictionSubject, ATTACHMENTS_MCP, BLOG_FLAG_MCP, DELETE_MCP,
+    DOWNLOAD_MCP, LABELS_MCP, LONG_TASK_WAIT_INTERVAL, OWNER_MCP, PUBLISH_MCP, READ_MCP,
+    READ_TO_FILE_MCP, RESTORED_PAGE_PLACE, RESTORE_MCP, WRITE_MCP,
 };
 use crate::atlassian::confluence_links::{body_warnings, check_body, LinkWrite};
 use crate::atlassian::confluence_media::{
@@ -40,9 +40,9 @@ use crate::atlassian::confluence_task::{TaskPage, TaskQuery, TaskStatus};
 use crate::atlassian::confluence_types::{
     check_page_title, ChildPage, CommentKind, ConfluenceAttachmentPage, ConfluenceComment,
     ConfluenceContentType, ConfluenceLongTask, ConfluenceSpacePage, ContentParent, CopiedPage,
-    CopyDestination, CopyItem, CopyOptions, CrossSpaceMove, MovePosition, NewContentOptions,
-    NewFolder, PageStatus, PageSummaryPage, RestrictionReadOptions, SearchExcerpt, TitleOptions,
-    WatchTarget, PAGE_CONTENT_TYPE,
+    CopyDestination, CopyItem, CopyOptions, CrossSpaceMove, GeneralAccess, MovePosition,
+    NewContentOptions, NewFolder, PageStatus, PageSummaryPage, RestrictionReadOptions,
+    SearchExcerpt, TitleOptions, WatchTarget, PAGE_CONTENT_TYPE,
 };
 use crate::atlassian::confluence_write::{
     check_target, describes_other_target, name_refused_target, no_new_version_message,
@@ -605,6 +605,79 @@ pub struct ConfluenceRestrictionRevokeParams {
     /// When true, read whether the restriction is in place and return the
     /// would-be request (`outcome`, method, path), or say there is nothing to
     /// revoke, without revoking it (and without requiring `confirm`). Defaults
+    /// to `false`.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Parameters for the `confluence_access_get` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ConfluenceAccessGetParams {
+    /// ID of a page, blog post, folder, whiteboard or database.
+    pub content_id: String,
+}
+
+/// Parameters for the `confluence_access_set` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ConfluenceAccessSetParams {
+    /// ID of a page, blog post, folder, whiteboard or database.
+    pub content_id: String,
+    /// The general access to set — `"open"`, `"edit-restricted"` or
+    /// `"view-restricted"`.
+    pub general_access: String,
+    /// Must be `true` to confirm this change of who may reach the content;
+    /// without it the tool refuses. Not needed with `dry_run`. Defaults to
+    /// `false`.
+    #[serde(default)]
+    pub confirm: bool,
+    /// When true, read the general access and return the would-be request
+    /// (`outcome`, method, path, body), or say there is nothing to change,
+    /// without changing it (and without requiring `confirm`). Defaults to
+    /// `false`.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Parameters for the `confluence_access_grant` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ConfluenceAccessGrantParams {
+    /// ID of a page, blog post, folder, whiteboard or database.
+    pub content_id: String,
+    /// What the user or group may do — `"read"` (view) or `"update"` (view
+    /// and edit).
+    pub operation: String,
+    /// Atlassian `accountId` of the user. Exactly one of `account_id` /
+    /// `group` must be set.
+    #[serde(default)]
+    pub account_id: Option<String>,
+    /// Group ID or name; a name is looked up to find the group's ID (see
+    /// `confluence_group_search`). Exactly one of `account_id` / `group` must
+    /// be set.
+    #[serde(default)]
+    pub group: Option<String>,
+}
+
+/// Parameters for the `confluence_access_revoke` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ConfluenceAccessRevokeParams {
+    /// ID of a page, blog post, folder, whiteboard or database.
+    pub content_id: String,
+    /// Atlassian `accountId` of the user. Exactly one of `account_id` /
+    /// `group` must be set.
+    #[serde(default)]
+    pub account_id: Option<String>,
+    /// Group ID or name; a name is looked up to find the group's ID (see
+    /// `confluence_group_search`). Exactly one of `account_id` / `group` must
+    /// be set.
+    #[serde(default)]
+    pub group: Option<String>,
+    /// Must be `true` to confirm this destructive operation; without it the
+    /// tool refuses. Not needed with `dry_run`. Defaults to `false`.
+    #[serde(default)]
+    pub confirm: bool,
+    /// When true, read how the user or group is listed and return the
+    /// would-be request (`outcome`, method, path), or say there is nothing to
+    /// remove, without removing it (and without requiring `confirm`). Defaults
     /// to `false`.
     #[serde(default)]
     pub dry_run: bool,
@@ -2878,10 +2951,15 @@ fn restriction_result(subject: &RestrictionSubject, unchanged: Option<String>) -
         result["changed"] = false.into();
         result["message"] = message.into();
     }
+    add_group(&mut result, subject);
+    to_yaml(&result)
+}
+
+/// Adds `group: {id, name}` to a result, when `subject` is a group.
+fn add_group(result: &mut serde_json::Value, subject: &RestrictionSubject) {
     if let Some(group) = subject.group() {
         result["group"] = serde_json::json!({ "id": group.id, "name": group.name });
     }
-    to_yaml(&result)
 }
 
 /// Grants a user or group a content restriction and returns YAML `{status: ok}`
@@ -2956,6 +3034,155 @@ pub async fn revoke_restriction_result(
     }
     api.revoke_restriction(&restriction).await?;
     restriction_result(&restriction.subject, None)
+}
+
+/// Sets the general access of content.
+///
+/// Returns YAML `{status: ok}` with `id`, `type`, `general_access` and
+/// `previous`. Nothing is sent when it is already what is asked, and the result
+/// says `changed: false`.
+///
+/// Refuses without an explicit `confirm`. A dry run needs none: it makes the
+/// same read, and says what would change, or that nothing would.
+pub async fn set_general_access_result(
+    api: &ConfluenceApi,
+    content_id: &str,
+    general_access: &str,
+    confirm: bool,
+    dry_run: bool,
+) -> Result<String> {
+    if !confirm && !dry_run {
+        anyhow::bail!(
+            "Refusing to change the general access of content {content_id}: pass `confirm: true` to authorise this change of who may reach it."
+        );
+    }
+    let wanted: GeneralAccess = general_access.parse()?;
+    let target = api.find_access_target(content_id).await?;
+    let content = target.label();
+    if target.general_access == wanted.as_str() {
+        let none = format!("The general access of {content} is already {general_access}");
+        return if dry_run {
+            dry_run_no_change_yaml(format!("{none}; nothing would change."))
+        } else {
+            to_yaml(&serde_json::json!({
+                "status": "ok",
+                "changed": false,
+                "message": format!("{none}; nothing was changed."),
+            }))
+        };
+    }
+    if dry_run {
+        return dry_run_outcome_yaml(
+            format!(
+                "The general access of {content} would change from {} to {general_access} ({}).",
+                target.general_access,
+                wanted.effect()
+            ),
+            "PUT",
+            request_path(&api.general_access_url(&target)?),
+            Some(serde_json::json!({ "state": wanted.api_value() })),
+        );
+    }
+    api.set_general_access(&target, wanted).await?;
+    to_yaml(&serde_json::json!({
+        "status": "ok",
+        "id": target.id,
+        "type": target.content_type,
+        "general_access": wanted.as_str(),
+        "previous": target.general_access,
+    }))
+}
+
+/// Lists a user or group in the specific access of content.
+///
+/// Returns YAML `{status: ok}`, with `previous` (how it was listed), `note`
+/// (why the entry has no effect, if it has none) and `group`. One already
+/// listed that way is not sent, and the result says `changed: false`.
+pub async fn grant_access_result(
+    api: &ConfluenceApi,
+    content_id: &str,
+    operation: &str,
+    account_id: Option<&str>,
+    group: Option<&str>,
+) -> Result<String> {
+    let read = api
+        .read_subject_access(content_id, Some(operation), account_id, group)
+        .await?;
+    let mut result = serde_json::json!({ "status": "ok" });
+    if read.operations == [operation] {
+        result["changed"] = false.into();
+        result["message"] = format!(
+            "The specific access of {} already lists {} with {operation}; nothing was changed.",
+            read.target.label(),
+            read.subject.label()
+        )
+        .into();
+    } else {
+        api.grant_access(&read.target, &read.subject, operation)
+            .await?;
+        if !read.operations.is_empty() {
+            result["previous"] = read.operations.clone().into();
+        }
+    }
+    if let Some(note) = inactive_entry_note(&read.target.general_access, operation) {
+        result["note"] = note.into();
+    }
+    add_group(&mut result, &read.subject);
+    to_yaml(&result)
+}
+
+/// Takes a user or group off the specific access of content.
+///
+/// Returns YAML `{status: ok}`, with `removed` (how it was listed) and
+/// `group`. For one that is not listed, nothing is sent and the result says
+/// `changed: false`.
+///
+/// Refuses without an explicit `confirm`. A dry run needs none: it makes the
+/// same reads, and says what would be removed, or that nothing would be.
+pub async fn revoke_access_result(
+    api: &ConfluenceApi,
+    content_id: &str,
+    account_id: Option<&str>,
+    group: Option<&str>,
+    confirm: bool,
+    dry_run: bool,
+) -> Result<String> {
+    if !confirm && !dry_run {
+        anyhow::bail!(
+            "Refusing to remove an entry from the specific access of content {content_id}: pass `confirm: true` to authorise this destructive operation."
+        );
+    }
+    let read = api
+        .read_subject_access(content_id, None, account_id, group)
+        .await?;
+    let who = read.subject.label();
+    let content = read.target.label();
+    let mut result = serde_json::json!({ "status": "ok" });
+    if read.operations.is_empty() {
+        let none = format!("The specific access of {content} does not list {who}");
+        if dry_run {
+            return dry_run_no_change_yaml(format!("{none}; nothing would be removed."));
+        }
+        result["changed"] = false.into();
+        result["message"] = format!("{none}; nothing was removed.").into();
+    } else {
+        if dry_run {
+            return dry_run_outcome_yaml(
+                format!(
+                    "{who}, listed with {}, would be removed from the specific access of \
+                     {content}.",
+                    read.operations.join(" and ")
+                ),
+                "DELETE",
+                request_path(&api.revoke_access_url(&read.target, &read.subject)?),
+                None,
+            );
+        }
+        api.revoke_access(&read.target, &read.subject).await?;
+        result["removed"] = read.operations.clone().into();
+    }
+    add_group(&mut result, &read.subject);
+    to_yaml(&result)
 }
 
 /// Builds the YAML output for the `confluence_group_search` tool.
@@ -3764,6 +3991,173 @@ impl JiraiyaServer {
                 &api,
                 &params.content_id,
                 &params.operation,
+                params.account_id.as_deref(),
+                params.group.as_deref(),
+                params.confirm,
+                params.dry_run,
+            )
+            .await
+        })
+        .await
+        .map_err(tool_error)?;
+        Ok(write_result(params.dry_run, yaml))
+    }
+
+    /// Tool: show the general access and specific access of content.
+    #[tool(
+        description = "Show the general access of a Confluence page, blog post, folder, \
+                       whiteboard or database, and who is listed in its specific access. \
+                       Returns YAML with `id`, `type`, `general_access` (`open`, \
+                       `edit-restricted`: only those listed with `update` may edit, or \
+                       `view-restricted`: only those listed may view or edit), `set_at` and \
+                       `set_by` for a restriction, and `specific_access`: per entry \
+                       `operation` (`read` view; `update` view and edit), `principal_type` \
+                       (`user` or `group`) and `principal_id`, with no names or email \
+                       addresses. Entries stay listed while general access leaves them \
+                       without effect, and `confluence_restriction_get`, which names users \
+                       and groups, leaves those out. Neither includes what is inherited from \
+                       ancestors, and space permissions are not shown. Confluence Cloud \
+                       only. Mirrors `jiraiya confluence access get`.",
+        annotations(
+            title = "Show Confluence content access",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    pub async fn confluence_access_get(
+        &self,
+        Parameters(params): Parameters<ConfluenceAccessGetParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let yaml = (async {
+            let (client, _url) = create_client()?;
+            let api = ConfluenceApi::new(client);
+            to_yaml(&api.get_content_access(&params.content_id).await?)
+        })
+        .await
+        .map_err(tool_error)?;
+        Ok(build_truncated_result(yaml))
+    }
+
+    /// Tool: set the general access of content.
+    #[tool(
+        description = "Set the general access of a Confluence page, blog post, folder, \
+                       whiteboard or database to `open`, `edit-restricted` or \
+                       `view-restricted`. The users and groups listed in its specific access \
+                       stay. Confluence refuses a change that would remove your own edit \
+                       access, and this tool cannot override that: before restricting, list \
+                       yourself, or a group you are in, with `update` \
+                       (`confluence_access_grant`). Changes who may reach the content: \
+                       requires `confirm: true`. Reads the general access first; when it is \
+                       already what is asked nothing is sent, and the result has \
+                       `changed: false` and a `message`. Returns YAML `{status: ok}` with \
+                       `id`, `type`, `general_access` and `previous`. Set `dry_run: true` (no \
+                       `confirm` needed) to return the request that would be sent instead. \
+                       Mirrors `jiraiya confluence access set` (and `--dry-run`).",
+        annotations(
+            title = "Set Confluence general access",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    pub async fn confluence_access_set(
+        &self,
+        Parameters(params): Parameters<ConfluenceAccessSetParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let yaml = (async {
+            let (client, _url) = create_client()?;
+            let api = ConfluenceApi::new(client);
+            set_general_access_result(
+                &api,
+                &params.content_id,
+                &params.general_access,
+                params.confirm,
+                params.dry_run,
+            )
+            .await
+        })
+        .await
+        .map_err(tool_error)?;
+        Ok(write_result(params.dry_run, yaml))
+    }
+
+    /// Tool: list a user or group in the specific access of content.
+    #[tool(
+        description = "List a user or group in the specific access of a Confluence page, blog \
+                       post, folder, whiteboard or database, or change how it is listed. Each \
+                       is listed once: `operation` `\"update\"` lets it view and edit, \
+                       `\"read\"` view only, so `read` takes editing from one listed with \
+                       `update`. Supply exactly one of `account_id` or `group` (a group ID or \
+                       name). General access is not changed: `note` says when it leaves the \
+                       entry without effect. Confluence refuses a change that would remove \
+                       your own edit access. Returns YAML `{status: ok}`, with `previous` \
+                       when it was listed otherwise and `group: {id, name}` for a group; when \
+                       already listed that way nothing is sent, and the result has \
+                       `changed: false` and a `message`. Mirrors \
+                       `jiraiya confluence access grant`.",
+        annotations(
+            title = "Grant Confluence specific access",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    pub async fn confluence_access_grant(
+        &self,
+        Parameters(params): Parameters<ConfluenceAccessGrantParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let yaml = (async {
+            let (client, _url) = create_client()?;
+            let api = ConfluenceApi::new(client);
+            grant_access_result(
+                &api,
+                &params.content_id,
+                &params.operation,
+                params.account_id.as_deref(),
+                params.group.as_deref(),
+            )
+            .await
+        })
+        .await
+        .map_err(tool_error)?;
+        Ok(write_result(false, yaml))
+    }
+
+    /// Tool: take a user or group off the specific access of content.
+    #[tool(
+        description = "Take a user or group off the specific access of a Confluence page, blog \
+                       post, folder, whiteboard or database. Supply exactly one of \
+                       `account_id` or `group` (a group ID or name). General access is not \
+                       changed. Confluence refuses a removal that would take your own edit \
+                       access away. Requires `confirm: true`. Reads how it is listed first. \
+                       Returns YAML `{status: ok}` with `removed` (how it was listed), plus \
+                       `group: {id, name}` for a group; when it is not listed nothing is \
+                       sent, and the result has `changed: false` and a `message`. Set \
+                       `dry_run: true` (no `confirm` needed) to return the request that would \
+                       be sent instead. Mirrors `jiraiya confluence access revoke` (and \
+                       `--dry-run`).",
+        annotations(
+            title = "Revoke Confluence specific access",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    pub async fn confluence_access_revoke(
+        &self,
+        Parameters(params): Parameters<ConfluenceAccessRevokeParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let yaml = (async {
+            let (client, _url) = create_client()?;
+            let api = ConfluenceApi::new(client);
+            revoke_access_result(
+                &api,
+                &params.content_id,
                 params.account_id.as_deref(),
                 params.group.as_deref(),
                 params.confirm,
@@ -19193,5 +19587,273 @@ mod tests {
         let answer = texts(&result);
         assert_eq!(answer.len(), 1, "{answer:?}");
         assert!(answer[0].contains("id: \"999\""), "{answer:?}");
+    }
+
+    const ACCESS_ACCOUNT: &str = "000000000000000000000abc";
+
+    /// Page 123 with general access `state`, listing the test user with
+    /// `operations`, and taking every write.
+    async fn access_site(state: &str, operations: &[&str]) -> wiremock::MockServer {
+        let srv = wiremock::MockServer::start().await;
+        let entries: Vec<serde_json::Value> = operations
+            .iter()
+            .map(|operation| {
+                serde_json::json!({
+                    "operation": operation,
+                    "principal": {"principalType": "user", "principalId": ACCESS_ACCOUNT},
+                })
+            })
+            .collect();
+        for (verb, resource, response) in [
+            (
+                "GET",
+                "restriction-state",
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"state": state})),
+            ),
+            (
+                "PUT",
+                "restriction-state",
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"state": "EDIT_RESTRICTED"})),
+            ),
+            (
+                "GET",
+                "permissions",
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": entries})),
+            ),
+            (
+                "POST",
+                "permissions",
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": [], "_links": {}})),
+            ),
+            (
+                "DELETE",
+                "permissions",
+                wiremock::ResponseTemplate::new(204),
+            ),
+        ] {
+            wiremock::Mock::given(wiremock::matchers::method(verb))
+                .and(wiremock::matchers::path(format!(
+                    "/wiki/api/v2/pages/123/{resource}"
+                )))
+                .respond_with(response)
+                .mount(&srv)
+                .await;
+        }
+        srv
+    }
+
+    fn access_api(srv: &wiremock::MockServer) -> ConfluenceApi {
+        ConfluenceApi::new(AtlassianClient::new(&srv.uri(), "u@t.com", "tok").unwrap())
+    }
+
+    /// The method of each request that changes the site.
+    async fn access_writes(srv: &wiremock::MockServer) -> Vec<String> {
+        srv.received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.method.to_string())
+            .filter(|method| method != "GET")
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn setting_general_access_needs_confirmation_and_previews() {
+        let srv = access_site("OPEN", &[]).await;
+        let api = access_api(&srv);
+
+        let refused = set_general_access_result(&api, "123", "edit-restricted", false, false)
+            .await
+            .unwrap_err();
+        assert!(refused.to_string().contains("`confirm: true`"), "{refused}");
+        assert!(srv.received_requests().await.unwrap().is_empty());
+        let invalid = set_general_access_result(&api, "123", "private", true, false)
+            .await
+            .unwrap_err();
+        assert!(
+            invalid.to_string().contains("Invalid general access"),
+            "{invalid}"
+        );
+
+        let preview = set_general_access_result(&api, "123", "edit-restricted", false, true)
+            .await
+            .unwrap();
+        for part in [
+            "dry_run: true",
+            "would change from open to edit-restricted",
+            "method: PUT",
+            "path: /wiki/api/v2/pages/123/restriction-state",
+            "state: EDIT_RESTRICTED",
+        ] {
+            assert!(preview.contains(part), "{part}: {preview}");
+        }
+        assert!(access_writes(&srv).await.is_empty());
+
+        let done = set_general_access_result(&api, "123", "edit-restricted", true, false)
+            .await
+            .unwrap();
+        for part in [
+            "status: ok",
+            "type: page",
+            "general_access: edit-restricted",
+            "previous: open",
+        ] {
+            assert!(done.contains(part), "{part}: {done}");
+        }
+        assert_eq!(access_writes(&srv).await, ["PUT"]);
+    }
+
+    #[tokio::test]
+    async fn setting_the_general_access_there_is_sends_nothing() {
+        let srv = access_site("OPEN", &[]).await;
+        let api = access_api(&srv);
+
+        for (dry_run, tail) in [
+            (false, "nothing was changed"),
+            (true, "nothing would change"),
+        ] {
+            let out = set_general_access_result(&api, "123", "open", true, dry_run)
+                .await
+                .unwrap();
+            assert!(out.contains("changed: false"), "{out}");
+            assert!(out.contains(tail), "{out}");
+        }
+        assert!(access_writes(&srv).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_access_grant_reports_what_was_there_and_whether_it_counts() {
+        let srv = access_site("OPEN", &["update"]).await;
+        let api = access_api(&srv);
+
+        let changed = grant_access_result(&api, "123", "read", Some(ACCESS_ACCOUNT), None)
+            .await
+            .unwrap();
+        for part in [
+            "status: ok",
+            "previous:",
+            "- update",
+            "General access is open",
+        ] {
+            assert!(changed.contains(part), "{part}: {changed}");
+        }
+        let same = grant_access_result(&api, "123", "update", Some(ACCESS_ACCOUNT), None)
+            .await
+            .unwrap();
+        for part in ["changed: false", "already lists user"] {
+            assert!(same.contains(part), "{part}: {same}");
+        }
+        assert_eq!(access_writes(&srv).await, ["POST"]);
+
+        let srv = access_site("VIEW_RESTRICTED", &[]).await;
+        let new = grant_access_result(&access_api(&srv), "123", "read", Some(ACCESS_ACCOUNT), None)
+            .await
+            .unwrap();
+        assert_eq!(new.trim_end(), "---\nstatus: ok");
+    }
+
+    #[tokio::test]
+    async fn an_access_revocation_needs_confirmation_and_previews() {
+        let srv = access_site("OPEN", &["read"]).await;
+        let api = access_api(&srv);
+        let revoke = |confirm, dry_run| {
+            revoke_access_result(&api, "123", Some(ACCESS_ACCOUNT), None, confirm, dry_run)
+        };
+
+        let refused = revoke(false, false).await.unwrap_err();
+        assert!(refused.to_string().contains("`confirm: true`"), "{refused}");
+        assert!(srv.received_requests().await.unwrap().is_empty());
+        let preview = revoke(false, true).await.unwrap();
+        for part in [
+            "listed with read, would be removed",
+            "method: DELETE",
+            "/wiki/api/v2/pages/123/permissions?principal-type=user&principal-id=",
+        ] {
+            assert!(preview.contains(part), "{part}: {preview}");
+        }
+        assert!(access_writes(&srv).await.is_empty());
+        let done = revoke(true, false).await.unwrap();
+        assert!(done.contains("removed:"), "{done}");
+        assert_eq!(access_writes(&srv).await, ["DELETE"]);
+    }
+
+    #[tokio::test]
+    async fn revoking_one_not_listed_sends_nothing() {
+        let srv = access_site("OPEN", &[]).await;
+        let api = access_api(&srv);
+
+        for (dry_run, tail) in [
+            (false, "nothing was removed"),
+            (true, "nothing would be removed"),
+        ] {
+            let out = revoke_access_result(&api, "123", Some(ACCESS_ACCOUNT), None, true, dry_run)
+                .await
+                .unwrap();
+            assert!(out.contains("changed: false"), "{out}");
+            assert!(out.contains(tail), "{out}");
+        }
+        assert!(access_writes(&srv).await.is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_access_handlers_answer() {
+        let _lock = env_lock();
+        let srv = access_site("OPEN", &["read"]).await;
+        mount_devs_group(&srv).await;
+        let _env = EnvGuard::set(&srv.uri());
+        let server = make_server();
+
+        let results = [
+            server
+                .confluence_access_get(Parameters(ConfluenceAccessGetParams {
+                    content_id: "123".to_string(),
+                }))
+                .await
+                .unwrap(),
+            server
+                .confluence_access_set(Parameters(ConfluenceAccessSetParams {
+                    content_id: "123".to_string(),
+                    general_access: "edit-restricted".to_string(),
+                    confirm: true,
+                    dry_run: false,
+                }))
+                .await
+                .unwrap(),
+            server
+                .confluence_access_grant(Parameters(ConfluenceAccessGrantParams {
+                    content_id: "123".to_string(),
+                    operation: "update".to_string(),
+                    account_id: None,
+                    group: Some("devs".to_string()),
+                }))
+                .await
+                .unwrap(),
+            server
+                .confluence_access_revoke(Parameters(ConfluenceAccessRevokeParams {
+                    content_id: "123".to_string(),
+                    account_id: Some(ACCESS_ACCOUNT.to_string()),
+                    group: None,
+                    confirm: true,
+                    dry_run: false,
+                }))
+                .await
+                .unwrap(),
+        ];
+
+        for (result, part) in results.iter().zip([
+            "general_access: open",
+            "previous: open",
+            "name: devs",
+            "- read",
+        ]) {
+            assert!(!result.is_error.unwrap_or(false), "{part}");
+            let text = text_content(result);
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        assert_eq!(access_writes(&srv).await, ["PUT", "POST", "DELETE"]);
     }
 }

@@ -137,6 +137,7 @@ Commands:
   blog         Lists, reads, edits, writes, creates, deletes, publishes and restores Confluence blog posts
   watcher      Manages watchers on Confluence pages
   restriction  Manages read/update restrictions on Confluence pages, blog posts and folders
+  access       Shows and changes the general access and specific access of Confluence content
   task         Lists, completes and reopens Confluence tasks (action items)
   template     Lists and reads Confluence page templates; `create --template` creates a page from one
   views        Shows how often Confluence pages and blog posts were viewed (mirrors the `confluence_views` MCP tool)
@@ -147,6 +148,96 @@ Commands:
 Options:
       --instance <URL>  Overrides the Atlassian instance URL (e.g. `https://org.atlassian.net`) for this JIRA/Confluence command
   -h, --help            Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya confluence access - Shows and changes the general access and specific access of Confluence content
+
+Shows and changes the general access and specific access of Confluence content
+
+Usage: access <COMMAND>
+
+Commands:
+  get     Shows the general access of content, and who is listed in its specific access (mirrors the `confluence_access_get` MCP tool)
+  set     Sets the general access of content (mirrors the `confluence_access_set` MCP tool)
+  grant   Lists a user or group in the specific access of content, or changes how it is listed (mirrors the `confluence_access_grant` MCP tool)
+  revoke  Takes a user or group off the specific access of content (mirrors the `confluence_access_revoke` MCP tool)
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya confluence access get - Shows the general access of content, and who is listed in its specific access (mirrors the `confluence_access_get` MCP tool)
+
+Shows the general access of content, and who is listed in its specific access (mirrors the `confluence_access_get` MCP tool)
+
+Usage: get [OPTIONS] <ID>
+
+Arguments:
+  <ID>  ID of a page, blog post, folder, whiteboard or database. Also takes the page's or blog post's URL
+
+Options:
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya confluence access grant - Lists a user or group in the specific access of content, or changes how it is listed (mirrors the `confluence_access_grant` MCP tool)
+
+Lists a user or group in the specific access of content, or changes how it is listed (mirrors the `confluence_access_grant` MCP tool)
+
+Usage: grant [OPTIONS] --operation <OPERATION> <ID>
+
+Arguments:
+  <ID>  ID of a page, blog post, folder, whiteboard or database. Also takes the page's or blog post's URL
+
+Options:
+      --operation <OPERATION>    What the user or group may do [possible values: read, update]
+      --account-id <ACCOUNT_ID>  Atlassian `accountId` of the user. Mutually exclusive with `--group`
+      --group <GROUP>            Group ID or name; a name is looked up to find its ID (see `confluence group search`). Mutually exclusive with `--account-id`
+  -h, --help                     Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya confluence access revoke - Takes a user or group off the specific access of content (mirrors the `confluence_access_revoke` MCP tool)
+
+Takes a user or group off the specific access of content (mirrors the `confluence_access_revoke` MCP tool)
+
+Usage: revoke [OPTIONS] <ID>
+
+Arguments:
+  <ID>  ID of a page, blog post, folder, whiteboard or database. Also takes the page's or blog post's URL
+
+Options:
+      --account-id <ACCOUNT_ID>  Atlassian `accountId` of the user. Mutually exclusive with `--group`
+      --group <GROUP>            Group ID or name; a name is looked up to find its ID (see `confluence group search`). Mutually exclusive with `--account-id`
+      --force                    Skips the confirmation prompt
+      --dry-run                  Prints what would be removed without removing it. Reads the site to look up a group, and how the content lists the user or group
+  -h, --help                     Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya confluence access set - Sets the general access of content (mirrors the `confluence_access_set` MCP tool)
+
+Sets the general access of content (mirrors the `confluence_access_set` MCP tool)
+
+Usage: set [OPTIONS] --general <GENERAL> <ID>
+
+Arguments:
+  <ID>  ID of a page, blog post, folder, whiteboard or database. Also takes the page's or blog post's URL
+
+Options:
+      --general <GENERAL>  The general access to set [possible values: open, edit-restricted, view-restricted]
+      --force              Skips the confirmation prompt
+      --dry-run            Prints what would change without changing it. Reads the general access
+  -h, --help               Print help (see more with '--help')
 
 
 ================================================================================

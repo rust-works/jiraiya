@@ -750,7 +750,7 @@ impl ConfluenceApi {
                 group,
             } => {
                 let subject = self
-                    .restriction_subject(account_id.as_deref(), group.as_deref())
+                    .resolve_subject(account_id.as_deref(), group.as_deref())
                     .await?;
                 let named = Restriction {
                     operation: operation.clone(),

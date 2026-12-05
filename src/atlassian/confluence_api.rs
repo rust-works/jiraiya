@@ -142,6 +142,7 @@ use crate::atlassian::request_url::{
 use crate::atlassian::unconfirmed_create::Create;
 use crate::atlassian::warnings;
 
+mod access;
 mod analytics;
 mod archive;
 mod bulk;
@@ -154,6 +155,7 @@ mod restrictions;
 mod server_dc;
 mod templates;
 
+pub use access::{inactive_entry_note, AccessTarget, SubjectAccess};
 pub use analytics::{
     parse_views_date, ContentViewCounts, ContentViewsReport, StaleContent, StaleQuery, StaleReport,
     StaleType, DEFAULT_SCAN_LIMIT, DEFAULT_STALE_DAYS, DEFAULT_STALE_LIMIT,
@@ -3690,11 +3692,10 @@ impl ConfluenceApi {
     /// Resolves the page, operation and user or group of a restriction to the
     /// URL that grants or revokes it.
     ///
-    /// Exactly one of `account_id` / `group` must be `Some`. `group` is a group
-    /// ID or name: a name is looked up with [`Self::resolve_group`], since
-    /// Confluence addresses a group in a restriction only by its ID
-    /// (`byGroupId/{groupId}`). The page ID, operation and subject are checked
-    /// before any request is sent.
+    /// Exactly one of `account_id` / `group` must be `Some`, and is resolved
+    /// as [`Self::resolve_subject`] does: Confluence addresses a group in a
+    /// restriction only by its ID (`byGroupId/{groupId}`). The page ID,
+    /// operation and subject are checked before any request is sent.
     pub async fn resolve_restriction(
         &self,
         content_id: &str,
@@ -3705,13 +3706,15 @@ impl ConfluenceApi {
         self.require_cloud("Changing Confluence page restrictions", Gap::CloudOnly)?;
         // The page and operation are checked before a group is looked up.
         self.restriction_operation_url(content_id, operation)?;
-        let subject = self.restriction_subject(account_id, group).await?;
+        let subject = self.resolve_subject(account_id, group).await?;
         self.restriction_on(content_id, operation, subject)
     }
 
-    /// The user or group a restriction names, a group looked up. Exactly one
-    /// of `account_id` / `group` must be `Some`.
-    async fn restriction_subject(
+    /// The user or group that `account_id` or `group` names, exactly one of
+    /// which must be `Some`. `group` is a group ID or name: a name is looked up
+    /// with [`Self::resolve_group`]. Both are checked before any request is
+    /// sent.
+    pub async fn resolve_subject(
         &self,
         account_id: Option<&str>,
         group: Option<&str>,

@@ -351,11 +351,15 @@ pub const TOOLSETS: &[Toolset] = &[
     },
     Toolset {
         name: "confluence-restrictions",
-        description: "Page view and edit restrictions",
+        description: "Page view and edit restrictions, general access and specific access",
         tools: &[
             "confluence_restriction_get",
             "confluence_restriction_grant",
             "confluence_restriction_revoke",
+            "confluence_access_get",
+            "confluence_access_set",
+            "confluence_access_grant",
+            "confluence_access_revoke",
         ],
     },
     Toolset {
