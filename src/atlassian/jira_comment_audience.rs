@@ -246,7 +246,8 @@ fn internal_post_failed(key: &str, err: anyhow::Error) -> anyhow::Error {
     if !refused {
         return err.context(format!(
             "Jira did not confirm the internal comment on {key}: check the issue before adding \
-             it again. No public comment was posted in its place"
+             it again, with `jira comment list {key}` (MCP: `jira_comment` with \
+             `action: list`). No public comment was posted in its place"
         ));
     }
     // A rate limit or a rejected login says nothing of the issue.
