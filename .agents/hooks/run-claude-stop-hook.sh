@@ -26,6 +26,8 @@ fi
 jq empty <<<"$input" >/dev/null 2>&1 || { note "invalid JSON input"; allow; }
 
 # Loop guard: do not re-trigger after a Stop hook already forced continuation.
+# Note: Antigravity sets continuationActive=true for the rest of the turn once
+# any Stop hook continues, matching Claude Code's global stop_hook_active flag.
 if [ "$(jq -r '(.continuationActive // .stop_hook_active // false)' <<<"$input")" = "true" ]; then
   allow
 fi
