@@ -188,6 +188,10 @@ jiraiya jira edit PROJ-123
 jiraiya jira search --project PROJ --status Open
 jiraiya jira search --jql 'project = PROJ AND assignee = currentUser()' -o json
 
+# Check JQL without searching, and look up its fields and values
+jiraiya jira jql check 'project = PROJ AND status = Done'
+jiraiya jira jql suggest status
+
 # Open an issue or a search in the browser (--print prints the URL instead)
 jiraiya jira open PROJ-123
 jiraiya jira search --project PROJ --status Open --web

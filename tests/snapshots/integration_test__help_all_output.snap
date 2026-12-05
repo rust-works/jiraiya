@@ -2262,6 +2262,7 @@ Commands:
   patch       Edits one section of a JIRA issue's description in place (mirrors the `jira_patch` MCP tool)
   edit        Interactive fetch-edit-push cycle for a JIRA issue
   search      Searches JIRA issues using JQL (mirrors the `jira_search` MCP tool)
+  jql         Checks JQL queries and looks up their fields, functions and values
   create      Creates a new JIRA issue (mirrors the `jira_create` MCP tool)
   clone       Clones a JIRA issue, optionally with its sub-tasks, links and attachments (mirrors the `jira_clone` MCP tool)
   transition  Lists or executes workflow transitions on a JIRA issue
@@ -3424,6 +3425,86 @@ Options:
       --editor <SPEC>              Lets SPEC edit the filter, replacing every current editor: project:KEY, project:KEY:ROLE, group:NAME, group-id:ID or user:ACCOUNT_ID. Repeat for more. KEY may be the project's URL
       --no-editors                 Removes every editor, so only the owner can edit the filter
   -h, --help                       Print help
+
+
+================================================================================
+
+jiraiya jira jql - Checks JQL queries and looks up their fields, functions and values
+
+Checks JQL queries and looks up their fields, functions and values
+
+Usage: jql <COMMAND>
+
+Commands:
+  check      Checks a JQL query with Jira's parser, without searching (mirrors the `jira_jql_check` MCP tool)
+  fields     Lists the fields a JQL query can name (mirrors the `jira_jql_fields` MCP tool)
+  functions  Lists the functions a JQL query can call (mirrors the `jira_jql_functions` MCP tool)
+  suggest    Suggests values for a field in a JQL query (mirrors the `jira_jql_suggest` MCP tool)
+  help       Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+
+
+================================================================================
+
+jiraiya jira jql check - Checks a JQL query with Jira's parser, without searching (mirrors the `jira_jql_check` MCP tool)
+
+Checks a JQL query with Jira's parser, without searching (mirrors the `jira_jql_check` MCP tool)
+
+Usage: check [OPTIONS] <JQL>
+
+Arguments:
+  <JQL>  The JQL query, quoted as one argument
+
+Options:
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira jql fields - Lists the fields a JQL query can name (mirrors the `jira_jql_fields` MCP tool)
+
+Lists the fields a JQL query can name (mirrors the `jira_jql_fields` MCP tool)
+
+Usage: fields [OPTIONS]
+
+Options:
+      --search <SEARCH>  Only fields containing this text, in how a query writes them or in their names (any case)
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira jql functions - Lists the functions a JQL query can call (mirrors the `jira_jql_functions` MCP tool)
+
+Lists the functions a JQL query can call (mirrors the `jira_jql_functions` MCP tool)
+
+Usage: functions [OPTIONS]
+
+Options:
+      --search <SEARCH>  Only functions containing this text, in how a query writes them or in their names (any case)
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira jql suggest - Suggests values for a field in a JQL query (mirrors the `jira_jql_suggest` MCP tool)
+
+Suggests values for a field in a JQL query (mirrors the `jira_jql_suggest` MCP tool)
+
+Usage: suggest [OPTIONS] <FIELD> [TEXT]
+
+Arguments:
+  <FIELD>  The field, as a query writes it (see `jira jql fields`), e.g. `status`
+  [TEXT]   Only values matching this text, as Jira matches it: usually those starting with it
+
+Options:
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help             Print help (see more with '--help')
 
 
 ================================================================================

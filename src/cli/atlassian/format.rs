@@ -55,6 +55,7 @@ use crate::atlassian::jira_types::{
     JiraUserGetResults, JiraUserSearchResults, JiraVersionDetails, JiraVotes, JiraWatcherList,
     JiraWorklogList,
 };
+use crate::atlassian::jql_check::JqlCheck;
 use crate::utils::terminal::{self, safe_writeln};
 
 /// Output/input format for Atlassian content (read/write/create commands).
@@ -591,6 +592,12 @@ pub fn print_listing<T: Serialize + JsonlSerialize>(
     listing: impl FnOnce() -> Listing,
 ) -> Result<()> {
     write_listing(data, format, &mut std::io::stdout().lock(), listing)
+}
+
+impl JsonlSerialize for JqlCheck {
+    fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
+        write_scalar_jsonl(self, out)
+    }
 }
 
 impl JsonlSerialize for ConfluenceFolder {

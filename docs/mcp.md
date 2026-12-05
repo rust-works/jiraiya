@@ -318,6 +318,7 @@ Every tool is in at least one toolset.
 | Toolset                   | Tools | What they do                                                                                                           |
 |---------------------------|-------|------------------------------------------------------------------------------------------------------------------------|
 | `jira-core`               | 22    | Read, search, create, write, edit, assign, transition, comment on, label and delete issues                             |
+| `jira-jql`                | 4     | Check JQL queries and look up their fields, functions and values                                                       |
 | `jira-users`              | 3     | Find Jira users and who can be assigned                                                                                |
 | `jira-agile`              | 15    | Boards, sprints, the backlog and ranking                                                                               |
 | `jira-links`              | 8     | Issue links, remote links and parents                                                                                  |
@@ -385,7 +386,7 @@ the query with Jira's JQL parser first, so a query that names an unknown field,
 project or value is an error with Jira's message (`Jira rejected the JQL query:
 ...`), not an empty result. See [Searching](user-guide.md#searching).
 
-### Jira: everything else (86 tools)
+### Jira: everything else (90 tools)
 
 | Family      | Tools                                                                                                                                                                                                                                                 |
 |-------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -394,6 +395,7 @@ project or value is an error with Jira's message (`Jira rejected the JQL query:
 | Priorities  | `jira_priority_list` (all, or one `project`'s)                                                                                                                                                                                                        |
 | Resolutions | `jira_resolution_list`                                                                                                                                                                                                                                |
 | Fields      | `jira_field_list`, `jira_field_options` (each option's `disabled`, and a cascading child's `parent_id`/`parent_value`)                                                                                                                                |
+| JQL         | `jira_jql_check` (`valid`, `errors`, `warnings`), `jira_jql_fields` (`search`; `total`, `has_more`), `jira_jql_functions`, `jira_jql_suggest`. See [Writing JQL](user-guide.md#writing-jql)                                                           |
 | Boards      | `jira_board_list` (`total`, `has_more`), `jira_board_issues` (`fields` adds issue fields), `jira_board_backlog` (rank order), `jira_board_config` (columns, filter, estimation, rank field), `jira_board_epics`, `jira_board_add` (backlog to board)  |
 | Sprints     | `jira_sprint_list` (`total`, `has_more`), `jira_sprint_read`, `jira_sprint_issues` (`fields` as for boards), `jira_sprint_add`, `jira_sprint_create`, `jira_sprint_update`, `jira_sprint_delete`                                                      |
 | Backlog     | `jira_backlog_add` (out of sprints, or to a board's backlog), `jira_issue_rank` (before or after an issue)                                                                                                                                            |
@@ -461,9 +463,10 @@ rich text (ADF), a Cloud-only endpoint or account IDs fails with `... is not
 supported on Jira Server/Data Center yet` before sending anything;
 `jira_read_many` is one of them. A
 `dry_run` preview shows the v2 path, and refuses as the call would.
-`jira_search` (and its `count`), `jira_project_list`, `jira_resolution_list`
-and `jira_priority_list` without `project` use their v2 forms there; the count
-is exact, and priorities and resolutions have no `is_default`.
+`jira_search` (and its `count`), `jira_project_list`, `jira_resolution_list`,
+`jira_priority_list` without `project`, `jira_jql_fields`, `jira_jql_functions`
+and `jira_jql_suggest` use their v2 forms there; the count is exact, and
+priorities and resolutions have no `is_default`. `jira_jql_check` is refused.
 `jira_changelog`, `jira_changelog_many` (one issue at a time there),
 `jira_project_issue_types`, `jira_project_create_meta` and
 `jira_filter_favourite` also use their Server/Data Center forms; changelog
