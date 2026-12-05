@@ -842,19 +842,21 @@ pub(crate) fn issue_link_body(
     Ok(body)
 }
 
-/// `err`, from a link of `inward_key` sent with a comment, saying of a `400`
-/// that the link may exist without the comment: Jira was seen to create it
-/// when it refused the comment.
+/// `err`, from a link of `inward_key` sent with a comment, saying of a `400`,
+/// whether or not its body arrived, that the link may exist without the
+/// comment: Jira was seen to create it when it refused the comment.
 fn commented_link_refused(inward_key: &str, err: anyhow::Error) -> anyhow::Error {
     let bad_request = matches!(
         err.downcast_ref::<AtlassianError>(),
         Some(AtlassianError::ApiRequestFailed { status: 400, .. })
-    );
+    ) || err
+        .downcast_ref::<UnreadBody>()
+        .is_some_and(|unread| unread.status == 400);
     if bad_request {
         err.context(format!(
             "the comment was not added, but Jira may have created the link all the same: check \
-             with `jira link list {inward_key}` (MCP: `jira_link_list`). Asking again with a \
-             comment Jira takes adds it without making a second link"
+             with `jira link list {inward_key}` (MCP: `jira_link_list`). Asking again for a \
+             link that exists adds the comment without making a second one"
         ))
     } else {
         err
@@ -18924,9 +18926,11 @@ impl AtlassianClient {
                 "with `jira comment list {inward_key}` (MCP: `jira_comment` with `action: list`)"
             ),
         );
-        let response = self.post_create(&url, &body, &create).await?;
-        Self::ensure_created(response, &create)
-            .await
+        let sent = async {
+            let response = self.post_create(&url, &body, &create).await?;
+            Self::ensure_created(response, &create).await
+        };
+        sent.await
             .map_err(|error| commented_link_refused(inward_key, error))?;
         Ok(())
     }
