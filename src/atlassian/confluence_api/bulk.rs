@@ -22,14 +22,14 @@ use anyhow::{bail, Context, Result};
 use futures::stream::{self, StreamExt, TryStreamExt};
 use serde::Serialize;
 
+use super::restriction_grant::{Grant, HalfGranted, Restriction};
 use super::{
     check_labels_can_be_added, container_collection, ensure_movable, label_names, partition_labels,
-    ConfluenceApi, ContentTypeHint, Gap, MoveRole, ResolvedRestriction, RestrictionSubject,
-    LABELS_CLI, LABELS_MCP,
+    ConfluenceApi, ContentTypeHint, Gap, MoveRole, LABELS_CLI, LABELS_MCP,
 };
 use crate::atlassian::confluence_types::{
-    ConfluenceContentType, ConfluenceRestrictions, ConfluenceSearchResult, CrossSpaceMove,
-    MovePosition, RestrictionReadOptions, SearchExcerpt, WatchTarget,
+    ConfluenceContentType, ConfluenceSearchResult, CrossSpaceMove, MovePosition,
+    RestrictionReadOptions, SearchExcerpt, WatchTarget,
 };
 use crate::atlassian::interrupt::{self, Cancelled, NOTHING_SUBMITTED, NOT_SENT};
 use crate::atlassian::request_url::path_segment;
@@ -228,119 +228,6 @@ pub struct BulkPlan {
     /// The resolved user or group of a restriction.
     restriction: Option<Restriction>,
     notes: Vec<String>,
-}
-
-/// The user or group a restriction names, and the caller.
-#[derive(Debug, Clone)]
-struct Restriction {
-    operation: String,
-    subject: RestrictionSubject,
-    /// The caller's account ID.
-    caller: String,
-}
-
-/// What a restriction run does with one match, by the restrictions it has.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Grant {
-    /// The subject is already named.
-    InPlace,
-    /// The subject is granted, after what keeps the caller's own access.
-    Needed {
-        /// The caller is granted `update` first. Confluence lets someone a
-        /// view restriction names edit only where an edit restriction names
-        /// them too, so the first view restriction on content would otherwise
-        /// leave the caller unable to edit it.
-        keep_editing: bool,
-        /// The caller is granted the operation before the subject: a
-        /// restriction naming only others would shut the caller out.
-        caller_first: bool,
-    },
-}
-
-impl Restriction {
-    fn grant(&self, on: &ConfluenceRestrictions) -> Grant {
-        let restricted = |operation: &str| {
-            on.restrictions.iter().any(|entry| {
-                entry.operation == operation
-                    && (!entry.users.is_empty() || !entry.groups.is_empty())
-            })
-        };
-        let in_place = on
-            .restrictions
-            .iter()
-            .filter(|entry| entry.operation == self.operation)
-            .any(|entry| match &self.subject {
-                RestrictionSubject::User(id) => entry
-                    .users
-                    .iter()
-                    .any(|user| user.account_id.as_deref() == Some(id.as_str())),
-                RestrictionSubject::Group(group) => {
-                    entry.groups.iter().any(|named| named.id == group.id)
-                }
-            });
-        if in_place {
-            return Grant::InPlace;
-        }
-        let first = !restricted(&self.operation);
-        let is_caller = matches!(&self.subject, RestrictionSubject::User(id) if *id == self.caller);
-        Grant::Needed {
-            keep_editing: first && self.operation == "read" && !restricted("update"),
-            caller_first: first && !is_caller,
-        }
-    }
-
-    /// The grants to send, as operation and subject: those that keep the
-    /// caller's access, then the one asked for.
-    fn grants(&self, keep_editing: bool, caller_first: bool) -> Vec<(&str, RestrictionSubject)> {
-        let caller = || RestrictionSubject::User(self.caller.clone());
-        let mut grants = Vec::new();
-        if keep_editing {
-            grants.push(("update", caller()));
-        }
-        if caller_first {
-            grants.push((self.operation.as_str(), caller()));
-        }
-        grants.push((self.operation.as_str(), self.subject.clone()));
-        grants
-    }
-
-    /// What a dry run says of a match that gets these grants.
-    fn foretold(&self, keep_editing: bool, caller_first: bool) -> Option<String> {
-        let operation = &self.operation;
-        match (keep_editing, caller_first) {
-            (true, true) => Some(format!(
-                "not restricted for {operation} yet, so you are granted it too, and update, so \
-                 that you can still edit"
-            )),
-            (true, false) => Some("you are granted update too, so that you can still edit".into()),
-            (false, true) => Some(format!(
-                "not restricted for {operation} yet, so you are granted it too"
-            )),
-            (false, false) => None,
-        }
-    }
-}
-
-/// What a report says of a match whose caller was granted something as well.
-fn granted_too(keep_editing: bool, caller_first: bool) -> Option<String> {
-    let said = match (keep_editing, caller_first) {
-        (true, true) => "you were granted it too, and update",
-        (true, false) => "you were granted update too",
-        (false, true) => "you were granted it too",
-        (false, false) => return None,
-    };
-    Some(said.to_string())
-}
-
-/// The context of a grant that failed after others to the caller were made on
-/// the same content.
-#[derive(Debug)]
-struct HalfGranted(String);
-
-impl std::fmt::Display for HalfGranted {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
 }
 
 /// The outcome of a match a cancel left alone.
@@ -752,12 +639,7 @@ impl ConfluenceApi {
                 let subject = self
                     .resolve_subject(account_id.as_deref(), group.as_deref())
                     .await?;
-                let named = Restriction {
-                    operation: operation.clone(),
-                    subject,
-                    caller: self.current_account_id().await?,
-                };
-                self.ensure_user_exists(&named).await?;
+                let named = self.named_restriction(operation, subject).await?;
                 if operation == "read" {
                     notes.push(
                         "Confluence passes a view restriction down to everything under a page."
@@ -998,27 +880,6 @@ impl ConfluenceApi {
             .await
     }
 
-    /// Fails unless the user a restriction names, when not the caller, can be
-    /// looked up: the caller is granted before the user is, so an account ID
-    /// that names nobody would leave every match restricted to the caller.
-    async fn ensure_user_exists(&self, restriction: &Restriction) -> Result<()> {
-        let RestrictionSubject::User(id) = &restriction.subject else {
-            return Ok(());
-        };
-        if *id == restriction.caller {
-            return Ok(());
-        }
-        let user = self
-            .client
-            .get_confluence_user(id)
-            .await
-            .context("Failed to look up the user; nothing was changed")?;
-        if let Some(why) = user.error {
-            bail!("The user {id} cannot be looked up ({why}), so nothing was changed");
-        }
-        Ok(())
-    }
-
     /// Plans a restriction of content `id`.
     async fn plan_restriction(&self, id: &str, restriction: &Restriction) -> Result<Step> {
         let on = self
@@ -1029,10 +890,7 @@ impl ConfluenceApi {
             })?;
         Ok(match restriction.grant(&on) {
             Grant::InPlace => Step::Unchanged("already named".to_string()),
-            Grant::Needed {
-                keep_editing,
-                caller_first,
-            } => Step::Change(restriction.foretold(keep_editing, caller_first)),
+            Grant::Needed(caller) => Step::Change(caller.foretold(&restriction.operation)),
         })
     }
 
@@ -1192,18 +1050,6 @@ impl ConfluenceApi {
         }
     }
 
-    /// The requests of `grants` on content `id`, all made before any is sent.
-    fn resolve_grants(
-        &self,
-        id: &str,
-        grants: &[(&str, RestrictionSubject)],
-    ) -> Result<Vec<ResolvedRestriction>> {
-        grants
-            .iter()
-            .map(|(operation, subject)| self.restriction_on(id, operation, subject.clone()))
-            .collect()
-    }
-
     /// Grants the restriction on content `id`. Its restrictions are read again
     /// first: they may have changed since the plan, while the caller was asked.
     async fn apply_restriction(
@@ -1214,54 +1060,13 @@ impl ConfluenceApi {
         let on = self
             .get_content_restrictions(id, RestrictionReadOptions::default())
             .await?;
-        let Grant::Needed {
-            keep_editing,
-            caller_first,
-        } = restriction.grant(&on)
-        else {
+        let Grant::Needed(caller) = restriction.grant(&on) else {
             return Ok((BulkOutcome::Unchanged, Some("already named".to_string())));
         };
-        if interrupt::requested() {
+        if !self.send_grants(id, restriction, caller).await? {
             return Ok(not_sent());
         }
-        let grants = restriction.grants(keep_editing, caller_first);
-        let resolved = self.resolve_grants(id, &grants)?;
-        let mut made: Vec<&str> = Vec::new();
-        for (at, ((operation, _), grant)) in grants.iter().zip(&resolved).enumerate() {
-            if at == 0 {
-                self.grant_restriction(grant).await.with_context(|| {
-                    if grants.len() == 1 {
-                        format!("Could not grant the {operation} restriction")
-                    } else {
-                        format!(
-                            "Could not grant you the {operation} restriction first, so nothing \
-                             else was sent"
-                        )
-                    }
-                })?;
-            } else {
-                // Once a grant is made, a cancel does not leave it alone on
-                // the content.
-                interrupt::run_to_end(self.grant_restriction(grant))
-                    .await
-                    .map_err(|error| {
-                        let (noun, stays) = if made.len() == 1 {
-                            ("restriction", "it stays")
-                        } else {
-                            ("restrictions", "they stay")
-                        };
-                        error.context(HalfGranted(format!(
-                            "You were granted the {} {noun} first, and {stays}",
-                            made.join(" and ")
-                        )))
-                    })?;
-            }
-            made.push(operation);
-        }
-        Ok((
-            BulkOutcome::Changed,
-            granted_too(keep_editing, caller_first),
-        ))
+        Ok((BulkOutcome::Changed, caller.granted_too()))
     }
 }
 

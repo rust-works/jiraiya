@@ -500,9 +500,13 @@ impl ConfluenceApi {
                 "{} {content_id}",
                 terminal::line(content_noun(content_type.as_deref()))
             ),
-            Err(err) => return Err(self.explain_unread_restrictions(err, content_id).await),
+            Err(err) => {
+                return Err(self
+                    .explain_unread_restrictions(err, content_id, "revoked")
+                    .await)
+            }
         };
-        let unread = || unread_restriction(&name);
+        let unread = || unread_restriction(&name, "revoked");
         let response = self
             .client
             .get_json(&restriction.url)
@@ -517,34 +521,36 @@ impl ConfluenceApi {
     }
 
     /// Why the restrictions of content `content_id` could not be read before a
-    /// revocation, given the failure `err` of that read.
+    /// grant or a revocation, given the failure `err` of that read. `done`
+    /// says what was not: `granted` or `revoked`.
     ///
     /// Confluence keeps the restrictions of trashed content but answers 404
     /// for them, so a 404 is followed by a read of the content, to tell the
     /// trash from content that is missing. Content is called missing only when
     /// each of those reads answers 404 too.
-    async fn explain_unread_restrictions(
+    pub(super) async fn explain_unread_restrictions(
         &self,
         err: anyhow::Error,
         content_id: &str,
+        done: &str,
     ) -> anyhow::Error {
         let content = format!("content {content_id}");
         if !is_not_found(&err) {
-            return err.context(unread_restriction(&content));
+            return err.context(unread_restriction(&content, done));
         }
         match self.find_trashable(content_id).await {
-            Err(failed) => failed.context(unread_restriction(&content)),
-            Ok(None) => missing_target_of(err, &content, "revoked"),
+            Err(failed) => failed.context(unread_restriction(&content, done)),
+            Ok(None) => missing_target_of(err, &content, done),
             Ok(Some((content_type, state))) => {
                 let name = format!("{} {content_id}", content_noun(Some(content_type)));
                 if state.status == "trashed" {
                     err.context(format!(
                         "{} is in the trash, and Confluence does not give the restrictions of \
-                         trashed content, so nothing was revoked: restore it first",
+                         trashed content, so nothing was {done}: restore it first",
                         capitalised(&name)
                     ))
                 } else {
-                    err.context(unread_restriction(&name))
+                    err.context(unread_restriction(&name, done))
                 }
             }
         }
@@ -602,9 +608,10 @@ impl ConfluenceApi {
     }
 }
 
-/// What a failed read before a revocation says of the content `name`.
-fn unread_restriction(name: &str) -> String {
-    format!("Could not read the restriction on {name}, so nothing was revoked")
+/// What a failed read before a grant or a revocation says of the content
+/// `name`: that nothing was `done`.
+fn unread_restriction(name: &str, done: &str) -> String {
+    format!("Could not read the restriction on {name}, so nothing was {done}")
 }
 
 #[cfg(test)]

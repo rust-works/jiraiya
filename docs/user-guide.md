@@ -3366,6 +3366,7 @@ jiraiya confluence restriction get 12345678
 jiraiya confluence restriction get 12345678 --inherited    # and what its ancestors pass down
 jiraiya confluence restriction grant 12345678 --operation update --account-id ACCOUNT_ID
 jiraiya confluence restriction grant 12345678 --operation read --group developers
+jiraiya confluence restriction grant 12345678 --operation read --group developers --dry-run
 jiraiya confluence restriction revoke 12345678 --operation read --group developers
 
 jiraiya confluence access get 12345678                     # general access, and who is listed
@@ -3405,8 +3406,29 @@ names and IDs, and `restriction get` shows each group's ID next to its name.
 
 Someone a `read` restriction names can only view, unless an `update` restriction
 names them too, even when nothing else restricts editing (as seen on a Cloud
-site). So grant yourself `update` before you restrict viewing of content you
-mean to go on editing; `restriction grant` grants only what it is asked to.
+site). So `restriction grant` keeps you from shutting yourself out, granting your
+own account before the one it was asked to where needed:
+
+- Where the content has no user or group for the operation yet, and the one
+  named is not you, you are granted the operation first.
+- The first `read` restriction on content that is not restricted for editing
+  grants you `update` first of all, which leaves editing it to you.
+
+```console
+$ jiraiya confluence restriction grant 12345678 --operation read --account-id YOUR_ACCOUNT_ID --dry-run
+Would grant read restriction on page 12345678 to user YOUR_ACCOUNT_ID: you are granted update too, so that you can still edit.
+```
+
+The output of the grant says what you were granted. A user or group the
+restriction already names is said so, with nothing sent. Before granting,
+`grant` reads your account, a user named other than you (one who cannot be
+looked up is refused) and the content's restrictions; content that is missing or
+in the trash is refused. If a grant fails after one to you was made, yours stays,
+and the error says so. `--dry-run` makes the same reads and grants nothing.
+
+The rule is applied when a restriction is granted. Content already restricted for
+viewing with no `update` restriction naming you is not repaired by another `read`
+grant: grant yourself `update`.
 
 Without `--force`, and with `--dry-run`, `restriction revoke` first reads what
 the content is and whether the restriction is in place on it. Its question and
@@ -3414,8 +3436,8 @@ result name the content by that type (`folder 23456789`), and a restriction that
 is not in place is said so, with nothing revoked. A page, blog post or folder in
 the trash is refused as such: Confluence keeps its restrictions but does not
 give them, so restore it first. Other content in the trash is answered as
-content that does not exist or that you cannot see. `grant` and `revoke --force`
-read neither the content nor the restriction, and call it `content`.
+content that does not exist or that you cannot see. `revoke --force` reads
+neither the content nor the restriction, and calls it `content`.
 
 `restriction get` lists the users and groups a page's restrictions name, one per
 row, all of them however long the list. `read` restricts viewing and `update`
@@ -3599,9 +3621,9 @@ target's and `--allow-cross-space` is not given.
 Pages and folders under a deleted page that the query does not match move up to
 its parent, and restoring the page does not move them back.
 
-`restrict` takes `--account-id` or `--group`, as [`restriction
-grant`](#labels-watchers-and-restrictions) does, and keeps you from shutting
-yourself out:
+`restrict` takes `--account-id` or `--group`, and keeps you from shutting
+yourself out, both as [`restriction grant`](#labels-watchers-and-restrictions)
+does:
 
 - Where a match has no user or group for the operation yet, and the one named is
   not you, your own account is granted first.
