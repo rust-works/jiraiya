@@ -755,6 +755,46 @@ mod tests {
         assert!(writes(&server).await.is_empty());
     }
 
+    #[tokio::test]
+    async fn a_failure_to_write_an_outcome_is_reported() {
+        use crate::test_support::failing_io::FailingWriter;
+
+        let listed = page("OPEN", &["update"]).await;
+        let unlisted = page("OPEN", &[]).await;
+        let grant = |operation| GrantCommand {
+            id: "123".to_string(),
+            operation,
+            principal: principal(),
+        };
+        let revoke = RevokeCommand {
+            id: "123".to_string(),
+            principal: principal(),
+            force: true,
+            dry_run: false,
+        };
+        let mut no_answer = Cursor::new(Vec::new());
+
+        let failures = [
+            set(GeneralAccessArg::Open, true, false)
+                .run(&api(&listed), &mut no_answer, &mut FailingWriter)
+                .await,
+            grant(AccessOperation::Update)
+                .run(&api(&listed), &mut FailingWriter)
+                .await,
+            grant(AccessOperation::Read)
+                .run(&api(&unlisted), &mut FailingWriter)
+                .await,
+            revoke
+                .run(&api(&unlisted), &mut no_answer, &mut FailingWriter)
+                .await,
+        ];
+
+        for failure in failures {
+            let message = format!("{:#}", failure.unwrap_err());
+            assert!(message.contains("simulated write failure"), "{message}");
+        }
+    }
+
     /// Runs each subcommand through [`AccessCommand::execute`], which fails
     /// against a site that has nothing.
     #[tokio::test]

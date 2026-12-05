@@ -231,10 +231,9 @@ impl ConfluenceApi {
             "No page, blog post, folder, whiteboard or database {content_id} was found that you \
              may view"
         );
-        Err(match not_found {
-            Some(error) => error.context(missing),
-            None => anyhow::anyhow!(missing),
-        })
+        // Only a "not found" of the page's read leads here.
+        let cause = not_found.unwrap_or_else(|| anyhow::anyhow!("no content type was read"));
+        Err(cause.context(missing))
     }
 
     /// What to say when no type that could be read has `content_id`, and an
