@@ -1381,6 +1381,18 @@ mod tests {
             .await
             .unwrap();
         assert!(text(&updated).contains("name: New"));
+
+        // Verify body + format + labels path in build_template_update.
+        let with_body = build_template_update(&ConfluenceTemplateUpdateParams {
+            id: "77".to_string(),
+            labels: Some(vec!["retro".to_string()]),
+            content: Some("<p>Updated</p>".to_string()),
+            format: Some("storage".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(with_body.labels, Some(vec!["retro".to_string()]));
+        assert_eq!(with_body.body.unwrap().value, "<p>Updated</p>");
     }
 
     #[tokio::test(flavor = "current_thread")]

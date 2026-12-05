@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use crate::atlassian::adf::{AdfDocument, AdfNode};
 use crate::atlassian::adf_validated::{markdown_to_validated_adf, ValidatedAdfDocument};
 use crate::atlassian::convert::adf_to_markdown;
+use crate::atlassian::document::strip_bom;
 
 /// The `extensionType` of the ADF node that stands for a template variable.
 pub const TEMPLATE_EXTENSION_TYPE: &str = "com.atlassian.confluence.template";
@@ -146,7 +147,7 @@ impl TemplateBodyInput {
     pub fn parse(format: TemplateFormat, raw: &str) -> Result<Self> {
         match format {
             TemplateFormat::Jfm => {
-                let adf = markdown_to_validated_adf(raw)
+                let adf = markdown_to_validated_adf(strip_bom(raw))
                     .context("Failed to convert the template's JFM body to ADF")?;
                 let value =
                     serde_json::to_string(&*adf).context("Failed to serialize the template ADF")?;
@@ -775,7 +776,8 @@ mod tests {
 
     #[test]
     fn template_body_input_parses_each_format() {
-        let jfm = TemplateBodyInput::parse(TemplateFormat::Jfm, "## Agenda\n\nNotes\n").unwrap();
+        let jfm =
+            TemplateBodyInput::parse(TemplateFormat::Jfm, "\u{feff}## Agenda\n\nNotes\n").unwrap();
         assert_eq!(jfm.representation, TemplateBody::Adf);
         let parsed: serde_json::Value = serde_json::from_str(&jfm.value).unwrap();
         assert_eq!(parsed["type"], "doc");

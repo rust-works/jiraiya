@@ -1,6 +1,5 @@
 ---
 source: tests/integration_test.rs
-assertion_line: 19
 expression: help_output
 ---
 jiraiya - CLI and MCP server for Jira and Confluence, reading and writing them as JFM markdown.
@@ -141,7 +140,7 @@ Commands:
   restriction  Manages read/update restrictions on Confluence pages, blog posts and folders
   access       Shows and changes the general access and specific access of Confluence content
   task         Lists, completes and reopens Confluence tasks (action items)
-  template     Lists and reads Confluence page templates; `create --template` creates a page from one
+  template     Lists, reads, creates, updates and deletes Confluence page templates; `create --template` creates a page from one
   views        Shows how often Confluence pages and blog posts were viewed (mirrors the `confluence_views` MCP tool)
   stale        Finds Confluence pages nobody has changed in a long time, with their views (mirrors the `confluence_stale_pages` MCP tool)
   bulk         Changes every page or blog post a CQL query matches: labels, moves, deletes, restrictions and watches
@@ -2022,9 +2021,9 @@ Options:
 
 ================================================================================
 
-jiraiya confluence template - Lists and reads Confluence page templates; `create --template` creates a page from one
+jiraiya confluence template - Lists, reads, creates, updates and deletes Confluence page templates; `create --template` creates a page from one
 
-Lists and reads Confluence page templates; `create --template` creates a page from one
+Lists, reads, creates, updates and deletes Confluence page templates; `create --template` creates a page from one
 
 Usage: template <COMMAND>
 

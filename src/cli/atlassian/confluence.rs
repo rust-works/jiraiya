@@ -304,7 +304,7 @@ pub enum ConfluenceSubcommands {
     Access(access::AccessCommand),
     /// Lists, completes and reopens Confluence tasks (action items).
     Task(task::TaskCommand),
-    /// Lists and reads Confluence page templates; `create --template` creates a page from one.
+    /// Lists, reads, creates, updates and deletes Confluence page templates; `create --template` creates a page from one.
     Template(template::TemplateCommand),
     /// Shows how often Confluence pages and blog posts were viewed (mirrors the `confluence_views` MCP tool).
     ///

@@ -501,7 +501,7 @@ of `account_id` in their output. `jira_notify` calls v2 too, but refuses
 | Watchers     | `confluence_watcher_list` (a page or a space), `confluence_watcher_add`, `confluence_watcher_remove`, `confluence_watcher_status` (a page, a space or a label)                                                                                                                                                                                                     |
 | Restrictions | `confluence_restriction_get`, `confluence_restriction_grant`, `confluence_restriction_revoke`                                                                                                                                                                                                                                                                      |
 | Access       | `confluence_access_get`, `confluence_access_set`, `confluence_access_grant`, `confluence_access_revoke` (general access and specific access)                                                                                                                                                                                                                       |
-| Templates    | `confluence_template_list` (global, a space's, or blueprints), `confluence_template_read` (JFM, ADF or storage format), `confluence_template_create`, `confluence_template_update` (read-modify-write; preserves storage body when omitted), `confluence_template_delete` (permanent, requires `confirm: true`); `confluence_create` with `template_id` creates a page from one |
+| Templates    | `confluence_template_list` (global, a space's, or blueprints), `confluence_template_read` (JFM, ADF or storage), `confluence_template_create`, `confluence_template_update` (read-modify-write), `confluence_template_delete` (permanent); `confluence_create` with `template_id` creates a page from one                                                                    |
 | Bulk         | `confluence_bulk_label_add`, `confluence_bulk_label_remove`, `confluence_bulk_move`, `confluence_bulk_delete` (to the trash), `confluence_bulk_restrict`, `confluence_bulk_watch`, `confluence_bulk_unwatch`. See [Confluence bulk changes](#confluence-bulk-changes-confluence_bulk_)                                                                             |
 | Analytics    | `confluence_views` (views and distinct viewers of pages and blog posts, as counts), `confluence_stale_pages` (pages unchanged in `days` days, with views; `max_views` filters); both only read                                                                                                                                                                     |
 
@@ -1343,7 +1343,9 @@ These tools accept `dry_run`, mirroring the CLI's `--dry-run`: `jira_create`,
 `confluence_access_set`, `confluence_access_revoke`, `confluence_folder_create`,
 `confluence_folder_delete`, `confluence_folder_restore`,
 `confluence_space_create`, `confluence_space_update`, `confluence_space_delete`,
-`confluence_status_set`, `confluence_status_clear`, `confluence_archive` and the
+`confluence_template_create`, `confluence_template_update`,
+`confluence_template_delete`, `confluence_status_set`, `confluence_status_clear`,
+`confluence_archive` and the
 seven [`confluence_bulk_*`](#confluence-bulk-changes-confluence_bulk_) tools,
 whose dry run returns a report of every match rather than a request. The
 `*_patch` tools return the change as a diff rather than the request (see
@@ -1498,6 +1500,8 @@ where that call would fail before writing. These read from the site:
 | `confluence_space_create`       | spaces matching `key`, to refuse a visible duplicate                                                                                                                                                              |
 | `confluence_space_update`       | the space; any new `homepage_id` page                                                                                                                                                                             |
 | `confluence_space_delete`       | the space                                                                                                                                                                                                         |
+| `confluence_template_update`    | the template, and its storage body when no body is given                                                                                                                                                          |
+| `confluence_template_delete`    | the template                                                                                                                                                                                                      |
 | `confluence_status_set`         | the page or blog post and its status; the statuses available on it; the editor's draft                                                                                                                            |
 | `confluence_status_clear`       | the page or blog post and its status; the editor's draft                                                                                                                                                          |
 | `confluence_archive`            | each page, and the pages and folders directly under it                                                                                                                                                            |
@@ -1527,10 +1531,10 @@ which needs none:
   `jira_link_remote_delete`, `jira_worklog_delete`
 - Confluence: `confluence_delete`, `confluence_blog_delete`,
   `confluence_folder_delete`, `confluence_space_delete`,
-  `confluence_comment_delete`, `confluence_attachment_delete`,
-  `confluence_label_remove`, `confluence_watcher_remove`,
-  `confluence_restriction_revoke`, `confluence_status_clear`,
-  `confluence_access_revoke`
+  `confluence_template_delete`, `confluence_comment_delete`,
+  `confluence_attachment_delete`, `confluence_label_remove`,
+  `confluence_watcher_remove`, `confluence_restriction_revoke`,
+  `confluence_status_clear`, `confluence_access_revoke`
 
 `confluence_archive` requires it too, as jiraiya cannot unarchive a page, and so
 does `confluence_access_set`, which changes who may reach a piece of content.

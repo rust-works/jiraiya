@@ -1603,10 +1603,104 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(refused(err).what, "Updating a Confluence template");
+        let dummy_template = ConfluenceTemplate {
+            id: "77".to_string(),
+            name: "T".to_string(),
+            description: String::new(),
+            template_type: "page".to_string(),
+            space_key: None,
+            labels: vec![],
+        };
+        let update_plan = TemplateUpdatePlan {
+            current: dummy_template.clone(),
+            name: "T".to_string(),
+            description: String::new(),
+            template_type: "page".to_string(),
+            space_key: None,
+            labels: vec![],
+            body: TemplateBodyInput::parse(TemplateFormat::Storage, "<p>x</p>").unwrap(),
+        };
+        assert_eq!(
+            refused(api.send_template_update(&update_plan).await.unwrap_err()).what,
+            "Updating a Confluence template"
+        );
         assert_eq!(
             refused(api.plan_template_delete("77").await.unwrap_err()).what,
             "Deleting a Confluence template"
         );
+        let delete_plan = TemplateDeletePlan {
+            template: dummy_template,
+        };
+        assert_eq!(
+            refused(api.send_template_delete(&delete_plan).await.unwrap_err()).what,
+            "Deleting a Confluence template"
+        );
         assert!(requests(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn template_write_methods_report_http_errors_and_default_type() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/wiki/rest/api/template"))
+            .respond_with(ResponseTemplate::new(403).set_body_string("{}"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/rest/api/template/77"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "templateId": "77",
+                "name": "NoType",
+                "body": {"storage": {"value": "<p>x</p>"}}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/wiki/rest/api/template"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("{}"))
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/wiki/rest/api/template/77"))
+            .respond_with(ResponseTemplate::new(403).set_body_string("{}"))
+            .mount(&server)
+            .await;
+
+        let api = cloud(&server);
+        let storage_body = TemplateBodyInput::parse(TemplateFormat::Storage, "<p>x</p>").unwrap();
+        let new = NewTemplate::new("T", None, None, &[], storage_body).unwrap();
+        assert!(api
+            .create_template(&new)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Failed to create Confluence template"));
+
+        let adf_body = TemplateBodyInput::parse(TemplateFormat::Jfm, "Hi\n").unwrap();
+        let plan = api
+            .plan_template_update(
+                "77",
+                &TemplateUpdateInput {
+                    body: Some(adf_body),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(plan.template_type, "page");
+        assert!(api
+            .send_template_update(&plan)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Failed to update Confluence template 77"));
+
+        let del = api.plan_template_delete("77").await.unwrap();
+        assert!(api
+            .send_template_delete(&del)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Failed to delete Confluence template 77"));
     }
 }

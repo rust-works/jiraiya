@@ -979,4 +979,233 @@ mod tests {
             "{err}"
         );
     }
+
+    #[test]
+    fn update_command_flags_parse_and_enforce_conflicts() {
+        let parsed =
+            TemplateCommand::try_parse_from(["template", "update", "77", "--name", "New"]).unwrap();
+        let TemplateSubcommands::Update(cmd) = parsed.command else {
+            panic!("expected Update");
+        };
+        assert_eq!(cmd.id, "77");
+        assert_eq!(cmd.name.as_deref(), Some("New"));
+        assert!(cmd.file.is_none());
+
+        assert!(
+            TemplateCommand::try_parse_from(["template", "update", "77", "--format", "adf"])
+                .is_err()
+        );
+        assert!(TemplateCommand::try_parse_from([
+            "template",
+            "update",
+            "77",
+            "--label",
+            "a",
+            "--clear-labels",
+        ])
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn run_update_dry_run_with_description_and_delete_error_paths() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/rest/api/template/77"))
+            .and(query_param("expand", "body.storage"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "templateId": "77",
+                "name": "Old",
+                "description": "Keep desc",
+                "templateType": "page",
+                "body": {"storage": {"value": "<p>Body</p>"}}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/rest/api/template/404"))
+            .respond_with(ResponseTemplate::new(404).set_body_string("{}"))
+            .mount(&server)
+            .await;
+        // First read succeeds, recheck fails with 404.
+        Mock::given(method("GET"))
+            .and(path("/wiki/rest/api/template/88"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "templateId": "88",
+                "name": "Gone",
+                "templateType": "page"
+            })))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/rest/api/template/88"))
+            .respond_with(ResponseTemplate::new(404).set_body_string("{}"))
+            .mount(&server)
+            .await;
+
+        let api = api(&server);
+        let cmd = UpdateCommand {
+            id: "77".to_string(),
+            file: None,
+            format: TemplateFormat::Jfm,
+            name: Some("New".to_string()),
+            description: None,
+            labels: vec![],
+            clear_labels: false,
+            dry_run: true,
+            output: OutputFormat::Table,
+        };
+        let mut buf = Vec::new();
+        cmd.run_with_io(&api, None, &mut buf).await.unwrap();
+        assert!(String::from_utf8(buf)
+            .unwrap()
+            .contains("Description:  Keep desc"));
+
+        let mut reader = io::Cursor::new(b"");
+        let mut writer = Vec::new();
+        assert!(DeleteCommand {
+            id: "404".to_string(),
+            force: false,
+            dry_run: false,
+        }
+        .run_with_io(&api, &mut reader, &mut writer)
+        .await
+        .is_err());
+
+        let mut reader = io::Cursor::new(b"y\n");
+        let mut writer = Vec::new();
+        assert!(DeleteCommand {
+            id: "88".to_string(),
+            force: false,
+            dry_run: false,
+        }
+        .run_with_io(&api, &mut reader, &mut writer)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("could not be re-read after confirmation"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn template_command_execute_dispatches_create_update_delete() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/wiki/rest/api/template"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "templateId": "99",
+                "name": "T",
+                "templateType": "page"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/rest/api/template/99"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "templateId": "99",
+                "name": "T",
+                "templateType": "page",
+                "body": {"storage": {"value": "<p>x</p>"}}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/wiki/rest/api/template"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "templateId": "99",
+                "name": "T2",
+                "templateType": "page"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/wiki/rest/api/template/99"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let body_path = dir.path().join("body.md");
+        std::fs::write(&body_path, "Hello\n").unwrap();
+        let file = body_path.to_str().unwrap().to_string();
+
+        let guard = crate::atlassian::auth::test_util::EnvGuard::take();
+        let _home = guard.set_credentials(&server.uri());
+
+        TemplateCommand {
+            command: TemplateSubcommands::Create(CreateCommand {
+                file: Some(file.clone()),
+                name: "T".to_string(),
+                space: None,
+                description: None,
+                labels: vec![],
+                format: TemplateFormat::Jfm,
+                dry_run: true,
+                output: OutputFormat::Table,
+            }),
+        }
+        .execute()
+        .await
+        .unwrap();
+
+        TemplateCommand {
+            command: TemplateSubcommands::Create(CreateCommand {
+                file: Some(file.clone()),
+                name: "T".to_string(),
+                space: None,
+                description: None,
+                labels: vec![],
+                format: TemplateFormat::Jfm,
+                dry_run: false,
+                output: OutputFormat::Table,
+            }),
+        }
+        .execute()
+        .await
+        .unwrap();
+
+        TemplateCommand {
+            command: TemplateSubcommands::Update(UpdateCommand {
+                id: "99".to_string(),
+                file: Some(file),
+                format: TemplateFormat::Jfm,
+                name: Some("T2".to_string()),
+                description: None,
+                labels: vec![],
+                clear_labels: false,
+                dry_run: false,
+                output: OutputFormat::Table,
+            }),
+        }
+        .execute()
+        .await
+        .unwrap();
+
+        TemplateCommand {
+            command: TemplateSubcommands::Update(UpdateCommand {
+                id: "99".to_string(),
+                file: None,
+                format: TemplateFormat::Jfm,
+                name: Some("T3".to_string()),
+                description: None,
+                labels: vec![],
+                clear_labels: false,
+                dry_run: true,
+                output: OutputFormat::Table,
+            }),
+        }
+        .execute()
+        .await
+        .unwrap();
+
+        TemplateCommand {
+            command: TemplateSubcommands::Delete(DeleteCommand {
+                id: "99".to_string(),
+                force: true,
+                dry_run: false,
+            }),
+        }
+        .execute()
+        .await
+        .unwrap();
+    }
 }
