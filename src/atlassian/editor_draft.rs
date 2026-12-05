@@ -209,6 +209,32 @@ pub async fn check_write_draft(
     report_draft(&published, draft, DraftChange::Write, on_draft)
 }
 
+/// [`check_write_draft`] for a change that sends published page `id` back as
+/// it was read, titled `title` and holding the ADF `body`.
+///
+/// Returns the warnings to show with the change.
+pub(crate) async fn check_resend_draft(
+    api: &ConfluenceApi,
+    id: &str,
+    title: &str,
+    body: &str,
+    live_doc: bool,
+    on_draft: OnEditorDraft,
+) -> Result<Vec<String>> {
+    // A body that is not JSON is left as text, which no draft's body matches.
+    let body = serde_json::from_str(body).unwrap_or_else(|_| Value::from(body));
+    let content_type = ConfluenceContentType::Page;
+    let published = Published {
+        noun: content_type.noun(),
+        id,
+        title,
+        body: Some(&body),
+        live_doc,
+    };
+    let draft = api.editor_draft_of(content_type, id).await;
+    report_draft(&published, draft, DraftChange::Write, on_draft)
+}
+
 /// Checks a planned restore of an earlier version of a page or blog post
 /// against its draft in the Confluence editor, as [`check_write_draft`]
 /// checks a write.

@@ -113,6 +113,7 @@ use crate::atlassian::confluence_types::{
     InlineCommentProperties,
     MovePosition,
     MovedPage,
+    NewContentOptions,
     NewFolder,
     PageMetadata,
     PageStatus,
@@ -146,6 +147,7 @@ mod archive;
 mod comment_kind;
 mod content_state;
 mod delete_target;
+mod owner;
 mod rendered;
 mod restrictions;
 mod server_dc;
@@ -161,6 +163,7 @@ pub use content_state::{
     StateTarget, STATE_CLI, STATE_MCP,
 };
 pub use delete_target::{partition_labels, AttachmentDeleteTarget, CommentDeleteTarget, OnReplies};
+pub use owner::{owner_unchanged_message, OwnerChange};
 pub use templates::TemplatePage;
 
 /// Page size for the ancestors endpoint.
@@ -986,6 +989,14 @@ pub const PUBLISH_CLI: ContentTypeHint = ContentTypeHint {
     other: OTHER_CLI,
 };
 
+/// The hint of `confluence set-owner`.
+pub const OWNER_CLI: ContentTypeHint = ContentTypeHint {
+    blog_post: "the API cannot change the owner of a blog post",
+    page: "use `confluence set-owner` for a page",
+    folder: "this command changes the owner of a page, not of a folder",
+    other: OTHER_CLI,
+};
+
 /// The hint of `confluence restore` and `confluence blog restore`.
 pub const RESTORE_CLI: ContentTypeHint = ContentTypeHint {
     blog_post: "use `confluence blog restore` for a blog post",
@@ -1008,6 +1019,14 @@ pub const PUBLISH_MCP: ContentTypeHint = ContentTypeHint {
     blog_post: "use `confluence_blog_publish` for a blog post",
     page: "use `confluence_publish` for a page",
     folder: "a folder has no draft to publish (`confluence_folder_get` shows it)",
+    other: OTHER_MCP,
+};
+
+/// The hint of the `confluence_set_owner` tool.
+pub const OWNER_MCP: ContentTypeHint = ContentTypeHint {
+    blog_post: "the API cannot change the owner of a blog post",
+    page: "use `confluence_set_owner` for a page",
+    folder: "this tool changes the owner of a page, not of a folder",
     other: OTHER_MCP,
 };
 
@@ -1194,6 +1213,7 @@ fn status_update(id: &str, title: String, body: String, version: u32) -> Conflue
             number: version,
             message: None,
         },
+        owner_id: None,
     }
 }
 
@@ -1865,6 +1885,7 @@ impl ConfluenceApi {
                 number: version,
                 message: None,
             },
+            owner_id: None,
         };
 
         let url = self.content_v2_url(content_type, id)?;
@@ -2320,6 +2341,9 @@ impl ConfluenceApi {
     /// [`NewContentCheck::unchecked`]) is reported through
     /// [`warnings::report`] before the create is sent, so it is known when
     /// Confluence then refuses the create too.
+    ///
+    /// [`Self::create_content_with`] creates a private page, a page at the
+    /// root level of its space, or a live doc.
     pub async fn create_content(
         &self,
         content_type: ConfluenceContentType,
@@ -2329,7 +2353,34 @@ impl ConfluenceApi {
         parent_id: Option<&str>,
         status: PageStatus,
     ) -> Result<String> {
+        self.create_content_with(
+            content_type,
+            space_key,
+            title,
+            body_adf,
+            parent_id,
+            status,
+            NewContentOptions::default(),
+        )
+        .await
+    }
+
+    /// [`Self::create_content`] for content created with `options`. Options
+    /// the content cannot be created with are refused before any request (see
+    /// [`NewContentOptions::check`]).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_content_with(
+        &self,
+        content_type: ConfluenceContentType,
+        space_key: &str,
+        title: &str,
+        body_adf: &ValidatedAdfDocument,
+        parent_id: Option<&str>,
+        status: PageStatus,
+        options: NewContentOptions,
+    ) -> Result<String> {
         self.require_cloud("Creating a Confluence page or blog post", Gap::RichText)?;
+        options.check(content_type, parent_id, status)?;
         let check = self
             .check_new_content(content_type, space_key, title, parent_id, status)
             .await?;
@@ -2348,12 +2399,14 @@ impl ConfluenceApi {
             },
             parent_id: parent_id.map(String::from),
             status: status.as_str().to_string(),
+            subtype: options.subtype(),
         };
 
         let url = format!(
-            "{}/wiki/api/v2/{}",
+            "{}/wiki/api/v2/{}{}",
             self.client.instance_url(),
-            content_type.collection()
+            content_type.collection(),
+            options.query()
         );
 
         let create = new_content_create(content_type, space_key, title, status);
@@ -9831,9 +9884,11 @@ mod tests {
                 number: 4,
                 message: None,
             },
+            owner_id: None,
         };
 
         let json = serde_json::to_value(&req).unwrap();
+        assert!(json.get("ownerId").is_none(), "{json}");
         assert_eq!(json["id"], "12345");
         assert_eq!(json["status"], "current");
         assert_eq!(json["title"], "Updated Title");
@@ -9855,6 +9910,7 @@ mod tests {
                 number: 2,
                 message: Some("Updated via API".to_string()),
             },
+            owner_id: None,
         };
         let json = serde_json::to_value(&req).unwrap();
         assert_eq!(json["version"]["message"], "Updated via API");
@@ -10979,6 +11035,107 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(id, "54322");
+    }
+
+    #[tokio::test]
+    async fn create_content_sends_what_it_is_created_as() {
+        // rust-works/jiraiya#764
+        let ordinary = NewContentOptions::default();
+        for (options, query, subtype) in [
+            (ordinary, None, None),
+            (
+                NewContentOptions {
+                    private: true,
+                    ..ordinary
+                },
+                Some("private=true"),
+                None,
+            ),
+            (
+                NewContentOptions {
+                    root_level: true,
+                    ..ordinary
+                },
+                Some("root-level=true"),
+                None,
+            ),
+            (
+                NewContentOptions {
+                    live_doc: true,
+                    ..ordinary
+                },
+                None,
+                Some("live"),
+            ),
+        ] {
+            let server = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path("/wiki/api/v2/spaces"))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"results": [{"id": "98765"}]})),
+                )
+                .mount(&server)
+                .await;
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .and(wiremock::matchers::path("/wiki/api/v2/pages"))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"id": "54322"})),
+                )
+                .mount(&server)
+                .await;
+            crate::test_support::mount_title_lookup(&server, "98765", serde_json::json!([])).await;
+            let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+            ConfluenceApi::new(client)
+                .create_content_with(
+                    ConfluenceContentType::Page,
+                    "ENG",
+                    "T",
+                    &ValidatedAdfDocument::empty(),
+                    None,
+                    PageStatus::Current,
+                    options,
+                )
+                .await
+                .unwrap();
+            let requests = server.received_requests().await.unwrap();
+            let post = requests
+                .iter()
+                .find(|r| r.method.as_str() == "POST")
+                .unwrap();
+            assert_eq!(post.url.query(), query);
+            let body: serde_json::Value = post.body_json().unwrap();
+            assert_eq!(
+                body.get("subtype").and_then(serde_json::Value::as_str),
+                subtype,
+                "{body}"
+            );
+            assert!(body.get("parentId").is_none(), "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn create_content_refuses_a_parent_at_the_root_level_before_any_request() {
+        let server = wiremock::MockServer::start().await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let error = ConfluenceApi::new(client)
+            .create_content_with(
+                ConfluenceContentType::Page,
+                "ENG",
+                "T",
+                &ValidatedAdfDocument::empty(),
+                Some("11111"),
+                PageStatus::Current,
+                NewContentOptions {
+                    root_level: true,
+                    ..NewContentOptions::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("has no parent"), "{error}");
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]

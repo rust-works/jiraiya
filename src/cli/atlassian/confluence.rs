@@ -24,6 +24,7 @@ pub(crate) mod read;
 pub(crate) mod restore;
 pub(crate) mod restriction;
 pub(crate) mod search;
+pub(crate) mod set_owner;
 pub(crate) mod space;
 pub(crate) mod stale;
 pub(crate) mod status;
@@ -133,6 +134,11 @@ pub enum ConfluenceSubcommands {
     /// `status: draft`. With `--template`, the page is created from a template's
     /// body instead of an input file, and given the template's labels.
     ///
+    /// `--private` creates a page only you can view and edit, which needs a
+    /// Confluence plan with page restrictions. `--root-level` creates it at the
+    /// root level of the space, with no parent, and `--live` creates a live
+    /// doc.
+    ///
     /// A body holding media the new page would not show is refused (dry run
     /// included) unless `--unlink-media` is given: media of a stored file, as in
     /// a read of another page, since a new page has no attachments, and media
@@ -177,6 +183,26 @@ pub enum ConfluenceSubcommands {
     /// typed in the doc at once, and the draft check does not see typed text
     /// until the editor has saved it.
     Restore(restore::RestoreCommand),
+    /// Changes the owner of a Confluence page (mirrors the `confluence_set_owner` MCP tool).
+    ///
+    /// The page's stored title and body are sent back with the new owner. Only a
+    /// published page's owner is changed: the API has no way to change a blog
+    /// post's, and Confluence keeps that of a space's home page. Only the owner
+    /// or an administrator of the space or of Confluence may change it, and the
+    /// new owner needs access to the space and permission to edit the page.
+    /// Once the page is another account's, only that account or such an
+    /// administrator can change it back, so the command asks first unless
+    /// `--force`.
+    ///
+    /// A page the account already owns is not written, unless
+    /// `--allow-unchanged` is given.
+    ///
+    /// Confluence overwrites the page's draft in its editor with what is sent,
+    /// so a page whose draft differs from it, and may hold unpublished changes,
+    /// is refused (dry run included) unless `--overwrite-editor-draft` is
+    /// given. So is a page holding media whose attachment Confluence cannot
+    /// find, which sending the body back would unlink.
+    SetOwner(set_owner::SetOwnerCommand),
     /// Moves or reparents a Confluence page or folder (mirrors the `confluence_move` MCP tool).
     ///
     /// Everything under what moves goes with it. The target is a page or folder:
@@ -314,6 +340,7 @@ impl ConfluenceCommand {
             ConfluenceSubcommands::Delete(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Publish(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Restore(cmd) => cmd.execute().await,
+            ConfluenceSubcommands::SetOwner(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Move(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Copy(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Archive(cmd) => cmd.execute().await,
@@ -438,6 +465,9 @@ mod tests {
                 space: Some("ENG".to_string()),
                 title: Some("Test".to_string()),
                 parent: None,
+                private: false,
+                root_level: false,
+                live: false,
                 unlink_media: false,
                 dry_run: false,
                 template: None,

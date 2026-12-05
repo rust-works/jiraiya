@@ -251,6 +251,7 @@ async fn list_tools_includes_confluence_and_atlassian_tools() -> Result<()> {
         "confluence_write",
         "confluence_delete",
         "confluence_publish",
+        "confluence_set_owner",
         "confluence_restore",
         "confluence_blog_publish",
         "confluence_blog_restore",

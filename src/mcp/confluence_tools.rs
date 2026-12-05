@@ -26,10 +26,11 @@ use crate::atlassian::api::{AtlassianApi, ContentItem};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::comment_body::check_comment_body;
 use crate::atlassian::confluence_api::{
-    former_parent_note, label_names, partition_labels, request_path, version_restore_path,
-    AttachmentDeleteTarget, ConfluenceApi, ContentRemoval, OnReplies, RestrictionSubject,
-    ATTACHMENTS_MCP, BLOG_FLAG_MCP, DELETE_MCP, DOWNLOAD_MCP, LABELS_MCP, LONG_TASK_WAIT_INTERVAL,
-    PUBLISH_MCP, READ_MCP, READ_TO_FILE_MCP, RESTORED_PAGE_PLACE, RESTORE_MCP, WRITE_MCP,
+    former_parent_note, label_names, owner_unchanged_message, partition_labels, request_path,
+    version_restore_path, AttachmentDeleteTarget, ConfluenceApi, ContentRemoval, OnReplies,
+    RestrictionSubject, ATTACHMENTS_MCP, BLOG_FLAG_MCP, DELETE_MCP, DOWNLOAD_MCP, LABELS_MCP,
+    LONG_TASK_WAIT_INTERVAL, OWNER_MCP, PUBLISH_MCP, READ_MCP, READ_TO_FILE_MCP,
+    RESTORED_PAGE_PLACE, RESTORE_MCP, WRITE_MCP,
 };
 use crate::atlassian::confluence_links::{body_warnings, check_body, LinkWrite};
 use crate::atlassian::confluence_media::{
@@ -39,9 +40,9 @@ use crate::atlassian::confluence_task::{TaskPage, TaskQuery, TaskStatus};
 use crate::atlassian::confluence_types::{
     check_page_title, ChildPage, CommentKind, ConfluenceAttachmentPage, ConfluenceComment,
     ConfluenceContentType, ConfluenceLongTask, ConfluenceSpacePage, ContentParent, CopiedPage,
-    CopyDestination, CopyItem, CopyOptions, CrossSpaceMove, MovePosition, NewFolder, PageStatus,
-    PageSummaryPage, RestrictionReadOptions, SearchExcerpt, TitleOptions, WatchTarget,
-    PAGE_CONTENT_TYPE,
+    CopyDestination, CopyItem, CopyOptions, CrossSpaceMove, MovePosition, NewContentOptions,
+    NewFolder, PageStatus, PageSummaryPage, RestrictionReadOptions, SearchExcerpt, TitleOptions,
+    WatchTarget, PAGE_CONTENT_TYPE,
 };
 use crate::atlassian::confluence_write::{
     check_target, describes_other_target, name_refused_target, no_new_version_message,
@@ -352,6 +353,34 @@ pub struct ConfluencePublishParams {
     pub id: String,
     /// When true, return the would-be request (method, path, body) without
     /// publishing the page. Defaults to `false`.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Parameters for the `confluence_set_owner` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ConfluenceSetOwnerParams {
+    /// Confluence page ID.
+    pub id: String,
+    /// Atlassian `accountId` of the new owner (see `confluence_user_search`).
+    pub account_id: String,
+    /// Sends the change even when the account already owns the page. Without
+    /// it nothing is sent, and the result says so. Defaults to `false`.
+    #[serde(default)]
+    pub allow_unchanged: bool,
+    /// Changes the owner even though the page's draft in the Confluence editor
+    /// differs from the page, discarding unpublished changes it may hold.
+    /// Without it such a change (and its dry run) is refused. Defaults to
+    /// `false`.
+    #[serde(default)]
+    pub overwrite_editor_draft: bool,
+    /// Must be `true` to confirm the change; without it the tool refuses. Not
+    /// needed with `dry_run`. Defaults to `false`.
+    #[serde(default)]
+    pub confirm: bool,
+    /// When true, read the page and its editor draft and return the would-be
+    /// request (`outcome`, method, path, body) without changing the owner
+    /// (and without requiring `confirm`). Defaults to `false`.
     #[serde(default)]
     pub dry_run: bool,
 }
@@ -3230,6 +3259,41 @@ impl JiraiyaServer {
         Ok(change_result(params.dry_run, text))
     }
 
+    /// Tool: give a Confluence page to another owner. Requires `confirm: true`.
+    #[tool(
+        description = "Change the owner of a published Confluence page (identified by `id`) to \
+                       the account `account_id` (find it with `confluence_user_search`). The \
+                       page's stored title and body are sent back with the new owner. Requires \
+                       `confirm: true`: once the page is another account's, \
+                       only that account or an administrator of the space or of Confluence can \
+                       change its owner again, so ask the user first. Only the page's owner or \
+                       such an administrator may change it, the new owner needs access to the \
+                       space and permission to edit the page, and neither a blog post's owner nor \
+                       that of a space's home page can be changed. A page the account already owns \
+                       is not written (`allow_unchanged: true` sends the change anyway). A page \
+                       whose draft in the Confluence editor differs from it, and may hold \
+                       unpublished changes, is refused, dry run included, unless \
+                       `overwrite_editor_draft: true`; so is a page holding media Confluence \
+                       cannot find. `dry_run: true` reads the page and returns the request that \
+                       would be sent. Mirrors `jiraiya confluence set-owner`.",
+        annotations(
+            title = "Change Confluence page owner",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    pub async fn confluence_set_owner(
+        &self,
+        Parameters(params): Parameters<ConfluenceSetOwnerParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let text = run_confluence_set_owner(&params)
+            .await
+            .map_err(tool_error)?;
+        Ok(change_result(params.dry_run, text))
+    }
+
     /// Tool: delete a Confluence page. Destructive — requires `confirm: true`.
     #[tool(
         description = "Delete a Confluence page. By default the page is moved to the space's \
@@ -5253,6 +5317,7 @@ async fn run_confluence_search(cql: &str, limit: u32, excerpt: SearchExcerpt) ->
 }
 
 /// Creates a Confluence page and returns the new page ID.
+#[cfg(test)]
 pub(super) async fn run_confluence_create(params: &ConfluenceCreateParams) -> Result<String> {
     create_content(ConfluenceContentType::Page, params).await
 }
@@ -5269,6 +5334,23 @@ pub(super) async fn create_content(
     content_type: ConfluenceContentType,
     params: &ConfluenceCreateParams,
 ) -> Result<String> {
+    create_content_with(content_type, params, NewContentOptions::default()).await
+}
+
+/// [`create_content`] for content created with `options`. With `root_level`,
+/// a `parent_id` parameter is refused, and a document's is not applied, with a
+/// warning.
+pub(super) async fn create_content_with(
+    content_type: ConfluenceContentType,
+    params: &ConfluenceCreateParams,
+    options: NewContentOptions,
+) -> Result<String> {
+    // A document's status is checked once its frontmatter is read.
+    options.check(
+        content_type,
+        params.parent_id.as_deref(),
+        PageStatus::Current,
+    )?;
     // Resolve the inline-or-path pairs before any mode branching so a bad path
     // fails fast and the `document` vs `content` exclusivity check sees the
     // effective values.
@@ -5291,17 +5373,22 @@ pub(super) async fn create_content(
             );
         }
 
-        let resolved = resolve_confluence_create(
+        let mut resolved = resolve_confluence_create(
             content_type,
             document,
             params.space_key.as_deref(),
             params.title.as_deref(),
             params.parent_id.as_deref(),
         )?;
+        let root_warning = options
+            .root_level
+            .then(|| resolved.drop_parent_for_root_level())
+            .flatten();
         for shadowed in &resolved.shadowed {
             tracing::warn!("{}", shadowed.message());
         }
         check_page_title(&resolved.title)?;
+        options.check(content_type, resolved.parent_id.as_deref(), resolved.status)?;
         let media_warnings = check_unknown_media(
             &resolved.adf,
             BodyWrite::Create,
@@ -5317,30 +5404,36 @@ pub(super) async fn create_content(
                 &resolved.title,
                 resolved.parent_id.as_deref(),
                 resolved.status,
+                options,
                 &resolved.adf,
                 &resolved.site,
                 resolved
                     .shadowed
                     .iter()
                     .map(ShadowedField::message)
+                    .chain(root_warning)
                     .chain(media_warnings)
                     .collect(),
             )
             .await;
         }
-        media_warnings.into_iter().for_each(warnings::report);
+        root_warning
+            .into_iter()
+            .chain(media_warnings)
+            .for_each(warnings::report);
 
         let (client, instance_url) = create_client()?;
         resolved.site.check(&instance_url)?;
         let api = ConfluenceApi::new(client);
         let id = api
-            .create_content(
+            .create_content_with(
                 content_type,
                 &resolved.space_key,
                 &resolved.title,
                 &resolved.adf,
                 resolved.parent_id.as_deref(),
                 resolved.status,
+                options,
             )
             .await?;
         return Ok(prepend_warnings(&resolved.shadowed, id));
@@ -5388,6 +5481,7 @@ pub(super) async fn create_content(
             title,
             params.parent_id.as_deref(),
             PageStatus::Current,
+            options,
             &adf,
             &DocumentSite::default(),
             media_warnings,
@@ -5399,13 +5493,14 @@ pub(super) async fn create_content(
     let (client, _instance_url) = create_client()?;
     let api = ConfluenceApi::new(client);
     let id = api
-        .create_content(
+        .create_content_with(
             content_type,
             space_key,
             title,
             &adf,
             params.parent_id.as_deref(),
             PageStatus::Current,
+            options,
         )
         .await?;
     Ok(id)
@@ -5439,6 +5534,7 @@ async fn confluence_create_dry_run(
     title: &str,
     parent_id: Option<&str>,
     status: PageStatus,
+    options: NewContentOptions,
     adf: &ValidatedAdfDocument,
     site: &DocumentSite,
     mut warnings: Vec<String>,
@@ -5464,8 +5560,15 @@ async fn confluence_create_dry_run(
         Some(id) => ("spaceId", id.as_str()),
         None => ("spaceKey", space_key),
     };
-    let preview =
-        confluence_create_dry_run_preview(content_type, space, title, parent_id, status, adf)?;
+    let preview = confluence_create_dry_run_preview(
+        content_type,
+        space,
+        title,
+        parent_id,
+        status,
+        options,
+        adf,
+    )?;
     Ok(prepend_warnings_key(&warnings, preview))
 }
 
@@ -5478,6 +5581,7 @@ pub(super) fn confluence_create_dry_run_preview(
     title: &str,
     parent_id: Option<&str>,
     status: PageStatus,
+    options: NewContentOptions,
     adf: &ValidatedAdfDocument,
 ) -> Result<String> {
     let mut body = serde_json::Map::new();
@@ -5499,6 +5603,12 @@ pub(super) fn confluence_create_dry_run_preview(
         "status".to_string(),
         serde_json::Value::String(status.as_str().to_string()),
     );
+    if let Some(subtype) = options.subtype() {
+        body.insert(
+            "subtype".to_string(),
+            serde_json::Value::String(subtype.to_string()),
+        );
+    }
     body.insert(
         "body".to_string(),
         serde_json::json!({
@@ -5508,7 +5618,11 @@ pub(super) fn confluence_create_dry_run_preview(
     );
     dry_run_request_yaml(
         "POST",
-        format!("/wiki/api/v2/{}", content_type.collection()),
+        format!(
+            "/wiki/api/v2/{}{}",
+            content_type.collection(),
+            options.query()
+        ),
         Some(serde_json::Value::Object(body)),
     )
 }
@@ -5914,6 +6028,56 @@ pub(super) async fn publish_text(
         warning_lines(warnings),
         update.title,
         update.version
+    ))
+}
+
+/// Runs `confluence_set_owner`: refuses without `confirm` (unless a dry run)
+/// before building the client.
+async fn run_confluence_set_owner(params: &ConfluenceSetOwnerParams) -> Result<String> {
+    if !params.confirm && !params.dry_run {
+        anyhow::bail!(
+            "confluence_set_owner changes the owner of page {}, which only the new owner or an \
+             administrator can change back — pass `confirm: true` to proceed.",
+            params.id
+        );
+    }
+    let (client, _url) = create_client()?;
+    set_owner_text(&ConfluenceApi::new(client), params).await
+}
+
+/// Changes the owner of page `params.id`, or with `dry_run` returns the
+/// request that would.
+async fn set_owner_text(api: &ConfluenceApi, params: &ConfluenceSetOwnerParams) -> Result<String> {
+    let change = api
+        .plan_owner_change(
+            &params.id,
+            &params.account_id,
+            params.allow_unchanged,
+            on_editor_draft(params.overwrite_editor_draft),
+            Some(OWNER_MCP),
+        )
+        .await?;
+    let Some(change) = change else {
+        return Ok(owner_unchanged_message(
+            &params.id,
+            &params.account_id,
+            "set `allow_unchanged: true`",
+        ));
+    };
+    if params.dry_run {
+        let preview = dry_run_outcome_yaml(
+            format!("Would change {}.", change.describe()),
+            "PUT",
+            change.path()?,
+            Some(change.request_json()),
+        )?;
+        return Ok(prepend_warnings_key(&change.warnings, preview));
+    }
+    let kept = api.send_owner_change(&change).await?;
+    Ok(format!(
+        "{}{}",
+        warning_lines(&change.warnings),
+        change.done_message(kept)
     ))
 }
 
@@ -16156,6 +16320,111 @@ mod tests {
             .await
             .unwrap();
         assert!(format!("{purged:?}").contains("Deleted attachment att1 (purged)."));
+    }
+
+    // ── confluence_set_owner (rust-works/jiraiya#764) ──
+
+    const OWNER: &str = "0123456789abcdef01234567";
+    const NEW_OWNER: &str = "123456:00000000-0000-0000-0000-000000000000";
+
+    /// A server whose published page 12345 is owned by [`OWNER`], and whose
+    /// updates leave it owned by [`NEW_OWNER`].
+    async fn owned_page() -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "12345", "title": "Plan", "status": "current", "spaceId": "1",
+                    "version": {"number": 3}, "ownerId": OWNER,
+                    "body": {"atlas_doc_format":
+                        {"value": crate::test_support::paragraph_body("kept").to_string()}}
+                })),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"ownerId": NEW_OWNER, "version": {"number": 4}}),
+                ),
+            )
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn set_owner_params(account_id: &str) -> ConfluenceSetOwnerParams {
+        ConfluenceSetOwnerParams {
+            id: "12345".to_string(),
+            account_id: account_id.to_string(),
+            allow_unchanged: false,
+            overwrite_editor_draft: false,
+            confirm: true,
+            dry_run: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn set_owner_needs_confirmation() {
+        let mut params = set_owner_params(NEW_OWNER);
+        params.confirm = false;
+        let error = run_confluence_set_owner(&params)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("pass `confirm: true`"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn set_owner_text_previews_changes_or_leaves_the_page() {
+        let server = owned_page().await;
+        let api = phase2d_mock_api(&server);
+        let mut params = set_owner_params(NEW_OWNER);
+        params.dry_run = true;
+        let yaml = set_owner_text(&api, &params).await.unwrap();
+        assert!(
+            yaml.contains(&format!(
+                "outcome: Would change the owner of page 12345 (Plan) from {OWNER} to {NEW_OWNER}."
+            )),
+            "{yaml}"
+        );
+        assert!(yaml.contains("method: PUT"), "{yaml}");
+        assert!(yaml.contains("path: /wiki/api/v2/pages/12345"), "{yaml}");
+        assert!(yaml.contains("ownerId:"), "{yaml}");
+        assert!(yaml.contains("text: kept"), "{yaml}");
+
+        let unchanged = set_owner_text(&api, &set_owner_params(OWNER))
+            .await
+            .unwrap();
+        assert!(
+            unchanged.contains("set `allow_unchanged: true`"),
+            "{unchanged}"
+        );
+        assert!(received_with(&server, "PUT").await.is_empty());
+
+        let done = set_owner_text(&api, &set_owner_params(NEW_OWNER))
+            .await
+            .unwrap();
+        assert_eq!(
+            done,
+            format!("Changed the owner of page 12345 (Plan) from {OWNER} to {NEW_OWNER}.")
+        );
+        assert_eq!(received_with(&server, "PUT").await.len(), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_set_owner_handler_calls_the_api() {
+        let _lock = env_lock();
+        let server = owned_page().await;
+        let _env = EnvGuard::set(&server.uri());
+        let result = make_server()
+            .confluence_set_owner(Parameters(set_owner_params(NEW_OWNER)))
+            .await
+            .unwrap();
+        assert!(!result.is_error.unwrap_or(false));
+        assert_eq!(received_with(&server, "PUT").await.len(), 1);
     }
 
     // ── confluence_publish, confluence_restore, draft discard (issue rust-works/jiraiya#91) ──

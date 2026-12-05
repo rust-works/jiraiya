@@ -460,6 +460,9 @@ pub(crate) struct ConfluencePageResponse {
     pub(crate) body: Option<ConfluenceBody>,
     #[serde(rename = "parentId")]
     pub(crate) parent_id: Option<String>,
+    /// The account that owns a page; absent for a blog post.
+    #[serde(rename = "ownerId", default)]
+    pub(crate) owner_id: Option<String>,
     /// The web link, which for a published blog post carries its date.
     #[serde(rename = "_links", default)]
     pub(crate) links: Option<ConfluenceWebLinks>,
@@ -1785,6 +1788,9 @@ pub(crate) struct ConfluenceCreateRequest {
     #[serde(rename = "parentId", skip_serializing_if = "Option::is_none")]
     pub(crate) parent_id: Option<String>,
     pub(crate) status: String,
+    /// `live` to create a live doc; absent for any other page or blog post.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) subtype: Option<&'static str>,
 }
 
 /// The part of the response to adding labels that is read.
@@ -1810,6 +1816,9 @@ pub(crate) struct ConfluenceUpdateRequest {
     pub(crate) title: String,
     pub(crate) body: ConfluenceUpdateBody,
     pub(crate) version: ConfluenceUpdateVersion,
+    /// The account to give a page to; absent to leave its owner as it is.
+    #[serde(rename = "ownerId", skip_serializing_if = "Option::is_none")]
+    pub(crate) owner_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2105,6 +2114,75 @@ impl PageStatus {
             Self::Current => current.saturating_add(1),
             Self::Draft => 1,
         }
+    }
+}
+
+/// What a new page is created as, besides its space, title, body, parent and
+/// status. The default is an ordinary page.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NewContentOptions {
+    /// Only the user who creates it may view and edit it. This is made of page
+    /// restrictions, which Confluence's Free plan does not have.
+    pub private: bool,
+    /// At the root level of the space, outside the tree of its home page.
+    /// Such a page has no parent. Pages only.
+    pub root_level: bool,
+    /// A live doc, whose edits Confluence publishes by itself. Pages only,
+    /// and published ones: Confluence publishes a live doc asked for as a
+    /// draft.
+    pub live_doc: bool,
+}
+
+impl NewContentOptions {
+    /// Fails when `content_type` content under `parent_id`, in `status`,
+    /// cannot be created with these options. Needs no request.
+    pub fn check(
+        self,
+        content_type: ConfluenceContentType,
+        parent_id: Option<&str>,
+        status: PageStatus,
+    ) -> Result<()> {
+        if content_type == ConfluenceContentType::BlogPost && (self.root_level || self.live_doc) {
+            anyhow::bail!(
+                "A blog post is neither created at the root level of a space nor as a live doc: \
+                 those are for pages"
+            );
+        }
+        if self.root_level && parent_id.is_some() {
+            anyhow::bail!(
+                "A page at the root level of a space has no parent: leave out the parent, or do \
+                 not create the page at the root level"
+            );
+        }
+        // Confluence answers such a create with success and a published page.
+        if self.live_doc && status == PageStatus::Draft {
+            anyhow::bail!(
+                "A live doc cannot be created as a draft: Confluence would publish it. Leave out \
+                 `status: draft`, or do not create a live doc"
+            );
+        }
+        Ok(())
+    }
+
+    /// The query string of the create, with its `?`; empty when it needs none.
+    pub(crate) fn query(self) -> String {
+        let parameters: Vec<&str> = [
+            (self.private, "private=true"),
+            (self.root_level, "root-level=true"),
+        ]
+        .into_iter()
+        .filter_map(|(wanted, parameter)| wanted.then_some(parameter))
+        .collect();
+        if parameters.is_empty() {
+            String::new()
+        } else {
+            format!("?{}", parameters.join("&"))
+        }
+    }
+
+    /// The `subtype` of the create's body.
+    pub(crate) fn subtype(self) -> Option<&'static str> {
+        self.live_doc.then_some("live")
     }
 }
 
@@ -2709,5 +2787,64 @@ mod tests {
         );
         assert_eq!(space(serde_json::json!(null)).id(), None);
         assert_eq!(space(serde_json::json!(true)).id(), None);
+    }
+
+    #[test]
+    fn new_content_options_name_the_query_and_the_subtype() {
+        let ordinary = NewContentOptions::default();
+        assert_eq!((ordinary.query().as_str(), ordinary.subtype()), ("", None));
+        let private = NewContentOptions {
+            private: true,
+            ..ordinary
+        };
+        assert_eq!(private.query(), "?private=true");
+        let all = NewContentOptions {
+            private: true,
+            root_level: true,
+            live_doc: true,
+        };
+        assert_eq!(all.query(), "?private=true&root-level=true");
+        assert_eq!(all.subtype(), Some("live"));
+    }
+
+    #[test]
+    fn new_content_options_refuse_what_cannot_be_created() {
+        let ordinary = NewContentOptions::default();
+        let root = NewContentOptions {
+            root_level: true,
+            ..ordinary
+        };
+        let live = NewContentOptions {
+            live_doc: true,
+            ..ordinary
+        };
+        let private = NewContentOptions {
+            private: true,
+            ..ordinary
+        };
+        root.check(ConfluenceContentType::Page, None, PageStatus::Draft)
+            .unwrap();
+        live.check(ConfluenceContentType::Page, Some("1"), PageStatus::Current)
+            .unwrap();
+        let error = live
+            .check(ConfluenceContentType::Page, None, PageStatus::Draft)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("cannot be created as a draft"), "{error}");
+        private
+            .check(ConfluenceContentType::BlogPost, None, PageStatus::Current)
+            .unwrap();
+        let error = root
+            .check(ConfluenceContentType::Page, Some("1"), PageStatus::Current)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("has no parent"), "{error}");
+        for options in [root, live] {
+            let error = options
+                .check(ConfluenceContentType::BlogPost, None, PageStatus::Current)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("those are for pages"), "{error}");
+        }
     }
 }
