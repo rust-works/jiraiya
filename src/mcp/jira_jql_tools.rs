@@ -242,6 +242,7 @@ impl JiraiyaServer {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::atlassian::auth::test_util::EnvGuard;
     use crate::atlassian::jql_check::test_support::mount_jql_check;
     use crate::atlassian::jql_reference::test_support::{mount_reference, mount_suggestions};
     use wiremock::MockServer;
@@ -320,5 +321,50 @@ mod tests {
         assert!(jql_fields_yaml(&client, None, 0).await.is_err());
         assert!(jql_functions_yaml(&client, None).await.is_err());
         assert!(jql_suggest_yaml(&client, "status", None).await.is_err());
+    }
+
+    /// Drives the tool handlers, which read their credentials from the
+    /// environment.
+    #[tokio::test(flavor = "current_thread")]
+    #[allow(clippy::await_holding_lock)]
+    async fn the_handlers_return_success() {
+        let server = MockServer::start().await;
+        let guard = EnvGuard::take();
+        let _home = guard.set_credentials(&server.uri());
+        let srv = JiraiyaServer::new();
+
+        mount_jql_check(&server, &[], &[]).await;
+        let check = srv
+            .jira_jql_check(Parameters(JqlCheckParams {
+                jql: "a = 1".to_string(),
+            }))
+            .await
+            .unwrap();
+        server.reset().await;
+        mount_reference(&server).await;
+        let fields = srv
+            .jira_jql_fields(Parameters(JqlFieldsParams {
+                search: None,
+                limit: 50,
+            }))
+            .await
+            .unwrap();
+        server.reset().await;
+        mount_reference(&server).await;
+        let functions = srv
+            .jira_jql_functions(Parameters(JqlFunctionsParams { search: None }))
+            .await
+            .unwrap();
+        mount_suggestions(&server, serde_json::json!([])).await;
+        let suggestions = srv
+            .jira_jql_suggest(Parameters(JqlSuggestParams {
+                field: "status".to_string(),
+                text: None,
+            }))
+            .await
+            .unwrap();
+        for result in [check, fields, functions, suggestions] {
+            assert!(!result.is_error.unwrap_or(false));
+        }
     }
 }

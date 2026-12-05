@@ -367,11 +367,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_valid_query_succeeds_with_its_warnings() {
-        let server = MockServer::start().await;
-        mount_jql_check(&server, &[], &["No user."]).await;
-        run_check_jql(&mock_client(&server.uri()), "a = 1", &OutputFormat::Table)
-            .await
-            .unwrap();
+        for output in [OutputFormat::Table, OutputFormat::Jsonl] {
+            let server = MockServer::start().await;
+            mount_jql_check(&server, &[], &["No user."]).await;
+            run_check_jql(&mock_client(&server.uri()), "a = 1", &output)
+                .await
+                .unwrap();
+        }
     }
 
     #[tokio::test]
