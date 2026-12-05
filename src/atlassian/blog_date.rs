@@ -66,7 +66,7 @@ pub(crate) fn publication_date(now: Timestamp, zone: &TimeZone) -> Result<Date, 
     Ok(date)
 }
 
-/// The time now. Tests fix it with `fix_now`.
+/// The time now. Tests see a fixed time, which they change with `fix_now`.
 pub(crate) fn now() -> Timestamp {
     #[cfg(test)]
     if let Some(now) = FIXED_NOW.with(std::cell::Cell::get) {
@@ -75,9 +75,16 @@ pub(crate) fn now() -> Timestamp {
     Timestamp::now()
 }
 
+/// What [`now`] gives a test that fixes no time: 2026-11-30T12:00:00Z, far
+/// from midnight in UTC. With the real clock, a test of a blog post create or
+/// publish would see another outcome near midnight (jiraiya #771).
+#[cfg(test)]
+const TEST_NOW: Timestamp = Timestamp::constant(1_796_040_000, 0);
+
 #[cfg(test)]
 thread_local! {
-    static FIXED_NOW: std::cell::Cell<Option<Timestamp>> = const { std::cell::Cell::new(None) };
+    static FIXED_NOW: std::cell::Cell<Option<Timestamp>> =
+        const { std::cell::Cell::new(Some(TEST_NOW)) };
 }
 
 /// Fixes [`now`] on this thread at `at` until the guard is dropped.
@@ -87,14 +94,21 @@ pub(crate) fn fix_now(at: Timestamp) -> FixedNow {
     FixedNow
 }
 
-/// Unfixes [`now`] when dropped.
+/// Lets [`now`] read the real clock on this thread until the guard is dropped.
+#[cfg(test)]
+fn unfix_now() -> FixedNow {
+    FIXED_NOW.with(|now| now.set(None));
+    FixedNow
+}
+
+/// Returns [`now`] to [`TEST_NOW`] when dropped.
 #[cfg(test)]
 pub(crate) struct FixedNow;
 
 #[cfg(test)]
 impl Drop for FixedNow {
     fn drop(&mut self) {
-        FIXED_NOW.with(|now| now.set(None));
+        FIXED_NOW.with(|now| now.set(Some(TEST_NOW)));
     }
 }
 
@@ -179,12 +193,21 @@ mod tests {
     }
 
     #[test]
-    fn now_can_be_fixed_and_unfixed() {
-        let fixed = at("2026-11-25T12:00:00Z");
+    fn now_is_noon_in_tests_unless_fixed() {
+        let noon = at("2026-11-30T12:00:00Z");
+        assert_eq!(now(), noon);
+        let fixed = at("2026-11-25T00:00:00Z");
         {
             let _guard = fix_now(fixed);
             assert_eq!(now(), fixed);
         }
-        assert_ne!(now(), fixed);
+        assert_eq!(now(), noon);
+    }
+
+    #[test]
+    fn now_reads_the_clock_when_unfixed() {
+        let _guard = unfix_now();
+        let apart = Timestamp::now().duration_since(now()).abs();
+        assert!(apart < SignedDuration::from_mins(1), "{apart:?}");
     }
 }
