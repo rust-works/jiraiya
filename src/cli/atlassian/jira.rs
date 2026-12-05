@@ -8,6 +8,7 @@ pub(crate) mod bulk;
 pub(crate) mod changelog;
 pub(crate) mod clone;
 pub(crate) mod comment;
+pub(crate) mod comment_audience;
 pub(crate) mod component;
 pub(crate) mod create;
 pub(crate) mod delete;

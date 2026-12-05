@@ -20,6 +20,7 @@ use crate::atlassian::transition_fields::resolve_transition_fields;
 use crate::cli::atlassian::format::{print_listing, Cell, Column, Listing, OutputFormat, Table};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::jira::comment::comment_added_message;
+use crate::cli::atlassian::jira::comment_audience::{check_public_comment, AddedBy};
 use crate::cli::atlassian::jira::visibility::{self, Caller, VisibilityArgs};
 use crate::cli::atlassian::pasted_url;
 use crate::utils::terminal::{self, safe_print};
@@ -103,7 +104,9 @@ pub struct ExecuteCommand {
 
     /// Add a comment (JFM markdown) with the transition. Sent in the
     /// transition request when the transition has a screen, so both apply or
-    /// neither does; otherwise posted as a separate comment.
+    /// neither does; otherwise posted as a separate comment. On an issue of a
+    /// Jira Service Management project it is public, which is warned of; use
+    /// `jira comment add --internal` for a note to the team.
     #[arg(long, value_name = "JFM")]
     pub comment: Option<String>,
 
@@ -368,24 +371,33 @@ impl TransitionComment {
         }
     }
 
-    /// Before the transition: for a restricted comment, posts it when the
-    /// transition has no screen, or reads what is needed to find it
-    /// afterwards when it rides in the transition. Anything else does
-    /// nothing here.
+    /// Before the transition: for any comment, warns when the issue's
+    /// customers will see it, and fails when its project type cannot be read
+    /// (see [`check_public_comment`]). Then, for a restricted comment, posts
+    /// it when the transition has no screen, or reads what is needed to find
+    /// it afterwards when it rides in the transition.
     pub(crate) async fn before(
         comment: Option<&Self>,
         client: &AtlassianClient,
         key: &str,
         on_screen: bool,
     ) -> Result<CommentBefore> {
+        let Some(comment) = comment else {
+            return Ok(CommentBefore::Nothing);
+        };
         // Refused before anything is sent: a screenless transition would
         // otherwise run and only then fail to post its comment.
-        if comment.is_some() {
-            client.require_jira_cloud("A transition comment", ServerDcGap::RichText)?;
-        }
-        let Some((comment, requested)) =
-            comment.and_then(|c| c.visibility.as_ref().map(|v| (c, v)))
-        else {
+        client.require_jira_cloud("A transition comment", ServerDcGap::RichText)?;
+        check_public_comment(
+            client,
+            key,
+            comment.visibility.as_ref(),
+            AddedBy::Transition,
+            comment.caller,
+        )
+        .await
+        .context("the issue was not transitioned and the comment was not added")?;
+        let Some(requested) = comment.visibility.as_ref() else {
             return Ok(CommentBefore::Nothing);
         };
         if !on_screen {
@@ -573,6 +585,8 @@ fn transitions_listing(transitions: &[JiraTransition]) -> Listing {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::atlassian::jira_comment_audience::mount_project_type;
+    use crate::atlassian::warnings;
 
     fn sample_transitions() -> Vec<JiraTransition> {
         vec![
@@ -876,8 +890,11 @@ mod tests {
     }
 
     /// Mounts an expanded-transitions GET whose "Resolve" transition (id 21)
-    /// carries the given screen fields.
+    /// carries the given screen fields, and PROJ-1's project as a software
+    /// one, which a transition comment reads. A mock for that read mounted
+    /// first takes its place.
     async fn mount_expanded_transitions(server: &wiremock::MockServer, fields: serde_json::Value) {
+        mount_project_type(server, "PROJ-1", "software").await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path(
                 "/rest/api/3/issue/PROJ-1/transitions",
@@ -900,8 +917,10 @@ mod tests {
     }
 
     /// Mounts an expanded-transitions GET whose "Resolve" transition (id 21)
-    /// has no screen.
+    /// has no screen, and PROJ-1's project as a software one, as
+    /// [`mount_expanded_transitions`] does.
     async fn mount_screenless_transitions(server: &wiremock::MockServer) {
+        mount_project_type(server, "PROJ-1", "software").await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path(
                 "/rest/api/3/issue/PROJ-1/transitions",
@@ -1311,6 +1330,102 @@ mod tests {
         )
         .await
         .is_ok());
+    }
+
+    /// Issue rust-works/jiraiya#757: a transition comment on a Service
+    /// Management project is public, and is warned of whether it rides in the
+    /// transition or is posted on its own.
+    #[tokio::test]
+    async fn a_transition_comment_on_a_service_project_is_warned_of() {
+        for on_screen in [true, false] {
+            let server = wiremock::MockServer::start().await;
+            mount_project_type(&server, "PROJ-1", "service_desk").await;
+            if on_screen {
+                mount_expanded_transitions(&server, assignee_field()).await;
+            } else {
+                mount_screenless_transitions(&server).await;
+            }
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .and(wiremock::matchers::path(
+                    "/rest/api/3/issue/PROJ-1/transitions",
+                ))
+                .respond_with(wiremock::ResponseTemplate::new(204))
+                .expect(1)
+                .mount(&server)
+                .await;
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1/comment"))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(201)
+                        .set_body_json(serde_json::json!({"id": "c1"})),
+                )
+                .expect(u64::from(!on_screen))
+                .mount(&server)
+                .await;
+
+            let client = mock_client(&server.uri());
+            let comment = comment("note", None);
+            let (result, warned) = warnings::collect(run_execute_transition(
+                &client,
+                "PROJ-1",
+                "Resolve",
+                &[],
+                None,
+                comment.as_ref(),
+            ))
+            .await;
+            result.unwrap();
+            let [warning] = warned.as_slice() else {
+                panic!("{warned:?}")
+            };
+            assert!(
+                warning.contains("PROJ-1 is in a Jira Service Management project"),
+                "{warning}"
+            );
+            assert!(
+                warning.contains("run the transition without `--comment`"),
+                "{warning}"
+            );
+        }
+    }
+
+    /// When the project type cannot be read, neither the transition nor its
+    /// comment is sent. A transition with no comment does not read it.
+    #[tokio::test]
+    async fn an_unread_project_type_stops_a_transition_with_a_comment() {
+        for on_screen in [true, false] {
+            let server = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1"))
+                .respond_with(wiremock::ResponseTemplate::new(500))
+                .mount(&server)
+                .await;
+            if on_screen {
+                mount_expanded_transitions(&server, assignee_field()).await;
+            } else {
+                mount_screenless_transitions(&server).await;
+            }
+            refuse_transition_post(&server).await;
+            refuse_comment_post(&server).await;
+
+            let client = mock_client(&server.uri());
+            let err = run_execute_transition(
+                &client,
+                "PROJ-1",
+                "Resolve",
+                &[],
+                None,
+                comment("note", None).as_ref(),
+            )
+            .await
+            .unwrap_err();
+            let err = format!("{err:#}");
+            assert!(
+                err.starts_with("the issue was not transitioned and the comment was not added: "),
+                "{err}"
+            );
+            assert!(err.contains("could not tell whether PROJ-1"), "{err}");
+        }
     }
 
     #[tokio::test]

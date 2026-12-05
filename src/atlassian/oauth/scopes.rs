@@ -32,9 +32,18 @@ use std::sync::LazyLock;
 pub(crate) const OFFLINE_ACCESS: &str = "offline_access";
 
 /// Scopes of the table that `jiraiya login` asks for only when `--scope` names
-/// them: global-settings administration, which one read uses (the site's time
-/// zone, for a blog post's title check) and the command goes on without.
-const NOT_REQUESTED_BY_DEFAULT: [&str; 1] = ["manage:confluence-configuration"];
+/// them:
+///
+/// - global-settings administration, which one read uses (the site's time
+///   zone, for a blog post's title check) and the command goes on without;
+/// - the Jira Service Management scope of an internal comment: an app must
+///   have that API added to it, and a login that asked for a scope the app
+///   does not have would change for every app registered without it
+///   (rust-works/jiraiya#757).
+const NOT_REQUESTED_BY_DEFAULT: [&str; 2] = [
+    "manage:confluence-configuration",
+    "write:servicedesk-request",
+];
 
 /// How a refusal of the unpublished development-information endpoints begins.
 const DEV_STATUS_PREFIX: &str = "/rest/dev-status/";
@@ -49,7 +58,8 @@ const CATALOGUE: &str = include_str!("scope_catalogue.tsv");
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Operation {
     /// The API whose document lists the operation (`jira-platform`,
-    /// `jira-software`, `confluence-v1` or `confluence-v2`).
+    /// `jira-software`, `jira-service-management`, `confluence-v1` or
+    /// `confluence-v2`).
     pub(crate) api: String,
     /// The HTTP method, upper case.
     pub(crate) method: String,
@@ -370,6 +380,7 @@ mod tests {
                 [
                     "jira-platform",
                     "jira-software",
+                    "jira-service-management",
                     "confluence-v1",
                     "confluence-v2"
                 ]
@@ -514,6 +525,31 @@ mod tests {
         // An operation of the default set says nothing of `--scope`.
         let hint = scope_mismatch_hint("GET", "/rest/api/3/myself", &[]);
         assert!(!hint.contains("--scope"), "{hint}");
+    }
+
+    /// The Service Management scope needs an API most apps are registered
+    /// without, so only `--scope` asks for it; a refusal says so
+    /// (rust-works/jiraiya#757).
+    #[test]
+    fn the_service_management_scope_is_not_asked_for_by_default() {
+        const SCOPE: &str = "write:servicedesk-request";
+        const PATH: &str = "/rest/servicedeskapi/request/SD-1/comment";
+        assert!(!default_scopes().iter().any(|scope| scope == SCOPE));
+        assert!(default_scopes()
+            .iter()
+            .all(|scope| !scope.contains("servicedesk")));
+        assert!(is_published(SCOPE));
+        let op = find_operation("POST", PATH).unwrap();
+        assert_eq!(op.scopes, [SCOPE]);
+        let hint = scope_mismatch_hint(
+            "POST",
+            &format!("/ex/jira/0000{PATH}"),
+            &["write:jira-work".to_string()],
+        );
+        assert!(hint.contains(SCOPE), "{hint}");
+        assert!(hint.contains("only when `--scope` names it"), "{hint}");
+        let page = include_str!("../../../docs/oauth.md");
+        assert!(page.contains(&format!("`{SCOPE}`")));
     }
 
     #[test]

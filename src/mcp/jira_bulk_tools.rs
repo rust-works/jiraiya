@@ -44,6 +44,8 @@ use crate::atlassian::jira_marks::check_documents;
 use crate::atlassian::jira_move_subtasks::{plan_move_subtasks, MoveDestination, SubtaskChoices};
 use crate::atlassian::jira_named_ids::{refuse_bulk_archived, warn_of_bulk_kept_versions};
 use crate::cli::atlassian::helpers::create_client;
+use crate::cli::atlassian::jira::comment_audience::check_bulk_comment;
+use crate::cli::atlassian::jira::visibility::Caller;
 
 /// How a write waits for its task, and the tool call it belongs to.
 #[derive(Clone, Default)]
@@ -621,6 +623,7 @@ pub(crate) async fn bulk_edit_yaml(
             }
         };
         warn_of_bulk_kept_versions(client, &keys, &edits, &actions).await;
+        check_bulk_comment(client, &keys, &edits, &actions, Caller::Mcp).await?;
         let body = edit_request_body(
             &keys,
             &edits,
@@ -974,7 +977,10 @@ impl JiraiyaServer {
                        issues hold there when an edit sets, clears or removes either field: \
                        such an edit reads the issues, in a dry run too, and warns of each. \
                        Or pass the API's `editedFieldsInput` object as `edits` (with \
-                       optional `actions`, the field IDs to change). `jira_bulk_fields` lists \
+                       optional `actions`, the field IDs to change). Edits of the `comment` \
+                       field add a comment to each issue, public in a Jira Service Management \
+                       project: such an edit reads the issues' projects, in a dry run too, warns \
+                       of those, and sends nothing when one cannot be read. `jira_bulk_fields` lists \
                        the fields. Requires `confirm: true`; `dry_run: true` returns the request \
                        instead. Returns YAML {operation, issue_count, task_id}, plus `progress` \
                        and any `failure` when `wait: true` (it waits up to 60 s). Mirrors \
@@ -1670,6 +1676,53 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("Refusing to edit issues"), "{err}");
+    }
+
+    /// Issue rust-works/jiraiya#757: raw `edits` of the `comment` field add
+    /// a comment to each issue, which a Service Management project's
+    /// customers see.
+    #[tokio::test]
+    async fn bulk_edit_warns_of_a_comment_that_customers_see() {
+        let server = MockServer::start().await;
+        crate::test_support::mount_named_keys(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/bulkfetch"))
+            .and(body_partial_json(
+                serde_json::json!({"fields": ["project"]}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "issues": [{"id": "1", "key": "P-1",
+                            "fields": {"project": {"projectTypeKey": "service_desk"}}}]
+            })))
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let mut params = field_edit_params(&[], &[]);
+        params.edits = Some(serde_json::json!({"richTextFields": [{
+            "fieldId": "comment",
+            "richText": {"adfValue": {"version": 1, "type": "doc", "content": [
+                {"type": "paragraph", "content": [{"type": "text", "text": "note"}]}
+            ]}}
+        }]}));
+        params.dry_run = true;
+        let (preview, warned) = crate::atlassian::warnings::collect(Box::pin(bulk_edit_yaml(
+            &client,
+            &params,
+            Wait::default(),
+        )))
+        .await;
+        let preview = preview.unwrap();
+        assert!(preview.contains("- comment"), "{preview}");
+        let [warning] = warned.as_slice() else {
+            panic!("{warned:?}")
+        };
+        assert!(warning.contains("where it is public"), "{warning}");
+        assert!(warning.contains("(P-1)"), "{warning}");
+        assert!(warning.contains("`internal: true`"), "{warning}");
+        assert!(crate::test_support::writes_sent(&server)
+            .await
+            .iter()
+            .all(|sent| sent.ends_with("/issue/bulkfetch")));
     }
 
     #[tokio::test]
