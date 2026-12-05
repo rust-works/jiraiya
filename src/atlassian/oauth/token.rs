@@ -479,6 +479,42 @@ mod tests {
         assert!(url.starts_with("http://127.0.0.1:1/authorize?"), "{url}");
     }
 
+    /// A refusal whose body does not arrive whole says whether it timed out
+    /// or the connection was lost.
+    #[tokio::test]
+    async fn a_refusal_whose_body_is_lost_says_how_the_request_failed() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        for (hang_up, expected) in [(true, "the request failed"), (false, "timed out")] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let auth = AuthServer {
+                http: reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_secs(2))
+                    .build()
+                    .unwrap(),
+                endpoints: Endpoints {
+                    auth_base: url.clone(),
+                    api_base: url,
+                },
+            };
+            let server = async {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                assert!(socket.read(&mut [0u8; 4096]).await.unwrap() > 0);
+                socket
+                    .write_all(b"HTTP/1.1 400 X\r\ncontent-length: 100\r\n\r\n{")
+                    .await
+                    .unwrap();
+                // Kept open, the rest of the body never comes.
+                (!hang_up).then_some(socket)
+            };
+            let token = Secret::new("access-1");
+            let (_socket, result) = tokio::join!(server, auth.accessible_resources(&token));
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
     #[tokio::test]
     async fn a_code_is_exchanged_for_tokens() {
         let mock = MockServer::start().await;
