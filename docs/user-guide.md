@@ -3538,12 +3538,17 @@ yourself out:
   them too. So the first `read` restriction on content that is not restricted
   for editing grants you `update` first, which leaves editing it to you.
 
-The dry run says where either happens. If a later grant on a match fails, those
-made to you stay, and the report says so.
+The dry run says where either happens. A user other than you is looked up
+before anything is granted. If a grant on a match fails after one to you was
+made, yours stays, the report says so, and the run stops, since the next would
+likely fail the same way: the matches still to be granted are `not tried`.
+
+A label change reads each match's labels to say, in the dry run too, which would
+be added or removed.
 
 Confluence has no bulk form of these requests, so the matches are changed one at
 a time, each with the requests of the single-page command. One that fails does
-not stop the rest: the report gives every match's outcome (`changed`,
+not stop the rest (but for a grant, as above): the report gives every match's outcome (`changed`,
 `unchanged`, `failed` or `not tried`) with the reason, and the command exits
 non-zero. `-o json` or `-o yaml` gives `operation`, `cql`, `dry_run`,
 `matched`, the IDs by outcome (`ids`), `notes` and the `results`, and `failure`

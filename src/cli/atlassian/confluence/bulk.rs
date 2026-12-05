@@ -62,7 +62,8 @@ pub enum BulkSubcommands {
     /// shut you out. Someone a view restriction names can edit only if an edit
     /// restriction names them too, so the first `read` restriction on content
     /// that is not restricted for editing grants you `update` as well. The dry
-    /// run says where either happens.
+    /// run says where either happens. A user other than you is looked up first,
+    /// and a grant that fails after one to you stops the run.
     Restrict(BulkRestrictCommand),
     /// Watches every page and blog post a query matches (mirrors the `confluence_bulk_watch` MCP tool).
     Watch(BulkRunCommand),
@@ -236,19 +237,22 @@ impl BulkRunCommand {
             Some(expected) if !self.dry_run => expected,
             _ => {
                 let report = plan.preview();
-                return write_report(&report, &plan.summary(), &self.output, writer);
+                let footnote = Footnote::HowToRun;
+                return write_report(&report, &plan.summary(), footnote, &self.output, writer);
             }
         };
         if !self.force && plan.changes_anything() {
             let summary = plan.summary();
-            write_report(&plan.preview(), &summary, &OutputFormat::Table, writer)?;
+            let (preview, table) = (plan.preview(), OutputFormat::Table);
+            write_report(&preview, &summary, Footnote::BeforeAsking, &table, writer)?;
             let prompt = format!("{}? [y/N] ", capitalise(&terminal::line(&summary)));
             if !ask(&format!("\n{prompt}"), reader, writer)? {
                 return Ok(());
             }
         }
         let report = api.apply_bulk(&plan, expected, BULK_CLI).await?;
-        write_report(&report, &plan.summary(), &self.output, writer)?;
+        let footnote = Footnote::Done;
+        write_report(&report, &plan.summary(), footnote, &self.output, writer)?;
         if let Some(failure) = report.failure {
             bail!(failure);
         }
@@ -270,18 +274,32 @@ impl JsonlSerialize for BulkReport {
     }
 }
 
+/// What the line under a report's table says.
+#[derive(Clone, Copy)]
+enum Footnote {
+    /// A dry run: what the run would do, and how to ask for it.
+    HowToRun,
+    /// The preview a question follows: how many the query matches.
+    BeforeAsking,
+    /// What was done.
+    Done,
+}
+
 /// Writes a report in `output`.
 fn write_report(
     report: &BulkReport,
     summary: &str,
+    footnote: Footnote,
     output: &OutputFormat,
     writer: &mut (dyn Write + Send),
 ) -> Result<()> {
-    write_listing(report, output, writer, || report_listing(report, summary))
+    write_listing(report, output, writer, || {
+        report_listing(report, summary, footnote)
+    })
 }
 
 /// A row for each match, with what was done and what else the change does.
-fn report_listing(report: &BulkReport, summary: &str) -> Listing {
+fn report_listing(report: &BulkReport, summary: &str, footnote: Footnote) -> Listing {
     let rows = report.results.iter().map(|result| {
         vec![
             Cell::new(&result.id),
@@ -293,25 +311,27 @@ fn report_listing(report: &BulkReport, summary: &str) -> Listing {
         ]
     });
     let table = Table::new(["ID", "TYPE", "SPACE", "OUTCOME", "TITLE", "DETAIL"]).rows(rows);
-    let counted = if report.dry_run {
-        format!(
+    let counted = match footnote {
+        Footnote::HowToRun => format!(
             "Would {summary}. The query matches {}: pass --expect-count {} to do it.",
             report.matched, report.matched
-        )
-    } else {
-        let ids = &report.ids;
-        let counts = [
-            (ids.changed.len(), BulkOutcome::Changed),
-            (ids.unchanged.len(), BulkOutcome::Unchanged),
-            (ids.failed.len(), BulkOutcome::Failed),
-            (ids.not_tried.len(), BulkOutcome::NotTried),
-        ]
-        .into_iter()
-        .filter(|(count, _)| *count > 0)
-        .map(|(count, outcome)| format!("{count} {}", outcome.label()))
-        .collect::<Vec<_>>()
-        .join(", ");
-        format!("Of {} matched: {counts}.", report.matched)
+        ),
+        Footnote::BeforeAsking => format!("The query matches {}.", report.matched),
+        Footnote::Done => {
+            let ids = &report.ids;
+            let counts = [
+                (ids.changed.len(), BulkOutcome::Changed),
+                (ids.unchanged.len(), BulkOutcome::Unchanged),
+                (ids.failed.len(), BulkOutcome::Failed),
+                (ids.not_tried.len(), BulkOutcome::NotTried),
+            ]
+            .into_iter()
+            .filter(|(count, _)| *count > 0)
+            .map(|(count, outcome)| format!("{count} {}", outcome.label()))
+            .collect::<Vec<_>>()
+            .join(", ");
+            format!("Of {} matched: {counts}.", report.matched)
+        }
     };
     report
         .notes
@@ -507,6 +527,12 @@ mod tests {
         let (result, out) = run(&server, &args, "n\n").await;
         result.unwrap();
         assert!(out.contains("would change  T2"), "{out}");
+        // The count was given, so the question does not ask for it.
+        assert!(
+            out.contains("\nThe query matches 2.\n\nWatch 2 pages?"),
+            "{out}"
+        );
+        assert!(!out.contains("--expect-count"), "{out}");
         assert!(
             out.ends_with("\nWatch 2 pages? [y/N] Cancelled.\n"),
             "{out}"
