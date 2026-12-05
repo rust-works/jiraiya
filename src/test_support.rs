@@ -1248,14 +1248,21 @@ pub(crate) async fn mount_content_type(
         .await;
 }
 
-/// Mocks Confluence's answers when `id`, content that is neither a page nor a
-/// blog post, is asked for as either, as a test site gave them for a folder:
-/// every read of it 404, and the lookup of its type `content_type`.
-pub(crate) async fn mount_read_as_other_content(
-    server: &wiremock::MockServer,
-    id: &str,
-    content_type: &str,
-) {
+/// Mocks Confluence's answers when folder `id` is asked for as a page or blog
+/// post, as a test site gave them: every read of it as either 404, the v2 read
+/// of the folder, and the v1 lookup of its type.
+pub(crate) async fn mount_read_as_folder(server: &wiremock::MockServer, id: &str) {
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(format!(
+            "/wiki/api/v2/folders/{id}"
+        )))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": id, "status": "current", "spaceId": "98", "title": "Some content"
+            })),
+        )
+        .mount(server)
+        .await;
     wiremock::Mock::given(wiremock::matchers::method("GET"))
         .and(wiremock::matchers::path_regex(format!(
             r"^/wiki/api/v2/(pages|blogposts|custom-content)/{id}(/.*)?$"
@@ -1272,12 +1279,16 @@ pub(crate) async fn mount_read_as_other_content(
         )
         .mount(server)
         .await;
-    mount_content_type(server, id, Some(content_type)).await;
+    mount_content_type(server, id, Some("folder")).await;
 }
 
-/// Asserts that `server` was asked what content `id` is once, last, and that
-/// nothing but reads was sent.
-pub(crate) async fn assert_content_type_looked_up(server: &wiremock::MockServer, id: &str) {
+/// Asserts that `server` was asked for content `id` as a folder `times` times,
+/// the last of them last, and that nothing but reads was sent.
+pub(crate) async fn assert_looked_up_as_folder(
+    server: &wiremock::MockServer,
+    id: &str,
+    times: usize,
+) {
     let requests: Vec<String> = server
         .received_requests()
         .await
@@ -1285,11 +1296,11 @@ pub(crate) async fn assert_content_type_looked_up(server: &wiremock::MockServer,
         .iter()
         .map(|r| format!("{} {}", r.method, r.url.path()))
         .collect();
-    let lookup = format!("GET /wiki/rest/api/content/{id}");
+    let lookup = format!("GET /wiki/api/v2/folders/{id}");
     assert_eq!(requests.last(), Some(&lookup), "{requests:?}");
     assert_eq!(
         requests.iter().filter(|r| **r == lookup).count(),
-        1,
+        times,
         "{requests:?}"
     );
     assert!(

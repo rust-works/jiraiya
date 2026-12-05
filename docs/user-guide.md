@@ -3169,8 +3169,7 @@ Error: Deleting attachment att98765 (diagram.png on page 12345678) would be refu
 ### Endpoints Atlassian does not publish
 
 A few calls to Confluence Cloud use endpoints that Atlassian's published API
-descriptions do not list, so they can change or go without notice. jiraiya keeps
-them where no published operation does the same:
+descriptions do not list, so they can change or go without notice:
 
 - **`GET /wiki/rest/api/content/{id}`**, which reads any content by ID alone.
   jiraiya needs to read content without knowing its type in four places, and
@@ -3186,7 +3185,11 @@ them where no published operation does the same:
   It uses the v1 read only when those do not answer with the content: for any
   other type (such as a whiteboard, database, Smart Link, slide, comment or
   attachment), for an ID that does not exist or that you may not view, and when
-  a v2 read, or the read of the space's key, fails.
+  a v2 read, or the read of the space's key, fails. v2 also publishes reads of
+  whiteboards, databases and Smart Links. They are not asked: their scopes
+  (`read:whiteboard:confluence`, `read:database:confluence` and
+  `read:embed:confluence`) are not in the default set of an
+  [OAuth login](oauth.md).
 - **`PUT /wiki/rest/api/content/{id}`**, for `confluence folder restore`. v2
   publishes folder create, read and delete, but no update or restore.
 - **`/wiki/api/v2/slides/{id}`** with its `ancestors` and `direct-children`, for

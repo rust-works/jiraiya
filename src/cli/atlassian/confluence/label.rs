@@ -1326,7 +1326,7 @@ mod tests {
     #[tokio::test]
     async fn a_folders_id_is_refused_by_every_label_command() {
         let server = wiremock::MockServer::start().await;
-        crate::test_support::mount_read_as_other_content(&server, "777", "folder").await;
+        crate::test_support::mount_read_as_folder(&server, "777").await;
         let api = label_api(&server);
         let expected = "777 is a folder, not a page or blog post: jiraiya labels only pages and \
                         blog posts (`confluence folder get` shows a folder)";
