@@ -986,8 +986,8 @@ impl JiraiyaServer {
                        `multipleVersionPickerFields` entry of a version picker custom field. \
                        On a picker of a single version Jira sets the field to what a removal \
                        there lists, so `REMOVE`, and `REMOVE_ALL` listing a version, are \
-                       refused: `REMOVE_ALL` with `versions: []` empties the field (unless it \
-                       is required), and `singleVersionPickerFields` sets it. \
+                       refused: `REMOVE_ALL` with `versions: []` asks Jira to empty the field \
+                       (refused if it is required), and `singleVersionPickerFields` sets it. \
                        Edits of \
                        the `comment` field add a comment to each issue, public in a Jira \
                        Service Management project: such an edit reads the issues' projects, in \

@@ -818,13 +818,15 @@ fn field_of_type<'a>(fields: &'a [JiraField], id: &str, kinds: &[&str]) -> Optio
 
 /// Whether `entry` is a removal that Jira, were its field a version picker of
 /// one version, would not carry out as one: a `REMOVE`, or a `REMOVE_ALL` that
-/// lists a number or a name. A `REMOVE_ALL` that lists neither empties the
-/// field.
+/// lists an ID. A `REMOVE_ALL` whose list gives none, or only blank ones, is
+/// the way to empty the field. Any other spelling counts, not only what
+/// [`is_checked`] picks: Jira takes some of those, digits of other scripts
+/// among them (seen live on Cloud).
 fn is_picker_removal(entry: &BulkVersions<'_>) -> bool {
     !ARCHIVE_BOUND.contains(&entry.field)
         && match entry.operation {
             Some("REMOVE") => true,
-            Some("REMOVE_ALL") => entry.ids.iter().any(|id| is_checked(id)),
+            Some("REMOVE_ALL") => entry.ids.iter().any(|id| !id.trim().is_empty()),
             _ => false,
         }
 }
@@ -832,8 +834,9 @@ fn is_picker_removal(entry: &BulkVersions<'_>) -> bool {
 /// Refuses a removal in `given`, the entries of a bulk edit, from a version
 /// picker custom field of one version. Jira does not remove what such an entry
 /// lists: it sets the field to it, so a version the issue did not hold is put
-/// there. A `REMOVE` that lists nothing empties the field (all seen live on
-/// Cloud). The fields are read only for an entry [`is_picker_removal`] picks.
+/// there. A `REMOVE` that lists nothing asks for an empty field (all seen live
+/// on Cloud). The fields are read only for an entry [`is_picker_removal`]
+/// picks.
 ///
 /// # Errors
 ///
@@ -874,9 +877,9 @@ async fn check_picker_removals(
         bail!(
             "Cannot {verb} field \"{}\" ({}) with `{option}` in a bulk edit: it picks a single \
              version, and Jira does not remove what such an entry lists, but sets the field to it, \
-             or empties the field when it lists nothing. To empty the field, give `REMOVE_ALL` \
-             with an empty `versions` list (Jira refuses that where the field is required); to set \
-             a version, give it in `singleVersionPickerFields`",
+             or tries to empty the field when it lists nothing. To ask for an empty field, give \
+             `REMOVE_ALL` with an empty `versions` list (Jira refuses that where the field is \
+             required); to set a version, give it in `singleVersionPickerFields`",
             field.name,
             field.id
         );
@@ -1050,8 +1053,8 @@ fn refused_removal(removal: &ArchivedRemoval) -> String {
 /// Affects versions, which [`check_bulk_held_versions`] judges by what the
 /// issues hold.
 ///
-/// A removal from a custom field reads the fields. Otherwise only an edit that
-/// gives such an ID reads anything: the project of the first of `keys`, the
+/// A `REMOVE`, or a `REMOVE_ALL` that lists an ID, of a custom field reads the
+/// fields. Otherwise only an edit that gives such an ID reads anything: the project of the first of `keys`, the
 /// issues edited (Jira bulk edits these fields only on issues of one project),
 /// and its versions or components; then the fields, for an unknown ID given to
 /// a custom field. The fields are read once. What cannot be read is warned of,
@@ -2968,7 +2971,16 @@ mod tests {
             ("REMOVE", "remove from", id("99")),
             ("REMOVE_ALL", "clear", id("1.0 final")),
             ("REMOVE", "remove from", id("-1")),
-            // A `REMOVE` that lists nothing empties the field.
+            ("REMOVE_ALL", "clear", id("-1")),
+            ("REMOVE_ALL", "clear", id(" 11")),
+            // Digits of another script, which Jira reads as the ID.
+            ("REMOVE_ALL", "clear", id("\u{661}\u{661}")),
+            (
+                "REMOVE_ALL",
+                "clear",
+                json!([{"versionId": ""}, {"versionId": "11"}]),
+            ),
+            // A `REMOVE` that lists nothing asks for an empty field.
             ("REMOVE", "remove from", json!([])),
             ("REMOVE", "remove from", json!([{}])),
             ("REMOVE", "remove from", id("")),
@@ -3011,7 +3023,7 @@ mod tests {
             json!([{"versionId": ""}]),
             json!([{"versionId": null}]),
             // Jira refuses it, and is left to.
-            json!([{"versionId": "-1"}]),
+            json!([{"versionId": "  "}]),
         ] {
             let server = MockServer::start().await;
 

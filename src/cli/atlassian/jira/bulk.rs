@@ -79,8 +79,8 @@ pub enum BulkSubcommands {
     /// `multipleVersionPickerFields` removal lists: it sets the field to it. So
     /// `--edits` refuses a `REMOVE` there, and a `REMOVE_ALL` that lists a
     /// version, in a dry run too; the field list is read for such an entry of any
-    /// custom field. `REMOVE_ALL` with an empty `versions` list empties the field
-    /// (Jira refuses that where the field is required), and
+    /// custom field. `REMOVE_ALL` with an empty `versions` list asks Jira to
+    /// empty the field (it refuses that where the field is required), and
     /// `singleVersionPickerFields` sets a version.
     ///
     /// Jira keeps an archived version the issues hold when an edit sets, clears
