@@ -41,7 +41,7 @@ use crate::atlassian::confluence_task::{ConfluenceTask, TaskPage};
 use crate::atlassian::confluence_template::ConfluenceTemplatePage;
 use crate::atlassian::confluence_types::{
     BlogPostSummaryPage, ConfluenceAttachmentPage, ConfluenceFolder, ConfluenceSpaceDetails,
-    ConfluenceSpacePage, PageSummaryPage,
+    ConfluenceSpacePage, PageSummaryPage, SavedSpace,
 };
 use crate::atlassian::confluence_types::{
     ConfluenceAccess, ConfluenceGroupSearchResults, ConfluenceRestrictions,
@@ -601,6 +601,12 @@ impl JsonlSerialize for JqlCheck {
 }
 
 impl JsonlSerialize for ConfluenceFolder {
+    fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
+        write_scalar_jsonl(self, out)
+    }
+}
+
+impl JsonlSerialize for SavedSpace {
     fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
         write_scalar_jsonl(self, out)
     }

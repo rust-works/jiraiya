@@ -335,7 +335,7 @@ Every tool is in at least one toolset.
 | `confluence-labels`       | 3     | Page and blog post labels                                                                                              |
 | `confluence-attachments`  | 5     | Page and blog post attachments                                                                                         |
 | `confluence-folders`      | 4     | Folders                                                                                                                |
-| `confluence-spaces`       | 3     | Spaces and their pages                                                                                                 |
+| `confluence-spaces`       | 6     | Spaces and their pages                                                                                                 |
 | `confluence-users`        | 3     | Find Confluence users and groups                                                                                       |
 | `confluence-tasks`        | 3     | Inline tasks                                                                                                           |
 | `confluence-watchers`     | 4     | Page and space watching                                                                                                |
@@ -479,7 +479,7 @@ of `account_id` in their output. `jira_notify` calls v2 too, but refuses
 `users`, which it names by account ID. The user guide lists
 [what works on Jira Server and Data Center](user-guide.md#jira-server-and-data-center).
 
-### Confluence (86 tools)
+### Confluence (89 tools)
 
 | Family       | Tools                                                                                                                                                                                                                                                                                                                                                              |
 |--------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -492,7 +492,7 @@ of `account_id` in their output. `jira_notify` calls v2 too, but refuses
 | Labels       | `confluence_label_list`, `confluence_label_add`, `confluence_label_remove`                                                                                                                                                                                                                                                                                         |
 | Attachments  | `confluence_attachment_list`, `confluence_attachment_upload`, `confluence_attachment_update`, `confluence_attachment_download`, `confluence_attachment_delete`                                                                                                                                                                                                     |
 | Folders      | `confluence_folder_create`, `confluence_folder_get`, `confluence_folder_delete` (to the trash; children move up to its parent), `confluence_folder_restore` (back under the home page, empty)                                                                                                                                                                      |
-| Spaces       | `confluence_space_list`, `confluence_space_get` (description, labels, and what you may do there), `confluence_space_pages`                                                                                                                                                                                                                                         |
+| Spaces       | `confluence_space_list`, `confluence_space_get` (description, labels, and what you may do there), `confluence_space_pages`, `confluence_space_create` (`private` for a space only you can see), `confluence_space_update` (`name`, `description`, `homepage_id`; `""` clears description), `confluence_space_delete` (permanent, via long-running task)            |
 | Users        | `confluence_user_search`, `confluence_user_get`                                                                                                                                                                                                                                                                                                                    |
 | Groups       | `confluence_group_search` (names and IDs; restriction tools take either)                                                                                                                                                                                                                                                                                           |
 | Tasks        | `confluence_task_list`, `confluence_task_get`, `confluence_task_update` (complete or reopen)                                                                                                                                                                                                                                                                       |
@@ -600,6 +600,22 @@ lists the pages and folders directly under each that are not being archived (see
 (whether every page then read as archived), the finished `task` and any
 `failure`. Once the task is started the result always names `task_id`; `wait:
 false` returns at once, and `confluence_long_task_status` reads the task.
+
+`confluence_space_create`, `confluence_space_update` and
+`confluence_space_delete` manage Confluence Cloud spaces (see
+[Children and spaces](user-guide.md#children-and-spaces)). `confluence_space_create`
+validates `key` (1–255 ASCII letters and digits) and `name` (up to 200
+characters), refuses a key already held by a visible space, and sets
+`createPrivateSpace` when `private: true`. `confluence_space_update` reads the
+space first so omitted fields keep their current values on the replacement
+`PUT`, validates any new `homepage_id` as a published page in that space, clears
+`description` when given `""`, and returns `changed: false` without sending a
+request when nothing differs unless `allow_unchanged: true`.
+`confluence_space_delete` permanently deletes the space and all its content
+without sending it to the trash: it requires `confirm: true` (ask the user
+first), starts Confluence's long-running deletion task, and waits up to 60 s by
+default (`wait: false` returns `task_id` immediately for
+`confluence_long_task_status`).
 
 `confluence_publish` and `confluence_blog_publish` publish only a draft that has
 never been published. The unpublished changes of a published page or blog post
@@ -774,8 +790,8 @@ Other long-running tools stop at the next safe point:
   lists them and `download.log` ends with `cancelled`, so a later download can
   pick up from there. No page or attachment file is left half-written.
 - `jira_move` and the `jira_bulk_*` changes with `wait: true`, `confluence_copy`
-  with `recursive`, and `confluence_archive`, stop waiting. The task keeps
-  running on Jira or Confluence: `jira_bulk_status` or
+  with `recursive`, `confluence_archive`, and `confluence_space_delete`, stop
+  waiting. The task keeps running on Jira or Confluence: `jira_bulk_status` or
   `confluence_long_task_status` reads it. A call cancelled before the change was
   submitted submits nothing.
 
@@ -811,6 +827,8 @@ each is a single request:
   nothing, and the draft stays.
 - `confluence_comment_delete` deletes nothing when the call is cancelled while
   it reads the comment and its replies.
+- `confluence_space_delete` sends no `DELETE` once cancelled, including if the
+  cancel arrives while an OAuth token is refreshed.
 
 With an OAuth login, a request may first wait while an expiring token is
 refreshed. For these deletes, both requests of a delete with `purge: true` and
@@ -924,8 +942,9 @@ sprint ID, or a Confluence page, folder, blog post or space, also takes the
 address a browser shows for it: `key`, `keys`, `issue_keys`, `parent`, `child`,
 `inward`, `outward`, `before`, `after`, `board_id`, `sprint_id`, `filter_id`,
 `project` and `projects` on the `jira_*` tools; `id`, `page_id`, `parent_id`,
-`page_ids`, `target_id`, `content_id`, `blog_post_id`, `space`, `space_key` (and
-`keys` on `confluence_space_list`) on the `confluence_*` tools. So do the
+`page_ids`, `target_id`, `homepage_id`, `content_id`, `blog_post_id`, `space`,
+`space_key` (and `keys` on `confluence_space_list`) on the `confluence_*`
+tools. So do the
 `project` of a `share` or `editors` entry of `jira_filter_create` and
 `jira_filter_update`, the `project` of each of `jira_bulk_create`'s `issues`,
 and the `inward` and `outward` of its `links`. Their descriptions say so, and
@@ -1320,6 +1339,7 @@ These tools accept `dry_run`, mirroring the CLI's `--dry-run`: `jira_create`,
 `confluence_restriction_grant`, `confluence_restriction_revoke`,
 `confluence_access_set`, `confluence_access_revoke`, `confluence_folder_create`,
 `confluence_folder_delete`, `confluence_folder_restore`,
+`confluence_space_create`, `confluence_space_update`, `confluence_space_delete`,
 `confluence_status_set`, `confluence_status_clear`, `confluence_archive` and the
 seven [`confluence_bulk_*`](#confluence-bulk-changes-confluence_bulk_) tools,
 whose dry run returns a report of every match rather than a request. The
@@ -1472,6 +1492,9 @@ where that call would fail before writing. These read from the site:
 | `confluence_folder_create`      | the space; the folders that may hold the title; the parent                                                                                                                                                        |
 | `confluence_folder_delete`      | the folder's status                                                                                                                                                                                               |
 | `confluence_folder_restore`     | the folder; the folders of its space that may hold its title, found by search and under the home page                                                                                                             |
+| `confluence_space_create`       | spaces matching `key`, to refuse a visible duplicate                                                                                                                                                              |
+| `confluence_space_update`       | the space; any new `homepage_id` page                                                                                                                                                                             |
+| `confluence_space_delete`       | the space                                                                                                                                                                                                         |
 | `confluence_status_set`         | the page or blog post and its status; the statuses available on it; the editor's draft                                                                                                                            |
 | `confluence_status_clear`       | the page or blog post and its status; the editor's draft                                                                                                                                                          |
 | `confluence_archive`            | each page, and the pages and folders directly under it                                                                                                                                                            |
@@ -1500,10 +1523,11 @@ which needs none:
   `jira_vote_remove`, `jira_label_remove`, `jira_link_remove`,
   `jira_link_remote_delete`, `jira_worklog_delete`
 - Confluence: `confluence_delete`, `confluence_blog_delete`,
-  `confluence_folder_delete`, `confluence_comment_delete`,
-  `confluence_attachment_delete`, `confluence_label_remove`,
-  `confluence_watcher_remove`, `confluence_restriction_revoke`,
-  `confluence_status_clear`, `confluence_access_revoke`
+  `confluence_folder_delete`, `confluence_space_delete`,
+  `confluence_comment_delete`, `confluence_attachment_delete`,
+  `confluence_label_remove`, `confluence_watcher_remove`,
+  `confluence_restriction_revoke`, `confluence_status_clear`,
+  `confluence_access_revoke`
 
 `confluence_archive` requires it too, as jiraiya cannot unarchive a page, and so
 does `confluence_access_set`, which changes who may reach a piece of content.

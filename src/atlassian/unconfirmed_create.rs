@@ -1466,4 +1466,50 @@ mod tests {
              `confluence_attachment_list` with `limit: 0`)",
         );
     }
+
+    #[tokio::test]
+    async fn a_lost_space_create_or_delete_says_how_to_check_the_space() {
+        let server = MockServer::start().await;
+        drop_post(&server, crate::atlassian::confluence_api::CREATE_SPACE_PATH).await;
+        Mock::given(method("DELETE"))
+            .and(path("/wiki/rest/api/space/ENG"))
+            .respond_with_err(|_: &Request| io::Error::from(io::ErrorKind::ConnectionReset))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let api = confluence(&server);
+        let new = crate::atlassian::confluence_api::NewSpace {
+            key: "ENG".to_string(),
+            name: "Engineering".to_string(),
+            description: None,
+            private: false,
+        };
+        assert_unconfirmed(
+            api.create_space(&new).await,
+            "The space \"Engineering\" (key ENG) may have been created",
+            "with `confluence space get ENG` (MCP: `confluence_space_get` with `space: ENG`)",
+        );
+
+        let delete_plan = crate::atlassian::confluence_api::SpaceDeletePlan {
+            space: crate::atlassian::confluence_types::SavedSpace {
+                space: crate::atlassian::confluence_types::ConfluenceSpace {
+                    id: "98".to_string(),
+                    key: "ENG".to_string(),
+                    name: "Engineering".to_string(),
+                    type_: "global".to_string(),
+                    status: "current".to_string(),
+                    homepage_id: None,
+                },
+                description: None,
+                url: None,
+            },
+        };
+        assert_unconfirmed(
+            api.send_space_delete(&delete_plan).await,
+            "Deleting space ENG (\"Engineering\") may have been started",
+            "whether it is still there with `confluence space get ENG` (MCP: \
+             `confluence_space_get` with `space: ENG`); Confluence deletes spaces in the \
+             background",
+        );
+    }
 }

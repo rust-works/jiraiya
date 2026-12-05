@@ -815,7 +815,7 @@ pub(crate) struct ConfluenceSpaceEntry {
 }
 
 /// A Confluence space.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ConfluenceSpace {
     /// Space ID.
     pub id: String,
@@ -956,6 +956,23 @@ pub struct ConfluenceSpaceDetails {
     /// Center do not report it, so it is `None` and left out there.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub operations: Option<Vec<ConfluenceSpaceOperation>>,
+}
+
+/// A Confluence space created by [`ConfluenceApi::create_space`](crate::atlassian::confluence_api::ConfluenceApi::create_space),
+/// updated by [`ConfluenceApi::send_space_update`](crate::atlassian::confluence_api::ConfluenceApi::send_space_update),
+/// or read before a space change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SavedSpace {
+    /// The fields `space list` shows.
+    #[serde(flatten)]
+    pub space: ConfluenceSpace,
+    /// The description as plain text, when the space has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Absolute link to the space in the Confluence web UI, when Confluence
+    /// reports it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 
 /// A summary record for a Confluence page in a space.

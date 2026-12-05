@@ -57,10 +57,12 @@ pub(crate) const OFFLINE_ACCESS: &str = "offline_access";
 ///   listing of a space's watchers is documented with (`confluence watcher
 ///   list --space`); a page's listing, with `--include-space`, needs neither
 ///   (rust-works/jiraiya#768).
+/// - `write:space:confluence` and `write:confluence-space`: creating, updating
+///   and deleting Confluence spaces (rust-works/jiraiya#464).
 /// - `write:servicedesk-request`: the Jira Service Management scope of an
 ///   internal comment. An app must have that API added to it as well
 ///   (rust-works/jiraiya#757).
-const NOT_REQUESTED_BY_DEFAULT: [&str; 10] = [
+const NOT_REQUESTED_BY_DEFAULT: [&str; 12] = [
     "manage:confluence-configuration",
     "read:database:confluence",
     "read:embed:confluence",
@@ -68,8 +70,10 @@ const NOT_REQUESTED_BY_DEFAULT: [&str; 10] = [
     "read:watcher:confluence",
     "read:whiteboard:confluence",
     "readonly:content.attachment:confluence",
+    "write:confluence-space",
     "write:database:confluence",
     "write:servicedesk-request",
+    "write:space:confluence",
     "write:whiteboard:confluence",
 ];
 
@@ -825,6 +829,28 @@ mod tests {
         for verb in ["watch", "unwatch"] {
             let op = find_operation("POST", &format!("/rest/api/3/bulk/issues/{verb}")).unwrap();
             assert_eq!(op.scopes, ["write:jira-work"], "{verb}");
+        }
+    }
+
+    /// rust-works/jiraiya#464: creating, updating and deleting Confluence
+    /// spaces use scopes left out of the default login so existing apps do not
+    /// need new permissions.
+    #[test]
+    fn space_write_scopes_are_listed_and_not_asked_for_by_default() {
+        for (method, path, scope) in [
+            ("POST", "/wiki/api/v2/spaces", "write:space:confluence"),
+            ("PUT", "/wiki/rest/api/space/ENG", "write:confluence-space"),
+            (
+                "DELETE",
+                "/wiki/rest/api/space/ENG",
+                "write:confluence-space",
+            ),
+        ] {
+            assert_eq!(scopes_of(method, path), [scope]);
+            assert!(!default_scopes().iter().any(|s| s == scope), "{scope}");
+            let hint = scope_mismatch_hint(method, path, &[]);
+            assert!(hint.contains(scope), "{hint}");
+            assert!(hint.contains("only when `--scope` names it"), "{hint}");
         }
     }
 }

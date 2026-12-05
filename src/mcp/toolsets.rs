@@ -330,6 +330,9 @@ pub const TOOLSETS: &[Toolset] = &[
             "confluence_space_list",
             "confluence_space_get",
             "confluence_space_pages",
+            "confluence_space_create",
+            "confluence_space_update",
+            "confluence_space_delete",
         ],
     },
     Toolset {

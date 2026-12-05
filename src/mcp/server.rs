@@ -60,6 +60,7 @@ impl JiraiyaServer {
             + Self::confluence_tool_router()
             + Self::confluence_analytics_tool_router()
             + Self::confluence_blog_tool_router()
+            + Self::confluence_space_tool_router()
             + Self::confluence_state_tool_router()
             + Self::confluence_bulk_tool_router()
             + Self::confluence_template_tool_router()
@@ -1130,6 +1131,9 @@ mod tests {
             "confluence_attachment_delete",
             "confluence_space_list",
             "confluence_space_get",
+            "confluence_space_create",
+            "confluence_space_update",
+            "confluence_space_delete",
             "confluence_task_list",
             "confluence_task_get",
             "confluence_task_update",
