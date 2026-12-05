@@ -324,11 +324,15 @@ impl AtlassianClient {
             body["sharePermissions"] =
                 serde_json::Value::Array(resolver.share_inputs(shares).await?);
         }
-        let create = Create::new(
-            format!("The filter {name:?} may have been created"),
+        // Server and Data Center create filters, and jiraiya lists none of
+        // your own there.
+        let check = if self.auth_mode() == AuthMode::Bearer {
+            "your filters in Jira, as jiraiya cannot list them on Server/Data Center"
+        } else {
             "with `jira filter list --mine --limit 0` (MCP: `jira_filter_list` with \
-             `mine: true`)",
-        );
+             `mine: true` and `limit: 0`)"
+        };
+        let create = Create::new(format!("The filter {name:?} may have been created"), check);
         let response = self.post_create(&url, &body, &create).await?;
         let entry: FilterEntry = Self::parse_created(
             Self::ensure_success(response).await?,

@@ -8405,7 +8405,7 @@ mod tests {
             .unwrap_err();
         assert!(
             err.to_string()
-                .contains("(MCP: `jira_worklog_list`) before adding it again"),
+                .contains("(MCP: `jira_worklog_list` with `limit: 0`)"),
             "{err:#}"
         );
         let err = worklog_update_yaml(&client, "PROJ-1", "10010", Some("1h"), None, None, &options)

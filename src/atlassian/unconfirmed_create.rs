@@ -47,8 +47,8 @@ impl fmt::Display for UnreadBody {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "Failed to send {} request to Atlassian API",
-            self.request
+            "Failed to read the HTTP {} response to the {} request to Atlassian API",
+            self.status, self.request
         )
     }
 }
@@ -200,15 +200,28 @@ mod tests {
         }
     }
 
-    /// Every MCP tool quoted in `text` is one the server has.
+    /// Every MCP tool quoted in `text` is one the server has, and every
+    /// argument quoted with it is one the tool takes.
     #[cfg(feature = "mcp")]
     fn assert_tools_exist(text: &str) {
         let tools = crate::mcp::server::JiraiyaServer::new()
             .tool_router
             .list_all();
-        for named in text.split("(MCP: `").skip(1) {
-            let name = named.split('`').next().unwrap();
-            assert!(tools.iter().any(|tool| tool.name == name), "no tool {name}");
+        for named in text.split("(MCP: ").skip(1) {
+            let named = named.split(')').next().unwrap();
+            let mut quoted = named.split('`').skip(1).step_by(2);
+            let name = quoted.next().unwrap();
+            let tool = tools
+                .iter()
+                .find(|tool| tool.name == name)
+                .unwrap_or_else(|| panic!("no tool {name}"));
+            for argument in quoted {
+                let argument = argument.split(':').next().unwrap();
+                assert!(
+                    tool.input_schema["properties"].get(argument).is_some(),
+                    "{name} takes no {argument}"
+                );
+            }
         }
     }
 
@@ -232,9 +245,12 @@ mod tests {
             assert!(is_unconfirmed(&error), "{status}");
             assert_eq!(
                 format!("{error:#}"),
-                "The thing may have been created: Atlassian answered with success, but the \
-                 response could not be read. Before trying again, check with `jira search`: \
-                 Failed to send POST request to Atlassian API: reset"
+                format!(
+                    "The thing may have been created: Atlassian answered with success, but \
+                     the response could not be read. Before trying again, check with `jira \
+                     search`: Failed to read the HTTP {status} response to the POST request \
+                     to Atlassian API: reset"
+                )
             );
         }
     }
@@ -309,16 +325,14 @@ mod tests {
     async fn a_failed_tls_handshake_is_reported_as_it_was() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("https://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move {
+        let server = async {
             let (socket, _) = listener.accept().await.unwrap();
             drop(socket);
-        });
+        };
         let client = AtlassianClient::new(&url, "user@example.com", "token").unwrap();
-        let error = client
-            .add_comment("PROJ-1", &body(), None)
-            .await
-            .unwrap_err();
-        server.await.unwrap();
+        let content = body();
+        let ((), result) = tokio::join!(server, client.add_comment("PROJ-1", &content, None));
+        let error = result.unwrap_err();
         assert!(!is_unconfirmed(&error), "{error:#}");
     }
 
@@ -379,7 +393,7 @@ mod tests {
         let test = async {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}", listener.local_addr().unwrap());
-            let server = tokio::spawn(async move {
+            let server = async {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 assert!(read_request(&mut socket).await.starts_with("GET "));
                 socket
@@ -388,13 +402,14 @@ mod tests {
                     .unwrap();
                 assert!(read_request(&mut socket).await.starts_with("POST "));
                 drop(socket);
-                listener
-            });
+            };
             let client = AtlassianClient::new(&url, "user@example.com", "token").unwrap();
-            let response = client.get_json(&format!("{url}/x")).await.unwrap();
-            response.bytes().await.unwrap();
-            let result = client.add_comment("PROJ-1", &body(), None).await;
-            let listener = server.await.unwrap();
+            let sent = async {
+                let response = client.get_json(&format!("{url}/x")).await.unwrap();
+                response.bytes().await.unwrap();
+                client.add_comment("PROJ-1", &body(), None).await
+            };
+            let ((), result) = tokio::join!(server, sent);
             assert!(is_unconfirmed(&result.unwrap_err()));
             // A second send would have opened another connection.
             let again = tokio::time::timeout(Duration::from_millis(200), listener.accept()).await;
@@ -411,15 +426,14 @@ mod tests {
         let test = async {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}", listener.local_addr().unwrap());
-            let server = tokio::spawn(async move {
+            let server = async {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 read_request(&mut socket).await;
                 let head = format!("HTTP/1.1 {status} X\r\ncontent-length: 100\r\n\r\n{{");
                 socket.write_all(head.as_bytes()).await.unwrap();
-            });
+            };
             let client = AtlassianClient::new(&url, "user@example.com", "token").unwrap();
-            let result = client.create_component("PROJ", "API", None).await;
-            server.await.unwrap();
+            let ((), result) = tokio::join!(server, client.create_component("PROJ", "API", None));
             result.unwrap_err()
         };
         tokio::time::timeout(Duration::from_secs(30), test)
@@ -441,12 +455,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_refusal_cut_off_part_way_is_reported_as_it_was() {
+    async fn a_refusal_cut_off_part_way_is_not_said_to_have_happened() {
         let error = create_with_a_cut_off_response(400).await;
         assert!(!is_unconfirmed(&error), "{error:#}");
         assert_eq!(
             error.to_string(),
-            "Failed to send POST request to Atlassian API"
+            "Failed to read the HTTP 400 response to the POST request to Atlassian API"
         );
     }
 
@@ -512,7 +526,7 @@ mod tests {
                 .await,
             "The issue \"Fix it\" may have been created in project PROJ",
             "with `jira search --jql 'project = \"PROJ\" ORDER BY created DESC'` (MCP: \
-             `jira_search`), where a new issue can take a moment to appear",
+             `jira_search` with that `jql`), where a new issue can take a moment to appear",
         );
     }
 
@@ -532,7 +546,8 @@ mod tests {
                 .add_worklog("PROJ-1", "1h", None, None, &WorklogWriteOptions::default())
                 .await,
             "The worklog may have been added to PROJ-1",
-            "with `jira worklog list PROJ-1 --limit 0` (MCP: `jira_worklog_list`)",
+            "with `jira worklog list PROJ-1 --limit 0` (MCP: `jira_worklog_list` with \
+             `limit: 0`)",
         );
     }
 
@@ -548,7 +563,7 @@ mod tests {
             client.create_sprint(7, "Sprint 1", None, None, None).await,
             "The sprint \"Sprint 1\" may have been created on board 7",
             "with `jira sprint list --board-id 7 --state future --limit 0` (MCP: \
-             `jira_sprint_list`)",
+             `jira_sprint_list` with `board_id: 7`, `state: future` and `limit: 0`)",
         );
         assert_unconfirmed(
             client
@@ -568,7 +583,29 @@ mod tests {
                 .await,
             "The filter \"Bugs\" may have been created",
             "with `jira filter list --mine --limit 0` (MCP: `jira_filter_list` with \
-             `mine: true`)",
+             `mine: true` and `limit: 0`)",
+        );
+    }
+
+    #[tokio::test]
+    async fn on_server_or_data_center_a_lost_worklog_or_filter_is_looked_for_in_jira() {
+        let server = MockServer::start().await;
+        drop_post(&server, "/rest/api/2/issue/PROJ-1/worklog").await;
+        drop_post(&server, "/rest/api/2/filter").await;
+        let client = crate::test_support::pat_client(&server.uri());
+        assert_unconfirmed(
+            client
+                .add_worklog("PROJ-1", "1h", None, None, &WorklogWriteOptions::default())
+                .await,
+            "The worklog may have been added to PROJ-1",
+            "the worklogs of PROJ-1 in Jira, as jiraiya cannot list them on Server/Data Center",
+        );
+        assert_unconfirmed(
+            client
+                .create_filter("Bugs", "type = Bug", None, false, &[], &[])
+                .await,
+            "The filter \"Bugs\" may have been created",
+            "your filters in Jira, as jiraiya cannot list them on Server/Data Center",
         );
     }
 
@@ -726,14 +763,14 @@ mod tests {
                 PageStatus::Current,
                 "The page \"Notes\" may have been created in space ENG",
                 "with `confluence space pages ENG --sort=-created-date` (MCP: \
-                 `confluence_space_pages`)",
+                 `confluence_space_pages` with `sort: -created-date`)",
             ),
             (
                 ConfluenceContentType::BlogPost,
                 PageStatus::Current,
                 "The blog post \"Notes\" may have been created in space ENG",
                 "with `confluence blog list --space ENG --sort=-created-date` (MCP: \
-                 `confluence_blog_list`)",
+                 `confluence_blog_list` with `space: ENG` and `sort: -created-date`)",
             ),
             (
                 ConfluenceContentType::Page,
@@ -799,13 +836,13 @@ mod tests {
                 ConfluenceContentType::BlogPost,
                 "blog post",
                 " --blog",
-                " with `blog: true`",
+                "`blog: true`, ",
             ),
         ] {
             let check = |kind: &str| {
                 format!(
                     "with `confluence comment list 12345{flag} --kind {kind} --limit 0` (MCP: \
-                     `confluence_comment_list`{param})"
+                     `confluence_comment_list` with {param}`kind: {kind}` and `limit: 0`)"
                 )
             };
             assert_unconfirmed(
@@ -850,7 +887,7 @@ mod tests {
                 &format!("The reply to comment {asked} may have been added"),
                 &format!(
                     "with `confluence comment replies {thread} --kind {kind} --limit 0` (MCP: \
-                     `confluence_comment_replies`)"
+                     `confluence_comment_replies` with `kind: {kind}` and `limit: 0`)"
                 ),
             );
         }
@@ -875,7 +912,7 @@ mod tests {
             (
                 CopyDestination::Space("ENG".to_string()),
                 "with `confluence space pages ENG --sort=-created-date` (MCP: \
-                 `confluence_space_pages`)",
+                 `confluence_space_pages` with `sort: -created-date`)",
             ),
         ] {
             assert_unconfirmed(
@@ -914,7 +951,7 @@ mod tests {
                 .await,
             "The attachment \"a.txt\" may have been uploaded to content 12345",
             "with `confluence attachment list 12345 --limit 0` (MCP: \
-             `confluence_attachment_list`)",
+             `confluence_attachment_list` with `limit: 0`)",
         );
     }
 
@@ -978,7 +1015,7 @@ mod tests {
                 .await,
             "A new version of attachment att7 on content 12345 may have been uploaded",
             "its version with `confluence attachment list 12345 --limit 0 -o yaml` (MCP: \
-             `confluence_attachment_list`)",
+             `confluence_attachment_list` with `limit: 0`)",
         );
     }
 }

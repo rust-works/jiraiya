@@ -3986,9 +3986,9 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             err.to_string(),
-            "Jira added the comment, but its response could not be read; check with \
-             `jira comment list` (MCP: `jira_comment` with `action: list`) before adding it \
-             again"
+            "The comment may have been added to PROJ-1: Atlassian answered with success, but \
+             the response could not be read. Before trying again, check with \
+             `jira comment list PROJ-1` (MCP: `jira_comment` with `action: list`)"
         );
     }
 
@@ -9595,9 +9595,7 @@ mod tests {
             .create_project_version("PROJ", "1.0", None, None, None, false, false)
             .await
             .unwrap_err();
-        assert!(err
-            .to_string()
-            .contains("Failed to parse version create response"));
+        assert!(format!("{err:#}").contains("Failed to parse version create response"));
     }
 
     #[tokio::test]
@@ -13465,8 +13463,9 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             err.to_string(),
-            "Jira added the worklog, but its response could not be read; check with \
-             `jira worklog list` (MCP: `jira_worklog_list`) before adding it again",
+            "The worklog may have been added to PROJ-1: Atlassian answered with success, but \
+             the response could not be read. Before trying again, check with \
+             `jira worklog list PROJ-1 --limit 0` (MCP: `jira_worklog_list` with `limit: 0`)",
             "{err:#}"
         );
         let err = client
@@ -15173,7 +15172,8 @@ impl AtlassianClient {
             format!("The issue{named} may have been created in project {project_key}"),
             format!(
                 "with `jira search --jql 'project = \"{project_key}\" ORDER BY created DESC'` \
-                 (MCP: `jira_search`), where a new issue can take a moment to appear"
+                 (MCP: `jira_search` with that `jql`), where a new issue can take a moment to \
+                 appear"
             ),
         );
         let response = self.post_json(&url, &body).await.map_err(|error| {
@@ -15730,11 +15730,10 @@ impl AtlassianClient {
         );
         let response = self.post_create(&url, &body, &create).await?;
 
-        let entry: JiraCommentEntry = Self::parse_json(
+        let entry: JiraCommentEntry = Self::parse_created(
             Self::ensure_success(response).await?,
-            "Jira added the comment, but its response could not be read; check with \
-             `jira comment list` (MCP: `jira_comment` with `action: list`) before adding it \
-             again",
+            "Failed to parse the added comment",
+            &create,
         )
         .await?;
 
@@ -15916,16 +15915,24 @@ impl AtlassianClient {
                 .context("Failed to serialize worklog visibility")?;
         }
 
-        let create = Create::new(
-            format!("The worklog may have been added to {key}"),
-            format!("with `jira worklog list {key} --limit 0` (MCP: `jira_worklog_list`)"),
-        );
+        // Server and Data Center add worklogs, and jiraiya lists none there.
+        let check = if self.auth_mode == AuthMode::Bearer {
+            format!(
+                "the worklogs of {key} in Jira, as jiraiya cannot list them on Server/Data Center"
+            )
+        } else {
+            format!(
+                "with `jira worklog list {key} --limit 0` (MCP: `jira_worklog_list` with \
+                 `limit: 0`)"
+            )
+        };
+        let create = Create::new(format!("The worklog may have been added to {key}"), check);
         let response = self.post_create(&url, &body, &create).await?;
 
-        let entry: JiraWorklogEntry = Self::parse_json(
+        let entry: JiraWorklogEntry = Self::parse_created(
             Self::ensure_success(response).await?,
-            "Jira added the worklog, but its response could not be read; check with \
-             `jira worklog list` (MCP: `jira_worklog_list`) before adding it again",
+            "Failed to parse the added worklog",
+            &create,
         )
         .await?;
 
@@ -17503,7 +17510,7 @@ impl AtlassianClient {
             format!("The sprint {name:?} may have been created on board {board_id}"),
             format!(
                 "with `jira sprint list --board-id {board_id} --state future --limit 0` (MCP: \
-                 `jira_sprint_list`)"
+                 `jira_sprint_list` with `board_id: {board_id}`, `state: future` and `limit: 0`)"
             ),
         );
         let response = self.post_create(&url, &body, &create).await?;
