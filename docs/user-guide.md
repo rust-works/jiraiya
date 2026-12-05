@@ -334,12 +334,12 @@ These commands ask for confirmation:
 | `jira component delete`    | `confluence attachment delete`  |
 | `jira sprint delete`       | `confluence watcher remove`     |
 | `jira link remove`         | `confluence restriction revoke` |
-| `jira link remote delete`  | `confluence bulk`               |
-| `jira label remove`        |                                 |
+| `jira link remote delete`  | `confluence access set`         |
+| `jira label remove`        | `confluence access revoke`      |
 | `jira watcher remove`      | `confluence blog patch`         |
 | `jira vote remove`         | `confluence status clear`       |
 | `jira attachment delete`   | `confluence archive`            |
-| `jira move`                |                                 |
+| `jira move`                | `confluence bulk`               |
 | `jira bulk transition`     |                                 |
 | `jira bulk edit`           |                                 |
 | `jira bulk create`         |                                 |
@@ -396,7 +396,9 @@ Delete PROJ-123 (Fix login)? [y/N]
   change with or without `--force`, dry run included, and after a `y` read it
   again, changing nothing if the [status](#page-statuses) or the
   [pages](#archiving-pages) changed while the question waited. A dry run of
-  [`confluence bulk`](#bulk-changes-by-cql) runs the query. The other commands
+  [`confluence bulk`](#bulk-changes-by-cql) runs the query. `confluence access
+  set` and `access revoke` read in every case, `--force` included, to find what
+  the ID is, and send nothing when there is nothing to change. The other commands
   in the table preview without calling the API.
 - After a `y` to one of these deletes, which cannot be undone, the target is
   read again, and nothing is deleted if it changed while the question waited:
@@ -3365,6 +3367,12 @@ jiraiya confluence restriction get 12345678 --inherited    # and what its ancest
 jiraiya confluence restriction grant 12345678 --operation update --account-id ACCOUNT_ID
 jiraiya confluence restriction grant 12345678 --operation read --group developers
 jiraiya confluence restriction revoke 12345678 --operation read --group developers
+
+jiraiya confluence access get 12345678                     # general access, and who is listed
+jiraiya confluence access grant 12345678 --operation update --account-id ACCOUNT_ID
+jiraiya confluence access set 12345678 --general view-restricted
+jiraiya confluence access set 12345678 --general open      # the list stays
+jiraiya confluence access revoke 12345678 --account-id ACCOUNT_ID
 ```
 
 The label commands take a page's or a blog post's ID, and the output says which
@@ -3457,6 +3465,67 @@ inherited:
   - id: GROUP_ID
     name: developers
 ```
+
+#### General access and specific access
+
+`confluence access` works with the two settings of Confluence's Share dialog,
+through REST API v2, on a page, blog post, folder, whiteboard or database:
+
+- **General access** is `open` (no restriction of its own),
+  `edit-restricted` (only those listed with `update` may edit) or
+  `view-restricted` (only those listed may view or edit).
+- **Specific access** lists users and groups, each once, with `read` (view) or
+  `update` (view and edit).
+
+Confluence keeps the two apart, unlike the `restriction` commands, where adding
+a restriction can change general access. `access grant` and `access revoke`
+change only the list, and `access set` only general access. Entries stay listed
+while general access leaves them without effect (every entry of open content,
+and a `read` entry of edit-restricted content), and `restriction get` leaves
+those out.
+
+```console
+$ jiraiya confluence access get 12345678
+General access of page 12345678: view-restricted
+
+OPERATION  TYPE  ID
+---------  ----  --
+update     user  ACCOUNT_ID
+
+View restrictions inherited from ancestors are not included: see `confluence restriction get --inherited`.
+```
+
+Confluence gives the list by account ID and group ID alone, so no names or email
+addresses are shown: [`user get`](#users) names an account, and
+`restriction get` names those whose entries have an effect. With `-o yaml` or
+`-o json` the result holds `id`, `type`, `general_access`, `set_at` and `set_by`
+(who restricted it, for a restriction) and `specific_access`, one entry per user
+or group with its `operation`, `principal_type` and `principal_id`. `csv` and
+`plain` repeat the general access on each row, and give it a row of its own when
+nobody is listed.
+
+**Locking yourself out.** Confluence refuses a change that would remove your own
+edit access, and jiraiya has no option to override that. Being a space
+administrator does not count, but membership of a listed group does. So list
+yourself, or a group you are in, with `update` before restricting:
+
+```bash
+jiraiya confluence access grant 12345678 --operation update --account-id YOUR_ACCOUNT_ID
+jiraiya confluence access set 12345678 --general view-restricted
+```
+
+`access grant --operation read` for a user or group listed with `update` takes
+its editing away, and the output says what it was listed with. `access set` and
+`access revoke` ask for confirmation unless `--force`, and take `--dry-run`.
+Each command reads the content first, trying pages, blog posts, folders,
+whiteboards and databases in turn until one has the ID, and sends nothing when
+there is nothing to change. Replacing the whole list, or emptying it in one go,
+is not offered.
+
+Changing another's content needs edit permission or space administration, and
+restrictions need Confluence Standard or higher. With an OAuth login, a
+whiteboard or database needs scopes [the default set leaves
+out](oauth.md#scopes-the-default-set-leaves-out).
 
 The `watcher` commands take a page ID, `--space KEY` or `--label NAME`, one of
 the three. Confluence watches a space by its key, not its ID. There is no command that lists all of a page's watchers; `watcher
@@ -3855,7 +3924,8 @@ These are refused until each gets its Server/Data Center form:
 - **Cloud-only endpoints**: `move`, `copy`, `restore --version`, `archive`,
   `views`, `stale`, every `folder`, `status` and `task` command,
   `comment resolve/reopen`,
-  `restriction get/grant/revoke`, `group search`, `user search`, and
+  `restriction get/grant/revoke`, `access get/set/grant/revoke`,
+  `group search`, `user search`, and
   `watcher` on a label.
 - **A different request or response**: `search` and `long-task status`.
 - **Account IDs**: `user get`, `set-owner`, and `watcher` with `--account-id`.

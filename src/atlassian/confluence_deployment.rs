@@ -138,7 +138,6 @@ mod tests {
     use crate::atlassian::auth::AtlassianAuth;
     use crate::atlassian::confluence_api::{ConfluenceApi, ContentRemoval, OnReplies, StaleQuery};
     use crate::atlassian::confluence_task::{TaskFilter, TaskQuery, TaskStatus};
-    use crate::atlassian::confluence_types::RestrictionReadOptions;
     use crate::atlassian::confluence_types::{
         CommentKind, ConfluenceAttachment, ConfluenceContentType, ConfluenceUpdateBody,
         ConfluenceUpdateRequest, ConfluenceUpdateVersion, ConfluenceVersionRestoreParams,
@@ -146,6 +145,7 @@ mod tests {
         InlineAnchor, MovePosition, NewFolder, PageStatus, PageUpdate, SearchExcerpt, SinceFilter,
         TitleOptions, VersionRestore, WatchTarget,
     };
+    use crate::atlassian::confluence_types::{GeneralAccess, RestrictionReadOptions};
     use crate::atlassian::editor_draft::OnEditorDraft;
 
     use ConfluenceContentType::{BlogPost, Page};
@@ -765,6 +765,33 @@ mod tests {
         refused!(s, |c| c.revoke_restriction(&restriction), CloudOnly);
         refused!(s, |c| c.search_groups("team", 10), CloudOnly);
         refused!(s, |c| c.get_group_by_id("g1"), CloudOnly);
+    }
+
+    #[tokio::test]
+    async fn content_access_is_refused() {
+        let s = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"state": "OPEN"})),
+            )
+            .mount(&s)
+            .await;
+        let target = cloud(&s).find_access_target("12345").await.unwrap();
+        let user = crate::atlassian::confluence_api::RestrictionSubject::User("abc".to_string());
+        refused!(s, |c| c.find_access_target("12345"), CloudOnly);
+        refused!(s, |c| c.get_content_access("12345"), CloudOnly);
+        refused!(
+            s,
+            |c| c.read_subject_access("12345", None, Some("000000000000000000000abc"), None),
+            CloudOnly
+        );
+        refused!(
+            s,
+            |c| c.set_general_access(&target, GeneralAccess::Open),
+            CloudOnly
+        );
+        refused!(s, |c| c.grant_access(&target, &user, "read"), CloudOnly);
+        refused!(s, |c| c.revoke_access(&target, &user), CloudOnly);
     }
 
     #[tokio::test]

@@ -185,11 +185,21 @@ confluence-v2	GET	/wiki/api/v2/blogposts/{id}/attachments	read:attachment:conflu
 confluence-v2	GET	/wiki/api/v2/blogposts/{id}/footer-comments	read:comment:confluence	spec
 confluence-v2	GET	/wiki/api/v2/blogposts/{id}/inline-comments	read:comment:confluence	spec
 confluence-v2	GET	/wiki/api/v2/blogposts/{id}/labels	read:page:confluence	spec
+confluence-v2	GET	/wiki/api/v2/blogposts/{id}/permissions	read:page:confluence	spec
+confluence-v2	POST	/wiki/api/v2/blogposts/{id}/permissions	write:page:confluence	spec
+confluence-v2	DELETE	/wiki/api/v2/blogposts/{id}/permissions	write:page:confluence	spec
+confluence-v2	GET	/wiki/api/v2/blogposts/{id}/restriction-state	read:page:confluence	spec
+confluence-v2	PUT	/wiki/api/v2/blogposts/{id}/restriction-state	write:page:confluence	spec
 confluence-v2	GET	/wiki/api/v2/blogposts/{id}/versions	read:page:confluence	spec
 confluence-v2	GET	/wiki/api/v2/custom-content/{id}/attachments	read:attachment:confluence	spec
 confluence-v2	GET	/wiki/api/v2/databases/{id}	read:database:confluence	spec
 confluence-v2	GET	/wiki/api/v2/databases/{id}/ancestors	read:content.metadata:confluence	spec
 confluence-v2	GET	/wiki/api/v2/databases/{id}/direct-children	read:hierarchical-content:confluence	spec
+confluence-v2	GET	/wiki/api/v2/databases/{id}/permissions	read:database:confluence	spec
+confluence-v2	POST	/wiki/api/v2/databases/{id}/permissions	write:database:confluence	spec
+confluence-v2	DELETE	/wiki/api/v2/databases/{id}/permissions	write:database:confluence	spec
+confluence-v2	GET	/wiki/api/v2/databases/{id}/restriction-state	read:database:confluence	spec
+confluence-v2	PUT	/wiki/api/v2/databases/{id}/restriction-state	write:database:confluence	spec
 confluence-v2	GET	/wiki/api/v2/embeds/{id}	read:embed:confluence	spec
 confluence-v2	GET	/wiki/api/v2/embeds/{id}/ancestors	read:content.metadata:confluence	spec
 confluence-v2	GET	/wiki/api/v2/embeds/{id}/direct-children	read:hierarchical-content:confluence	spec
@@ -198,6 +208,11 @@ confluence-v2	GET	/wiki/api/v2/folders/{id}	read:folder:confluence	spec
 confluence-v2	DELETE	/wiki/api/v2/folders/{id}	delete:folder:confluence	spec
 confluence-v2	GET	/wiki/api/v2/folders/{id}/ancestors	read:content.metadata:confluence	spec
 confluence-v2	GET	/wiki/api/v2/folders/{id}/direct-children	read:hierarchical-content:confluence	spec
+confluence-v2	GET	/wiki/api/v2/folders/{id}/permissions	read:folder:confluence	spec
+confluence-v2	POST	/wiki/api/v2/folders/{id}/permissions	write:folder:confluence	spec
+confluence-v2	DELETE	/wiki/api/v2/folders/{id}/permissions	write:folder:confluence	spec
+confluence-v2	GET	/wiki/api/v2/folders/{id}/restriction-state	read:folder:confluence	spec
+confluence-v2	PUT	/wiki/api/v2/folders/{id}/restriction-state	write:folder:confluence	spec
 confluence-v2	POST	/wiki/api/v2/footer-comments	write:comment:confluence	spec
 confluence-v2	GET	/wiki/api/v2/footer-comments/{comment-id}	read:comment:confluence	spec
 confluence-v2	PUT	/wiki/api/v2/footer-comments/{comment-id}	write:comment:confluence	spec
@@ -220,6 +235,11 @@ confluence-v2	GET	/wiki/api/v2/pages/{id}/direct-children	read:hierarchical-cont
 confluence-v2	GET	/wiki/api/v2/pages/{id}/footer-comments	read:comment:confluence	spec
 confluence-v2	GET	/wiki/api/v2/pages/{id}/inline-comments	read:comment:confluence	spec
 confluence-v2	GET	/wiki/api/v2/pages/{id}/labels	read:page:confluence	spec
+confluence-v2	GET	/wiki/api/v2/pages/{id}/permissions	read:page:confluence	spec
+confluence-v2	POST	/wiki/api/v2/pages/{id}/permissions	write:page:confluence	spec
+confluence-v2	DELETE	/wiki/api/v2/pages/{id}/permissions	write:page:confluence	spec
+confluence-v2	GET	/wiki/api/v2/pages/{id}/restriction-state	read:page:confluence	spec
+confluence-v2	PUT	/wiki/api/v2/pages/{id}/restriction-state	write:page:confluence	spec
 confluence-v2	GET	/wiki/api/v2/pages/{id}/versions	read:page:confluence	spec
 confluence-v2	GET	/wiki/api/v2/slides/{id}/ancestors	read:content.metadata:confluence	assumed: not in the published spec (an undocumented endpoint); the scope the same listing of every other container needs
 confluence-v2	GET	/wiki/api/v2/slides/{id}/direct-children	read:hierarchical-content:confluence	assumed: not in the published spec (an undocumented endpoint); the scope the same listing of every other container needs
@@ -235,3 +255,8 @@ confluence-v2	PUT	/wiki/api/v2/tasks/{id}	write:task:confluence	spec
 confluence-v2	GET	/wiki/api/v2/whiteboards/{id}	read:whiteboard:confluence	spec
 confluence-v2	GET	/wiki/api/v2/whiteboards/{id}/ancestors	read:content.metadata:confluence	spec
 confluence-v2	GET	/wiki/api/v2/whiteboards/{id}/direct-children	read:hierarchical-content:confluence	spec
+confluence-v2	GET	/wiki/api/v2/whiteboards/{id}/permissions	read:whiteboard:confluence	spec
+confluence-v2	POST	/wiki/api/v2/whiteboards/{id}/permissions	write:whiteboard:confluence	spec
+confluence-v2	DELETE	/wiki/api/v2/whiteboards/{id}/permissions	write:whiteboard:confluence	spec
+confluence-v2	GET	/wiki/api/v2/whiteboards/{id}/restriction-state	read:whiteboard:confluence	spec
+confluence-v2	PUT	/wiki/api/v2/whiteboards/{id}/restriction-state	write:whiteboard:confluence	spec

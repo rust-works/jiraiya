@@ -338,7 +338,7 @@ Every tool is in at least one toolset.
 | `confluence-users`        | 3     | Find Confluence users and groups                                                                                       |
 | `confluence-tasks`        | 3     | Inline tasks                                                                                                           |
 | `confluence-watchers`     | 3     | Page and space watching                                                                                                |
-| `confluence-restrictions` | 3     | Page view and edit restrictions                                                                                        |
+| `confluence-restrictions` | 7     | Page restrictions, general access and specific access                                                                  |
 | `confluence-bulk`         | 7     | One change to every page a CQL query matches                                                                           |
 | `confluence-analytics`    | 2     | Page view counts, and finding stale pages                                                                              |
 | `confluence-templates`    | 2     | Page templates                                                                                                         |
@@ -467,7 +467,7 @@ of `account_id` in their output. `jira_notify` calls v2 too, but refuses
 `users`, which it names by account ID. The user guide lists
 [what works on Jira Server and Data Center](user-guide.md#jira-server-and-data-center).
 
-### Confluence (81 tools)
+### Confluence (85 tools)
 
 | Family       | Tools                                                                                                                                                                                                                                                                                                                                                              |
 |--------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -486,6 +486,7 @@ of `account_id` in their output. `jira_notify` calls v2 too, but refuses
 | Tasks        | `confluence_task_list`, `confluence_task_get`, `confluence_task_update` (complete or reopen)                                                                                                                                                                                                                                                                       |
 | Watchers     | `confluence_watcher_add`, `confluence_watcher_remove`, `confluence_watcher_status` (a page, a space or a label)                                                                                                                                                                                                                                                    |
 | Restrictions | `confluence_restriction_get`, `confluence_restriction_grant`, `confluence_restriction_revoke`                                                                                                                                                                                                                                                                      |
+| Access       | `confluence_access_get`, `confluence_access_set`, `confluence_access_grant`, `confluence_access_revoke` (general access and specific access)                                                                                                                                                                                                                       |
 | Templates    | `confluence_template_list` (global, a space's, or blueprints), `confluence_template_read` (JFM, ADF or storage format); `confluence_create` with `template_id` creates a page from one                                                                                                                                                                             |
 | Bulk         | `confluence_bulk_label_add`, `confluence_bulk_label_remove`, `confluence_bulk_move`, `confluence_bulk_delete` (to the trash), `confluence_bulk_restrict`, `confluence_bulk_watch`, `confluence_bulk_unwatch`. See [Confluence bulk changes](#confluence-bulk-changes-confluence_bulk_)                                                                             |
 | Analytics    | `confluence_views` (views and distinct viewers of pages and blog posts, as counts), `confluence_stale_pages` (pages unchanged in `days` days, with views; `max_views` filters); both only read                                                                                                                                                                     |
@@ -1191,6 +1192,17 @@ These behave as the CLI does:
   `include_email: true`. `inherited: true` adds `inherited`, the view
   restrictions of each ancestor that has one, as `confluence restriction get
   --inherited` does.
+- `confluence_access_get` returns `id`, `type`, `general_access`, `set_at` and
+  `set_by` for a restriction, and `specific_access`, whose entries name a user
+  or group by ID alone. It takes a page, blog post, folder, whiteboard or
+  database.
+- `confluence_access_set` returns `id`, `type`, `general_access` and
+  `previous`. `confluence_access_grant` adds `previous` when the user or group
+  was listed otherwise, and `note` when general access leaves the entry without
+  effect; `confluence_access_revoke` returns `removed`. Each reads first, and
+  when there is nothing to change sends nothing and adds `changed: false` and a
+  `message` to `status: ok`. Confluence refuses a change that would remove the
+  caller's own edit access, and none of them can override that.
 - `confluence_restriction_revoke` reads what the content is and whether the
   restriction is in place first. When it is not, nothing is sent, and the
   result adds `changed: false` and a `message` to `status: ok`. A user is not
@@ -1263,7 +1275,8 @@ These tools accept `dry_run`, mirroring the CLI's `--dry-run`: `jira_create`,
 `confluence_blog_restore`, `confluence_comment_delete`,
 `confluence_comment_reanchor`, `confluence_attachment_delete`,
 `confluence_label_remove`, `confluence_watcher_remove`,
-`confluence_restriction_revoke`, `confluence_folder_create`,
+`confluence_restriction_revoke`, `confluence_access_set`,
+`confluence_access_revoke`, `confluence_folder_create`,
 `confluence_folder_delete`, `confluence_folder_restore`,
 `confluence_status_set`, `confluence_status_clear`, `confluence_archive` and the
 seven [`confluence_bulk_*`](#confluence-bulk-changes-confluence_bulk_) tools,
@@ -1334,10 +1347,11 @@ removals include any context path the instance URL has.
 When there is nothing to remove, the dry runs of `jira_label_remove` (the issue
 has none of the labels), `confluence_label_remove` (nor has the content),
 `confluence_restriction_revoke` (the restriction is not in place),
-`confluence_status_clear` (there is no status), and `confluence_status_set` for
-a status the content has already, as well as `confluence_watcher_remove` (no
-such watch), return `changed: false` with an `outcome` that says so instead of a
-request.
+`confluence_status_clear` (there is no status), `confluence_status_set` for a
+status the content has already, `confluence_access_revoke` (not listed),
+`confluence_access_set` (general access is already that) and
+`confluence_watcher_remove` (no such watch) return `changed: false` with an
+`outcome` that says so instead of a request.
 
 The dry runs of `jira_link_remove` and `jira_link_remote_delete` read the link
 and add an `outcome` that names it
@@ -1409,6 +1423,8 @@ where that call would fail before writing. These read from the site:
 | `confluence_label_remove`       | the page's or blog post's labels                                                                                                                                                                                  |
 | `confluence_watcher_remove`     | the watch                                                                                                                                                                                                         |
 | `confluence_restriction_revoke` | the content; the restriction; the group, when one is given; a page, blog post or folder that may be in the trash                                                                                                  |
+| `confluence_access_set`         | the general access, trying each content type until one has the ID                                                                                                                                                 |
+| `confluence_access_revoke`      | the general access, as above; the group, when one is given; how it is listed                                                                                                                                      |
 | `confluence_comment_reanchor`   | the page (or, with `blog: true`, the blog post) and its inline comments, and its editor draft                                                                                                                     |
 | `confluence_folder_create`      | the space; the folders that may hold the title; the parent                                                                                                                                                        |
 | `confluence_folder_delete`      | the folder's status                                                                                                                                                                                               |
@@ -1444,9 +1460,10 @@ which needs none:
   `confluence_folder_delete`, `confluence_comment_delete`,
   `confluence_attachment_delete`, `confluence_label_remove`,
   `confluence_watcher_remove`, `confluence_restriction_revoke`,
-  `confluence_status_clear`
+  `confluence_status_clear`, `confluence_access_revoke`
 
-`confluence_archive` requires it too, as jiraiya cannot unarchive a page.
+`confluence_archive` requires it too, as jiraiya cannot unarchive a page, and so
+does `confluence_access_set`, which changes who may reach a piece of content.
 
 `confluence_set_owner` requires it too: once a page is another account's, only
 that account or an administrator can change its owner back.

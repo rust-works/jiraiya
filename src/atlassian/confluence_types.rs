@@ -265,6 +265,109 @@ pub struct ConfluenceGroupSearchResults {
     pub has_more: bool,
 }
 
+/// A content item's general access (its "restriction state"), as the v2
+/// content permission operations name it. It covers the item's own setting
+/// only, not what it inherits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GeneralAccess {
+    /// No restriction of its own.
+    Open,
+    /// Only those listed with `update` may edit it.
+    EditRestricted,
+    /// Only those listed may view or edit it.
+    ViewRestricted,
+}
+
+impl GeneralAccess {
+    /// Every setting.
+    pub const ALL: [Self; 3] = [Self::Open, Self::EditRestricted, Self::ViewRestricted];
+
+    /// The name jiraiya takes and reports.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::EditRestricted => "edit-restricted",
+            Self::ViewRestricted => "view-restricted",
+        }
+    }
+
+    /// The name Confluence takes and reports.
+    pub(crate) fn api_value(self) -> &'static str {
+        match self {
+            Self::Open => "OPEN",
+            Self::EditRestricted => "EDIT_RESTRICTED",
+            Self::ViewRestricted => "VIEW_RESTRICTED",
+        }
+    }
+
+    /// Who the setting lets in, for a question or preview.
+    pub fn effect(self) -> &'static str {
+        match self {
+            Self::Open => "it has no restriction of its own",
+            Self::EditRestricted => "only those listed with update may edit it",
+            Self::ViewRestricted => "only those listed may view or edit it",
+        }
+    }
+
+    /// The name jiraiya reports for Confluence's `value`. One it does not
+    /// know is reported as given.
+    pub(crate) fn reported(value: String) -> String {
+        Self::ALL
+            .into_iter()
+            .find(|known| known.api_value() == value)
+            .map_or(value, |known| known.as_str().to_string())
+    }
+}
+
+impl std::str::FromStr for GeneralAccess {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|known| known.as_str() == value)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Invalid general access {value:?}: must be \"open\", \"edit-restricted\" or \
+                     \"view-restricted\""
+                )
+            })
+    }
+}
+
+/// The general access and specific access of a content item, as `access get`
+/// reports them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ConfluenceAccess {
+    /// Content ID.
+    pub id: String,
+    /// `page`, `blogpost`, `folder`, `whiteboard` or `database`.
+    #[serde(rename = "type")]
+    pub content_type: String,
+    /// `open`, `edit-restricted` or `view-restricted`.
+    pub general_access: String,
+    /// When the restriction was set. Absent for open content.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub set_at: Option<String>,
+    /// Account ID of who set it. Absent for open content.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub set_by: Option<String>,
+    /// The users and groups listed on the item itself.
+    pub specific_access: Vec<ConfluenceAccessEntry>,
+}
+
+/// A user or group listed in a content item's specific access. Confluence
+/// gives its ID alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ConfluenceAccessEntry {
+    /// `read` (can view) or `update` (can view and edit).
+    pub operation: String,
+    /// `user` or `group`.
+    pub principal_type: String,
+    /// The user's account ID, or the group's ID.
+    pub principal_id: String,
+}
+
 /// One response of `GET /wiki/rest/api/group/picker`.
 #[derive(Deserialize)]
 pub(crate) struct ConfluenceGroupPickerResponse {
