@@ -574,15 +574,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_blank_message_is_refused_before_the_edit_is_read() {
-        let mut cmd = command("12345", std::path::Path::new("/nonexistent"));
-        cmd.message = Some(String::new());
-        let err = cmd
-            .dispatch(ConfluenceContentType::Page, || {
-                panic!("no client is needed")
-            })
-            .await
-            .unwrap_err();
+    async fn a_blank_message_is_refused_and_nothing_is_sent() {
+        let (result, sent) = patch(|cmd| cmd.message = Some(String::new())).await;
+        let err = result.unwrap_err();
         assert!(err.to_string().contains("is blank"), "{err}");
+        assert!(sent.is_empty(), "{sent:?}");
     }
 }
