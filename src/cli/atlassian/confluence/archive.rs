@@ -58,7 +58,7 @@ impl ArchiveCommand {
         let outcome = guard_destructive_with_io(
             &GuardOptions {
                 prompt: &question,
-                dry_run_message: &dry_run_message,
+                dry_run_message: &terminal::line(&dry_run_message),
                 force: self.force,
                 dry_run: self.dry_run,
             },
@@ -224,6 +224,26 @@ mod tests {
         );
         assert!(out.ends_with("[y/N] Cancelled.\n"), "{out}");
         assert_eq!(posts(&server).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_keeps_a_title_on_its_line() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "1", "title": "Plan\nArchived page 9.", "status": "current"
+            })))
+            .mount(&server)
+            .await;
+        mount_children(&server, "1", &[]).await;
+        let (out, result) = run(&server, &["1", "--dry-run"], "", FAST).await;
+        result.unwrap();
+        assert!(
+            out.starts_with("Would archive page 1 (Plan Archived page 9.). "),
+            "{out}"
+        );
+        assert_eq!(out.lines().count(), 1, "{out}");
     }
 
     #[tokio::test]

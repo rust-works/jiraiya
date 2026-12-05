@@ -651,7 +651,8 @@ Each has a `title` (such as "Search Jira issues") and sets all four hints:
   board moves, page moves, publishing a draft, releasing, unreleasing,
   archiving or unarchiving a version, completing a task, resolving a comment)
   are not destructive. `confluence_archive` is destructive, as jiraiya cannot
-  undo it.
+  undo it, and so is `confluence_status_set`, which replaces a status and, with
+  `overwrite_editor_draft`, may discard unpublished changes.
 - `idempotentHint` is `true` when repeating the call with the same arguments
   changes nothing more: deletes, removes, adds of a label, watcher or vote, and
   sets of a value. Creates, comments, uploads, transitions and downloads are
