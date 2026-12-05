@@ -56,6 +56,7 @@ use crate::atlassian::jira_types::{
     JiraWorklogList,
 };
 use crate::atlassian::jql_check::JqlCheck;
+use crate::atlassian::search::CombinedSearchResults;
 use crate::utils::terminal::{self, safe_writeln};
 
 /// Output/input format for Atlassian content (read/write/create commands).
@@ -711,6 +712,12 @@ impl JsonlSerialize for JiraWorklogList {
 }
 
 impl JsonlSerialize for ConfluenceSearchResults {
+    fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
+        write_items_jsonl(self.results.iter(), out)
+    }
+}
+
+impl JsonlSerialize for CombinedSearchResults {
     fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
         write_items_jsonl(self.results.iter(), out)
     }

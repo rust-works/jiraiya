@@ -61,6 +61,14 @@ pub enum Commands {
     Jira(atlassian::jira::JiraCommand),
     /// Confluence page management, search, and more.
     Confluence(atlassian::confluence::ConfluenceCommand),
+    /// Searches Jira issues and Confluence content in one call (mirrors the `atlassian_search` MCP tool).
+    ///
+    /// Queries Jira (`text ~`) and Confluence (`siteSearch ~`) concurrently and
+    /// merges the results, returning each hit's source, type, ID, title, URL,
+    /// excerpt and last-updated date. Use `--source` to narrow to one product,
+    /// `--project` or `--space` to scope within Jira or Confluence, and
+    /// `--sort date` to sort newest first across both products.
+    Search(atlassian::search::SearchCommand),
     /// Converts between JFM markdown and ADF JSON.
     Convert(atlassian::convert::ConvertCommand),
     /// Signs in to Atlassian Cloud with OAuth 2.0 in the browser.
@@ -201,11 +209,12 @@ impl Cli {
 
 impl Commands {
     /// The `--instance` flag of the commands that take one (`jira`,
-    /// `confluence` and `auth status`), if it was given.
+    /// `confluence`, `search` and `auth status`), if it was given.
     fn instance_flag(&self) -> Option<&str> {
         let instance = match self {
             Self::Jira(cmd) => &cmd.instance,
             Self::Confluence(cmd) => &cmd.instance,
+            Self::Search(cmd) => &cmd.instance,
             Self::Auth(atlassian::auth::AuthCommand {
                 command: atlassian::auth::AuthSubcommands::Status(cmd),
             }) => &cmd.instance,
@@ -220,6 +229,7 @@ impl Commands {
         match self {
             Self::Jira(cmd) => cmd.execute().await, // patchcov: coverage ignore-line reason="process-bound: the command opens a real network connection, or reads the real stdin and credentials, so a test cannot dispatch it; each command is covered through its own run_* seams"
             Self::Confluence(cmd) => cmd.execute().await, // patchcov: coverage ignore-line reason="process-bound: the command opens a real network connection, or reads the real stdin and credentials, so a test cannot dispatch it; each command is covered through its own run_* seams"
+            Self::Search(cmd) => cmd.execute().await, // patchcov: coverage ignore-line reason="process-bound: the command opens a real network connection, or reads the real stdin and credentials, so a test cannot dispatch it; each command is covered through its own run_* seams"
             Self::Convert(cmd) => cmd.execute(),
             Self::Login(cmd) => cmd.execute().await, // patchcov: coverage ignore-line reason="process-bound: the command opens a real network connection, or reads the real stdin and credentials, so a test cannot dispatch it; each command is covered through its own run_* seams"
             Self::Logout(cmd) => cmd.run().await, // patchcov: coverage ignore-line reason="process-bound: the command opens a real network connection, or reads the real stdin and credentials, so a test cannot dispatch it; each command is covered through its own run_* seams"
@@ -277,8 +287,10 @@ mod tests {
                 path == o || path.starts_with(&format!("{o} "))
             })
         };
-        let expected: [(&str, Vec<&str>); 1] =
-            [("instance", vec!["jira", "confluence", "auth status"])];
+        let expected: [(&str, Vec<&str>); 1] = [(
+            "instance",
+            vec!["jira", "confluence", "search", "auth status"],
+        )];
 
         for (flag, owners) in &expected {
             let mut matched = 0;
@@ -328,6 +340,7 @@ mod tests {
             "jiraiya --profile",
             "jiraiya jira --instance",
             "jiraiya confluence --instance",
+            "jiraiya search --instance",
             "jiraiya auth status --instance",
         ]
         .into_iter()
@@ -685,6 +698,18 @@ mod tests {
                     url,
                     "--profile",
                     "work",
+                ],
+                Some(url),
+            ),
+            (
+                &[
+                    "jiraiya",
+                    "--profile",
+                    "work",
+                    "search",
+                    "auth",
+                    "--instance",
+                    url,
                 ],
                 Some(url),
             ),

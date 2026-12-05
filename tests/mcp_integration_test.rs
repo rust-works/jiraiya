@@ -3660,3 +3660,87 @@ async fn mcp_binary_takes_a_missing_settings_file_as_the_defaults() -> Result<()
     );
     Ok(())
 }
+
+/// rust-works/jiraiya#449: `atlassian_search` runs Jira and Confluence
+/// concurrently over MCP, resolves pasted project/space URLs, and returns
+/// merged YAML results.
+#[tokio::test]
+async fn atlassian_search_tool_merges_results_and_resolves_urls() -> Result<()> {
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/rest/api/3/jql/parse"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "queries": [{"query": "ok"}]
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rest/api/3/search/jql"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "issues": [{
+                "key": "PROJ-9",
+                "fields": {
+                    "summary": "Deploy pipeline",
+                    "status": {"name": "Open"},
+                    "issuetype": {"name": "Task"},
+                    "project": {"key": "PROJ"},
+                    "updated": "2026-11-30T10:00:00.000+0000"
+                }
+            }]
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/wiki/rest/api/search"))
+        .and(query_param(
+            "cql",
+            r#"space = "ENG" AND siteSearch ~ "deploy" ORDER BY lastmodified DESC"#,
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "results": [{
+                "content": {"id": "77", "type": "page", "title": "Deploy Guide", "space": {"key": "ENG"}},
+                "url": "/spaces/ENG/pages/77/Deploy+Guide",
+                "excerpt": "How to deploy safely",
+                "lastModified": "2026-12-01T10:00:00.000Z"
+            }],
+            "totalSize": 1,
+            "_links": {"base": format!("{}/wiki", mock.uri())}
+        })))
+        .mount(&mock)
+        .await;
+
+    let uri = mock.uri();
+    let calls = [(
+        "atlassian_search",
+        serde_json::json!({
+            "query": "deploy",
+            "project": format!("{uri}/projects/PROJ/summary"),
+            "space": format!("{uri}/wiki/spaces/ENG/overview"),
+            "sort": "date",
+            "limit": 10
+        }),
+    )];
+    let (results, _stderr) = run_mcp(
+        None,
+        None,
+        &[
+            ("ATLASSIAN_INSTANCE_URL", &uri),
+            ("ATLASSIAN_EMAIL", "user@example.com"),
+            ("ATLASSIAN_API_TOKEN", "test-token"),
+        ],
+        &calls,
+    )
+    .await?;
+    assert_ne!(results[0]["isError"], true, "{:?}", results[0]);
+    let text = results[0]["content"][0]["text"].as_str().unwrap();
+    let parsed: serde_norway::Value = serde_norway::from_str(text)?;
+    assert_eq!(parsed["total"].as_u64(), Some(2));
+    assert_eq!(parsed["results"][0]["source"].as_str(), Some("confluence"));
+    assert_eq!(parsed["results"][0]["id"].as_str(), Some("77"));
+    assert_eq!(parsed["results"][1]["source"].as_str(), Some("jira"));
+    assert_eq!(parsed["results"][1]["id"].as_str(), Some("PROJ-9"));
+    Ok(())
+}

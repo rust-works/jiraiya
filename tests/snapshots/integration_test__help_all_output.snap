@@ -11,6 +11,7 @@ Usage: jiraiya [OPTIONS] <COMMAND>
 Commands:
   jira        JIRA issue management, search, agile boards, and more
   confluence  Confluence page management, search, and more
+  search      Searches Jira issues and Confluence content in one call (mirrors the `atlassian_search` MCP tool)
   convert     Converts between JFM markdown and ADF JSON
   login       Signs in to Atlassian Cloud with OAuth 2.0 in the browser
   logout      Signs out: removes the stored credentials, revoking an OAuth login
@@ -4982,3 +4983,26 @@ Arguments:
 
 Options:
   -h, --help  Print help
+
+
+================================================================================
+
+jiraiya search - Searches Jira issues and Confluence content in one call (mirrors the `atlassian_search` MCP tool)
+
+Searches Jira issues and Confluence content in one call (mirrors the `atlassian_search` MCP tool)
+
+Usage: search [OPTIONS] <QUERY>
+
+Arguments:
+  <QUERY>  Full-text search query (matched against Jira `text ~` and Confluence `siteSearch ~`)
+
+Options:
+      --source <SOURCE>    Products to search, comma-separated (`jira`, `confluence`). Default: both [possible values: jira, confluence]
+      --project <PROJECT>  Filter Jira results by project key. Also takes the project's URL
+      --space <SPACE>      Filter Confluence results by space key. Also takes a URL in the space
+      --limit <LIMIT>      Maximum number of merged results, 0 for unlimited (default: 25) [default: 25]
+      --sort <SORT>        How to order merged results: interleaved by relevance, or newest first by date [default: relevance] [possible values: relevance, date]
+      --excerpt <EXCERPT>  Excerpt shown with each hit: text around the match, start of the text, or none [default: highlight] [possible values: highlight, indexed, none]
+  -o, --output <OUTPUT>    Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+      --instance <URL>     Overrides the Atlassian instance URL (e.g. `https://org.atlassian.net`) for this JIRA/Confluence command
+  -h, --help               Print help (see more with '--help')

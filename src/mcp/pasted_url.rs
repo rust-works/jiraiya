@@ -99,6 +99,13 @@ pub fn kind_of(tool: &str, param: &str) -> Option<RefKind> {
             _ => None,
         };
     }
+    if tool == "atlassian_search" {
+        return match param {
+            "project" => Some(RefKind::Project),
+            "space" => Some(RefKind::Space),
+            _ => None,
+        };
+    }
     if !tool.starts_with("confluence_") {
         return None;
     }
@@ -320,6 +327,9 @@ mod tests {
                 Some(RefKind::Content),
             ),
             ("confluence_comment_edit", "comment_id", None),
+            ("atlassian_search", "project", Some(RefKind::Project)),
+            ("atlassian_search", "space", Some(RefKind::Space)),
+            ("atlassian_search", "query", None),
             ("atlassian_convert", "key", None),
             ("log_search", "id", None),
         ] {
