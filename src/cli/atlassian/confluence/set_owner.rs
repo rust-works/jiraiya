@@ -403,9 +403,51 @@ mod tests {
         let (server, api) = serve(page("current", MINE, &body), answer(THEIRS, 4)).await;
         let (result, _) = run(&api, command(THEIRS, true, false), "").await;
         let error = result.unwrap_err().to_string();
-        assert!(error.starts_with("Refusing to write page 12345"), "{error}");
-        assert!(error.contains("then change its owner"), "{error}");
+        assert!(
+            error.starts_with("Refusing to change the owner of page 12345:"),
+            "{error}"
+        );
+        assert!(error.ends_with("remove it from the page"), "{error}");
         assert!(puts(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_live_doc_is_warned_of_and_refused_in_the_words_of_an_owner_change() {
+        let mut live = page("current", MINE, &paragraph_body("kept"));
+        live["subtype"] = json!("live");
+        let (server, api) = serve(live, answer(THEIRS, 3)).await;
+        let plan = |on_draft| api.plan_owner_change("12345", THEIRS, false, on_draft, None);
+
+        let change = plan(OnEditorDraft::Refuse(None)).await.unwrap().unwrap();
+        assert_eq!(change.warnings.len(), 1, "{:?}", change.warnings);
+        assert!(
+            change.warnings[0].starts_with("page 12345 is a live doc, and changing its owner"),
+            "{:?}",
+            change.warnings
+        );
+
+        mount_editor_draft(&server, "pages", "12345", "Plan", &paragraph_body("typed")).await;
+        let error = plan(OnEditorDraft::Refuse(Some("pass --overwrite-editor-draft")))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with("Refusing to change the owner of page 12345:"),
+            "{error}"
+        );
+        assert!(error.contains("Wait, then change the owner."), "{error}");
+        assert!(
+            error.ends_with("To change the owner anyway, pass --overwrite-editor-draft"),
+            "{error}"
+        );
+
+        let change = plan(OnEditorDraft::Overwrite).await.unwrap().unwrap();
+        assert_eq!(change.warnings.len(), 2, "{:?}", change.warnings);
+        assert!(
+            change.warnings[1].contains("the owner change can discard"),
+            "{:?}",
+            change.warnings
+        );
     }
 
     #[tokio::test]

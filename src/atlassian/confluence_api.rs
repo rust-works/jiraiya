@@ -2368,6 +2368,8 @@ impl ConfluenceApi {
     /// [`Self::create_content`] for content created with `options`. Options
     /// the content cannot be created with are refused before any request (see
     /// [`NewContentOptions::check`]).
+    // The arguments of `create_content`, which callers pass by position, and
+    // the options.
     #[allow(clippy::too_many_arguments)]
     pub async fn create_content_with(
         &self,

@@ -1209,7 +1209,8 @@ These behave as the CLI does:
   requires `confirm: true`. A page the account already owns is not written, and
   the result says so, unless `allow_unchanged: true`. It refuses a page whose
   editor draft differs from it unless `overwrite_editor_draft: true`, and one
-  holding media Confluence cannot find. A blog post's owner cannot be changed.
+  holding media Confluence cannot find. A live doc's owner is changed with a
+  warning. A blog post's owner cannot be changed.
   See [changing a page's owner](user-guide.md#changing-a-pages-owner).
 - `confluence_move` moves a page or a folder, with everything under it, under
   or beside a page or folder (`page_id` takes either). It refuses a target in

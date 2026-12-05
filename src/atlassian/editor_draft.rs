@@ -26,7 +26,8 @@
 //! all while someone types without a pause. A write sent then was seen to be
 //! merged into the typing, but a version restore removed it from the editor,
 //! and no version held it. So every restore of a live doc warns
-//! (rust-works/jiraiya#680).
+//! (rust-works/jiraiya#680). So does every change of a live doc's owner, which
+//! sends its body back.
 
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
@@ -79,6 +80,8 @@ enum DraftChange {
     Restore { version: u32, with_title: bool },
     /// Setting or removing the status, which publishes a new version.
     Status,
+    /// A change of the owner, which sends the title and body back as read.
+    Owner,
 }
 
 impl DraftChange {
@@ -96,6 +99,7 @@ impl DraftChange {
             Self::Write => "the write",
             Self::Restore { .. } => "the restore",
             Self::Status => "the status change",
+            Self::Owner => "the owner change",
         }
     }
 
@@ -107,6 +111,7 @@ impl DraftChange {
                 format!("Refusing to restore version {version} of {target}")
             }
             Self::Status => format!("Refusing to change the status of {target}"),
+            Self::Owner => format!("Refusing to change the owner of {target}"),
         }
     }
 
@@ -115,7 +120,7 @@ impl DraftChange {
         match self {
             Self::Write => "Nothing was written",
             Self::Restore { .. } => "Nothing was restored",
-            Self::Status => "Nothing was changed",
+            Self::Status | Self::Owner => "Nothing was changed",
         }
     }
 
@@ -134,6 +139,8 @@ impl DraftChange {
                 "Wait, read what was published, then restore if you still want to"
             }
             Self::Status => "Wait, then change the status if you still want to",
+            // The page is read again by the change itself.
+            Self::Owner => "Wait, then change the owner",
         };
         format!(
             "it is a live doc, which has no Publish or Update button, as Confluence publishes \
@@ -146,11 +153,12 @@ impl DraftChange {
     /// `. To … anyway, <hint>` for a refusal that can be overridden.
     fn anyway(self, hint: Option<&str>) -> String {
         let verb = match self {
-            Self::Write => "write",
-            Self::Restore { .. } => "restore",
-            Self::Status => "change",
+            Self::Write => "write it",
+            Self::Restore { .. } => "restore it",
+            Self::Status => "change it",
+            Self::Owner => "change the owner",
         };
-        hint.map(|hint| format!(". To {verb} it anyway, {hint}"))
+        hint.map(|hint| format!(". To {verb} anyway, {hint}"))
             .unwrap_or_default()
     }
 }
@@ -209,11 +217,12 @@ pub async fn check_write_draft(
     report_draft(&published, draft, DraftChange::Write, on_draft)
 }
 
-/// [`check_write_draft`] for a change that sends published page `id` back as
-/// it was read, titled `title` and holding the ADF `body`.
+/// [`check_write_draft`] for a change of the owner of published page `id`,
+/// which sends it back as read, titled `title` and holding the ADF `body`.
 ///
-/// Returns the warnings to show with the change.
-pub(crate) async fn check_resend_draft(
+/// Returns the warnings to show with the change. One of a live doc always has
+/// one, as what is being typed in its editor is not in the draft yet.
+pub(crate) async fn check_owner_draft(
     api: &ConfluenceApi,
     id: &str,
     title: &str,
@@ -232,7 +241,22 @@ pub(crate) async fn check_resend_draft(
         live_doc,
     };
     let draft = api.editor_draft_of(content_type, id).await;
-    report_draft(&published, draft, DraftChange::Write, on_draft)
+    let mut warnings = report_draft(&published, draft, DraftChange::Owner, on_draft)?;
+    if live_doc {
+        warnings.insert(0, live_doc_owner_warning(id));
+    }
+    Ok(warnings)
+}
+
+/// What every change of the owner of the live doc `id` warns of, as no check
+/// can tell whether someone is typing in it.
+fn live_doc_owner_warning(id: &str) -> String {
+    format!(
+        "page {id} is a live doc, and changing its owner sends its published body back. The \
+         draft check does not see typed text before the editor has saved it in the draft, which \
+         can take seconds, or as long as someone keeps typing, and a body sent through the API \
+         can replace it. Make sure nobody is typing in it"
+    )
 }
 
 /// Checks a planned restore of an earlier version of a page or blog post

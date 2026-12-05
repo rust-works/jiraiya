@@ -3274,7 +3274,8 @@ impl JiraiyaServer {
                        whose draft in the Confluence editor differs from it, and may hold \
                        unpublished changes, is refused, dry run included, unless \
                        `overwrite_editor_draft: true`; so is a page holding media Confluence \
-                       cannot find. `dry_run: true` reads the page and returns the request that \
+                       cannot find. A live doc's owner is changed with a warning, as text \
+                       being typed in it can be replaced. `dry_run: true` reads the page and returns the request that \
                        would be sent. Mirrors `jiraiya confluence set-owner`.",
         annotations(
             title = "Change Confluence page owner",
