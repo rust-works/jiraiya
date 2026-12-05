@@ -1805,7 +1805,9 @@ Components and versions belong to a project:
 ```bash
 jiraiya jira component list --project PROJ
 jiraiya jira component create --project PROJ --name Backend --description "Server side"
+jiraiya jira component create --project PROJ --name API --lead me --assignee-type component-lead
 jiraiya jira component update 10000 --name "Backend services"
+jiraiya jira component update 10000 --clear-lead --assignee-type project-default
 jiraiya jira component delete 10000 --move-issues-to 10001
 
 jiraiya jira version list --project PROJ --unreleased      # also --released, --archived, --unarchived
@@ -1822,6 +1824,28 @@ jiraiya jira version rename 10000 1.0.1 --description "Patch release"
 jiraiya jira version delete 10000 --move-fix-issues-to 10001
 jiraiya jira version delete 10000 --move-custom-field customfield_10010=10001
 ```
+
+A component's lead and default assignee are set by `component create` and
+`component update`:
+
+- `--lead` takes an account ID (`jira user search` finds it) or `me`; on Jira
+  Server and Data Center it takes a user name or `me`. `component update
+  --clear-lead` removes the lead. An empty `--lead ""` is refused, so an unset
+  shell variable cannot remove one.
+- `--assignee-type` says whom new issues of the component are assigned:
+  `project-default`, `component-lead`, `project-lead` or `unassigned`. Jira's
+  spellings (`COMPONENT_LEAD`), which `component list` shows, are accepted too.
+- Jira keeps an assignee type it cannot apply, such as `component-lead` on a
+  component with no lead, and applies another. A create or update that changes
+  the lead or the type warns of that, and `component list` shows
+  `(applies …)` beside the type (`real_assignee_type` in YAML and JSON).
+- If Jira's answer to an update does not show the new lead or type, the command
+  fails and says so. A create warns instead, since the component exists.
+- Jira answers a write naming a lead it does not know with an error, yet saves
+  the rest of it: the component is created, or renamed. So the lead is looked
+  up first, and nothing is changed when there is no such user. Should Jira
+  refuse the lead all the same, the error says that the rest may have been
+  saved.
 
 `version create` also takes `--description`, `--start-date`, `--released` and
 `--archived`. `version edit` takes any of `--name`, `--description`,

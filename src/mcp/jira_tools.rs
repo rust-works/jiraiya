@@ -42,7 +42,8 @@ use crate::atlassian::jira_label::{
 use crate::atlassian::jira_marks::check_marks;
 use crate::atlassian::jira_notify::{JiraNotification, NotifyRecipients, NotifyRole, NotifySent};
 use crate::atlassian::jira_types::{
-    AgileBoard, AgileIssueResults, JiraAttachment, JiraProject, RankPosition,
+    AgileBoard, AgileIssueResults, JiraAttachment, JiraComponentAssigneeType, JiraComponentEdit,
+    JiraComponentLeadChange, JiraNewComponent, JiraProject, RankPosition,
 };
 use crate::atlassian::jira_types::{
     JiraVersionDateChange, JiraVersionEdit, JiraVersionRelease, JiraVisibilityChange, JiraWorklog,
@@ -1220,6 +1221,13 @@ pub struct ComponentCreateParams {
     /// Component description.
     #[serde(default)]
     pub description: Option<String>,
+    /// Component lead: an account ID (a user name on Jira Server and Data
+    /// Center) or `me`.
+    #[serde(default)]
+    pub lead: Option<String>,
+    /// Whom new issues of the component are assigned by default.
+    #[serde(default)]
+    pub assignee_type: Option<ComponentAssigneeType>,
 }
 
 /// Parameters for the `jira_component_update` tool.
@@ -1233,6 +1241,42 @@ pub struct ComponentUpdateParams {
     /// New description. Omit to leave unchanged.
     #[serde(default)]
     pub description: Option<String>,
+    /// New lead: an account ID (a user name on Jira Server and Data Center)
+    /// or `me`. Omit to leave unchanged.
+    #[serde(default)]
+    pub lead: Option<String>,
+    /// `true` removes the lead. Not with `lead`.
+    #[serde(default)]
+    pub clear_lead: bool,
+    /// Whom new issues of the component are assigned by default. Omit to
+    /// leave unchanged.
+    #[serde(default)]
+    pub assignee_type: Option<ComponentAssigneeType>,
+}
+
+/// Whom Jira assigns a component's new issues by default.
+#[derive(Debug, Clone, Copy, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ComponentAssigneeType {
+    /// The project's default assignee.
+    ProjectDefault,
+    /// The component's lead.
+    ComponentLead,
+    /// The project's lead.
+    ProjectLead,
+    /// Nobody.
+    Unassigned,
+}
+
+impl From<ComponentAssigneeType> for JiraComponentAssigneeType {
+    fn from(value: ComponentAssigneeType) -> Self {
+        match value {
+            ComponentAssigneeType::ProjectDefault => Self::ProjectDefault,
+            ComponentAssigneeType::ComponentLead => Self::ComponentLead,
+            ComponentAssigneeType::ProjectLead => Self::ProjectLead,
+            ComponentAssigneeType::Unassigned => Self::Unassigned,
+        }
+    }
 }
 
 /// Parameters for the `jira_component_delete` tool.
@@ -1262,28 +1306,37 @@ pub(crate) async fn component_list_yaml(client: &AtlassianClient, project: &str)
 
 pub(crate) async fn component_create_yaml(
     client: &AtlassianClient,
-    project: &str,
-    name: &str,
-    description: Option<&str>,
+    params: &ComponentCreateParams,
 ) -> Result<String> {
-    let component = client.create_component(project, name, description).await?;
+    let new = JiraNewComponent {
+        name: &params.name,
+        description: params.description.as_deref(),
+        lead: params.lead.as_deref(),
+        assignee_type: params.assignee_type.map(Into::into),
+    };
+    let component = client.create_component_with(&params.project, &new).await?;
     serde_norway::to_string(&component).context("Failed to serialize component as YAML")
 }
 
 pub(crate) async fn component_update_yaml(
     client: &AtlassianClient,
-    component_id: &str,
-    name: Option<&str>,
-    description: Option<&str>,
+    params: &ComponentUpdateParams,
 ) -> Result<String> {
-    if name.is_none() && description.is_none() {
+    let lead = JiraComponentLeadChange::from_request(params.lead.as_deref(), params.clear_lead)
+        .context("Pass `lead` or `clear_lead`, not both.")?;
+    let edit = JiraComponentEdit {
+        name: params.name.as_deref(),
+        description: params.description.as_deref(),
+        lead,
+        assignee_type: params.assignee_type.map(Into::into),
+    };
+    if edit == JiraComponentEdit::default() {
         return Err(anyhow!(
-            "Nothing to update: supply at least one of `name` or `description`."
+            "Nothing to update: supply at least one of `name`, `description`, `lead`, \
+             `clear_lead` or `assignee_type`."
         ));
     }
-    client
-        .update_component(component_id, name, description)
-        .await?;
+    client.edit_component(&params.component_id, &edit).await?;
     serde_norway::to_string(&STATUS_OK).context("Failed to serialize status as YAML")
 }
 
@@ -3725,8 +3778,11 @@ impl JiraiyaServer {
 
     /// Tool: list a project's components.
     #[tool(
-        description = "List a JIRA project's components. Returns YAML. Mirrors `jiraiya \
-                       jira component list`.",
+        description = "List a JIRA project's components. Returns YAML; each has `id`, `name`, \
+                       and when set `description`, `lead` (display name), `lead_account_id` \
+                       (`lead_user_name` on Server and Data Center), `assignee_type` and \
+                       `real_assignee_type`, the one Jira applies. Mirrors `jiraiya jira \
+                       component list`.",
         annotations(
             title = "List Jira components",
             read_only_hint = true,
@@ -3751,7 +3807,10 @@ impl JiraiyaServer {
     /// Tool: create a project component.
     #[tool(
         description = "Create a JIRA project component (`project`, `name`, optional \
-                       `description`). Returns YAML for the created component. Mirrors \
+                       `description`, `lead` — an account ID, a user name on Server and Data \
+                       Center, or `me` — and `assignee_type`). Returns YAML for the created \
+                       component. An `assignee_type` Jira cannot apply, such as \
+                       `COMPONENT_LEAD` with no lead, is kept and warned of. Mirrors \
                        `jiraiya jira component create`.",
         annotations(
             title = "Create Jira component",
@@ -3767,24 +3826,22 @@ impl JiraiyaServer {
     ) -> Result<CallToolResult, McpError> {
         let yaml = (async {
             let (client, _) = create_client()?;
-            component_create_yaml(
-                &client,
-                &params.project,
-                &params.name,
-                params.description.as_deref(),
-            )
-            .await
+            component_create_yaml(&client, &params).await
         })
         .await
         .map_err(tool_error)?;
         Ok(opening_record_result(false, 1, yaml))
     }
 
-    /// Tool: update a component's name/description.
+    /// Tool: update a component.
     #[tool(
-        description = "Update a JIRA component's `name` and/or `description` (by `component_id` \
-                       from `jira_component_list`; supply at least one field). Returns YAML \
-                       `{status: ok}`. Mirrors `jiraiya jira component update`.",
+        description = "Update a JIRA component's `name`, `description`, `lead` (an account ID, \
+                       a user name on Server and Data Center, or `me`; `clear_lead: true` \
+                       removes it) or `assignee_type`, by `component_id` from \
+                       `jira_component_list`; supply at least one. Returns YAML `{status: ok}`. \
+                       A change of lead or assignee type that Jira's answer does not show is \
+                       an error, and an `assignee_type` Jira cannot apply is warned of. \
+                       Mirrors `jiraiya jira component update`.",
         annotations(
             title = "Update Jira component",
             read_only_hint = false,
@@ -3799,13 +3856,7 @@ impl JiraiyaServer {
     ) -> Result<CallToolResult, McpError> {
         let yaml = (async {
             let (client, _) = create_client()?;
-            component_update_yaml(
-                &client,
-                &params.component_id,
-                params.name.as_deref(),
-                params.description.as_deref(),
-            )
-            .await
+            component_update_yaml(&client, &params).await
         })
         .await
         .map_err(tool_error)?;
@@ -7047,19 +7098,118 @@ mod tests {
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let yaml = component_create_yaml(&client, "PROJ", "Backend", None)
-            .await
-            .unwrap();
+        let params = component_params(serde_json::json!({"project": "PROJ", "name": "Backend"}));
+        let yaml = component_create_yaml(&client, &params).await.unwrap();
         assert!(yaml.contains("Backend"));
     }
 
+    fn component_params<T: serde::de::DeserializeOwned>(arguments: serde_json::Value) -> T {
+        serde_json::from_value(arguments).unwrap()
+    }
+
     #[tokio::test]
-    async fn component_update_yaml_without_fields_errors() {
-        let client = mock_client("http://127.0.0.1:1");
-        let err = component_update_yaml(&client, "1", None, None)
+    async fn component_create_yaml_sends_and_shows_the_lead_and_assignee_type() {
+        let server = MockServer::start().await;
+        let lead = "123456:00000000-0000-0000-0000-00000000000a";
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/user"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"accountId": lead})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/component"))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "project": "PROJ", "name": "Backend",
+                "leadAccountId": lead, "assigneeType": "COMPONENT_LEAD",
+            })))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id": "1", "name": "Backend",
+                "lead": {"accountId": lead, "displayName": "Alice"},
+                "assigneeType": "COMPONENT_LEAD", "realAssigneeType": "COMPONENT_LEAD",
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let params = component_params(serde_json::json!({
+            "project": "PROJ", "name": "Backend",
+            "lead": lead, "assignee_type": "COMPONENT_LEAD",
+        }));
+        let yaml = component_create_yaml(&mock_client(&server.uri()), &params)
             .await
-            .unwrap_err();
-        assert!(err.to_string().contains("Nothing to update"));
+            .unwrap();
+        for line in [
+            "lead: Alice",
+            "lead_account_id: ",
+            "assignee_type: COMPONENT_LEAD",
+            "real_assignee_type: COMPONENT_LEAD",
+        ] {
+            assert!(yaml.contains(line), "{line} not in {yaml}");
+        }
+    }
+
+    #[tokio::test]
+    async fn component_update_yaml_removes_the_lead_and_sets_each_assignee_type() {
+        for assignee_type in [
+            "PROJECT_DEFAULT",
+            "COMPONENT_LEAD",
+            "PROJECT_LEAD",
+            "UNASSIGNED",
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("PUT"))
+                .and(path("/rest/api/3/component/1"))
+                .and(wiremock::matchers::body_json(serde_json::json!({
+                    "leadAccountId": "", "assigneeType": assignee_type,
+                })))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "1", "name": "Backend", "assigneeType": assignee_type,
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let params = component_params(serde_json::json!({
+                "component_id": "1", "clear_lead": true, "assignee_type": assignee_type,
+            }));
+            let yaml = component_update_yaml(&mock_client(&server.uri()), &params)
+                .await
+                .unwrap();
+            assert!(yaml.contains("ok"));
+        }
+    }
+
+    #[tokio::test]
+    async fn component_update_yaml_refuses_before_any_request() {
+        let client = mock_client("http://127.0.0.1:1");
+        for (arguments, refusal) in [
+            (
+                serde_json::json!({"component_id": "1"}),
+                "Nothing to update",
+            ),
+            (
+                serde_json::json!({"component_id": "1", "clear_lead": false}),
+                "Nothing to update",
+            ),
+            (
+                serde_json::json!({"component_id": "1", "lead": "me", "clear_lead": true}),
+                "Pass `lead` or `clear_lead`, not both.",
+            ),
+            (
+                serde_json::json!({"component_id": "1", "lead": ""}),
+                "The component lead is empty",
+            ),
+        ] {
+            let params = component_params(arguments);
+            let err = component_update_yaml(&client, &params).await.unwrap_err();
+            assert!(err.to_string().starts_with(refusal), "{err}");
+        }
+        assert!(
+            serde_json::from_value::<ComponentUpdateParams>(serde_json::json!({
+                "component_id": "1", "assignee_type": "NOBODY",
+            }))
+            .is_err()
+        );
     }
 
     #[tokio::test]
@@ -11312,6 +11462,8 @@ mod tests {
                 project: "PROJ".to_string(),
                 name: "Backend".to_string(),
                 description: None,
+                lead: None,
+                assignee_type: None,
             }))
             .await
             .unwrap();
@@ -11335,6 +11487,9 @@ mod tests {
                 component_id: "10000".to_string(),
                 name: Some("Renamed".to_string()),
                 description: None,
+                lead: None,
+                clear_lead: false,
+                assignee_type: None,
             }))
             .await
             .unwrap();

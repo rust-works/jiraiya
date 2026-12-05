@@ -18930,83 +18930,15 @@ impl AtlassianClient {
             "Failed to parse project components response",
         )
         .await?;
-        Ok(entries
-            .into_iter()
-            .map(|e| JiraComponent {
-                id: e.id,
-                name: e.name,
-                description: e.description,
-            })
-            .collect())
-    }
-
-    /// Creates a component on a JIRA project.
-    ///
-    /// `POST /rest/api/3/component`.
-    pub async fn create_component(
-        &self,
-        project_key: &str,
-        name: &str,
-        description: Option<&str>,
-    ) -> Result<JiraComponent> {
-        let url = self.jira_api_url("component");
-        let mut body = serde_json::json!({ "project": project_key, "name": name });
-        if let Some(d) = description {
-            body["description"] = serde_json::Value::String(d.to_string());
-        }
-        let create = Create::new(
-            format!("The component {name:?} may have been created in project {project_key}"),
-            format!(
-                "with `jira component list --project {project_key}` (MCP: `jira_component_list`)"
-            ),
-        );
-        let response = self.post_create(&url, &body, &create).await?;
-        let entry: JiraComponentEntry = Self::parse_created(
-            Self::ensure_created(response, &create).await?,
-            "Failed to parse component create response",
-            &create,
-        )
-        .await?;
-        Ok(JiraComponent {
-            id: entry.id,
-            name: entry.name,
-            description: entry.description,
-        })
+        Ok(entries.into_iter().map(JiraComponent::from).collect())
     }
 
     /// The URL of one project component.
-    fn component_url(&self, component_id: &str) -> Result<String> {
+    pub(crate) fn component_url(&self, component_id: &str) -> Result<String> {
         Ok(self.jira_api_url(&format!(
             "component/{}",
             path_segment("component ID", component_id)?
         )))
-    }
-
-    /// Updates a JIRA component's name and/or description.
-    ///
-    /// `PUT /rest/api/3/component/{id}` with only the `Some` fields.
-    pub async fn update_component(
-        &self,
-        component_id: &str,
-        name: Option<&str>,
-        description: Option<&str>,
-    ) -> Result<()> {
-        let url = self.component_url(component_id)?;
-        let mut body = serde_json::Map::new();
-        if let Some(n) = name {
-            body.insert("name".to_string(), serde_json::Value::String(n.to_string()));
-        }
-        if let Some(d) = description {
-            body.insert(
-                "description".to_string(),
-                serde_json::Value::String(d.to_string()),
-            );
-        }
-        let response = self
-            .put_json(&url, &serde_json::Value::Object(body))
-            .await?;
-        Self::ensure_success(response).await?;
-        Ok(())
     }
 
     /// Deletes a JIRA component.

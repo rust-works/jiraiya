@@ -440,6 +440,15 @@ Jira's count.
 `clear_release_date: true`, which it refuses beside the date they remove, and
 fails if Jira's answer still has it.
 
+`jira_component_create` and `jira_component_update` take `lead` (an account
+ID, a user name on Server and Data Center, or `me`) and `assignee_type`
+(`PROJECT_DEFAULT`, `COMPONENT_LEAD`, `PROJECT_LEAD` or `UNASSIGNED`), and the
+update `clear_lead: true`, which it refuses beside `lead`. The lead is looked
+up first, since Jira saves the rest of a write that it refuses for an unknown
+lead. An update fails if Jira's answer does not show the change. An assignee type Jira cannot apply,
+such as `COMPONENT_LEAD` with no lead, is kept and returned as a warning;
+`jira_component_list` gives the type applied as `real_assignee_type`.
+
 `jira_version_release` counts the version's unresolved issues first and
 replies `{status: ok, unresolved_issues, warning}`; `require_resolved: true`
 refuses the release while any remain. `jira_version_delete` takes
