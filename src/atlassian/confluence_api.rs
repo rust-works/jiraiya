@@ -419,6 +419,10 @@ const DRAFT_READS: V2Reads = &[("page", "pages"), ("blogpost", "blogposts")];
 /// The reads for naming content already known to be no page or blog post.
 const NAMING_READS: V2Reads = &[("folder", "folders")];
 
+/// The reads for telling what an ID is once it is no page's and no container's
+/// that could be read: it may still be a blog post's.
+const BLOG_READS: V2Reads = &[("blogpost", "blogposts")];
+
 /// The v2 collections of the content that can hold attachments, the usual one
 /// first.
 const ATTACHMENT_COLLECTIONS: [&str; 3] = ["pages", "blogposts", "custom-content"];
@@ -435,14 +439,14 @@ fn container_collection(content_type: Option<&str>) -> Option<&'static str> {
 
 /// The title and parent read back of a moved container, or, when its own read
 /// was refused for the scopes of an OAuth login, as it is by default for a
-/// whiteboard, database or embed: the title the v1 read gave and the last of
-/// the ancestors, when both are known.
+/// whiteboard, database or embed: the title the read of its type and space gave
+/// and the last of the ancestors, when both are known.
 fn recover_moved_item(
     item: Result<(String, Option<String>)>,
-    v1_title: Option<String>,
+    read_title: Option<String>,
     ancestors: Option<&Vec<String>>,
 ) -> Result<(String, Option<String>)> {
-    match (item, v1_title, ancestors) {
+    match (item, read_title, ancestors) {
         (Err(error), Some(title), Some(ancestors)) if is_scope_mismatch(&error) => {
             Ok((title, ancestors.last().cloned()))
         }
@@ -537,6 +541,15 @@ fn is_not_found(error: &anyhow::Error) -> bool {
     matches!(
         error.downcast_ref::<AtlassianError>(),
         Some(AtlassianError::ApiRequestFailed { status: 404, .. })
+    )
+}
+
+/// Whether `error` is `410 Gone`, which third parties report the unpublished v1
+/// content read to answer an OAuth login (rust-works/jiraiya#759).
+fn is_gone(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<AtlassianError>(),
+        Some(AtlassianError::ApiRequestFailed { status: 410, .. })
     )
 }
 
@@ -2926,7 +2939,7 @@ impl ConfluenceApi {
             .ok()
             .and_then(|content| content.content_type.clone())
             .or(content_type);
-        let v1_title = after
+        let read_title = after
             .as_ref()
             .ok()
             .and_then(|content| content.title.clone());
@@ -2939,7 +2952,7 @@ impl ConfluenceApi {
                     .await
                     .map(|ancestors| ancestors.into_iter().map(|a| a.id).collect());
                 (
-                    recover_moved_item(item, v1_title, ancestors.as_ref().ok()),
+                    recover_moved_item(item, read_title, ancestors.as_ref().ok()),
                     ancestors,
                 )
             }
@@ -3140,9 +3153,9 @@ impl ConfluenceApi {
         Ok((content.content_type, content.status))
     }
 
-    /// The type, status and space of a page, folder or other content item,
-    /// whatever it is, on Confluence Cloud, as for the two a move names. The
-    /// v2 reads are used where they give all three.
+    /// The type, status, space and title of a page, folder or other content
+    /// item, whatever it is, on Confluence Cloud, as for the two a move names.
+    /// The v2 reads are used where they give the type, status and space.
     async fn read_content_space(&self, content_id: &str) -> Result<ConfluenceContentSpaceResponse> {
         if let Some((content_type, state)) = self.read_v2_content(content_id, TREE_READS).await {
             match self.resolve_space_key(&state.space_id).await {
@@ -4771,14 +4784,15 @@ impl ConfluenceApi {
     /// Each type has its own read, and an OAuth login can be refused one for
     /// lack of its scope: the default login is, for whiteboards, databases and
     /// embeds. The other types are still asked. When none of those has the ID,
-    /// the v1 content read, which needs none of those scopes, says what it is.
+    /// the published read of a blog post, and else the v1 content read, neither
+    /// of which needs those scopes, say what it is.
     ///
     /// # Errors
     ///
     /// [`AtlassianError::OAuthScopeMismatch`], naming the scopes, when the ID
     /// is of a type whose read was refused, or may be because the v1 read is
-    /// not answered or does not say. Any other failure of a read, the v1 read
-    /// included.
+    /// refused, not found or gone, or does not say. Any other failure of a
+    /// read, the v1 read included.
     pub async fn find_container(
         &self,
         content_id: &str,
@@ -4863,25 +4877,26 @@ impl ConfluenceApi {
         if unread.is_empty() {
             return Ok(());
         }
-        let content = match self.read_v1_content(content_id).await {
-            Ok(content) => Some(content),
-            // Not found, or not to be read: it does not say.
-            Err(error) if is_refusal(&error) => None,
+        let (content_type, status) = match self
+            .content_type_and_status(content_id, BLOG_READS)
+            .await
+        {
+            Ok(content) => content,
+            // Not found, not to be read, or no longer served: it does not
+            // say.
+            Err(error) if is_refusal(&error) || is_gone(&error) => (None, None),
             Err(error) => {
                 return Err(error.context(format!("Failed to tell what content {content_id} is")))
             }
         };
-        if let Some((content, content_type)) = content
-            .as_ref()
-            .and_then(|content| Some((content, content.content_type.as_deref()?)))
-        {
+        if let Some(content_type) = content_type.as_deref() {
             let Some(at) = unread
                 .iter()
                 .position(|unread| unread.content_type == content_type)
             else {
                 return Ok(());
             };
-            if !is_current(content.status.as_deref()) {
+            if !is_current(status.as_deref()) {
                 return Ok(());
             }
             let what =
@@ -24808,6 +24823,48 @@ mod oauth_container_tests {
     }
 
     #[tokio::test]
+    async fn a_blog_post_is_told_by_its_published_read() {
+        let (site, api) = site().await;
+        refuse(&site, &DEFAULT_LOGIN).await;
+        get(
+            &site,
+            "/wiki/api/v2/blogposts/123",
+            json(serde_json::json!({"id": "123", "status": "current", "spaceId": "98"})),
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path(gateway_path(
+                "confluence",
+                "/wiki/rest/api/content/123",
+            )))
+            .respond_with(ResponseTemplate::new(410))
+            .expect(0)
+            .mount(&site.server)
+            .await;
+
+        assert!(find(&api).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_v1_read_that_is_gone_does_not_say_what_the_id_is() {
+        let (site, api) = site().await;
+        refuse(&site, &DEFAULT_LOGIN).await;
+        get(
+            &site,
+            "/wiki/rest/api/content/123",
+            ResponseTemplate::new(410).set_body_string("Gone"),
+        )
+        .await;
+
+        let error = find(&api).await.unwrap_err();
+
+        assert!(is_scope_mismatch(&error), "{error:#}");
+        let text = format!("{error:#}");
+        assert!(text.contains("could not be told"), "{text}");
+        assert!(text.contains("read:whiteboard:confluence"), "{text}");
+    }
+
+    #[tokio::test]
     async fn only_the_scopes_the_login_lacks_are_asked_for() {
         let (site, client) = OAuthSite::start_granted(3600, &["read:whiteboard:confluence"]).await;
         let api = ConfluenceApi::new(client);
@@ -24952,6 +25009,53 @@ mod oauth_container_tests {
         );
         let warning = moved.warning.unwrap();
         assert!(warning.contains("read:whiteboard:confluence"), "{warning}");
+    }
+
+    /// A moved folder's title is the one its published read gave, should the
+    /// read of it back then be refused.
+    #[tokio::test]
+    async fn a_moved_folder_keeps_the_title_of_its_published_read() {
+        let (site, api) = site().await;
+        // Read before the move and for its type after it, then refused.
+        Mock::given(method("GET"))
+            .and(path(gateway_path("confluence", "/wiki/api/v2/folders/123")))
+            .respond_with(json(serde_json::json!({
+                "id": "123", "status": "current", "spaceId": "98", "title": "Plans"
+            })))
+            .up_to_n_times(2)
+            .with_priority(1)
+            .mount(&site.server)
+            .await;
+        refuse(&site, &["folders"]).await;
+        get(
+            &site,
+            "/wiki/api/v2/spaces/98",
+            json(serde_json::json!({"id": "98", "key": "ENG"})),
+        )
+        .await;
+        mount(
+            &site,
+            "PUT",
+            "/wiki/rest/api/content/123/move/append/9",
+            json(serde_json::json!({"pageId": "123"})),
+        )
+        .await;
+        get(
+            &site,
+            "/wiki/api/v2/folders/123/ancestors",
+            json(serde_json::json!({"results": [{"id": "9", "type": "page"}]})),
+        )
+        .await;
+
+        let moved = api
+            .move_page("123", "9", MovePosition::Append, CrossSpaceMove::Allow)
+            .await
+            .unwrap();
+
+        assert_eq!(moved.title.as_deref(), Some("Plans"));
+        assert_eq!(moved.parent_id.as_deref(), Some("9"));
+        assert_eq!(moved.space_key.as_deref(), Some("ENG"));
+        assert_eq!(moved.warning, None);
     }
 
     /// The paths built in loops over the collections have rows, whether or not
