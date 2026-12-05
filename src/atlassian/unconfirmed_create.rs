@@ -547,6 +547,28 @@ mod tests {
         );
     }
 
+    /// An internal comment has its own words for a request Jira did not
+    /// confirm (rust-works/jiraiya#757), which name the same check.
+    #[tokio::test]
+    async fn a_lost_internal_comment_says_how_to_list_the_comments() {
+        let server = MockServer::start().await;
+        drop_post(&server, "/rest/servicedeskapi/request/SD-1/comment").await;
+        let error = client(&server)
+            .add_internal_comment("SD-1", "note")
+            .await
+            .unwrap_err();
+        let text = error.to_string();
+        assert_eq!(
+            text,
+            "Jira did not confirm the internal comment on SD-1: check the issue before adding \
+             it again, with `jira comment list SD-1` (MCP: `jira_comment` with `action: list`). \
+             No public comment was posted in its place"
+        );
+        assert_commands_parse(&text);
+        #[cfg(feature = "mcp")]
+        assert_tools_exist(&text);
+    }
+
     #[tokio::test]
     async fn a_lost_sprint_version_component_or_filter_says_how_to_list_them() {
         let server = MockServer::start().await;

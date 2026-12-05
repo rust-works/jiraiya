@@ -313,9 +313,12 @@ These creates say it: Jira issues (also by `jira bulk create` and `jira clone`),
 comments, worklogs, sprints, versions, components, filters, attachments and
 remote links without a global ID; and Confluence pages, blog posts, drafts of
 either, folders, footer and inline comments, replies, page copies, attachments
-and new attachment versions. A response with a `5xx` status is reported as it
-came, although behind a gateway the create may have happened then too, so check
-before trying again after one.
+and new attachment versions. An [internal
+comment](user-guide.md#comments-on-a-service-management-project) says, in its
+own words, that Jira did not confirm it, and names the same check. For the other
+creates, a response with a `5xx` status is reported as it came, although behind a
+gateway the create may have happened then too, so check before trying again after
+one.
 
 ## Installation
 
