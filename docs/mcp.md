@@ -343,7 +343,7 @@ Every tool is in at least one toolset.
 | `confluence-bulk`         | 7     | One change to every page a CQL query matches                                                                           |
 | `confluence-analytics`    | 2     | Page view counts, and finding stale pages                                                                              |
 | `confluence-templates`    | 2     | Page templates                                                                                                         |
-| `atlassian`               | 2     | Offline JFM and ADF conversion, and the credential status                                                              |
+| `atlassian`               | 3     | Cross-product search, offline JFM and ADF conversion, and the credential status                                        |
 | `log`                     | 1     | Search the local request log                                                                                           |
 
 The member tools of each toolset are listed in
@@ -641,13 +641,14 @@ Center yet` before sending anything, and so does a `dry_run` preview that reads
 the site. The user guide lists
 [what works on Confluence Server and Data Center](user-guide.md#confluence-server-and-data-center).
 
-### Shared and log (3 tools)
+### Shared and log (4 tools)
 
-| Tool                    | Purpose                                                                                                                                                   | CLI equivalent        |
-|-------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------|-----------------------|
-| `atlassian_auth_status` | Credential presence, auth mode, configuration state, instance and source, for the server and every profile, and any `settings_error`. Contacts no server. | `jiraiya auth status` |
-| `atlassian_convert`     | JFM ↔ ADF conversion, offline. `to-adf` validates the result; `validate: false` skips it.                                                                 | `jiraiya convert`     |
-| `log_search`            | Search the local request log (filters and `oneline`/`json`/`full` output; no follow mode).                                                                | `jiraiya log`         |
+| Tool                    | Purpose                                                                                                                                                                                                                                           | CLI equivalent        |
+|-------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|-----------------------|
+| `atlassian_search`      | Combined Jira (`text ~`) and Confluence (`siteSearch ~`) search in one call, returning merged hits with `source`, `type`, `id`, `title`, `url`, `excerpt`, `updated` and `container`. Takes `sources`, `project`, `space`, `limit`, `sort`, `excerpt`. | `jiraiya search`      |
+| `atlassian_auth_status` | Credential presence, auth mode, configuration state, instance and source, for the server and every profile, and any `settings_error`. Contacts no server.                                                                                         | `jiraiya auth status` |
+| `atlassian_convert`     | JFM ↔ ADF conversion, offline. `to-adf` validates the result; `validate: false` skips it.                                                                                                                                                         | `jiraiya convert`     |
+| `log_search`            | Search the local request log (filters and `oneline`/`json`/`full` output; no follow mode).                                                                                                                                                        | `jiraiya log`         |
 
 ### Annotations
 
@@ -843,8 +844,8 @@ not send; for a read, that it stopped.
 
 ### `profile` and `instance`
 
-Every Jira and Confluence tool, and `atlassian_auth_status`, takes two optional
-string parameters that choose the site for that one call. One server can then
+Every Jira and Confluence tool, `atlassian_search` and `atlassian_auth_status`,
+takes two optional string parameters that choose the site for that one call. One server can then
 work across several Atlassian sites; you do not need one server per profile.
 
 - `profile` names a [profile](configuration.md#profiles) in
