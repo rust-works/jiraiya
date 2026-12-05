@@ -1597,12 +1597,13 @@ pub struct ConfluenceWatcher {
 /// The watchers of a page or a space, as `watcher list` reports them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ConfluenceWatcherList {
+    /// The number of entries read. It is written before them, so a listing
+    /// that is cut short still says how long it is.
+    pub total: u32,
     /// The watchers, in the order Confluence returned them: a page's own
     /// first, then its space's when they were asked for. A user who watches
     /// both is listed once for each.
     pub watchers: Vec<ConfluenceWatcher>,
-    /// The number of entries in `watchers`.
-    pub total: u32,
 }
 
 // ── Labels ─────────────────────────────────────────────────────────

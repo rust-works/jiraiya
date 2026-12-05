@@ -500,7 +500,8 @@ pub struct ConfluenceLongTaskStatusParams {
 /// Parameters for the `confluence_watcher_list` tool.
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 pub struct ConfluenceWatcherListParams {
-    /// Confluence page or blog post (content) ID. Give this or `space`.
+    /// Confluence page or blog post (content) ID, e.g. `"12345678"`. Give
+    /// this or `space`.
     #[serde(default)]
     pub content_id: Option<String>,
     /// Key of a space (e.g. `ENG`), instead of a page.
@@ -514,6 +515,11 @@ pub struct ConfluenceWatcherListParams {
     /// gives it. Defaults to `false`.
     #[serde(default)]
     pub include_email: bool,
+    /// Number of entries to leave out from the start of the listing, to go on
+    /// from an answer that was cut short (e.g. `500`). `total` still counts
+    /// every entry. Defaults to `0`.
+    #[serde(default)]
+    pub offset: usize,
 }
 
 /// Parameters for the `confluence_watcher_{status,add}` tools.
@@ -2928,7 +2934,8 @@ pub async fn delete_attachment_result(
     to_yaml(&result)
 }
 
-/// Lists who watches a page or a space and returns YAML `{watchers, total}`.
+/// Lists who watches a page or a space and returns YAML `{total, watchers}`,
+/// the first `offset` entries left out.
 pub async fn list_watchers_yaml(
     api: &ConfluenceApi,
     params: &ConfluenceWatcherListParams,
@@ -2938,7 +2945,10 @@ pub async fn list_watchers_yaml(
         include_space: params.include_space,
         include_email: params.include_email,
     };
-    to_yaml(&api.list_watchers(target, options).await?)
+    let mut list = api.list_watchers(target, options).await?;
+    list.watchers
+        .drain(..params.offset.min(list.watchers.len()));
+    to_yaml(&list)
 }
 
 /// Removes a watcher from a page, space or label and returns YAML
@@ -3867,14 +3877,17 @@ impl JiraiyaServer {
     /// Tool: list who watches a Confluence page or space.
     #[tool(
         description = "List who watches a Confluence page or blog post (`content_id`) or a space \
-                       (`space`, a key); give exactly one. A page's listing holds the watches of \
-                       the page itself; `include_space: true` adds the watchers of its space, whom \
-                       Confluence also notifies. Returns YAML with `watchers` (`account_id`, \
-                       `display_name`, `account_type`, and `watches`: `page` or `space`; a user \
-                       who watches both is listed once for each) and `total`, the number of \
-                       entries. Email addresses are left out unless `include_email: true`. \
-                       Confluence lists no watchers of a label. Not supported on Server and Data \
-                       Center. Mirrors `jiraiya confluence watcher list`.",
+                       (`space`, a key); give exactly one, as in `{\"content_id\": \"12345678\", \
+                       \"include_space\": true}`. A page's listing holds the watches of the page \
+                       itself; `include_space: true` adds the watchers of its space, whom \
+                       Confluence also notifies. Returns YAML with `total`, the number of entries, \
+                       and `watchers` (`account_id`, `display_name`, `account_type`, and \
+                       `watches`: `page` or `space`; a user who watches both is listed once for \
+                       each). If the answer is cut short, call again with `offset` set to the \
+                       entries received whole. Email addresses are left out unless \
+                       `include_email: true`. To ask about one user, or a label (Confluence lists \
+                       no watchers of one), use `confluence_watcher_status`. Not supported on \
+                       Server and Data Center. Mirrors `jiraiya confluence watcher list`.",
         annotations(
             title = "List Confluence watchers",
             read_only_hint = true,
@@ -16073,9 +16086,30 @@ mod tests {
         .unwrap();
         assert_eq!(
             result_text(&result),
-            "---\nwatchers:\n  - account_id: acc-1\n    display_name: Ada\n    watches: page\n  \
-             - account_id: acc-1\n    display_name: Ada\n    watches: space\ntotal: 2"
+            "---\ntotal: 2\nwatchers:\n  - account_id: acc-1\n    display_name: Ada\n    \
+             watches: page\n  - account_id: acc-1\n    display_name: Ada\n    watches: space"
         );
+
+        // `offset` leaves out what an earlier answer held, and `total` still
+        // counts it.
+        for (offset, rest) in [
+            (
+                1,
+                "---\ntotal: 2\nwatchers:\n  - account_id: acc-1\n    display_name: Ada\n    \
+                 watches: space",
+            ),
+            (7, "---\ntotal: 2\nwatchers: []"),
+        ] {
+            let result = list(ConfluenceWatcherListParams {
+                content_id: Some("12345".to_string()),
+                include_space: true,
+                offset,
+                ..ConfluenceWatcherListParams::default()
+            })
+            .await
+            .unwrap();
+            assert_eq!(result_text(&result), rest);
+        }
 
         let result = list(ConfluenceWatcherListParams {
             content_id: Some("12345".to_string()),

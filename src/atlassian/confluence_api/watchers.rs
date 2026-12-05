@@ -110,7 +110,7 @@ impl ConfluenceApi {
                 .with_context(|| format!("Failed to list the watchers of {of}"))?;
         }
         let total = u32::try_from(watchers.len()).unwrap_or(u32::MAX);
-        Ok(ConfluenceWatcherList { watchers, total })
+        Ok(ConfluenceWatcherList { total, watchers })
     }
 
     /// Adds to `watchers` every watch of the listing at `url`, following each
@@ -125,9 +125,8 @@ impl ConfluenceApi {
         let first = format!("{url}?limit={WATCH_PAGE_LIMIT}");
         let mut url = first.clone();
         let mut visited = HashSet::from([url.clone()]);
-        // The account IDs read, so a user a later response repeats is listed
-        // once.
-        let mut seen = HashSet::new();
+        // Where this listing's entries begin among `watchers`.
+        let own = watchers.len();
         let mut start = 0_usize;
         loop {
             let response = self.client.get_json(&url).await?;
@@ -142,19 +141,18 @@ impl ConfluenceApi {
             let mut added = false;
             for watch in page.results {
                 let user = watch.watcher.into_user(include_email);
-                if let Some(id) = &user.account_id {
-                    if !seen.insert(id.clone()) {
-                        continue;
-                    }
-                    added = true;
-                }
-                watchers.push(ConfluenceWatcher {
+                let watcher = ConfluenceWatcher {
                     account_id: user.account_id,
                     display_name: user.display_name,
                     account_type: user.account_type,
                     email: user.email,
                     watches,
-                });
+                };
+                // A user a later response repeats is listed once.
+                if !watchers[own..].contains(&watcher) {
+                    watchers.push(watcher);
+                    added = true;
+                }
             }
             url = match page.links.and_then(|links| links.next) {
                 Some(next) => self.client.confluence_rest_next_url(&next),
@@ -345,7 +343,7 @@ mod tests {
 
         assert_eq!(
             serde_json::to_value(&list).unwrap(),
-            json!({"watchers": [{"display_name": "Public", "watches": "space"}], "total": 1})
+            json!({"total": 1, "watchers": [{"display_name": "Public", "watches": "space"}]})
         );
     }
 
@@ -366,6 +364,30 @@ mod tests {
         // `b`, which two responses hold, is listed once.
         assert_eq!(ids(&list), ["a", "b", "c"]);
         assert_eq!(list.total, 3);
+    }
+
+    /// A watcher with no account ID is a new one all the same, so a full
+    /// response of them does not read as one repeated.
+    #[tokio::test]
+    async fn watchers_without_an_account_id_are_told_apart() {
+        let server = MockServer::start().await;
+        let named =
+            |name: &str| json!({"results": [{"watcher": {"displayName": name}}], "limit": 1});
+        mount_at(&server, None, named("Ada")).await;
+        mount_at(&server, Some("1"), named("Grace")).await;
+        mount_at(&server, Some("2"), json!({"results": [], "limit": 1})).await;
+
+        let list = api(&server)
+            .list_watchers(PAGE, WatcherListOptions::default())
+            .await
+            .unwrap();
+
+        let names: Vec<_> = list
+            .watchers
+            .iter()
+            .filter_map(|watcher| watcher.display_name.as_deref())
+            .collect();
+        assert_eq!(names, ["Ada", "Grace"]);
     }
 
     #[tokio::test]

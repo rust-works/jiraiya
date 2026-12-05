@@ -3535,18 +3535,21 @@ since Confluence has none; `watcher status --label` answers for one user.
 
 Email addresses are left out unless `--include-email` asks for them, and
 Confluence gives some users' only to some callers. With `-o yaml` or `-o json`
-the result holds `watchers` (`account_id`, `display_name`, `account_type`,
-`watches`, which is `page` or `space`, and `email` with `--include-email`) and
-`total`, the number of entries:
+the result holds `total`, the number of entries, and `watchers` (`account_id`,
+`display_name`, `account_type`, `watches`, which is `page` or `space`, and
+`email` with `--include-email`):
 
 ```yaml
+total: 1
 watchers:
   - account_id: ACCOUNT_ID
     display_name: Ada Lovelace
     account_type: atlassian
     watches: page
-total: 1
 ```
+
+The `confluence_watcher_list` MCP tool also takes `offset`, to go on from an
+answer that was cut at the response size limit.
 
 With an [OAuth login](oauth.md#scopes-the-default-set-leaves-out), `--space`
 needs two scopes that `jiraiya login` does not ask for unless `--scope` names
