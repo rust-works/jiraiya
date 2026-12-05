@@ -1409,6 +1409,60 @@ pub(crate) async fn mount_bulk_project_versions(server: &wiremock::MockServer) {
         .await;
 }
 
+/// Mocks what a bulk edit written by hand reads besides
+/// [`mount_bulk_project_versions`] to check a version picker custom field,
+/// `customfield_1`, and a removal from Affects versions, where `P-1` holds
+/// nothing (rust-works/jiraiya#783, rust-works/jiraiya#784).
+pub(crate) async fn mount_bulk_picker_and_unheld(server: &wiremock::MockServer) {
+    use wiremock::matchers::{body_json, method, path};
+    use wiremock::{Mock, ResponseTemplate};
+
+    let ok = |body: serde_json::Value| ResponseTemplate::new(200).set_body_json(body);
+    Mock::given(method("GET"))
+        .and(path("/rest/api/3/field"))
+        .respond_with(ok(serde_json::json!([
+            {"id": "customfield_1", "name": "Target", "custom": true, "schema": {
+                "type": "version",
+                "custom": "com.atlassian.jira.plugin.system.customfieldtypes:version"
+            }}
+        ])))
+        .mount(server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rest/api/3/issue/bulkfetch"))
+        .and(body_json(serde_json::json!({
+            "issueIdsOrKeys": ["P-1"], "fields": ["versions"]
+        })))
+        .respond_with(ok(serde_json::json!({"issues": [
+            {"id": "1", "key": "P-1", "fields": {"versions": []}}
+        ]})))
+        .with_priority(1)
+        .mount(server)
+        .await;
+}
+
+/// The bulk edits written by hand that [`mount_bulk_picker_and_unheld`] has
+/// refused, each with what its refusal says.
+pub(crate) fn refused_picker_and_removal_edits() -> [(serde_json::Value, &'static str); 2] {
+    [
+        (
+            serde_json::json!({"singleVersionPickerFields": [
+                {"fieldId": "customfield_1", "version": {"versionId": "99"}}
+            ]}),
+            "Cannot change field \"Target\" (customfield_1) in a bulk edit: project P has no \
+             version with the ID 99",
+        ),
+        (
+            serde_json::json!({"multipleVersionPickerFields": [
+                {"fieldId": "versions", "bulkEditMultiSelectFieldOption": "REMOVE_ALL",
+                    "versions": [{"versionId": "10"}]}
+            ]}),
+            "Cannot clear field \"Affects versions\" (versions) in a bulk edit: the version \
+             \"0.9\" (ID 10) is archived",
+        ),
+    ]
+}
+
 /// Mocks the read of issue `PROJ-1`, which has two components, a fix version
 /// and an archived affected version, each as Jira gives one (issue #525).
 pub(crate) async fn mount_issue_with_named_lists(server: &wiremock::MockServer) {

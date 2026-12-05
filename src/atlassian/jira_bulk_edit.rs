@@ -242,8 +242,9 @@ async fn add_project_options(
 /// Refuses an `archived` version given for Fix versions or Affects versions.
 /// Jira refuses the whole edit that sets or adds one (`Cannot assign issue to
 /// versions ... as they have been archived`). One that removes it is refused
-/// the same way in a team-managed project; in a company-managed one the task
-/// completes and the issue keeps the version (both seen live).
+/// the same way when the issues do not hold it; of an issue that holds it, a
+/// company-managed project completes the task and keeps the version (both seen
+/// live).
 ///
 /// # Errors
 ///
