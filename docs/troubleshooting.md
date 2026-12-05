@@ -305,9 +305,22 @@ The folder "Notes" may have been created in space ENG: the request was sent, but
 ```
 
 It says the same when Atlassian answers with success and the rest of the
-response cannot be read. A failure from before the request could reach
-Atlassian, such as a refused connection or a failed TLS handshake, and a request
-Atlassian refuses are reported as they are.
+response cannot be read, and when the answer is `500 Internal Server Error`,
+`502 Bad Gateway` or `504 Gateway Timeout`:
+
+```text
+The folder "Notes" may have been created in space ENG: the answer was HTTP 502, which does not show whether the request was carried out. Before trying again, check with `confluence children 12345` (MCP: `confluence_children`)
+```
+
+A gateway answers `502` or `504` when it loses touch with a server that may
+already have done the work, and a `500` does not say at which point the server
+failed: it may have been after the content was stored. If the check finds
+nothing, the rest of the error is what Atlassian answered.
+
+A failure from before the request could reach Atlassian, such as a refused
+connection or a failed TLS handshake, and a request Atlassian refuses are
+reported as they are. So is any other status, `503 Service Unavailable` among
+them: it says the server could not take the request.
 
 These creates say it: Jira issues (also by `jira bulk create` and `jira clone`),
 comments, worklogs, sprints, versions, components, filters, attachments and
@@ -315,10 +328,10 @@ remote links without a global ID; and Confluence pages, blog posts, drafts of
 either, folders, footer and inline comments, replies, page copies, attachments
 and new attachment versions. An [internal
 comment](user-guide.md#comments-on-a-service-management-project) says, in its
-own words, that Jira did not confirm it, and names the same check. For the other
-creates, a response with a `5xx` status is reported as it came, although behind a
-gateway the create may have happened then too, so check before trying again after
-one.
+own words, that Jira did not confirm it, and names the same check. Other writes
+that have an effect each time they are sent, such as `jira notify`, are not
+marked this way, although they too may have been carried out when the response
+is lost or is a server error, so check before repeating one.
 
 ## Installation
 

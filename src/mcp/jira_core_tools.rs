@@ -2100,8 +2100,9 @@ impl JiraiyaServer {
                        the first failure. NOTE: JIRA has no transaction — nothing is rolled \
                        back; the report shows what succeeded so you can retry only the \
                        remainder. An issue with `may_exist: true` may have been created although \
-                       its response was lost: look for it before creating it again. To link existing issues only, pass an empty `issues` \
-                       array and reference real keys in `links`.",
+                       its response was lost or was a server or gateway error: look for it \
+                       before creating it again. To link existing issues only, pass an empty \
+                       `issues` array and reference real keys in `links`.",
         annotations(
             title = "Bulk-create Jira issues",
             read_only_hint = false,

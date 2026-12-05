@@ -431,7 +431,8 @@ whose output is closed before it finishes, as in
 `jiraiya jira search --project PROJ | head -1`, exits with `141`.
 
 A create that exits non-zero may still have happened, when its [response was
-lost](troubleshooting.md#a-create-whose-response-is-lost); the error then says
+lost or was a server or gateway
+error](troubleshooting.md#a-create-whose-response-is-lost); the error then says
 so and what to check.
 
 ## Authentication
@@ -1501,8 +1502,8 @@ jiraiya jira bulk create batch.yaml
   `alias`), `links` (`link_type`, `inward`, `outward`, each an alias or a key)
   and `fail_fast`. It creates them one request at a time, prints a YAML report,
   and exits non-zero if anything failed. An issue marked `may_exist` in the
-  report may have been created although its [response was
-  lost](troubleshooting.md#a-create-whose-response-is-lost).
+  report may have been created although [its create
+  failed](troubleshooting.md#a-create-whose-response-is-lost).
 
 ### Projects
 
