@@ -61,6 +61,8 @@ pub enum BodyWrite {
     /// The move of an inline comment, which writes the body back with the
     /// comment's mark moved.
     Reanchor,
+    /// The change of a page's owner, which sends its body back as read.
+    OwnerChange,
     /// The create of a page or blog post, published or as a draft, from a
     /// body the caller gives.
     Create,
@@ -74,6 +76,7 @@ impl BodyWrite {
         match self {
             Self::Publish => "publish",
             Self::Document | Self::Reanchor => "write",
+            Self::OwnerChange => "change the owner of",
             Self::Create | Self::TemplateCreate => "create",
         }
     }
@@ -94,7 +97,9 @@ impl BodyWrite {
                 )
             }
             Self::Publish => format!("Restore {attachment} first, or remove {it} from the draft"),
-            Self::Reanchor => format!("Restore {attachment} first, or remove {it} from the {noun}"),
+            Self::Reanchor | Self::OwnerChange => {
+                format!("Restore {attachment} first, or remove {it} from the {noun}")
+            }
             Self::Create => format!(
                 "Remove {it} from the body: a file for the {noun} to show can be uploaded to it \
                  once it is created, and added with a write"
@@ -808,6 +813,15 @@ mod tests {
         assert!(
             reanchor.ends_with("Restore the attachment first, or remove it from the page"),
             "{reanchor}"
+        );
+        let owner = message(BodyWrite::OwnerChange);
+        assert!(
+            owner.starts_with("Refusing to change the owner of page 12345:"),
+            "{owner}"
+        );
+        assert!(
+            owner.ends_with("Restore the attachment first, or remove it from the page"),
+            "{owner}"
         );
     }
 

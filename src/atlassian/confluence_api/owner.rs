@@ -17,14 +17,9 @@ use crate::atlassian::confluence_types::{
     ConfluenceContentType, ConfluenceUpdateBody, ConfluenceUpdateRequest, ConfluenceUpdateVersion,
     ConfluenceVersion, PageStatus,
 };
-use crate::atlassian::editor_draft::{check_resend_draft, OnEditorDraft};
+use crate::atlassian::editor_draft::{check_owner_draft, OnEditorDraft};
 use crate::atlassian::error::AtlassianError;
 use crate::atlassian::request_url::path_segment;
-
-/// How to change the owner of a page whose body holds media Confluence cannot
-/// find, which sending the body back would unlink.
-const MEDIA_FIRST: &str = "write the page with `--unlink-media` (`unlink_media: true` over MCP) \
-     first, then change its owner";
 
 /// What Confluence asks of an owner change, said when it refuses one.
 const OWNER_RULES: &str = "Only the page's owner or an administrator of its space or of \
@@ -193,18 +188,20 @@ impl ConfluenceApi {
             .map(|adf| adf.value)
             .with_context(|| format!("Confluence returned no body for page {page_id}"))?;
         // The body goes back as read. One that cannot be parsed is sent
-        // unchecked, as a publish does.
+        // unchecked, as a publish does. There is no way to send unknown media
+        // regardless: a write that unlinks them leaves the page reading the
+        // same.
         if let Ok(adf) = AdfDocument::from_json_str(&body) {
             check_unknown_media(
                 &adf,
-                BodyWrite::Reanchor,
+                BodyWrite::OwnerChange,
                 ConfluenceContentType::Page,
                 page_id,
-                OnUnknownMedia::Refuse(Some(MEDIA_FIRST)),
+                OnUnknownMedia::Refuse(None),
             )?;
         }
         let warnings =
-            check_resend_draft(self, page_id, &page.title, &body, live_doc, on_draft).await?;
+            check_owner_draft(self, page_id, &page.title, &body, live_doc, on_draft).await?;
         let based_on = page.version.map_or(1, |version| version.number);
 
         Ok(Some(OwnerChange {

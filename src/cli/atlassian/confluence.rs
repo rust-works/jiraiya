@@ -201,7 +201,9 @@ pub enum ConfluenceSubcommands {
     /// so a page whose draft differs from it, and may hold unpublished changes,
     /// is refused (dry run included) unless `--overwrite-editor-draft` is
     /// given. So is a page holding media whose attachment Confluence cannot
-    /// find, which sending the body back would unlink.
+    /// find, which sending the body back would unlink: restore the attachment,
+    /// or remove the media from the page, first. A live doc's owner is changed
+    /// with a warning, as text being typed in it can be replaced.
     SetOwner(set_owner::SetOwnerCommand),
     /// Moves or reparents a Confluence page or folder (mirrors the `confluence_move` MCP tool).
     ///

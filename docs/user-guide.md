@@ -2454,7 +2454,11 @@ back with the new owner.
   is refused unless `--overwrite-editor-draft` is given (see
   [the Confluence editor's draft](specs/jfm.md#the-confluence-editors-draft)).
   A page holding [media Confluence cannot find](specs/jfm.md#media-confluence-cannot-find)
-  is refused too, since sending the body back would unlink it.
+  is refused too, since sending the body back would unlink it: restore the
+  attachment, or remove the media from the page, first.
+- A [live doc](specs/jfm.md#live-docs)'s owner is changed with a warning: text
+  being typed in it, which the editor has not saved yet, can be replaced by the
+  body sent back.
 
 #### Moving and copying
 

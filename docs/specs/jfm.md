@@ -345,8 +345,8 @@ during the restore was seen to take up the restored title instead.
 #### Changes Refused for the Editor's Draft
 
 These changes, which publish a new version of a published page or blog post,
-read its draft (`get-draft=true`) first. All but a change of status write a new
-body; what a change of status does to a draft with unpublished edits has not
+read its draft (`get-draft=true`) first. All but a change of status send a body
+over it; what a change of status does to a draft with unpublished edits has not
 been observed, so it is held to the same check:
 
 | CLI                                                       | MCP                                                 |
@@ -357,6 +357,7 @@ been observed, so it is held to the same check:
 | `confluence comment reanchor`                             | `confluence_comment_reanchor`                       |
 | `confluence restore --version`, `blog restore --version`  | `confluence_restore`, `confluence_blog_restore`     |
 | `confluence status set`, `status clear`                   | `confluence_status_set`, `confluence_status_clear`  |
+| `confluence set-owner`                                    | `confluence_set_owner`                              |
 
 When the draft's title or body differs from the published one, it may hold
 unpublished changes, and the change is refused, dry run included, naming what
@@ -392,7 +393,8 @@ draft (one published with `confluence publish` has none until it is edited) is
 not checked, nor is a draft page or blog post, which a write updates itself, nor
 a write skipped as [unchanged](#unchanged-writes).
 
-`write`, `patch` and `restore --version`, and their `blog` forms, read the draft
+`write`, `patch` and `restore --version`, and their `blog` forms, and
+`set-owner`, read the draft
 before asking to confirm, so that no question is asked about a change that is
 already refused, and again after a `y`, so that an edit saved while the question
 waited refuses the change too. The content is read again with it, so that
@@ -476,7 +478,9 @@ Without the override, the check refused a change once the draft had the text,
 and so refused a second write after a first one had merged it. No check can
 refuse a restore sent while someone types, as the draft then still matches the
 published body. So every `restore --version` of a live doc warns, dry run
-included, as does `confluence_restore`: make sure nobody is typing in it.
+included, as does `confluence_restore`: make sure nobody is typing in it. So
+does every change of a live doc's owner (`confluence set-owner`,
+`confluence_set_owner`), which sends its body back.
 
 Closing the doc soon after typing:
 
@@ -689,7 +693,10 @@ and write the kept document with `confluence write --unlink-media`.
 back, and so does publishing a draft (`confluence publish`, `confluence blog
 publish` and their MCP tools), which sends the draft's body as read: write the
 draft with `--unlink-media` first (it stays a draft) to publish it without the
-media.
+media. `confluence set-owner` (`confluence_set_owner`) sends a page's body back
+too and refuses such a page, with no flag to send it anyway: restore the
+attachment, or remove the media from the page. A write that unlinks media of a
+published page leaves it reading the same, so it would still be refused.
 
 A create is checked too (`confluence create`, `confluence blog create` and their
 MCP tools, dry runs included), since Confluence stores such media in the new
@@ -1412,7 +1419,10 @@ rejected before any request.
 A Confluence page is published unless the frontmatter says `status: draft`,
 which creates a draft (`confluence publish` publishes it later). The
 `historical` status of an older version publishes too. Any other status, such
-as `trashed`, is an error.
+as `trashed`, is an error. `--live` (`live: true`) creates a live doc, which
+cannot be a draft: with `status: draft` it is refused, as Confluence would
+publish it. `--root-level` (`root_level: true`) creates a page with no parent:
+it does not apply a document's `parent_id`, with a warning.
 
 A blog post is created the same way with `jiraiya confluence blog create` or the
 `confluence_blog_create` tool. As on a write, a blog post's document
