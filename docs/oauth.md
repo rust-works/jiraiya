@@ -257,7 +257,7 @@ the new login, or others of the same grant, along with it.
 ## Scopes
 
 `jiraiya login` asks for the union of the scopes the Jira and Confluence
-operations jiraiya makes need, but for [ten it leaves
+operations jiraiya makes need, but for [twelve it leaves
 out](#scopes-the-default-set-leaves-out), plus `offline_access`, 42 in all. One
 table, `src/atlassian/oauth/scopes.tsv`, lists each operation by API, method and
 path with the scopes Atlassian's OpenAPI description of that API gives it. The default set,
@@ -299,7 +299,7 @@ platform's granular set that the agile API also lists, `read:project:jira`,
 `write:confluence-file`, `read:confluence-user`, `read:confluence-groups`,
 `read:confluence-space.summary`, `read:content-details:confluence`. Not asked
 for by default: `manage:confluence-configuration`,
-`readonly:content.attachment:confluence`.
+`readonly:content.attachment:confluence`, `write:confluence-space`.
 
 ### Confluence REST v2: granular scopes
 
@@ -312,7 +312,8 @@ for by default: `manage:confluence-configuration`,
 `read:task:confluence`, `write:task:confluence`. Not asked for by default:
 `read:whiteboard:confluence`, `read:database:confluence`,
 `read:embed:confluence`, `write:whiteboard:confluence`,
-`write:database:confluence`, `read:watcher:confluence`, `read:user:confluence`
+`write:database:confluence`, `write:space:confluence`,
+`read:watcher:confluence`, `read:user:confluence`
 (the last two for a REST v1 operation).
 
 ### Jira Service Management: internal comments
@@ -362,7 +363,7 @@ jiraiya login --scope "read:jira-work write:jira-work read:jira-user offline_acc
 
 ### Scopes the default set leaves out
 
-An app needs under **Permissions** every scope a login asks for, so these ten
+An app needs under **Permissions** every scope a login asks for, so these twelve
 are asked for only when `--scope` names them, and an app set up with the default
 set need not have them:
 
@@ -401,6 +402,13 @@ set need not have them:
   no classic scope. Listing a page's watchers, `--include-space` too, uses
   `read:confluence-content.summary`, which the default set has. No OAuth login
   has tried either.
+- `write:space:confluence` and `write:confluence-space`, used only to create,
+  update and delete Confluence spaces (`confluence space create`, `update` and
+  `delete`; MCP: `confluence_space_create`, `confluence_space_update` and
+  `confluence_space_delete`): `POST /wiki/api/v2/spaces` needs
+  `write:space:confluence`, and `PUT` and `DELETE /wiki/rest/api/space/{spaceKey}`
+  need `write:confluence-space`. Reading spaces and their pages needs only
+  `read:space:confluence` and `read:page:confluence`, which the default set has.
 - `write:servicedesk-request`, used only by `jira comment add --internal`. It
   also needs the Jira Service Management API added to the app: see [Jira Service
   Management: internal comments](#jira-service-management-internal-comments).

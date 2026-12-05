@@ -116,7 +116,9 @@ pub fn kind_of(tool: &str, param: &str) -> Option<RefKind> {
         "id" if CONTENT_ID_TOOLS.contains(&tool) => Some(RefKind::Content),
         // Any other tool's `id` is a page or folder, and so is what
         // `confluence_stale_pages` looks `under`.
-        "id" | "page_id" | "page_ids" | "parent_id" | "target_id" | "under" => Some(RefKind::Page),
+        "id" | "page_id" | "page_ids" | "parent_id" | "target_id" | "homepage_id" | "under" => {
+            Some(RefKind::Page)
+        }
         _ => None,
     }
 }
@@ -328,7 +330,7 @@ mod tests {
     /// Parameter names that hold a key or ID on some tool. Each one a Jira or
     /// Confluence tool has must take a URL ([`kind_of`]) unless [`NOT_URL`]
     /// lists it.
-    const NAMES: [&str; 26] = [
+    const NAMES: [&str; 27] = [
         "project",
         "projects",
         "filter",
@@ -341,6 +343,7 @@ mod tests {
         "id",
         "page_id",
         "page_ids",
+        "homepage_id",
         "parent",
         "parent_id",
         "child",
@@ -359,7 +362,8 @@ mod tests {
 
     /// Parameters named in [`NAMES`] that hold no issue, page, blog post,
     /// space, board, sprint, filter or project.
-    const NOT_URL: [(&str, &str); 2] = [
+    const NOT_URL: [(&str, &str); 3] = [
+        ("confluence_space_create", "key"),
         ("confluence_template_read", "id"),
         // A filename filter.
         ("jira_attachment_download", "filter"),

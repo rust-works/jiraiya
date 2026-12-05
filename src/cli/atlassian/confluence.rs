@@ -288,7 +288,7 @@ pub enum ConfluenceSubcommands {
     User(user::UserCommand),
     /// Confluence group operations.
     Group(group::GroupCommand),
-    /// Confluence space operations.
+    /// Lists, reads, creates, updates and deletes Confluence spaces, and lists their pages.
     Space(space::SpaceCommand),
     /// Lists, reads, edits, writes, creates, deletes, publishes and restores Confluence blog posts.
     Blog(blog::BlogCommand),

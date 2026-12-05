@@ -94,7 +94,8 @@ Formulas are not neutralised, so open `csv`, not `plain`, in a spreadsheet. Spli
 
 Where the table view is not one table, the rows are as below. A single item is
 what `jira project read`, `jira sprint read`, `jira version show`, `jira filter
-show`, `jira bulk status`, `confluence space get`, `confluence folder get`,
+show`, `jira bulk status`, `confluence space get`, `confluence space create`,
+`confluence space update`, `confluence folder get`,
 `confluence status get`, `confluence task get` and `confluence long-task status`
 show.
 
@@ -3183,6 +3184,12 @@ jiraiya confluence children --space ENG --recursive --max-depth 3
 jiraiya confluence space list --type global --status current
 jiraiya confluence space get ENG                           # or a space ID
 jiraiya confluence space pages ENG --sort -modified-date
+jiraiya confluence space create --key OPS --name "Operations" --description "Runbooks"
+jiraiya confluence space create --key OPS --name "Operations" --private --dry-run
+jiraiya confluence space update OPS --name "Platform Ops" --homepage 12345678
+jiraiya confluence space update OPS --description ""       # clears the description
+jiraiya confluence space delete OPS --dry-run
+jiraiya confluence space delete OPS                        # permanent; asks first
 ```
 
 `children` includes folders, whiteboards, databases and embeds, each with a
@@ -3195,6 +3202,38 @@ may perform there, grouped by what they act on (for example `create` for
 `page` and `attachment`, `administer` for `space`). Check those before creating
 content in a space you have not used. An all-digit value is read as a space ID,
 or as a key when no space has that ID; anything else is a key.
+
+`space create` creates a Confluence Cloud space (`POST /wiki/api/v2/spaces`).
+`--key` takes 1 to 255 ASCII letters and digits, and `--name` at most 200
+characters; any visible space already holding `--key` (ignoring case) is refused
+before sending. `--private` restricts the new space to you instead of applying
+the site's default space permissions. `--dry-run` runs those checks and prints
+the request without creating the space.
+
+`space update` updates a space's `--name`, plain-text `--description` (`""`
+clears it) or `--homepage` (`PUT /wiki/rest/api/space/{spaceKey}`). Because
+Confluence's space update replaces mutable fields rather than patching one field
+alone, `space update` reads the space first (by key, numeric ID or URL) and
+sends back any omitted fields unchanged. A new `--homepage` is checked first and
+must be a published (`current`) page in that space. When the space already holds
+the requested values, nothing is sent unless `--allow-unchanged` is given.
+
+`space delete` **permanently deletes a space without sending it to the trash**:
+every page, blog post, folder, comment and attachment in it is lost and cannot
+be restored. It reads the space first, asks for confirmation unless `--force` is
+given, and reads the space again after `y`, refusing to delete if its name,
+type, status, description or homepage changed while the question waited.
+Confluence deletes spaces in a long-running task (`DELETE
+/wiki/rest/api/space/{spaceKey}`): the command waits up to ten minutes for it
+and checks that the space is gone, or prints the task ID with `--no-wait` for
+`confluence long-task status`.
+
+`space create`, `space update` and `space delete` are Confluence Cloud only, and
+with an [OAuth login](oauth.md#scopes-the-default-set-leaves-out) need
+`write:space:confluence` (`create`) or `write:confluence-space` (`update` and
+`delete`), which `jiraiya login` asks for when named with `--scope`. Space
+permissions, role assignments, blueprint templates, aliases, space labels and
+archiving spaces are not managed here.
 
 ### Folders
 
@@ -4089,8 +4128,8 @@ These are refused until each gets its Server/Data Center form:
   `restriction get/grant/revoke`, `access get/set/grant/revoke`,
   `group search`, `user search`, and
   `watcher` on a label.
-- **A different request or response**: `search`, `long-task status` and
-  `watcher list`.
+- **A different request or response**: `search`, `space create/update/delete`,
+  `long-task status` and `watcher list`.
 - **Account IDs**: `user get`, `set-owner`, and `watcher` with `--account-id`.
 
 ## Offline conversion

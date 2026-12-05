@@ -154,6 +154,7 @@ mod rendered;
 mod restriction_grant;
 mod restrictions;
 mod server_dc;
+mod spaces;
 mod templates;
 mod watchers;
 
@@ -180,6 +181,10 @@ pub use delete_target::{
 pub use owner::{owner_unchanged_message, OwnerChange};
 pub use restriction_grant::RestrictionGrantPlan;
 pub(crate) use restrictions::content_noun;
+pub use spaces::{
+    NewSpace, SpaceDeletePlan, SpaceUpdateInput, SpaceUpdatePlan, CREATE_SPACE_PATH,
+    MAX_SPACE_KEY_LENGTH, MAX_SPACE_NAME_LENGTH, SPACE_DELETE_CONSEQUENCES,
+};
 pub use templates::TemplatePage;
 
 /// Page size for the ancestors endpoint.

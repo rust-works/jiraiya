@@ -978,6 +978,49 @@ mod tests {
         refused!(s, |c| c.delete_folder("f1"), CloudOnly);
         refused!(s, |c| c.plan_folder_restore("f1"), CloudOnly);
         refused!(s, |c| c.restore_folder("f1"), CloudOnly);
+
+        let new_space = crate::atlassian::confluence_api::NewSpace {
+            key: "SPACE".to_string(),
+            name: "Space".to_string(),
+            description: None,
+            private: false,
+        };
+        let saved_space = crate::atlassian::confluence_types::SavedSpace {
+            space: crate::atlassian::confluence_types::ConfluenceSpace {
+                id: "1".to_string(),
+                key: "SPACE".to_string(),
+                name: "Space".to_string(),
+                type_: "global".to_string(),
+                status: "current".to_string(),
+                homepage_id: None,
+            },
+            description: None,
+            url: None,
+        };
+        let update_plan = crate::atlassian::confluence_api::SpaceUpdatePlan {
+            current: saved_space.clone(),
+            merged: saved_space.clone(),
+            unchanged: false,
+        };
+        let delete_plan = crate::atlassian::confluence_api::SpaceDeletePlan { space: saved_space };
+        let update_input = crate::atlassian::confluence_api::SpaceUpdateInput {
+            name: Some("Renamed".to_string()),
+            ..Default::default()
+        };
+        refused!(
+            s,
+            |c| c.check_new_space("SPACE", "Space", None, false),
+            V1Form
+        );
+        refused!(s, |c| c.create_space(&new_space), V1Form);
+        refused!(
+            s,
+            |c| c.plan_space_update("SPACE", &update_input, false),
+            ResponseShape
+        );
+        refused!(s, |c| c.send_space_update(&update_plan), ResponseShape);
+        refused!(s, |c| c.plan_space_delete("SPACE"), ResponseShape);
+        refused!(s, |c| c.send_space_delete(&delete_plan), ResponseShape);
     }
 
     #[tokio::test]

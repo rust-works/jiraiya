@@ -1,20 +1,27 @@
 //! CLI commands for Confluence space operations.
 
-use anyhow::Result;
+use std::io::{self, BufRead, Write};
+
+use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
 
-use crate::atlassian::confluence_api::ConfluenceApi;
+use crate::atlassian::confluence_api::{
+    ConfluenceApi, NewSpace, SpaceUpdateInput, SpaceUpdatePlan, SPACE_DELETE_CONSEQUENCES,
+};
 use crate::atlassian::confluence_types::{
     ConfluenceSpaceDetails, ConfluenceSpaceOperation, ConfluenceSpacePage, PageSummaryPage,
+    SavedSpace,
 };
+use crate::cli::atlassian::confluence::copy::WaitPolicy;
 use crate::cli::atlassian::format::{
     print_listing, write_listing, Cell, Column, Listing, OutputFormat, Table,
 };
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
-use crate::utils::terminal;
+use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
+use crate::utils::terminal::{self, safe_writeln};
 
-/// Confluence space operations.
+/// Lists, reads, creates, updates and deletes Confluence spaces, and lists their pages.
 #[derive(Parser)]
 pub struct SpaceCommand {
     /// The space subcommand to execute.
@@ -33,6 +40,35 @@ pub enum SpaceSubcommands {
     Get(GetCommand),
     /// Enumerates pages within a Confluence space (mirrors the `confluence_space_pages` MCP tool).
     Pages(PagesCommand),
+    /// Creates a Confluence space (mirrors the `confluence_space_create` MCP tool).
+    ///
+    /// Keys use 1-255 ASCII letters and digits (e.g. `ENG`), and names allow at
+    /// most 200 characters. `--private` creates a space visible only to you;
+    /// without it Confluence applies the site's default space permissions.
+    ///
+    /// Confluence Cloud only.
+    Create(CreateCommand),
+    /// Updates a Confluence space's name, description or homepage (mirrors the `confluence_space_update` MCP tool).
+    ///
+    /// Reads the space first so any field you omit keeps its current value, and
+    /// checks that a new `--homepage` is a published page in that space. Pass
+    /// `--description ""` to clear an existing description. No request is sent
+    /// when the space already holds the requested values, unless
+    /// `--allow-unchanged` is given.
+    ///
+    /// Confluence Cloud only.
+    Update(UpdateCommand),
+    /// Permanently deletes a Confluence space (mirrors the `confluence_space_delete` MCP tool).
+    ///
+    /// Confluence deletes a space permanently without sending it to the trash:
+    /// every page, blog post, folder, comment and attachment in it is lost and
+    /// cannot be restored. The command reads the space first, asks for
+    /// confirmation unless `--force` is given, rechecks the space after `y`,
+    /// and waits for the Confluence long-running deletion task unless
+    /// `--no-wait` is given.
+    ///
+    /// Confluence Cloud only.
+    Delete(DeleteCommand),
 }
 
 impl SpaceCommand {
@@ -42,6 +78,9 @@ impl SpaceCommand {
             SpaceSubcommands::List(cmd) => cmd.execute().await,
             SpaceSubcommands::Get(cmd) => cmd.execute().await,
             SpaceSubcommands::Pages(cmd) => cmd.execute().await,
+            SpaceSubcommands::Create(cmd) => cmd.execute().await,
+            SpaceSubcommands::Update(cmd) => cmd.execute().await,
+            SpaceSubcommands::Delete(cmd) => cmd.execute().await,
         }
     }
 }
@@ -374,6 +413,349 @@ fn pages_listing(page: &PageSummaryPage) -> Listing {
     Listing::new(Table::new(columns).rows(rows))
         .empty_text("No pages found.")
         .maybe_note(next.map(|cursor| format!("Next page: --cursor {cursor}")))
+}
+
+/// Creates a Confluence space.
+#[derive(Parser)]
+pub struct CreateCommand {
+    /// Key for the new space: 1-255 ASCII letters and digits (e.g. `ENG`).
+    #[arg(long)]
+    pub key: String,
+
+    /// Display name for the new space (at most 200 characters).
+    #[arg(long)]
+    pub name: String,
+
+    /// Plain-text description for the new space.
+    #[arg(long)]
+    pub description: Option<String>,
+
+    /// Creates a private space visible only to you.
+    #[arg(long)]
+    pub private: bool,
+
+    /// Validates the key and name, checks that no visible space uses the key,
+    /// and prints the request without creating the space.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Output format.
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table)]
+    pub output: OutputFormat,
+}
+
+impl CreateCommand {
+    /// Executes the create command.
+    pub async fn execute(self) -> Result<()> {
+        let (client, _instance_url) = create_client()?;
+        let api = ConfluenceApi::new(client);
+        let mut out = io::stdout();
+        self.run_with_io(&api, &mut out).await
+    }
+
+    /// Validates and creates the space, or prints the dry-run preview.
+    pub(crate) async fn run_with_io(
+        &self,
+        api: &ConfluenceApi,
+        writer: &mut (dyn Write + Send),
+    ) -> Result<()> {
+        let new = api
+            .check_new_space(
+                &self.key,
+                &self.name,
+                self.description.as_deref(),
+                self.private,
+            )
+            .await?;
+        if self.dry_run {
+            return write_create_dry_run(&new, writer);
+        }
+        let saved = api.create_space(&new).await?;
+        write_listing(&saved, &self.output, writer, || saved_space_listing(&saved))
+    }
+}
+
+/// Writes what a space create would send.
+fn write_create_dry_run(new: &NewSpace, writer: &mut (dyn Write + Send)) -> Result<()> {
+    let visibility = if new.private {
+        "private (creator only)"
+    } else {
+        "site default permissions"
+    };
+    let description = terminal::line(new.description.as_deref().unwrap_or("-"));
+    let body = terminal::json(&serde_json::to_string_pretty(&new.body())?);
+    let lines = [
+        "Dry run — would create space:".to_string(),
+        format!("  Key:          {}", terminal::line(&new.key)),
+        format!("  Name:         {}", terminal::line(&new.name)),
+        format!("  Visibility:   {visibility}"),
+        format!("  Description:  {description}"),
+        String::new(),
+        format!("POST {}", NewSpace::PATH),
+        body,
+    ];
+    safe_writeln!(writer, "{}", lines.join("\n"))?;
+    Ok(())
+}
+
+/// Updates a Confluence space's name, description or homepage.
+#[derive(Parser)]
+pub struct UpdateCommand {
+    /// Space key (e.g. `ENG`) or space ID (all digits). Also takes a URL in the space.
+    #[arg(value_parser = pasted_url::space_key)]
+    pub space: String,
+
+    /// New display name for the space (at most 200 characters).
+    #[arg(long)]
+    pub name: Option<String>,
+
+    /// New plain-text description for the space; pass `""` to clear it.
+    #[arg(long)]
+    pub description: Option<String>,
+
+    /// ID of a published page in the space to set as its homepage. Also takes its URL.
+    #[arg(long, value_name = "PAGE_ID", value_parser = pasted_url::page_id)]
+    pub homepage: Option<String>,
+
+    /// Sends the update even when the space already has the requested name,
+    /// description and homepage.
+    #[arg(long)]
+    pub allow_unchanged: bool,
+
+    /// Reads the space, validates any new homepage, and prints the request
+    /// without updating the space.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Output format.
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table)]
+    pub output: OutputFormat,
+}
+
+impl UpdateCommand {
+    /// Builds the [`SpaceUpdateInput`] from the command's flags.
+    fn input(&self) -> SpaceUpdateInput {
+        SpaceUpdateInput {
+            name: self.name.clone(),
+            description: self.description.clone(),
+            homepage_id: self.homepage.clone(),
+        }
+    }
+
+    /// Executes the update command.
+    pub async fn execute(self) -> Result<()> {
+        let input = self.input();
+        input.validate()?;
+        let (client, _instance_url) = create_client()?;
+        let api = ConfluenceApi::new(client);
+        let mut out = io::stdout();
+        self.run_with_io(&api, &mut out).await
+    }
+
+    /// Plans and sends the space update, or prints the dry-run preview.
+    pub(crate) async fn run_with_io(
+        &self,
+        api: &ConfluenceApi,
+        writer: &mut (dyn Write + Send),
+    ) -> Result<()> {
+        let input = self.input();
+        input.validate()?;
+        let plan = api
+            .plan_space_update(&self.space, &input, self.allow_unchanged)
+            .await?;
+        if self.dry_run {
+            return write_update_dry_run(&plan, writer);
+        }
+        if plan.unchanged {
+            safe_writeln!(writer, "{}", terminal::line(&plan.unchanged_message()))?;
+            return Ok(());
+        }
+        let saved = api.send_space_update(&plan).await?;
+        write_listing(&saved, &self.output, writer, || saved_space_listing(&saved))
+    }
+}
+
+/// Writes what a space update would send.
+fn write_update_dry_run(plan: &SpaceUpdatePlan, writer: &mut (dyn Write + Send)) -> Result<()> {
+    if plan.unchanged {
+        safe_writeln!(
+            writer,
+            "{}",
+            terminal::line(&plan.dry_run_unchanged_message())
+        )?;
+        return Ok(());
+    }
+    let body = terminal::json(&serde_json::to_string_pretty(&plan.body())?);
+    let homepage = terminal::line(plan.merged.space.homepage_id.as_deref().unwrap_or("-"));
+    let description = terminal::line(plan.merged.description.as_deref().unwrap_or("-"));
+    let lines = [
+        format!(
+            "Dry run — would update space {} (ID {}):",
+            terminal::line(&plan.current.space.key),
+            terminal::line(&plan.current.space.id)
+        ),
+        format!(
+            "  Name:         {}",
+            terminal::line(&plan.merged.space.name)
+        ),
+        format!("  Homepage:     {homepage}"),
+        format!("  Description:  {description}"),
+        String::new(),
+        format!("PUT {}", plan.path()?),
+        body,
+    ];
+    safe_writeln!(writer, "{}", lines.join("\n"))?;
+    Ok(())
+}
+
+/// Formats a [`SavedSpace`] across `table`, `csv` and `plain`.
+fn saved_space_listing(s: &SavedSpace) -> Listing {
+    let fields = saved_space_fields(s);
+    let mut table = Table::fields(fields.map(|(name, value)| (name, Cell::optional(value))));
+    table.push(vec![
+        "Description".into(),
+        Cell::optional(s.description.as_deref()),
+    ]);
+    table.push(vec!["URL".into(), Cell::optional(s.url.as_deref())]);
+    Listing::new(table).text(saved_space_text(s))
+}
+
+/// Single-valued fields of a [`SavedSpace`].
+fn saved_space_fields(s: &SavedSpace) -> [(&'static str, Option<&str>); 6] {
+    let space = &s.space;
+    [
+        ("ID", Some(space.id.as_str())),
+        ("Key", Some(space.key.as_str())),
+        ("Name", Some(space.name.as_str())),
+        ("Type", Some(space.type_.as_str())),
+        ("Status", Some(space.status.as_str())),
+        ("Homepage", space.homepage_id.as_deref()),
+    ]
+}
+
+/// Labelled-line view of a [`SavedSpace`] for `-o table`.
+fn saved_space_text(s: &SavedSpace) -> String {
+    let mut text = String::new();
+    for (name, value) in saved_space_fields(s) {
+        let value = terminal::line(value.unwrap_or("-"));
+        text.push_str(&format!("{:<13}{value}\n", format!("{name}:")));
+    }
+    let description = terminal::block(s.description.as_deref().unwrap_or("-"));
+    let description = description
+        .lines()
+        .collect::<Vec<_>>()
+        .join(&format!("\n{:13}", ""));
+    text.push_str(&format!("{:<13}{description}\n", "Description:"));
+    let url = terminal::line(s.url.as_deref().unwrap_or("-"));
+    text.push_str(&format!("{:<13}{url}\n", "URL:"));
+    text
+}
+
+/// Permanently deletes a Confluence space.
+#[derive(Parser)]
+pub struct DeleteCommand {
+    /// Space key (e.g. `ENG`) or space ID (all digits). Also takes a URL in the space.
+    #[arg(value_parser = pasted_url::space_key)]
+    pub space: String,
+
+    /// Skips the confirmation prompt.
+    #[arg(long)]
+    pub force: bool,
+
+    /// Reads the space and prints what would be deleted without deleting it.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Prints the task ID instead of waiting for the deletion task to finish;
+    /// check it with `jiraiya confluence long-task status`.
+    #[arg(long)]
+    pub no_wait: bool,
+}
+
+impl DeleteCommand {
+    /// Executes the delete command.
+    pub async fn execute(self) -> Result<()> {
+        let (client, _instance_url) = create_client()?;
+        let api = ConfluenceApi::new(client);
+        let mut reader = io::BufReader::new(io::stdin());
+        let mut writer = io::stdout();
+        self.run_with_io(&api, WaitPolicy::default(), &mut reader, &mut writer)
+            .await
+    }
+
+    /// Plans, confirms, rechecks and executes the space delete, waiting for the
+    /// Confluence long-running task unless `--no-wait` is set.
+    pub(crate) async fn run_with_io(
+        &self,
+        api: &ConfluenceApi,
+        wait: WaitPolicy,
+        reader: &mut (dyn BufRead + Send),
+        writer: &mut (dyn Write + Send),
+    ) -> Result<()> {
+        let mut plan = api.plan_space_delete(&self.space).await.map_err(|e| {
+            if self.dry_run {
+                e.context(format!("Deleting space {} would be refused", self.space))
+            } else {
+                e
+            }
+        })?;
+        let named = terminal::line(&plan.named());
+        let prompt = format!("Delete {named} permanently? {SPACE_DELETE_CONSEQUENCES} [y/N] ");
+        let dry_run_message = format!(
+            "Would delete {named} permanently. {SPACE_DELETE_CONSEQUENCES}\n\nDELETE {}",
+            plan.path()?
+        );
+        let outcome = guard_destructive_with_io(
+            &GuardOptions {
+                prompt: &prompt,
+                dry_run_message: &dry_run_message,
+                force: self.force,
+                dry_run: self.dry_run,
+            },
+            reader,
+            writer,
+        )?;
+        if outcome != GuardOutcome::Proceed {
+            return Ok(());
+        }
+        if !self.force {
+            match api.plan_space_delete(&plan.space.space.id).await {
+                Ok(again) => {
+                    plan.recheck(Ok(again.clone()))?;
+                    plan = again;
+                }
+                Err(err) => plan.recheck(Err(err))?,
+            }
+        }
+        let task_id = api.send_space_delete(&plan).await?;
+        let named = terminal::line(&plan.named());
+        if self.no_wait {
+            safe_writeln!(
+                writer,
+                "Started deleting {named} permanently as Confluence task {task_id}. Check it with \
+                 `jiraiya confluence long-task status {task_id}`."
+            )?;
+            return Ok(());
+        }
+        safe_writeln!(
+            writer,
+            "Started deleting {named} permanently as Confluence task {task_id}."
+        )?;
+        let task = api
+            .wait_for_long_task(&task_id, wait.interval, wait.timeout)
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "{e:#}. The space deletion may still be running: check it with `jiraiya \
+                     confluence long-task status {task_id}`."
+                )
+            })?;
+        if let Some(why) = api.check_space_deleted(&plan, &task, wait.interval).await {
+            bail!(why);
+        }
+        safe_writeln!(writer, "Deleted {named} permanently.")?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1127,6 +1509,599 @@ mod tests {
         assert!(
             text.ends_with("Description: x\n             Permitted operations:\n"),
             "{text}"
+        );
+    }
+
+    // ── Create / Update / Delete subcommands ─────────────────────────
+
+    const FAST_WAIT: WaitPolicy = WaitPolicy {
+        interval: std::time::Duration::from_millis(1),
+        timeout: std::time::Duration::from_secs(5),
+    };
+
+    #[tokio::test]
+    async fn create_command_dry_run_and_execute_format_all_outputs() {
+        use serde_json::json;
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/spaces"))
+            .and(query_param("keys", "OPS"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "results": [] })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/wiki/api/v2/spaces"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "id": "77",
+                "key": "OPS",
+                "name": "Operations",
+                "type": "personal",
+                "status": "current",
+                "homepageId": "700",
+                "description": { "plain": { "value": "Runbooks\nLine 2", "representation": "plain" } },
+                "_links": { "webui": "/spaces/OPS" }
+            })))
+            .mount(&server)
+            .await;
+
+        let client =
+            crate::atlassian::client::AtlassianClient::new(&server.uri(), "u@t.com", "tok")
+                .unwrap();
+        let api = ConfluenceApi::new(client);
+
+        let dry = CreateCommand::try_parse_from([
+            "create",
+            "--key",
+            "OPS",
+            "--name",
+            "Operations",
+            "--description",
+            "Runbooks",
+            "--private",
+            "--dry-run",
+        ])
+        .unwrap();
+        let mut out = Vec::new();
+        dry.run_with_io(&api, &mut out).await.unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("Dry run — would create space:"), "{out}");
+        assert!(out.contains("private (creator only)"), "{out}");
+        assert!(out.contains("POST /wiki/api/v2/spaces"), "{out}");
+
+        for (flag, prefix) in [
+            ("table", "ID:          77\n"),
+            ("csv", "FIELD,VALUE\r\nID,77\r\n"),
+            ("plain", "ID\t77\n"),
+            ("json", "{\n"),
+            ("yaml", "id: "),
+            ("yamls", "---\n"),
+            ("jsonl", "{\""),
+        ] {
+            let cmd = CreateCommand::try_parse_from([
+                "create",
+                "--key",
+                "OPS",
+                "--name",
+                "Operations",
+                "-o",
+                flag,
+            ])
+            .unwrap();
+            let mut buf = Vec::new();
+            cmd.run_with_io(&api, &mut buf).await.unwrap();
+            let rendered = String::from_utf8(buf).unwrap();
+            assert!(rendered.starts_with(prefix), "{flag}: {rendered}");
+        }
+    }
+
+    #[tokio::test]
+    async fn update_command_handles_empty_flags_dry_run_unchanged_and_write() {
+        use serde_json::json;
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // Empty flags fail before touching credentials.
+        let guard = crate::atlassian::auth::test_util::EnvGuard::take();
+        let home = guard.clear_credentials();
+        let empty = UpdateCommand::try_parse_from(["update", "ENG"]).unwrap();
+        assert!(empty
+            .execute()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Give at least one field"));
+        drop(home);
+        drop(guard);
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/spaces"))
+            .and(query_param("keys", "ENG"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "results": [{
+                    "id": "98",
+                    "key": "ENG",
+                    "name": "Engineering",
+                    "type": "global",
+                    "status": "current",
+                    "homepageId": "100"
+                }]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/spaces/98"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "98",
+                "key": "ENG",
+                "name": "Engineering",
+                "type": "global",
+                "status": "current",
+                "homepageId": "100",
+                "description": { "plain": { "value": "Docs", "representation": "plain" } },
+                "_links": { "webui": "/spaces/ENG" }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/wiki/rest/api/space/ENG"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": 98,
+                "key": "ENG",
+                "name": "Platform",
+                "type": "global",
+                "status": "current"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client =
+            crate::atlassian::client::AtlassianClient::new(&server.uri(), "u@t.com", "tok")
+                .unwrap();
+        let api = ConfluenceApi::new(client);
+
+        // Unchanged dry-run and non-dry-run skip PUT.
+        for args in [
+            &["update", "ENG", "--name", "Engineering", "--dry-run"][..],
+            &["update", "ENG", "--name", "Engineering"][..],
+        ] {
+            let cmd = UpdateCommand::try_parse_from(args).unwrap();
+            let mut out = Vec::new();
+            cmd.run_with_io(&api, &mut out).await.unwrap();
+            let out = String::from_utf8(out).unwrap();
+            assert!(out.contains("already has the requested settings"), "{out}");
+        }
+
+        // Changed dry-run shows PUT request.
+        let dry =
+            UpdateCommand::try_parse_from(["update", "ENG", "--name", "Platform", "--dry-run"])
+                .unwrap();
+        let mut out = Vec::new();
+        dry.run_with_io(&api, &mut out).await.unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("PUT /wiki/rest/api/space/ENG"), "{out}");
+
+        // Real update sends PUT and prints updated space.
+        let upd = UpdateCommand::try_parse_from(["update", "ENG", "--name", "Platform"]).unwrap();
+        let mut out = Vec::new();
+        upd.run_with_io(&api, &mut out).await.unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("Name:        Platform\n"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn delete_command_handles_dry_run_prompt_recheck_no_wait_and_wait() {
+        use serde_json::json;
+        use std::io::Cursor;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        // First 3 reads return `current` (dry-run, prompt read, recheck read); 4th returns 404.
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/spaces/98"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "98",
+                "key": "ENG",
+                "name": "Engineering",
+                "type": "global",
+                "status": "current",
+            })))
+            .up_to_n_times(3)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/spaces/98"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/wiki/rest/api/space/ENG"))
+            .respond_with(ResponseTemplate::new(202).set_body_json(json!({ "id": "88" })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/rest/api/longtask/88"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "88",
+                "finished": true,
+                "successful": true,
+                "percentageComplete": 100
+            })))
+            .mount(&server)
+            .await;
+
+        let client =
+            crate::atlassian::client::AtlassianClient::new(&server.uri(), "u@t.com", "tok")
+                .unwrap();
+        let api = ConfluenceApi::new(client);
+
+        // Dry run sends no DELETE.
+        let dry = DeleteCommand::try_parse_from(["delete", "98", "--dry-run", "--force"]).unwrap();
+        let mut out = Vec::new();
+        dry.run_with_io(&api, FAST_WAIT, &mut Cursor::new(b""), &mut out)
+            .await
+            .unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(
+            out.contains("Would delete space ENG (Engineering) permanently."),
+            "{out}"
+        );
+        assert!(out.contains("DELETE /wiki/rest/api/space/ENG"), "{out}");
+
+        // Interactive `y` rechecks space 98, sends DELETE, polls task 88, and confirms 404.
+        let del = DeleteCommand::try_parse_from(["delete", "98"]).unwrap();
+        let mut out = Vec::new();
+        del.run_with_io(&api, FAST_WAIT, &mut Cursor::new(b"y\n"), &mut out)
+            .await
+            .unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(
+            out.contains(
+                "Started deleting space ENG (Engineering) permanently as Confluence task 88."
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains("Deleted space ENG (Engineering) permanently."),
+            "{out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_command_refuses_changed_space_after_prompt_and_supports_no_wait() {
+        use serde_json::json;
+        use std::io::Cursor;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/spaces/98"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "98", "key": "ENG", "name": "Before", "type": "global", "status": "current"
+            })))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/spaces/98"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "98", "key": "ENG", "name": "After", "type": "global", "status": "current"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/wiki/rest/api/space/ENG"))
+            .respond_with(ResponseTemplate::new(202).set_body_json(json!({ "id": "89" })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client =
+            crate::atlassian::client::AtlassianClient::new(&server.uri(), "u@t.com", "tok")
+                .unwrap();
+        let api = ConfluenceApi::new(client);
+
+        // Prompted delete aborts on recheck when name changed from Before -> After.
+        let prompted = DeleteCommand::try_parse_from(["delete", "98"]).unwrap();
+        let mut out = Vec::new();
+        let err = prompted
+            .run_with_io(&api, FAST_WAIT, &mut Cursor::new(b"y\n"), &mut out)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("changed while you were asked"), "{err}");
+
+        // `--force --no-wait` skips prompt and returns task ID without polling.
+        let nowait =
+            DeleteCommand::try_parse_from(["delete", "98", "--force", "--no-wait"]).unwrap();
+        let mut out = Vec::new();
+        nowait
+            .run_with_io(&api, FAST_WAIT, &mut Cursor::new(b""), &mut out)
+            .await
+            .unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(
+            out.contains("jiraiya confluence long-task status 89"),
+            "{out}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn create_update_and_delete_execute_through_space_command_dispatch() {
+        use serde_json::json;
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let guard = crate::atlassian::auth::test_util::EnvGuard::take();
+        let home = guard.clear_credentials();
+
+        assert!(
+            CreateCommand::try_parse_from(["create", "--key", "OPS", "--name", "Ops"])
+                .unwrap()
+                .execute()
+                .await
+                .is_err()
+        );
+        assert!(
+            UpdateCommand::try_parse_from(["update", "OPS", "--name", "Ops"])
+                .unwrap()
+                .execute()
+                .await
+                .is_err()
+        );
+        assert!(DeleteCommand::try_parse_from(["delete", "OPS", "--force"])
+            .unwrap()
+            .execute()
+            .await
+            .is_err());
+        drop(home);
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/spaces"))
+            .and(query_param("keys", "OPS"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "results": [] })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/spaces/77"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "77", "key": "OPS", "name": "Ops", "type": "global", "status": "current"
+            })))
+            .mount(&server)
+            .await;
+
+        let _creds = guard.set_credentials(&server.uri());
+        for sub in [
+            SpaceSubcommands::Create(
+                CreateCommand::try_parse_from([
+                    "create",
+                    "--key",
+                    "OPS",
+                    "--name",
+                    "Ops",
+                    "--dry-run",
+                ])
+                .unwrap(),
+            ),
+            SpaceSubcommands::Update(
+                UpdateCommand::try_parse_from(["update", "77", "--name", "Renamed", "--dry-run"])
+                    .unwrap(),
+            ),
+            SpaceSubcommands::Delete(
+                DeleteCommand::try_parse_from(["delete", "77", "--dry-run"]).unwrap(),
+            ),
+        ] {
+            let result = SpaceCommand { command: sub }.execute().await;
+            assert!(result.is_ok(), "{result:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_command_covers_missing_recheck_error_timeout_and_shortfall() {
+        use serde_json::json;
+        use std::io::Cursor;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let bare = SavedSpace {
+            space: ConfluenceSpace {
+                id: "1".to_string(),
+                key: "OPS".to_string(),
+                name: "Ops".to_string(),
+                type_: "global".to_string(),
+                status: "current".to_string(),
+                homepage_id: None,
+            },
+            description: None,
+            url: None,
+        };
+        let rendered = saved_space_listing(&bare).table_view();
+        assert!(rendered.contains("Homepage:    -\n"), "{rendered}");
+        assert!(rendered.contains("Description: -\n"), "{rendered}");
+        assert!(rendered.contains("URL:         -\n"), "{rendered}");
+
+        // 1. Missing space with and without `--dry-run`.
+        let empty_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/spaces/404"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&empty_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/spaces"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "results": [] })))
+            .mount(&empty_server)
+            .await;
+        let empty_api = ConfluenceApi::new(
+            crate::atlassian::client::AtlassianClient::new(&empty_server.uri(), "u@t.com", "tok")
+                .unwrap(),
+        );
+        let dry_err = DeleteCommand::try_parse_from(["delete", "404", "--dry-run"])
+            .unwrap()
+            .run_with_io(
+                &empty_api,
+                FAST_WAIT,
+                &mut Cursor::new(b""),
+                &mut Vec::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{dry_err:#}").contains("Deleting space 404 would be refused"),
+            "{dry_err:#}"
+        );
+        let live_err = DeleteCommand::try_parse_from(["delete", "404", "--force"])
+            .unwrap()
+            .run_with_io(
+                &empty_api,
+                FAST_WAIT,
+                &mut Cursor::new(b""),
+                &mut Vec::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{live_err:#}").contains("Space 404 does not exist"),
+            "{live_err:#}"
+        );
+
+        // 2. Recheck fails with 404 when space disappears during prompt.
+        let vanish_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/spaces/98"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "98", "key": "ENG", "name": "Eng", "type": "global", "status": "current"
+            })))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&vanish_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/spaces/98"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&vanish_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/spaces"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "results": [] })))
+            .mount(&vanish_server)
+            .await;
+        let vanish_api = ConfluenceApi::new(
+            crate::atlassian::client::AtlassianClient::new(&vanish_server.uri(), "u@t.com", "tok")
+                .unwrap(),
+        );
+        let recheck_err = DeleteCommand::try_parse_from(["delete", "98"])
+            .unwrap()
+            .run_with_io(
+                &vanish_api,
+                FAST_WAIT,
+                &mut Cursor::new(b"y\n"),
+                &mut Vec::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{recheck_err:#}")
+                .contains(crate::atlassian::delete_target::UNREAD_AFTER_ANSWER),
+            "{recheck_err:#}"
+        );
+
+        // 3. Long-task timeout reports `jiraiya confluence long-task status`.
+        let slow_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/spaces/98"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "98", "key": "ENG", "name": "Eng", "type": "global", "status": "current"
+            })))
+            .mount(&slow_server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/wiki/rest/api/space/ENG"))
+            .respond_with(ResponseTemplate::new(202).set_body_json(json!({ "id": "90" })))
+            .mount(&slow_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/rest/api/longtask/90"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({ "id": "90", "finished": false })),
+            )
+            .mount(&slow_server)
+            .await;
+        let slow_api = ConfluenceApi::new(
+            crate::atlassian::client::AtlassianClient::new(&slow_server.uri(), "u@t.com", "tok")
+                .unwrap(),
+        );
+        let zero_wait = WaitPolicy {
+            interval: std::time::Duration::from_millis(1),
+            timeout: std::time::Duration::ZERO,
+        };
+        let timeout_err = DeleteCommand::try_parse_from(["delete", "98", "--force"])
+            .unwrap()
+            .run_with_io(&slow_api, zero_wait, &mut Cursor::new(b""), &mut Vec::new())
+            .await
+            .unwrap_err();
+        assert!(
+            timeout_err
+                .to_string()
+                .contains("jiraiya confluence long-task status 90"),
+            "{timeout_err}"
+        );
+
+        // 4. Finished task that leaves space present bails with shortfall.
+        let leftover_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/spaces/98"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "98", "key": "ENG", "name": "Eng", "type": "global", "status": "current"
+            })))
+            .mount(&leftover_server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/wiki/rest/api/space/ENG"))
+            .respond_with(ResponseTemplate::new(202).set_body_json(json!({ "id": "91" })))
+            .mount(&leftover_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/rest/api/longtask/91"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "91",
+                "finished": true,
+                "successful": true,
+                "percentageComplete": 100
+            })))
+            .mount(&leftover_server)
+            .await;
+        let leftover_api = ConfluenceApi::new(
+            crate::atlassian::client::AtlassianClient::new(
+                &leftover_server.uri(),
+                "u@t.com",
+                "tok",
+            )
+            .unwrap(),
+        );
+        let shortfall_err = DeleteCommand::try_parse_from(["delete", "98", "--force"])
+            .unwrap()
+            .run_with_io(
+                &leftover_api,
+                FAST_WAIT,
+                &mut Cursor::new(b""),
+                &mut Vec::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            shortfall_err.to_string().contains("still reads as current"),
+            "{shortfall_err}"
         );
     }
 }

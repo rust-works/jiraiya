@@ -545,7 +545,7 @@ mod tests {
     /// Argument names that hold a key or ID in this CLI. An argument with one
     /// of these names must take a URL through a parser here
     /// (rust-works/jiraiya#440), unless [`NOT_URL`] lists it.
-    const NAMES: [&str; 22] = [
+    const NAMES: [&str; 23] = [
         "project",
         "filter",
         "filter_id",
@@ -563,6 +563,7 @@ mod tests {
         "sprint_id",
         "page_id",
         "page",
+        "homepage",
         "blog_post",
         "space",
         "space_key",
@@ -573,11 +574,13 @@ mod tests {
     /// Arguments with a name in [`NAMES`] that hold no issue, page, blog
     /// post, space, board, sprint, filter or project: command path and
     /// argument.
-    const NOT_URL: [(&str, &str); 8] = [
+    const NOT_URL: [(&str, &str); 9] = [
         // A filename filter.
         ("jiraiya jira attachment download", "filter"),
         // A comment ID.
         ("jiraiya confluence comment replies", "id"),
+        // A new space's key.
+        ("jiraiya confluence space create", "key"),
         // Task IDs.
         ("jiraiya confluence task get", "id"),
         ("jiraiya confluence task complete", "id"),
