@@ -194,9 +194,7 @@ mod tests {
             }
             let mut argv = vec!["jiraiya".to_string()];
             argv.extend(shlex::split(quoted).unwrap());
-            if let Err(error) = crate::cli::Cli::try_parse_from(&argv) {
-                panic!("`{quoted}` is not a command: {error}");
-            }
+            crate::cli::Cli::try_parse_from(&argv).expect(quoted);
         }
     }
 
@@ -211,10 +209,7 @@ mod tests {
             let named = named.split(')').next().unwrap();
             let mut quoted = named.split('`').skip(1).step_by(2);
             let name = quoted.next().unwrap();
-            let tool = tools
-                .iter()
-                .find(|tool| tool.name == name)
-                .unwrap_or_else(|| panic!("no tool {name}"));
+            let tool = tools.iter().find(|tool| tool.name == name).expect(name);
             for argument in quoted {
                 let argument = argument.split(':').next().unwrap();
                 assert!(
@@ -372,15 +367,16 @@ mod tests {
         let mut chunk = [0u8; 4096];
         loop {
             let text = String::from_utf8_lossy(&read).into_owned();
-            if let Some((head, rest)) = text.split_once("\r\n\r\n") {
+            let whole = text.split_once("\r\n\r\n").is_some_and(|(head, body)| {
                 let length = head
                     .lines()
                     .filter_map(|line| line.split_once(':'))
                     .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
                     .map_or(0, |(_, value)| value.trim().parse::<usize>().unwrap());
-                if rest.len() >= length {
-                    return text;
-                }
+                body.len() >= length
+            });
+            if whole {
+                return text;
             }
             let count = socket.read(&mut chunk).await.unwrap();
             assert!(count > 0, "the request ended early: {text}");
