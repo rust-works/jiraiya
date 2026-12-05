@@ -719,9 +719,10 @@ fn check_bulk_components(
 /// for what they give in Fix versions, Affects versions or Components: a
 /// version ID that is none of the project's ([`check_bulk_versions`]), an
 /// archived version set or added, a component name, or component IDs of which
-/// none is the project's ([`check_bulk_components`]). Removing an archived version is left
-/// to Jira, which in a company-managed project completes the task and keeps the
-/// version, so it is warned of instead ([`warn_of_bulk_kept_versions`]).
+/// none is the project's ([`check_bulk_components`]). Removing an archived
+/// version is left to Jira, which in a company-managed project completes the
+/// task and keeps the version, so it is warned of instead
+/// ([`warn_of_bulk_kept_versions`]).
 ///
 /// Only an edit that gives such an ID reads anything: the project of the first
 /// of `keys`, the issues edited (Jira bulk edits these fields only on issues of
