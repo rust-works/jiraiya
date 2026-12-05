@@ -2489,7 +2489,7 @@ jiraiya jira read PROJ-123 --section "## Steps"
   not matter. A section file with no `digest`, as an earlier version of jiraiya
   wrote, still replaces the section, with a warning that it cannot be checked.
 - `--section` outputs JFM only. It goes with `--version` and `--out-file`, and
-  not with `--rendered` or `--format adf`. `jira read --section` takes one key,
+  not with `--rendered`, `--format adf` or `--format storage`. `jira read --section` takes one key,
   and not `--fields` or `--all-fields`.
 
 The full rules are in [section reads](specs/jfm.md#section-reads).
