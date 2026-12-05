@@ -174,6 +174,31 @@ impl ConfluenceRestrictions {
     }
 }
 
+/// What messages call content of the type Confluence names `content_type`:
+/// `content` when it names none.
+pub(crate) fn content_noun(content_type: Option<&str>) -> &str {
+    match content_type {
+        Some(content_type) if content_type == ConfluenceContentType::BlogPost.as_str() => {
+            ConfluenceContentType::BlogPost.noun()
+        }
+        Some(content_type) => content_type,
+        None => "content",
+    }
+}
+
+/// A response of `GET /wiki/rest/api/content/{id}/restriction?expand=content`,
+/// read for what is restricted alone.
+#[derive(Deserialize)]
+struct RestrictedContentPage {
+    results: Vec<RestrictedContentEntry>,
+}
+
+#[derive(Deserialize)]
+struct RestrictedContentEntry {
+    #[serde(default)]
+    content: Option<RawContent>,
+}
+
 /// The v2 collection serving `content_type`, for content of the page tree.
 fn tree_collection(content_type: &str) -> Option<&'static str> {
     TREE_COLLECTIONS
@@ -236,6 +261,31 @@ impl ConfluenceApi {
             restrictions: read.restrictions,
             inherited,
         })
+    }
+
+    /// The type of content `content_id`, as the read of its restrictions
+    /// gives it, or `None` when that does not say. The read answers for every
+    /// type of content that has restrictions, and 404 for content that is not
+    /// there or is in the trash.
+    pub(super) async fn restricted_content_type(&self, content_id: &str) -> Result<Option<String>> {
+        let url = format!(
+            "{}/restriction?expand=content",
+            self.content_url(content_id)?
+        );
+        let response = self
+            .client
+            .get_json(&url)
+            .await
+            .context("Failed to fetch Confluence content restrictions")?;
+        let page: RestrictedContentPage = AtlassianClient::parse_json(
+            AtlassianClient::ensure_success(response).await?,
+            "Failed to parse Confluence content restrictions",
+        )
+        .await?;
+        Ok(page
+            .results
+            .into_iter()
+            .find_map(|entry| entry.content?.content_type))
     }
 
     /// The restrictions of one content, following each full list of users or

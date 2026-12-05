@@ -551,7 +551,7 @@ pub struct ConfluenceSpaceGetParams {
 /// Parameters for the `confluence_restriction_get` tool.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ConfluenceRestrictionGetParams {
-    /// Confluence page (content) ID.
+    /// ID of a Confluence page, blog post, folder or other content.
     pub content_id: String,
     /// When true, also return as `inherited` the view restrictions of the
     /// ancestors that have one. Reads the ancestors, and the restrictions of
@@ -567,7 +567,7 @@ pub struct ConfluenceRestrictionGetParams {
 /// Parameters for the `confluence_restriction_grant` tool.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ConfluenceRestrictionSubjectParams {
-    /// Confluence page (content) ID.
+    /// ID of a Confluence page, blog post, folder or other content.
     pub content_id: String,
     /// Operation the restriction applies to — `"read"` or `"update"`.
     pub operation: String,
@@ -585,7 +585,7 @@ pub struct ConfluenceRestrictionSubjectParams {
 /// Parameters for the `confluence_restriction_revoke` tool.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ConfluenceRestrictionRevokeParams {
-    /// Confluence page (content) ID.
+    /// ID of a Confluence page, blog post, folder or other content.
     pub content_id: String,
     /// Operation the restriction applies to — `"read"` or `"update"`.
     pub operation: String,
@@ -2884,7 +2884,7 @@ fn restriction_result(subject: &RestrictionSubject, unchanged: Option<String>) -
     to_yaml(&result)
 }
 
-/// Grants a user or group a page restriction and returns YAML `{status: ok}`
+/// Grants a user or group a content restriction and returns YAML `{status: ok}`
 /// (with the group it resolved, for a group).
 pub async fn grant_restriction_result(
     api: &ConfluenceApi,
@@ -2899,10 +2899,10 @@ pub async fn grant_restriction_result(
     restriction_result(&subject, None)
 }
 
-/// Revokes a user's or group's page restriction and returns YAML
+/// Revokes a user's or group's content restriction and returns YAML
 /// `{status: ok}` (with the group it resolved, for a group).
 ///
-/// Whether the restriction is in place is read first. For one that is not,
+/// What the content is and whether the restriction is in place are read first. For one that is not,
 /// nothing is sent and the result says `changed: false`: Confluence answers its
 /// removal with a 404 (rust-works/jiraiya#709).
 ///
@@ -2919,15 +2919,21 @@ pub async fn revoke_restriction_result(
 ) -> Result<String> {
     if !confirm && !dry_run {
         anyhow::bail!(
-            "Refusing to revoke a restriction on page {content_id}: pass `confirm: true` to authorise this destructive operation."
+            "Refusing to revoke a restriction on content {content_id}: pass `confirm: true` to authorise this destructive operation."
         );
     }
     let restriction = api
         .resolve_restriction(content_id, operation, account_id, group)
         .await?;
     let who = restriction.subject.label();
-    if !api.restriction_in_place(content_id, &restriction).await? {
-        let none = format!("Page {content_id} has no {operation} restriction for {who}");
+    let target = api
+        .restriction_removal_target(content_id, &restriction)
+        .await?;
+    if !target.in_place {
+        let none = format!(
+            "{} has no {operation} restriction for {who}",
+            capitalised(&target.name)
+        );
         return if dry_run {
             dry_run_no_change_yaml(format!("{none}; nothing would be revoked."))
         } else {
@@ -2940,7 +2946,8 @@ pub async fn revoke_restriction_result(
     if dry_run {
         return dry_run_outcome_yaml(
             format!(
-                "The {operation} restriction on page {content_id} from {who} would be revoked."
+                "The {operation} restriction on {} from {who} would be revoked.",
+                target.name
             ),
             "DELETE",
             request_path(restriction.url()),
@@ -3685,8 +3692,8 @@ impl JiraiyaServer {
 
     /// Tool: grant a user/group a restriction for an operation.
     #[tool(
-        description = "Grant a user or group a read/update restriction on a Confluence page. \
-                       `operation` is `\"read\"` or `\"update\"`; supply exactly one of \
+        description = "Grant a user or group a read/update restriction on a Confluence page, blog \
+                       post or folder. `operation` is `\"read\"` or `\"update\"`; supply exactly one of \
                        `account_id` or `group`. `group` is a group ID or name; a name is \
                        looked up, and must match exactly one group (find it with \
                        `confluence_group_search`). Returns YAML `{status: ok}`, plus \
@@ -3723,14 +3730,16 @@ impl JiraiyaServer {
 
     /// Tool: revoke a user/group restriction for an operation.
     #[tool(
-        description = "Revoke a user's or group's read/update restriction on a Confluence page. \
-                       `operation` is `\"read\"` or `\"update\"`; supply exactly one of \
-                       `account_id` or `group`. `group` is a group ID or name; a name is \
-                       looked up, and must match exactly one group. Revoking can widen who \
-                       sees or edits the page: requires `confirm: true`. Reads whether the \
-                       restriction is in place first. Returns YAML `{status: ok}`, plus \
-                       `group: {id, name}` for a group; when the restriction is not in place \
-                       nothing is sent, and the result adds `changed: false` and a `message`. \
+        description = "Revoke a user's or group's read/update restriction on a Confluence page, \
+                       blog post or folder. `operation` is `\"read\"` or `\"update\"`; supply \
+                       exactly one of `account_id` or `group`. `group` is a group ID or name; \
+                       a name is looked up, and must match exactly one group. Revoking can \
+                       widen who sees or edits the content: requires `confirm: true`. Reads \
+                       what the content is and whether the restriction is in place first, and \
+                       fails for trashed content, whose restrictions Confluence does not give. \
+                       Returns YAML `{status: ok}`, plus `group: {id, name}` for a group; when \
+                       the restriction is not in place nothing is sent, and the result adds \
+                       `changed: false` and a `message`. \
                        Set `dry_run: true` (no `confirm` needed) to make the same read and \
                        return the request that would be sent (`outcome`, method, path), or \
                        `changed: false` when the restriction is not in place, without \
@@ -12878,15 +12887,7 @@ mod tests {
             serde_json::json!({}),
         )
         .await;
-        crate::test_support::mount_delete_target(
-            &server,
-            "/wiki/api/v2/pages/12345",
-            serde_json::json!({
-                "id": "12345", "title": "Plan", "status": "current", "spaceId": "1",
-                "version": {"number": 1}
-            }),
-        )
-        .await;
+        crate::test_support::mount_restricted_content(&server, "12345", "folder").await;
         let api = phase2d_mock_api(&server);
 
         let yaml =
@@ -12895,7 +12896,7 @@ mod tests {
                 .unwrap();
         assert!(
             yaml.contains(
-                "The read restriction on page 12345 from group devs (g-1) would be revoked."
+                "The read restriction on folder 12345 from group devs (g-1) would be revoked."
             ),
             "{yaml}"
         );
@@ -12920,7 +12921,7 @@ mod tests {
         assert_eq!(
             yaml,
             format!(
-                "dry_run: true\noutcome: Page 12345 has no update restriction for user \
+                "dry_run: true\noutcome: Folder 12345 has no update restriction for user \
                  {DRY_RUN_ACCOUNT}; nothing would be revoked.\nchanged: false\n"
             )
         );
@@ -12928,21 +12929,13 @@ mod tests {
     }
 
     /// A confirmed revoke of a restriction that is not in place sends nothing
-    /// and succeeds, and one on a page that does not exist still fails
-    /// (rust-works/jiraiya#709).
+    /// and succeeds, on a folder as on a page (rust-works/jiraiya#796), and one
+    /// on content that does not exist still fails (rust-works/jiraiya#709).
     #[tokio::test]
     async fn a_confirmed_revoke_of_an_absent_restriction_sends_nothing() {
         let server = wiremock::MockServer::start().await;
         mount_devs_group(&server).await;
-        crate::test_support::mount_delete_target(
-            &server,
-            "/wiki/api/v2/pages/12345",
-            serde_json::json!({
-                "id": "12345", "title": "Plan", "status": "current", "spaceId": "1",
-                "version": {"number": 1}
-            }),
-        )
-        .await;
+        crate::test_support::mount_restricted_content(&server, "12345", "folder").await;
         let api = phase2d_mock_api(&server);
 
         let yaml =
@@ -12955,7 +12948,7 @@ mod tests {
             serde_json::json!({
                 "status": "ok",
                 "changed": false,
-                "message": "Page 12345 has no read restriction for group devs (g-1); nothing \
+                "message": "Folder 12345 has no read restriction for group devs (g-1); nothing \
                             was revoked.",
                 "group": {"id": "g-1", "name": "devs"},
             })
@@ -12973,7 +12966,9 @@ mod tests {
         .await
         .unwrap_err();
         assert!(
-            format!("{err:#}").contains("so nothing was revoked"),
+            format!("{err:#}").contains(
+                "Content 404 does not exist, or you cannot see it, so nothing was revoked"
+            ),
             "{err:#}"
         );
         assert!(crate::test_support::writes_sent(&server).await.is_empty());
@@ -15939,6 +15934,7 @@ mod tests {
         let _lock = env_lock();
         let srv = wiremock::MockServer::start().await;
         mount_devs_group(&srv).await;
+        crate::test_support::mount_restricted_content(&srv, "12345", "page").await;
         crate::test_support::mount_delete_target(
             &srv,
             "/wiki/rest/api/content/12345/restriction/byOperation/read/byGroupId/g-1",

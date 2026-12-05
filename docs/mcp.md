@@ -645,7 +645,7 @@ Each has a `title` (such as "Search Jira issues") and sets all four hints:
   `jira_link_parent` counts as a removal, since `remove: true` takes an
   issue out of its parent. That includes every
   [`confirm: true`](#confirm-true) tool, `confluence_restriction_grant` (a
-  restriction locks others out of the page), and every tool that can write a
+  restriction locks others out of the content), and every tool that can write a
   local file, since `overwrite` replaces one. Creates, adds, uploads, and
   changes of where something sits or what state it is in (rank, sprint and
   board moves, page moves, publishing a draft, releasing, unreleasing,
@@ -1178,10 +1178,12 @@ These behave as the CLI does:
   `include_email: true`. `inherited: true` adds `inherited`, the view
   restrictions of each ancestor that has one, as `confluence restriction get
   --inherited` does.
-- `confluence_restriction_revoke` reads whether the restriction is in place
-  first. When it is not, nothing is sent, and the result adds `changed: false`
-  and a `message` to `status: ok`. A user is not looked up, so an account ID
-  that names nobody is answered the same way.
+- `confluence_restriction_revoke` reads what the content is and whether the
+  restriction is in place first. When it is not, nothing is sent, and the
+  result adds `changed: false` and a `message` to `status: ok`. A user is not
+  looked up, so an account ID that names nobody is answered the same way.
+  Content that is missing, or in the trash, whose restrictions Confluence does
+  not give, fails the call.
 - `confluence_copy` returns the title of the new page. Confluence renames a
   copy whose title is taken, and `requested_title` then gives the one asked for.
   It takes `parent_id` (a page or folder) or `space_key` (the top of a space).
@@ -1391,7 +1393,7 @@ where that call would fail before writing. These read from the site:
 | `confluence_attachment_delete`  | the attachment                                                                                                                                                                                                    |
 | `confluence_label_remove`       | the page's or blog post's labels                                                                                                                                                                                  |
 | `confluence_watcher_remove`     | the watch                                                                                                                                                                                                         |
-| `confluence_restriction_revoke` | the restriction; the group, when one is given; the page or blog post, when there is no restriction                                                                                                                |
+| `confluence_restriction_revoke` | the content; the restriction; the group, when one is given; a page, blog post or folder that may be in the trash                                                                                                  |
 | `confluence_comment_reanchor`   | the page (or, with `blog: true`, the blog post) and its inline comments, and its editor draft                                                                                                                     |
 | `confluence_folder_create`      | the space; the folders that may hold the title; the parent                                                                                                                                                        |
 | `confluence_folder_delete`      | the folder's status                                                                                                                                                                                               |

@@ -292,7 +292,7 @@ pub enum ConfluenceSubcommands {
     Blog(blog::BlogCommand),
     /// Manages watchers on Confluence pages.
     Watcher(watcher::WatcherCommand),
-    /// Manages read/update restrictions on Confluence pages.
+    /// Manages read/update restrictions on Confluence pages, blog posts and folders.
     Restriction(restriction::RestrictionCommand),
     /// Lists, completes and reopens Confluence tasks (action items).
     Task(task::TaskCommand),

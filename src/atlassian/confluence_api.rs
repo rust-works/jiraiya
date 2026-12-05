@@ -162,8 +162,12 @@ pub use content_state::{
     AvailableState, ContentState, PageState, StateChange, StateRequest, StateSource, StateSpelling,
     StateTarget, STATE_CLI, STATE_MCP,
 };
-pub use delete_target::{partition_labels, AttachmentDeleteTarget, CommentDeleteTarget, OnReplies};
+pub use delete_target::{
+    partition_labels, AttachmentDeleteTarget, CommentDeleteTarget, OnReplies,
+    RestrictionRemovalTarget,
+};
 pub use owner::{owner_unchanged_message, OwnerChange};
+pub(crate) use restrictions::content_noun;
 pub use templates::TemplatePage;
 
 /// Page size for the ancestors endpoint.
@@ -506,6 +510,14 @@ type V2Reads = &'static [(&'static str, &'static str)];
 
 /// The reads for what a page or folder can go under, or be moved.
 const TREE_READS: V2Reads = &[("page", "pages"), ("folder", "folders")];
+
+/// The reads for telling whether content whose restrictions are not found is in
+/// the trash.
+const TRASHABLE_READS: V2Reads = &[
+    ("page", "pages"),
+    ("blogpost", "blogposts"),
+    ("folder", "folders"),
+];
 
 /// The reads for content that may be a draft taking attachments.
 const DRAFT_READS: V2Reads = &[("page", "pages"), ("blogpost", "blogposts")];

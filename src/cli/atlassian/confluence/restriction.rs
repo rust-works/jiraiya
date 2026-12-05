@@ -5,18 +5,19 @@ use std::io::{self, BufRead, Write};
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
-use crate::atlassian::confluence_api::{ConfluenceApi, ResolvedRestriction};
+use crate::atlassian::confluence_api::{content_noun, ConfluenceApi, ResolvedRestriction};
 use crate::atlassian::confluence_types::{
-    ConfluenceContentType, ConfluenceGroup, ConfluenceInheritedRestriction,
-    ConfluenceRestrictionUser, ConfluenceRestrictions, RestrictionReadOptions,
+    ConfluenceGroup, ConfluenceInheritedRestriction, ConfluenceRestrictionUser,
+    ConfluenceRestrictions, RestrictionReadOptions,
 };
+use crate::atlassian::delete_target::capitalised;
 use crate::cli::atlassian::format::{write_listing, Cell, Column, Listing, OutputFormat, Table};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
 use crate::utils::terminal::{self, safe_writeln};
 
-/// Manages read/update restrictions on a Confluence page.
+/// Manages read/update restrictions on a Confluence page, blog post or folder.
 #[derive(Parser)]
 pub struct RestrictionCommand {
     /// The restriction subcommand to execute.
@@ -37,7 +38,7 @@ pub enum RestrictionSubcommands {
     Grant(SubjectCommand),
     /// Revokes a user's or group's restriction for an operation (mirrors the `confluence_restriction_revoke` MCP tool).
     ///
-    /// Prompts for confirmation unless `--force`.
+    /// Prompts for confirmation unless `--force`. Before asking, and for `--dry-run`, reads what the content is and whether the restriction is in place: one that is not is said so, with nothing revoked. Trashed content is refused, as Confluence does not give its restrictions.
     Revoke(RevokeCommand),
 }
 
@@ -55,9 +56,9 @@ impl RestrictionCommand {
 /// The operation a restriction applies to.
 #[derive(Copy, Clone, Debug, ValueEnum)]
 pub enum RestrictionOperation {
-    /// Restrict who can view the page.
+    /// Restrict who can view the content.
     Read,
-    /// Restrict who can edit the page.
+    /// Restrict who can edit the content.
     Update,
 }
 
@@ -70,10 +71,11 @@ impl RestrictionOperation {
     }
 }
 
-/// Shows current restrictions on a page.
+/// Shows current restrictions on a page or other content.
 #[derive(Parser)]
 pub struct GetCommand {
-    /// Confluence page (content) ID. Also takes the page's or blog post's URL.
+    /// ID of a page, blog post, folder or other content. Also takes the URL of
+    /// a page, blog post or folder.
     #[arg(value_parser = pasted_url::content_id)]
     pub id: String,
 
@@ -134,13 +136,7 @@ fn restrictions_listing(result: &ConfluenceRestrictions) -> Listing {
 
     // Only content of the page tree has ancestors to inherit from.
     let in_tree = result.is_in_page_tree();
-    let noun = match result.content_type.as_deref() {
-        Some(content_type) if content_type == ConfluenceContentType::BlogPost.as_str() => {
-            ConfluenceContentType::BlogPost.noun()
-        }
-        Some(content_type) => content_type,
-        None => "content",
-    };
+    let noun = content_noun(result.content_type.as_deref());
     let content = terminal::line(&format!("{noun} {}", result.id));
     if rows == 0 {
         let empty = match &result.inherited {
@@ -211,10 +207,11 @@ fn push_subjects(
     users.len() + groups.len()
 }
 
-/// The page, operation and user or group of a grant or revocation.
+/// The content, operation and user or group of a grant or revocation.
 #[derive(Parser)]
 pub struct SubjectCommand {
-    /// Confluence page (content) ID. Also takes the page's or blog post's URL.
+    /// ID of a page, blog post, folder or other content. Also takes the URL of
+    /// a page, blog post or folder.
     #[arg(value_parser = pasted_url::content_id)]
     pub id: String,
 
@@ -232,7 +229,8 @@ pub struct SubjectCommand {
     pub group: Option<String>,
 }
 
-/// Revokes a user's or group's restriction on a Confluence page.
+/// Revokes a user's or group's restriction on a Confluence page, blog post or
+/// folder.
 #[derive(Parser)]
 pub struct RevokeCommand {
     /// The restriction to revoke.
@@ -244,7 +242,8 @@ pub struct RevokeCommand {
     pub force: bool,
 
     /// Prints what would be revoked without revoking it. Reads the site to
-    /// look up a group, and whether the restriction is in place.
+    /// look up a group, what the content is and whether the restriction is in
+    /// place.
     #[arg(long)]
     pub dry_run: bool,
 }
@@ -272,24 +271,32 @@ impl RevokeCommand {
         // before asking.
         let restriction = subject.resolve(api).await?;
         let who = terminal::line(&restriction.subject.label());
-        let what = format!("{op} restriction on page {} from {who}", subject.id);
-        if (!self.force || self.dry_run)
-            && !api.restriction_in_place(&subject.id, &restriction).await?
-        {
-            // Not there to revoke: say so rather than ask
-            // (rust-works/jiraiya#490).
-            safe_writeln!(
-                writer,
-                "Page {} has no {op} restriction for {who}; nothing {}.",
-                subject.id,
-                if self.dry_run {
-                    "would be revoked"
-                } else {
-                    "was revoked"
-                }
-            )?;
-            return Ok(());
-        }
+        // A question or a dry run reads what the content is. With `--force`
+        // nothing is read, so it is only called content.
+        let content = if !self.force || self.dry_run {
+            let target = api
+                .restriction_removal_target(&subject.id, &restriction)
+                .await?;
+            if !target.in_place {
+                // Not there to revoke: say so rather than ask
+                // (rust-works/jiraiya#490).
+                safe_writeln!(
+                    writer,
+                    "{} has no {op} restriction for {who}; nothing {}.",
+                    capitalised(&target.name),
+                    if self.dry_run {
+                        "would be revoked"
+                    } else {
+                        "was revoked"
+                    }
+                )?;
+                return Ok(());
+            }
+            target.name
+        } else {
+            format!("content {}", subject.id)
+        };
+        let what = format!("{op} restriction on {content} from {who}");
         let outcome = guard_destructive_with_io(
             &GuardOptions {
                 prompt: &format!("Revoke {what}? [y/N] "),
@@ -327,7 +334,7 @@ impl SubjectCommand {
         api.grant_restriction(&restriction).await?;
         safe_writeln!(
             writer,
-            "Granted {} restriction on page {} to {}.",
+            "Granted {} restriction on content {} to {}.",
             self.operation.as_str(),
             self.id,
             terminal::line(&restriction.subject.label())
@@ -335,7 +342,7 @@ impl SubjectCommand {
         Ok(())
     }
 
-    /// Checks the page ID, operation and subject, and looks a group up.
+    /// Checks the content ID, operation and subject, and looks a group up.
     async fn resolve(&self, api: &ConfluenceApi) -> Result<ResolvedRestriction> {
         api.resolve_restriction(
             &self.id,
@@ -711,7 +718,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            format!("Granted update restriction on page 12345 to group devs ({DEVS_ID}).\n")
+            format!("Granted update restriction on content 12345 to group devs ({DEVS_ID}).\n")
         );
         assert_eq!(
             described(&server.received_requests().await.unwrap()),
@@ -799,6 +806,7 @@ mod tests {
     ) -> (Result<()>, String, Vec<wiremock::Request>) {
         let server = wiremock::MockServer::start().await;
         mount_devs_group(&server).await;
+        crate::test_support::mount_restricted_content(&server, "12345", "page").await;
         // The group holds the restriction (rust-works/jiraiya#490).
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path(format!(
@@ -862,6 +870,19 @@ mod tests {
         assert!(writes.is_empty());
     }
 
+    /// `--force` reads neither the content nor the restriction, so the
+    /// content is not named by a type (rust-works/jiraiya#796).
+    #[tokio::test]
+    async fn a_forced_revoke_reads_nothing_and_names_no_type() {
+        let (result, out, writes) = run_revoke(revoke_command(true, false), b"").await;
+        result.unwrap();
+        assert_eq!(
+            out,
+            format!("Revoked read restriction on content 12345 from group devs ({DEVS_ID}).\n")
+        );
+        assert_eq!(writes.len(), 1);
+    }
+
     #[tokio::test]
     async fn revoke_dry_run_only_describes_the_revocation() {
         for force in [false, true] {
@@ -877,11 +898,12 @@ mod tests {
         }
     }
 
-    /// A user's revocation reads only whether the user holds the restriction
-    /// (rust-works/jiraiya#490), and sends nothing.
+    /// A user's revocation reads only what the content is and whether the user
+    /// holds the restriction (rust-works/jiraiya#490), and sends nothing.
     #[tokio::test]
     async fn revoke_dry_run_for_a_user_sends_nothing() {
         let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_restricted_content(&server, "12345", "folder").await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path(
                 "/wiki/rest/api/content/12345/restriction/byOperation/read/user",
@@ -908,22 +930,18 @@ mod tests {
             .unwrap();
         assert_eq!(
             String::from_utf8(writer).unwrap(),
-            "Would revoke read restriction on page 12345 from user 0000000000000000000acc01.\n"
+            "Would revoke read restriction on folder 12345 from user 0000000000000000000acc01.\n"
         );
         assert!(crate::test_support::writes_sent(&server).await.is_empty());
     }
 
     /// rust-works/jiraiya#490: a restriction the user does not hold is
-    /// reported, with nothing asked or revoked, and a missing page fails.
+    /// reported, with nothing asked or revoked, on a folder as on a page
+    /// (rust-works/jiraiya#796), and missing content fails.
     #[tokio::test]
     async fn revoke_of_a_restriction_that_is_not_there_revokes_nothing() {
         let server = wiremock::MockServer::start().await;
-        crate::test_support::mount_delete_target(
-            &server,
-            "/wiki/api/v2/pages/12345",
-            serde_json::json!({"id": "12345", "status": "current", "title": "T", "spaceId": "1", "version": {"number": 1}}),
-        )
-        .await;
+        crate::test_support::mount_restricted_content(&server, "12345", "folder").await;
         let api = ConfluenceApi::new(
             crate::atlassian::client::AtlassianClient::new(&server.uri(), "u@t.com", "tok")
                 .unwrap(),
@@ -943,7 +961,7 @@ mod tests {
             assert_eq!(
                 String::from_utf8(writer).unwrap(),
                 format!(
-                    "Page 12345 has no read restriction for user 0000000000000000000acc01; \
+                    "Folder 12345 has no read restriction for user 0000000000000000000acc01; \
                      nothing {outcome}.\n"
                 )
             );
@@ -972,7 +990,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             err.to_string(),
-            "Page 99999 does not exist, or you cannot see it, so nothing was revoked"
+            "Content 99999 does not exist, or you cannot see it, so nothing was revoked"
         );
         assert!(writer.is_empty());
         assert!(crate::test_support::writes_sent(&server).await.is_empty());
