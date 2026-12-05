@@ -1192,6 +1192,18 @@ impl ConfluenceApi {
         }
     }
 
+    /// The requests of `grants` on content `id`, all made before any is sent.
+    fn resolve_grants(
+        &self,
+        id: &str,
+        grants: &[(&str, RestrictionSubject)],
+    ) -> Result<Vec<ResolvedRestriction>> {
+        grants
+            .iter()
+            .map(|(operation, subject)| self.restriction_on(id, operation, subject.clone()))
+            .collect()
+    }
+
     /// Grants the restriction on content `id`. Its restrictions are read again
     /// first: they may have changed since the plan, while the caller was asked.
     async fn apply_restriction(
@@ -1213,10 +1225,7 @@ impl ConfluenceApi {
             return Ok(not_sent());
         }
         let grants = restriction.grants(keep_editing, caller_first);
-        let resolved = grants
-            .iter()
-            .map(|(operation, subject)| self.restriction_on(id, operation, subject.clone()))
-            .collect::<Result<Vec<ResolvedRestriction>>>()?;
+        let resolved = self.resolve_grants(id, &grants)?;
         let mut made: Vec<&str> = Vec::new();
         for (at, ((operation, _), grant)) in grants.iter().zip(&resolved).enumerate() {
             if at == 0 {
@@ -2422,6 +2431,48 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(report.ids.not_tried, ["1"], "{report:?}");
+        assert!(writes(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn each_change_and_outcome_is_worded() {
+        let server = MockServer::start().await;
+        mount_pages(&server, &["1"]).await;
+        mount_labels(&server, "1", &[]).await;
+        for (change, summary) in [
+            (
+                BulkChange::AddLabels(labels(&["a"])),
+                "add the label a to 1 page",
+            ),
+            (
+                BulkChange::RemoveLabels(labels(&["a", "b"])),
+                "remove the labels a, b from 1 page",
+            ),
+            (BulkChange::Unwatch, "stop watching 1 page"),
+        ] {
+            assert_eq!(plan(&server, change).await.unwrap().summary(), summary);
+        }
+        assert_eq!(BulkOutcome::Failed.label(), "failed");
+        assert_eq!(BulkOutcome::NotTried.label(), "not tried");
+    }
+
+    #[tokio::test]
+    async fn a_target_in_no_known_space_moves_nothing() {
+        let server = MockServer::start().await;
+        mount_pages(&server, &["1"]).await;
+        mount_get(
+            &server,
+            "/wiki/rest/api/content/9",
+            json!({"id": "9", "type": "page", "status": "current"}),
+        )
+        .await;
+        mount_above(&server, "pages", "9", &[]).await;
+        mount_above(&server, "pages", "1", &[]).await;
+        let error = format!("{:#}", plan(&server, move_to("9")).await.unwrap_err());
+        assert!(
+            error.starts_with("The target 9; nothing was moved"),
+            "{error}"
+        );
         assert!(writes(&server).await.is_empty());
     }
 
