@@ -1207,6 +1207,39 @@ mod tests {
         assert_eq!(put_bodies(&server).await.len(), 1);
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    #[allow(clippy::unwrap_used)]
+    async fn confluence_command_execute_page_analytics_dispatch() {
+        use crate::test_support::atlassian_env::AtlassianEnvGuard;
+        use clap::Parser;
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/wiki/rest/api/search"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": []})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::path(
+            "/wiki/rest/api/analytics/content/12345/views",
+        ))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({"count": 0})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        for args in [
+            ["confluence", "views", "12345"].as_slice(),
+            ["confluence", "stale"].as_slice(),
+        ] {
+            let cmd = ConfluenceCommand::try_parse_from(args).unwrap();
+            cmd.execute().await.unwrap();
+        }
+    }
+
     #[test]
     #[allow(clippy::unwrap_used)]
     fn patch_takes_a_pages_url() {
