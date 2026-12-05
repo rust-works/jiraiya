@@ -1,9 +1,11 @@
-//! A create whose response is lost may have happened, so its failure says so,
-//! and how to check (rust-works/jiraiya#778).
+//! A create may have happened although it failed, when its response is lost
+//! (rust-works/jiraiya#778) or its answer is a server error that does not
+//! show what became of it (rust-works/jiraiya#785), so its failure says so,
+//! and how to check.
 //!
 //! A create is not sent again to find out: the retry loop (`utils::http`)
 //! sends a `POST` a second time only after an answer that says it was not
-//! processed, never after a request that got no answer.
+//! processed, never after a request that got no answer or a server error.
 //!
 //! A failure from before the request could reach Atlassian (a request that
 //! cannot be built, a connection that is never made, a token that cannot be
@@ -12,6 +14,8 @@
 use std::fmt;
 
 use reqwest::StatusCode;
+
+use crate::atlassian::error::AtlassianError;
 
 /// What to say of one create when it is not known to have failed.
 #[derive(Debug)]
@@ -53,6 +57,16 @@ impl fmt::Display for UnreadBody {
     }
 }
 
+/// Whether an answer of `status` leaves open whether the create it answers
+/// was carried out. A gateway answers 502 or 504 when it loses touch with a
+/// server that may already have done the work, and a 500 says that the server
+/// failed, not at which point: after the content was stored, perhaps. A 503
+/// says the server could not take the request, and Atlassian Cloud also
+/// answers it for an address that serves no site, so it is not among them.
+fn leaves_open(status: u16) -> bool {
+    matches!(status, 500 | 502 | 504)
+}
+
 /// Whether `error` says a create may have happened.
 pub(crate) fn is_unconfirmed(error: &anyhow::Error) -> bool {
     error.downcast_ref::<Unconfirmed>().is_some()
@@ -72,12 +86,13 @@ impl Create {
     /// answer to it came back. Any other error is returned as it is.
     pub(crate) fn send_failed(&self, error: anyhow::Error) -> anyhow::Error {
         if let Some(unread) = error.downcast_ref::<UnreadBody>() {
-            // Only a success says the create was taken. A refusal whose body
-            // was lost is still a refusal.
-            return if StatusCode::from_u16(unread.status).is_ok_and(|status| status.is_success()) {
+            // A success says the create was taken. Any other status says what
+            // it would with its body, so a refusal is still a refusal.
+            let status = unread.status;
+            return if StatusCode::from_u16(status).is_ok_and(|status| status.is_success()) {
                 self.response_unread(error)
             } else {
-                error
+                self.answered(status, error)
             };
         }
         // A request that was not built or whose connection was never made has
@@ -88,6 +103,28 @@ impl Create {
         });
         if unanswered {
             self.unconfirmed(error, "the request was sent, but no response came back")
+        } else {
+            error
+        }
+    }
+
+    /// `error`, made of an answer of `status` that is no success, saying
+    /// that the create may have happened when that status does not show that
+    /// it did not ([`leaves_open`]). Any other error is returned as it is,
+    /// and so is one of rejected credentials, whatever its status.
+    pub(crate) fn answered(&self, status: u16, error: anyhow::Error) -> anyhow::Error {
+        let rejected = matches!(
+            error.downcast_ref::<AtlassianError>(),
+            Some(AtlassianError::CredentialsRejected { .. })
+        );
+        if leaves_open(status) && !rejected {
+            self.unconfirmed(
+                error,
+                &format!(
+                    "the answer was HTTP {status}, which does not show whether the request \
+                     was carried out"
+                ),
+            )
         } else {
             error
         }
@@ -137,6 +174,17 @@ mod tests {
 
     const NO_RESPONSE: &str = ": the request was sent, but no response came back. Before trying \
                                again, check ";
+
+    /// The statuses that do not show whether a create was carried out.
+    const GATEWAY_AND_SERVER_ERRORS: [u16; 3] = [500, 502, 504];
+
+    /// What follows the outcome of a create answered `status`.
+    fn answered(status: u16) -> String {
+        format!(
+            ": the answer was HTTP {status}, which does not show whether the request was \
+             carried out. Before trying again, check "
+        )
+    }
 
     fn create() -> Create {
         Create::new("The thing may have been created", "with `jira search`")
@@ -251,8 +299,28 @@ mod tests {
     }
 
     #[test]
-    fn a_failure_whose_body_was_lost_is_left_as_it_is() {
-        for status in [400, 404, 500, 504] {
+    fn a_server_error_whose_body_was_lost_says_the_thing_may_exist() {
+        for status in GATEWAY_AND_SERVER_ERRORS {
+            let error = anyhow!("reset").context(UnreadBody {
+                status,
+                request: "POST".to_string(),
+            });
+            let error = create().send_failed(error);
+            assert!(is_unconfirmed(&error), "{status}");
+            assert_eq!(
+                format!("{error:#}"),
+                format!(
+                    "The thing may have been created{}with `jira search`: Failed to read the \
+                     HTTP {status} response to the POST request to Atlassian API: reset",
+                    answered(status)
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn a_refusal_whose_body_was_lost_is_left_as_it_is() {
+        for status in [400, 404, 429, 501, 503] {
             let error = anyhow!("reset").context(UnreadBody {
                 status,
                 request: "POST".to_string(),
@@ -332,14 +400,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_answer_that_is_no_success_is_reported_as_it_was_and_not_sent_again() {
+    async fn a_refusal_is_reported_as_it_was_and_not_sent_again() {
         for (status, retry_after) in [
             (400, None),
+            (403, None),
+            (409, None),
             (429, Some("86400")),
-            (500, None),
-            (502, Some("0")),
+            (501, None),
+            (503, None),
             (503, Some("0")),
-            (504, Some("0")),
         ] {
             let server = MockServer::start().await;
             let mut answer = ResponseTemplate::new(status);
@@ -356,6 +425,242 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(!is_unconfirmed(&error), "{status}: {error:#}");
+        }
+    }
+
+    // ── a create answered with a server or gateway error ────────────────
+
+    /// A server with the reads the creates of [`each_create`] make first,
+    /// which answers every `POST` with `status`, and hangs up on one without
+    /// a status.
+    async fn creating_server(status: Option<u16>) -> MockServer {
+        let server = MockServer::start().await;
+        crate::test_support::mount_title_lookup(&server, "98765", json!([])).await;
+        crate::test_support::mount_blog_title_lookup(&server, "98765", json!([])).await;
+        crate::test_support::mount_attachment_on_page(&server, "att7", "12345", "old.txt").await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/footer-comments/555"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"id": "555", "version": {"number": 1}})),
+            )
+            .mount(&server)
+            .await;
+        let post = Mock::given(method("POST"));
+        match status {
+            // `Retry-After` has a read sent again, and must not a create.
+            Some(status) => post.respond_with(
+                ResponseTemplate::new(status)
+                    .insert_header("Retry-After", "0")
+                    .set_body_string("<html><title>Bad gateway</title></html>"),
+            ),
+            None => {
+                post.respond_with_err(|_: &Request| io::Error::from(io::ErrorKind::ConnectionReset))
+            }
+        }
+        .mount(&server)
+        .await;
+        server
+    }
+
+    /// The failure of each create that is not safe to repeat, against
+    /// `server`, each having sent one `POST`.
+    async fn each_create(server: &MockServer) -> Vec<anyhow::Error> {
+        let client = client(server);
+        let api = confluence(server);
+        let content = body();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "x").unwrap();
+        let anchor = InlineAnchor {
+            text: "word".to_string(),
+            match_count: 1,
+            match_index: 0,
+        };
+        let parent = CopyDestination::ParentPage("100".to_string());
+        let new_content = |content_type| {
+            api.create_content(
+                content_type,
+                "ENG",
+                "Notes",
+                &content,
+                None,
+                PageStatus::Current,
+            )
+        };
+        let errors = vec![
+            client
+                .create_issue("PROJ", "Task", "Fix it", None, &[])
+                .await
+                .unwrap_err(),
+            client
+                .add_comment("PROJ-1", &content, None)
+                .await
+                .unwrap_err(),
+            client
+                .add_worklog("PROJ-1", "1h", None, None, &WorklogWriteOptions::default())
+                .await
+                .unwrap_err(),
+            client
+                .create_sprint(7, "Sprint 1", None, None, None)
+                .await
+                .unwrap_err(),
+            client
+                .create_project_version("PROJ", "1.0", None, None, None, false, false)
+                .await
+                .unwrap_err(),
+            client
+                .create_component("PROJ", "API", None)
+                .await
+                .unwrap_err(),
+            client
+                .create_filter("Bugs", "type = Bug", None, false, &[], &[])
+                .await
+                .unwrap_err(),
+            client
+                .create_remote_issue_link("PROJ-1", "https://example.com", "t", None, None, None)
+                .await
+                .unwrap_err(),
+            client
+                .upload_attachments("PROJ-1", std::slice::from_ref(&file))
+                .await
+                .unwrap_err(),
+            new_content(ConfluenceContentType::Page).await.unwrap_err(),
+            new_content(ConfluenceContentType::BlogPost)
+                .await
+                .unwrap_err(),
+            api.create_folder(&folder(None)).await.unwrap_err(),
+            api.add_comment_to(ConfluenceContentType::Page, "12345", &content)
+                .await
+                .unwrap_err(),
+            api.add_inline_comment_to(ConfluenceContentType::Page, "12345", &content, &anchor)
+                .await
+                .unwrap_err(),
+            api.add_comment_reply("555", CommentKind::Footer, &content)
+                .await
+                .unwrap_err(),
+            api.copy_page("12345", &parent, "Copy", CopyOptions::default())
+                .await
+                .unwrap_err(),
+            api.copy_page_hierarchy(
+                "12345",
+                "100",
+                CopyOptions::default(),
+                &TitleOptions::default(),
+            )
+            .await
+            .unwrap_err(),
+            api.upload_attachment("12345", &file, None, None, false)
+                .await
+                .unwrap_err(),
+            api.update_attachment("12345", "att7", &file, None, None, false)
+                .await
+                .unwrap_err(),
+        ];
+        let received = server.received_requests().await.unwrap();
+        let posts = received.iter().filter(|r| r.method.as_str() == "POST");
+        assert_eq!(posts.count(), errors.len(), "{received:?}");
+        errors
+    }
+
+    #[tokio::test]
+    async fn a_create_answered_with_a_server_or_gateway_error_says_what_a_lost_one_does() {
+        let lost = each_create(&creating_server(None).await).await;
+        for status in GATEWAY_AND_SERVER_ERRORS {
+            let errors = each_create(&creating_server(Some(status)).await).await;
+            for (error, lost) in errors.into_iter().zip(&lost) {
+                assert!(is_unconfirmed(&error), "{status}: {error:#}");
+                let lost = lost.to_string();
+                assert!(lost.contains(NO_RESPONSE), "{lost}");
+                let text = error.to_string();
+                assert_eq!(text, lost.replace(NO_RESPONSE, &answered(status)));
+                assert!(
+                    format!("{error:#}").contains(&format!("HTTP {status}")),
+                    "{error:#}"
+                );
+                assert_commands_parse(&text);
+                #[cfg(feature = "mcp")]
+                assert!(crate::mcp::error::tool_error(error)
+                    .message
+                    .starts_with(&text));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_create_answered_with_a_refusal_is_not_said_to_have_happened() {
+        for status in [400, 401, 403, 404, 409, 501, 503] {
+            for error in each_create(&creating_server(Some(status)).await).await {
+                assert!(!is_unconfirmed(&error), "{status}: {error:#}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_credentials_are_a_refusal_whatever_the_status() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(502)
+                    .insert_header("X-Seraph-LoginReason", "AUTHENTICATED_FAILED"),
+            )
+            .mount(&server)
+            .await;
+        let client = client(&server);
+        for error in [
+            client
+                .add_comment("PROJ-1", &body(), None)
+                .await
+                .unwrap_err(),
+            client
+                .create_issue("PROJ", "Task", "S", None, &[])
+                .await
+                .unwrap_err(),
+        ] {
+            assert!(!is_unconfirmed(&error), "{error:#}");
+            assert!(
+                error.to_string().contains("credentials were rejected"),
+                "{error:#}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_draft_upload_answered_with_a_gateway_error_says_the_file_may_be_there() {
+        for status in GATEWAY_AND_SERVER_ERRORS {
+            let server = MockServer::start().await;
+            crate::test_support::mount_page_attachments(&server, "12345", json!([])).await;
+            let upload = "/wiki/rest/api/content/12345/child/attachment";
+            Mock::given(method("POST"))
+                .and(path(upload))
+                .and(query_param_is_missing("status"))
+                .respond_with(ResponseTemplate::new(404))
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/wiki/rest/api/content/12345"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({"id": "12345", "type": "page", "status": "draft"})),
+                )
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path(upload))
+                .and(query_param("status", "draft"))
+                .respond_with(ResponseTemplate::new(status))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("a.txt");
+            std::fs::write(&file, "x").unwrap();
+            let error = confluence(&server)
+                .upload_attachment("12345", &file, None, None, false)
+                .await
+                .unwrap_err();
+            assert!(is_unconfirmed(&error), "{status}: {error:#}");
         }
     }
 
@@ -447,6 +752,21 @@ mod tests {
                  answered with success, but the response could not be read."
             ),
             "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_gateway_error_cut_off_part_way_says_the_thing_may_exist() {
+        let error = create_with_a_cut_off_response(502).await;
+        assert!(is_unconfirmed(&error), "{error:#}");
+        assert_eq!(
+            format!("{error:#}").split(": error").next().unwrap(),
+            format!(
+                "The component \"API\" may have been created in project PROJ{}with `jira \
+                 component list --project PROJ` (MCP: `jira_component_list`): Failed to read \
+                 the HTTP 502 response to the POST request to Atlassian API",
+                answered(502)
+            )
         );
     }
 
@@ -657,6 +977,7 @@ mod tests {
         for answer in [
             None,
             Some(ResponseTemplate::new(200).set_body_string("<html>")),
+            Some(ResponseTemplate::new(502)),
         ] {
             let server = MockServer::start().await;
             let post = Mock::given(method("POST"));
@@ -680,6 +1001,26 @@ mod tests {
                 .unwrap_err();
             assert!(!is_unconfirmed(&error), "{error:#}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_bulk_create_marks_an_issue_answered_with_a_gateway_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue"))
+            .respond_with(ResponseTemplate::new(502))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let spec = BulkIssueSpec {
+            project: "PROJ".to_string(),
+            summary: "One".to_string(),
+            description: None,
+            issue_type: None,
+            alias: None,
+        };
+        let report = run_bulk_create(&client(&server), &[spec], &[], false).await;
+        assert_eq!(report.may_exist(), 1);
     }
 
     #[tokio::test]

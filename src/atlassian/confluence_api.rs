@@ -2318,7 +2318,7 @@ impl ConfluenceApi {
             let status = response.status().as_u16();
             let body = response.text().await.unwrap_or_default();
             debug!(status, body = %body, "Confluence create non-success");
-            return Err(confluence_write_error(status, body, body_adf));
+            return Err(create.answered(status, confluence_write_error(status, body, body_adf)));
         }
 
         let resp: ConfluenceCreateResponse = AtlassianClient::parse_created(
@@ -3329,7 +3329,7 @@ impl ConfluenceApi {
             })?;
 
         let created: ConfluenceCreateResponse = AtlassianClient::parse_created(
-            AtlassianClient::ensure_success(response).await?,
+            AtlassianClient::ensure_created(response, &create).await?,
             "Failed to parse Confluence copy response",
             &create,
         )
@@ -3400,7 +3400,7 @@ impl ConfluenceApi {
                 )
             })?;
         let task: ConfluenceLongTaskRef = AtlassianClient::parse_created(
-            AtlassianClient::ensure_success(response).await?,
+            AtlassianClient::ensure_created(response, &create).await?,
             "Failed to parse Confluence page hierarchy copy response",
             &create,
         )
@@ -5418,7 +5418,7 @@ impl ConfluenceApi {
             let status = response.status().as_u16();
             let body = response.text().await.unwrap_or_default();
             debug!(status, body = %body, "Confluence add_page_comment non-success");
-            return Err(confluence_write_error(status, body, body_adf));
+            return Err(create.answered(status, confluence_write_error(status, body, body_adf)));
         }
 
         Ok(created_comment_id_if_named(response).await)
@@ -5482,7 +5482,7 @@ impl ConfluenceApi {
             let status = response.status().as_u16();
             let body = response.text().await.unwrap_or_default();
             debug!(status, body = %body, "Confluence add_inline_page_comment non-success");
-            return Err(confluence_write_error(status, body, body_adf));
+            return Err(create.answered(status, confluence_write_error(status, body, body_adf)));
         }
 
         Ok(created_comment_id_if_named(response).await)
@@ -5582,7 +5582,7 @@ impl ConfluenceApi {
             let status = response.status().as_u16();
             let body = response.text().await.unwrap_or_default();
             debug!(status, body = %body, "Confluence add_comment_reply non-success");
-            return Err(confluence_write_error(status, body, body_adf));
+            return Err(create.answered(status, confluence_write_error(status, body, body_adf)));
         }
         let id = created_comment_id_if_named(response).await;
 
@@ -6465,7 +6465,7 @@ impl ConfluenceApi {
             .post_multipart(&url, &form, &headers)
             .await
             .map_err(|error| create.send_failed(error))?;
-        let stored = match AtlassianClient::ensure_success(response).await {
+        let stored = match AtlassianClient::ensure_created(response, &create).await {
             Err(refused) if is_not_found(&refused) && !self.client.is_confluence_server_dc() => {
                 match self.content_type_and_status(page_id, DRAFT_READS).await {
                     // A 404 stored nothing, so the file can be sent again.
@@ -6476,7 +6476,7 @@ impl ConfluenceApi {
                             .post_multipart(&url, &form, &headers)
                             .await
                             .map_err(|error| create.send_failed(error))?;
-                        AtlassianClient::ensure_success(response).await
+                        AtlassianClient::ensure_created(response, &create).await
                     }
                     Err(unread) if !is_not_found(&unread) => Err(refused.context(format!(
                         "Nothing was uploaded, and the file was not sent as one for a draft, \
@@ -6600,7 +6600,7 @@ impl ConfluenceApi {
         // Content object (not the `{results: [...]}` envelope the create
         // endpoint returns).
         let entry: ConfluenceV1AttachmentEntry = AtlassianClient::parse_created(
-            AtlassianClient::ensure_success(response).await?,
+            AtlassianClient::ensure_created(response, &create).await?,
             "Failed to parse update attachment response",
             &create,
         )
@@ -7437,6 +7437,7 @@ impl ConfluenceApi {
             .map_err(|error| {
                 create.send_failed(error.context("Failed to send Confluence folder create request"))
             })?;
+        let status = response.status().as_u16();
         let created: ConfluenceFolderResponse = AtlassianClient::parse_created(
             AtlassianClient::ensure_success(response)
                 .await
@@ -7445,7 +7446,8 @@ impl ConfluenceApi {
                         "Failed to create folder {:?} in space {}",
                         folder.title, folder.space_key
                     )
-                })?,
+                })
+                .map_err(|error| create.answered(status, error))?,
             "Failed to parse Confluence folder response",
             &create,
         )
@@ -9063,7 +9065,8 @@ mod tests {
             .add_comment_reply("555", CommentKind::Footer, &adf)
             .await
             .unwrap_err();
-        let msg = err.to_string();
+        // The diagnosis is under what is said of a create answered 500.
+        let msg = format!("{err:#}");
         assert!(msg.contains("HTTP 500"), "{msg}");
         assert!(msg.contains("Diagnosis:"), "{msg}");
     }
@@ -10988,7 +10991,8 @@ mod tests {
             .create_page("ENG", "Bad", &adf, None, PageStatus::Current)
             .await
             .unwrap_err();
-        let msg = err.to_string();
+        // The diagnosis is under what is said of a create answered 500.
+        let msg = format!("{err:#}");
         assert!(msg.contains("HTTP 500"), "missing status in: {msg}");
         assert!(
             msg.contains("Diagnosis:"),
@@ -15912,7 +15916,8 @@ mod tests {
         let api = ConfluenceApi::new(client);
         let adf = ValidatedAdfDocument::trust(adf_with_panel_expand());
         let err = api.add_page_comment("12345", &adf).await.unwrap_err();
-        let msg = err.to_string();
+        // The diagnosis is under what is said of a create answered 500.
+        let msg = format!("{err:#}");
         assert!(msg.contains("HTTP 500"), "missing status in: {msg}");
         assert!(
             msg.contains("Diagnosis:"),

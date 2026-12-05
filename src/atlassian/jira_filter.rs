@@ -335,7 +335,7 @@ impl AtlassianClient {
         let create = Create::new(format!("The filter {name:?} may have been created"), check);
         let response = self.post_create(&url, &body, &create).await?;
         let entry: FilterEntry = Self::parse_created(
-            Self::ensure_success(response).await?,
+            Self::ensure_created(response, &create).await?,
             "Failed to parse filter create response",
             &create,
         )

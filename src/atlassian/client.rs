@@ -14826,6 +14826,18 @@ impl AtlassianClient {
             .map_err(|error| create.send_failed(error))
     }
 
+    /// [`Self::ensure_success`] of what answered `create`. A server error
+    /// that may have left it made says so ([`Create::answered`]).
+    pub(crate) async fn ensure_created(
+        response: reqwest::Response,
+        create: &Create,
+    ) -> Result<reqwest::Response> {
+        let status = response.status().as_u16();
+        Self::ensure_success(response)
+            .await
+            .map_err(|error| create.answered(status, error))
+    }
+
     /// [`Self::parse_json`] of what answered `create`, once its status is
     /// known to be a success: a response that cannot be read says the create
     /// may have been made ([`Create::response_unread`]).
@@ -15187,7 +15199,7 @@ impl AtlassianClient {
             // Parity with update: surface JIRA's `{ "errors": {...} }` envelope
             // as the actionable `JiraAdfFieldRequired` when a field reports it
             // needs ADF, instead of an opaque `ApiRequestFailed` (issue #1047).
-            return Err(jira_write_error(status, body, &fields));
+            return Err(create.answered(status, jira_write_error(status, body, &fields)));
         }
 
         let create_response: JiraCreateResponse =
@@ -15731,7 +15743,7 @@ impl AtlassianClient {
         let response = self.post_create(&url, &body, &create).await?;
 
         let entry: JiraCommentEntry = Self::parse_created(
-            Self::ensure_success(response).await?,
+            Self::ensure_created(response, &create).await?,
             "Failed to parse the added comment",
             &create,
         )
@@ -15930,7 +15942,7 @@ impl AtlassianClient {
         let response = self.post_create(&url, &body, &create).await?;
 
         let entry: JiraWorklogEntry = Self::parse_created(
-            Self::ensure_success(response).await?,
+            Self::ensure_created(response, &create).await?,
             "Failed to parse the added worklog",
             &create,
         )
@@ -17516,7 +17528,7 @@ impl AtlassianClient {
         let response = self.post_create(&url, &body, &create).await?;
 
         let entry: AgileSprintEntry = Self::parse_created(
-            Self::ensure_success(response).await?,
+            Self::ensure_created(response, &create).await?,
             "Failed to parse sprint create response",
             &create,
         )
@@ -18115,7 +18127,7 @@ impl AtlassianClient {
         let response = self.post_create(&url, &body, &create).await?;
 
         let entry: JiraProjectVersionEntry = Self::parse_created(
-            Self::ensure_success(response).await?,
+            Self::ensure_created(response, &create).await?,
             "Failed to parse version create response",
             &create,
         )
@@ -18540,7 +18552,7 @@ impl AtlassianClient {
         );
         let response = self.post_create(&url, &body, &create).await?;
         let entry: JiraComponentEntry = Self::parse_created(
-            Self::ensure_success(response).await?,
+            Self::ensure_created(response, &create).await?,
             "Failed to parse component create response",
             &create,
         )
@@ -18768,7 +18780,10 @@ impl AtlassianClient {
                 None => error,
             })?;
 
-        let response = Self::ensure_success(response).await?;
+        let response = match &create {
+            Some(create) => Self::ensure_created(response, create).await?,
+            None => Self::ensure_success(response).await?,
+        };
         let updated = response.status() == reqwest::StatusCode::OK;
         let created: JiraRemoteLinkCreateResponse =
             Self::parse_json(response, "Failed to parse remote link create response")
@@ -19252,7 +19267,7 @@ impl AtlassianClient {
             .map_err(|error| create.send_failed(error))?;
 
         let entries: Vec<JiraAttachmentEntry> = Self::parse_created(
-            Self::ensure_success(response).await?,
+            Self::ensure_created(response, &create).await?,
             "Failed to parse attachment upload response",
             &create,
         )

@@ -1512,7 +1512,8 @@ pub struct BulkIssueResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     /// Whether a create reported as failed may nonetheless have happened,
-    /// its response being lost: `error` says how to check.
+    /// its response being lost or a server or gateway error: `error` says
+    /// how to check.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub may_exist: bool,
 }

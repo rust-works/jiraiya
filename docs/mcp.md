@@ -689,8 +689,9 @@ found`), as is a malformed request. The [request log](log.md) records every
 failed call with exit code 1 and the error.
 
 A failed create is not always one that did not happen: when its response is
-lost, the error says that the content may exist and what to check [before
-creating it again](troubleshooting.md#a-create-whose-response-is-lost).
+lost, or it is answered `500`, `502` or `504`, the error says that the content
+may exist and what to check [before creating it
+again](troubleshooting.md#a-create-whose-response-is-lost).
 
 ### Cancellation
 
@@ -1424,8 +1425,8 @@ them in one call, for example when decomposing an epic.
   when `true`, the first failure stops further calls.
 
 The tool returns a YAML report: `issues[]` (`alias`, `ok`, `key`, `self_url`
-or `error`, and `may_exist: true` for a [create whose response was
-lost](troubleshooting.md#a-create-whose-response-is-lost)), `links[]` (`ok` or `error`, including
+or `error`, and `may_exist: true` for a create that [may have happened all the
+same](troubleshooting.md#a-create-whose-response-is-lost)), `links[]` (`ok` or `error`, including
 `skipped` when an endpoint's create failed), and a `summary` (`issues_created`,
 `issues_failed`, `links_created`, `links_failed`, `stopped_early`).
 
