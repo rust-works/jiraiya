@@ -643,13 +643,13 @@ mod tests {
 
     #[tokio::test]
     async fn list_and_upload_of_a_folders_id_say_it_holds_no_attachments() {
-        use crate::test_support::{assert_content_type_looked_up, mount_read_as_other_content};
+        use crate::test_support::{assert_looked_up_as_folder, mount_read_as_folder};
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("hello.txt");
         tokio::fs::write(&file, b"hi").await.unwrap();
         for upload in [false, true] {
             let server = wiremock::MockServer::start().await;
-            mount_read_as_other_content(&server, "777", "folder").await;
+            mount_read_as_folder(&server, "777").await;
             let api = ConfluenceApi::new(
                 crate::atlassian::client::AtlassianClient::new(&server.uri(), "u@t.com", "tok")
                     .unwrap(),
@@ -666,8 +666,8 @@ mod tests {
                  (`confluence folder get` shows it)"
             );
             // Nothing is uploaded, and neither type is asked for twice.
-            assert_content_type_looked_up(&server, "777").await;
-            assert_eq!(server.received_requests().await.unwrap().len(), 5);
+            assert_looked_up_as_folder(&server, "777", 1).await;
+            assert_eq!(server.received_requests().await.unwrap().len(), 4);
         }
     }
 

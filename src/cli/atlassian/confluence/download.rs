@@ -4005,21 +4005,23 @@ mod tests {
     /// folder's: a current one is downloaded.
     #[tokio::test]
     async fn a_folder_the_download_cannot_take_is_named() {
-        use crate::test_support::{assert_content_type_looked_up, mount_read_as_other_content};
+        use crate::test_support::{assert_looked_up_as_folder, mount_read_as_folder};
         for blog in [false, true] {
             let server = wiremock::MockServer::start().await;
             if !blog {
                 wiremock::Mock::given(wiremock::matchers::method("GET"))
                     .and(wiremock::matchers::path("/wiki/api/v2/folders/777"))
                     .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
-                        serde_json::json!({"id": "777", "title": "Old", "status": "trashed"}),
+                        serde_json::json!({
+                            "id": "777", "title": "Old", "status": "trashed", "spaceId": "98"
+                        }),
                     ))
                     // Read as a root to download, then again to name it.
                     .expect(2)
                     .mount(&server)
                     .await;
             }
-            mount_read_as_other_content(&server, "777", "folder").await;
+            mount_read_as_folder(&server, "777").await;
             let api = build_arc_api(&server);
             let temp = tempfile::tempdir().unwrap();
             let params = DownloadParams {
@@ -4036,7 +4038,8 @@ mod tests {
                      without `--blog`"
                 )
             );
-            assert_content_type_looked_up(&server, "777").await;
+            // A page download reads a folder as its root before naming it.
+            assert_looked_up_as_folder(&server, "777", if blog { 1 } else { 2 }).await;
             assert!(!temp.path().join("manifest.json").exists());
         }
     }

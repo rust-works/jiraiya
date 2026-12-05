@@ -702,9 +702,9 @@ mod tests {
 
     #[tokio::test]
     async fn history_of_a_folders_id_names_the_commands_for_it() {
-        use crate::test_support::{assert_content_type_looked_up, mount_read_as_other_content};
+        use crate::test_support::{assert_looked_up_as_folder, mount_read_as_folder};
         let server = wiremock::MockServer::start().await;
-        mount_read_as_other_content(&server, "777", "folder").await;
+        mount_read_as_folder(&server, "777").await;
         let api = ConfluenceApi::new(
             crate::atlassian::client::AtlassianClient::new(&server.uri(), "u@t.com", "t").unwrap(),
         );
@@ -723,6 +723,6 @@ mod tests {
             "777 is a folder, not a page: use `confluence folder get` or `confluence children` \
              for a folder"
         );
-        assert_content_type_looked_up(&server, "777").await;
+        assert_looked_up_as_folder(&server, "777", 1).await;
     }
 }

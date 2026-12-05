@@ -17982,7 +17982,7 @@ mod tests {
     #[tokio::test]
     async fn the_label_tools_refuse_a_folder() {
         let server = wiremock::MockServer::start().await;
-        crate::test_support::mount_read_as_other_content(&server, "777", "folder").await;
+        crate::test_support::mount_read_as_folder(&server, "777").await;
         let api = phase2d_mock_api(&server);
         let labels = ["news".to_string()];
         for blog in [false, true] {
@@ -18055,7 +18055,7 @@ mod tests {
 
     #[tokio::test]
     async fn tools_given_a_folders_id_name_the_tools_for_it() {
-        use crate::test_support::{assert_content_type_looked_up, mount_read_as_other_content};
+        use crate::test_support::{assert_looked_up_as_folder, mount_read_as_folder};
         let _lock = env_lock();
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join("hello.txt");
@@ -18079,7 +18079,7 @@ mod tests {
             ("attachment_upload", attachments),
         ] {
             let server = wiremock::MockServer::start().await;
-            mount_read_as_other_content(&server, "777", "folder").await;
+            mount_read_as_folder(&server, "777").await;
             let _env = EnvGuard::set(&server.uri());
             let api = phase2d_mock_api(&server);
             let result = match tool {
@@ -18093,7 +18093,7 @@ mod tests {
                 _ => upload_attachment_result(&api, "777", file, None, None, false).await,
             };
             assert_eq!(result.unwrap_err().to_string(), expected, "{tool}");
-            assert_content_type_looked_up(&server, "777").await;
+            assert_looked_up_as_folder(&server, "777", 1).await;
         }
     }
 

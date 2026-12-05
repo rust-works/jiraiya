@@ -1204,7 +1204,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn read_resource_of_a_folders_id_is_not_found_and_says_what_it_is() {
         let server = wiremock::MockServer::start().await;
-        crate::test_support::mount_read_as_other_content(&server, "777", "folder").await;
+        crate::test_support::mount_read_as_folder(&server, "777").await;
 
         let _guard = env_lock();
         let _env = EnvGuard::set(&[
@@ -1227,7 +1227,7 @@ mod tests {
         ] {
             assert!(mcp.message.contains(part), "{part}: {}", mcp.message);
         }
-        crate::test_support::assert_content_type_looked_up(&server, "777").await;
+        crate::test_support::assert_looked_up_as_folder(&server, "777", 1).await;
     }
 
     #[allow(clippy::await_holding_lock)]

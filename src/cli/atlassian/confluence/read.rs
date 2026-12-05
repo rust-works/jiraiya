@@ -506,11 +506,11 @@ mod tests {
     #[tokio::test]
     async fn a_folders_id_names_the_commands_for_it() {
         use crate::atlassian::client::AtlassianClient;
-        use crate::test_support::{assert_content_type_looked_up, mount_read_as_other_content};
+        use crate::test_support::{assert_looked_up_as_folder, mount_read_as_folder};
         for asked in [ConfluenceContentType::Page, ConfluenceContentType::BlogPost] {
             for version in [None, Some(2)] {
                 let server = wiremock::MockServer::start().await;
-                mount_read_as_other_content(&server, "777", "folder").await;
+                mount_read_as_folder(&server, "777").await;
                 let api = ConfluenceApi::new(
                     AtlassianClient::new(&server.uri(), "u@t.com", "t").unwrap(),
                 );
@@ -534,7 +534,7 @@ mod tests {
                     )
                 );
                 assert!(format!("{err:#}").contains("HTTP 404"), "{err:#}");
-                assert_content_type_looked_up(&server, "777").await;
+                assert_looked_up_as_folder(&server, "777", 1).await;
             }
         }
     }
