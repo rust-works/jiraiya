@@ -738,8 +738,11 @@ mod tests {
         .unwrap();
     }
 
-    #[tokio::test]
-    async fn run_list_boards_sends_the_name_flag() {
+    #[tokio::test(flavor = "current_thread")]
+    #[allow(clippy::await_holding_lock)]
+    async fn board_list_command_sends_the_name_flag() {
+        use crate::atlassian::auth::test_util::EnvGuard;
+
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path("/rest/agile/1.0/board"))
@@ -752,23 +755,13 @@ mod tests {
             .mount(&server)
             .await;
 
-        let command = BoardCommand::try_parse_from(["board", "list", "--name", "Team Board"])
+        let guard = EnvGuard::take();
+        let _home = guard.set_credentials(&server.uri());
+        BoardCommand::try_parse_from(["board", "list", "--name", "Team Board"])
             .unwrap()
-            .command;
-        let BoardSubcommands::List(list) = command else {
-            panic!("not the list subcommand");
-        };
-        let client = mock_client(&server.uri());
-        run_list_boards(
-            &client,
-            None,
-            None,
-            list.name.as_deref(),
-            list.limit,
-            &list.output,
-        )
-        .await
-        .unwrap();
+            .execute()
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
