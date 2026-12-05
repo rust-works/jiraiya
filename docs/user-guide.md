@@ -12,6 +12,7 @@ format), the [MCP server](mcp.md), [troubleshooting](troubleshooting.md) and
 - [Authentication](#authentication)
 - [Jira](#jira)
 - [Confluence](#confluence)
+- [Combined search](#combined-search)
 - [Offline conversion](#offline-conversion)
 
 ## Common behaviour
@@ -24,7 +25,7 @@ format), the [MCP server](mcp.md), [troubleshooting](troubleshooting.md) and
 - Listing commands accept `-o table|json|yaml|yamls|jsonl|csv|plain`. The
   default is `table`, except `confluence compare run`, which prints YAML. See
   [CSV and plain output](#csv-and-plain-output).
-- `--instance <URL>` on `jira`, `confluence` and `auth status` (or
+- `--instance <URL>` on `jira`, `confluence`, `search` and `auth status` (or
   `JIRAIYA_INSTANCE`) changes the site for one command. It can go after
   `jira`/`confluence` or after the last subcommand. The credentials stay the
   same.
@@ -59,7 +60,9 @@ The columns do not depend on the data, so a position in `plain` means the same
 from one run of a command to the next. These are there, empty where unused, even
 when the table leaves them out: `DEFAULT` (priorities and resolutions on Server
 and Data Center), `PARENT` (field options) and `VISIBLE TO` (worklogs).
-Confluence search has `EXCERPT` too, which the table shows under each result.
+Confluence search has `EXCERPT` too, which the table shows under each result,
+and `search` has `URL` and `EXCERPT` (shown on indented lines under each result
+in the table).
 What a command is asked for does change the columns: `--fields` adds one for each
 field. Such a column is headed by the field's name where a result has the field,
 and otherwise by what you typed, so give `--fields` names, not IDs, to read it by
@@ -296,7 +299,7 @@ running. The URL is printed to standard output instead:
 ### Limits
 
 Commands fetch as many pages of results as `--limit` needs. `--limit 0` fetches
-everything. When `jira search`, `jira board list`, `jira board issues`,
+everything. When `search`, `jira search`, `jira board list`, `jira board issues`,
 `jira sprint list`, `jira sprint issues`, `jira project list`,
 `confluence search` or `confluence group search` stops at the limit with more
 results left, the table ends with a line saying so, and YAML or JSON output has
@@ -304,6 +307,7 @@ results left, the table ends with a line saying so, and YAML or JSON output has
 
 | Command                                                                             | Default `--limit` |
 |-------------------------------------------------------------------------------------|-------------------|
+| `search`                                                                            | 25                |
 | `jira search`, `jira board list`, `jira board issues`, `jira board backlog`         | 50                |
 | `jira sprint list`, `jira sprint issues`, `jira project list`, `jira worklog list`  | 50                |
 | `jira changelog` (entries per issue)                                                | 50                |
@@ -4133,6 +4137,39 @@ These are refused until each gets its Server/Data Center form:
 - **A different request or response**: `search`, `space create/update/delete`,
   `long-task status` and `watcher list`.
 - **Account IDs**: `user get`, `set-owner`, and `watcher` with `--account-id`.
+
+## Combined search
+
+`jiraiya search <QUERY>` searches Jira (`text ~`) and Confluence
+(`siteSearch ~`) concurrently and returns merged results, each carrying its
+source (`jira` or `confluence`), content type (`issue`, `page`, `blogpost`,
+`comment`, `attachment`, `folder`, `space`, …), ID (issue key or content ID),
+container (project or space key), last-updated date, title, URL and plain-text
+excerpt (mirrors the `atlassian_search` MCP tool).
+
+```bash
+jiraiya search "deploy pipeline"
+jiraiya search "login timeout" --sort date --limit 10
+jiraiya search "architecture" --project PROJ --space ENG
+jiraiya search "oauth" --source confluence --excerpt none -o json
+```
+
+- `--source jira,confluence` narrows the search to one product (default: both).
+- `--project <KEY>` scopes the Jira side (also takes a project URL) and
+  `--space <KEY>` scopes the Confluence side (also takes a URL in the space);
+  either is refused when its product is excluded by `--source`.
+- `--sort relevance` (the default) keeps each product's server-side relevance
+  order and interleaves hits round-robin so neither product buries the other.
+  `--sort date` sorts newest first by last-updated timestamp across both
+  products.
+- `--excerpt highlight|indexed|none` controls excerpts for both products
+  (`highlight` is the default). Jira excerpts are extracted from the issue's
+  description (`none` skips fetching descriptions).
+- If one product fails while both are searched (for example on a site with only
+  Jira, or an OAuth login missing one product's scope), the other product's
+  results are still returned alongside a warning and `sources.<product>.error`
+  in JSON/YAML output. If all requested products fail, the command exits with
+  an error.
 
 ## Offline conversion
 
