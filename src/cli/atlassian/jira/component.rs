@@ -13,7 +13,7 @@ use crate::cli::atlassian::format::{print_listing, Cell, Column, Listing, Output
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
-use crate::utils::terminal::{self, safe_println, safe_writeln};
+use crate::utils::terminal::{self, safe_writeln};
 
 /// Manages JIRA project components.
 #[derive(Parser)]
@@ -108,14 +108,25 @@ impl CreateCommand {
             lead: self.lead.as_deref(),
             assignee_type: self.assignee_type.map(Into::into),
         };
-        let component = client.create_component_with(&self.project, &new).await?;
-        safe_println!(
-            "Created component {} (id: {}).",
-            terminal::line(&component.name),
-            component.id
-        );
-        Ok(())
+        run_create_component(&client, &self.project, &new, &mut std::io::stdout()).await
     }
+}
+
+/// Creates a component and writes its name and ID to `out`.
+async fn run_create_component(
+    client: &AtlassianClient,
+    project: &str,
+    new: &JiraNewComponent<'_>,
+    out: &mut (dyn std::io::Write + Send),
+) -> Result<()> {
+    let component = client.create_component_with(project, new).await?;
+    safe_writeln!(
+        out,
+        "Created component {} (id: {}).",
+        terminal::line(&component.name),
+        component.id
+    )?;
+    Ok(())
 }
 
 /// Updates a JIRA component.
@@ -149,6 +160,14 @@ pub struct UpdateCommand {
 impl UpdateCommand {
     /// Updates the component.
     pub async fn execute(self) -> Result<()> {
+        // Refused before credentials are asked for.
+        let edit = self.edit()?;
+        let (client, _instance_url) = create_client()?;
+        run_update_component(&client, &self.component_id, &edit, &mut std::io::stdout()).await
+    }
+
+    /// The changes the flags ask for.
+    fn edit(&self) -> Result<JiraComponentEdit<'_>> {
         let lead = JiraComponentLeadChange::from_request(self.lead.as_deref(), self.clear_lead)
             .context("Pass --lead or --clear-lead, not both.")?;
         let edit = JiraComponentEdit {
@@ -163,11 +182,20 @@ impl UpdateCommand {
                  --assignee-type."
             );
         }
-        let (client, _instance_url) = create_client()?;
-        client.edit_component(&self.component_id, &edit).await?;
-        safe_println!("Updated component {}.", self.component_id);
-        Ok(())
+        Ok(edit)
     }
+}
+
+/// Makes the changes of `edit` to a component and confirms it to `out`.
+async fn run_update_component(
+    client: &AtlassianClient,
+    component_id: &str,
+    edit: &JiraComponentEdit<'_>,
+    out: &mut (dyn std::io::Write + Send),
+) -> Result<()> {
+    client.edit_component(component_id, edit).await?;
+    safe_writeln!(out, "Updated component {component_id}.")?;
+    Ok(())
 }
 
 /// Whom Jira assigns a component's new issues by default. Jira's own
@@ -423,6 +451,42 @@ mod tests {
     fn update_command(args: &[&str]) -> UpdateCommand {
         UpdateCommand::try_parse_from(std::iter::once("update").chain(args.iter().copied()))
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn run_create_and_update_confirm_what_they_did() {
+        let server = wiremock::MockServer::start().await;
+        for (verb, at) in [
+            ("POST", "/rest/api/3/component"),
+            ("PUT", "/rest/api/3/component/10000"),
+        ] {
+            wiremock::Mock::given(wiremock::matchers::method(verb))
+                .and(wiremock::matchers::path(at))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"id": "10000", "name": "Backend"})),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let client = mock_client(&server.uri());
+        let mut out = Vec::<u8>::new();
+        let new = JiraNewComponent {
+            name: "Backend",
+            ..JiraNewComponent::default()
+        };
+        run_create_component(&client, "PROJ", &new, &mut out)
+            .await
+            .unwrap();
+        let command = update_command(&["10000", "--name", "Backend"]);
+        run_update_component(&client, "10000", &command.edit().unwrap(), &mut out)
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "Created component Backend (id: 10000).\nUpdated component 10000.\n"
+        );
     }
 
     #[test]

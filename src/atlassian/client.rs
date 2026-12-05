@@ -20286,7 +20286,7 @@ impl AtlassianClient {
     /// /rest/api/2/user?username=`): `Some(false)` when it answers 404 or
     /// 400, `None` when the answer says neither (for example, no permission
     /// to see users).
-    async fn jira_account_exists(&self, account_id: &str) -> Result<Option<bool>> {
+    pub(crate) async fn jira_account_exists(&self, account_id: &str) -> Result<Option<bool>> {
         let url = reqwest::Url::parse_with_params(
             &self.jira_api_url("user"),
             &[(self.jira_user_id().param(), account_id)],

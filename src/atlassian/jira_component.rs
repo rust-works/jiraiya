@@ -18,7 +18,6 @@
 //! such a fallback.
 
 use anyhow::{bail, Context, Result};
-use reqwest::StatusCode;
 
 use crate::atlassian::account_id::ACCOUNT_ID_FORMS;
 use crate::atlassian::client::AtlassianClient;
@@ -198,8 +197,8 @@ impl AtlassianClient {
             if sent.is_some() && others && refuses_the_lead(&error) {
                 error.context(format!(
                     "Jira refused the component lead, but may have saved the rest of the update \
-                     of component {component_id}; check with `jira component list` (MCP: \
-                     `jira_component_list`)"
+                     of component {component_id}; check with `jira component list --project \
+                     <KEY>` (MCP: `jira_component_list`)"
                 ))
             } else {
                 error
@@ -211,8 +210,8 @@ impl AtlassianClient {
         let entry: JiraComponentEntry = response.json().await.with_context(|| {
             format!(
                 "Jira accepted the update of component {component_id}, but its answer could not \
-                 be read, so check the component with `jira component list` (MCP: \
-                 `jira_component_list`)"
+                 be read, so check the component with `jira component list \
+                 --project <KEY>` (MCP: `jira_component_list`)"
             )
         })?;
         let component = JiraComponent::from(entry);
@@ -231,13 +230,13 @@ impl AtlassianClient {
     /// What names `who` as a component's lead in a request: `me` (in any
     /// case) is looked up as the current user; anything else is sent as
     /// written, once it can name a user (an account ID on Jira Cloud, a user
-    /// name on Server and Data Center) and Jira does not answer a lookup of
-    /// it with HTTP 404.
+    /// name on Server and Data Center) and a lookup of it does not say that
+    /// there is no such user.
     ///
     /// # Errors
     ///
     /// When `who` is empty or, on Cloud, not an account ID, Jira has no such
-    /// user, or a lookup cannot be made.
+    /// user, the credentials are rejected, or a lookup cannot be made.
     pub async fn resolve_component_lead(&self, who: &str) -> Result<String> {
         let who = who.trim();
         let kind = self.jira_user_id();
@@ -274,23 +273,19 @@ impl AtlassianClient {
         Ok(who.to_string())
     }
 
-    /// Fails when Jira answers a lookup of the user `id` names with HTTP 404.
-    /// Any other answer, such as a refusal to let the caller look users up,
-    /// leaves the write to Jira.
+    /// Fails when a lookup of the user `id` names finds no such user. A
+    /// lookup that does not say, such as a refusal to let the caller look
+    /// users up, leaves the write to Jira.
     async fn require_known_lead(&self, id: &str) -> Result<()> {
-        let kind = self.jira_user_id();
-        let url =
-            reqwest::Url::parse_with_params(&self.jira_api_url("user"), &[(kind.param(), id)])
-                .context("Failed to build the component lead's lookup URL")?;
-        let response = self
-            .get_json(url.as_str())
+        let exists = self
+            .jira_account_exists(id)
             .await
             .context("Failed to look up the component lead, so nothing was changed")?;
-        if response.status() == StatusCode::NOT_FOUND {
+        if exists == Some(false) {
             bail!(
                 "Jira has no user with the {noun} {id:?} that you can see, so nothing was \
                  changed. `jira user search` (MCP: `jira_user_search`) finds users.",
-                noun = kind.noun()
+                noun = self.jira_user_id().noun()
             );
         }
         Ok(())
@@ -856,6 +851,42 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().starts_with(&refused), "{err}");
         assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    /// A lookup answered as an anonymous caller's is not read as a missing
+    /// user.
+    #[tokio::test]
+    async fn a_lookup_with_rejected_credentials_says_so() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/user"))
+            .respond_with(
+                ResponseTemplate::new(404)
+                    .insert_header("X-Seraph-LoginReason", "AUTHENTICATED_FAILED"),
+            )
+            .mount(&server)
+            .await;
+        let err = data_center(&server)
+            .resolve_component_lead("alice")
+            .await
+            .unwrap_err();
+        let err = format!("{err:#}");
+        assert!(!err.contains("Jira has no user"), "{err}");
+        assert!(
+            err.starts_with("Failed to look up the component lead"),
+            "{err}"
+        );
+        assert!(
+            matches!(
+                data_center(&server)
+                    .resolve_component_lead("alice")
+                    .await
+                    .unwrap_err()
+                    .downcast_ref::<AtlassianError>(),
+                Some(AtlassianError::CredentialsRejected { .. })
+            ),
+            "{err}"
+        );
     }
 
     /// A caller who may not look users up can still name a lead.
