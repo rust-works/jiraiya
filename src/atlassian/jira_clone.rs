@@ -38,6 +38,7 @@ use crate::atlassian::jira_hierarchy::{
 use crate::atlassian::jira_types::{
     CreateScreen, EditMeta, FieldSelection, JiraIssue, JiraIssueType,
 };
+use crate::atlassian::unconfirmed_create::is_unconfirmed;
 use crate::utils::path::{id_component, upload_filename};
 
 /// The link type that ties a clone to its original: the clone *clones* the
@@ -1126,8 +1127,13 @@ pub async fn run_clone(client: &AtlassianClient, plan: ClonePlan) -> Result<Clon
             }
             Err(err) => {
                 report.failed.push(format!(
-                    "sub-task {} was not cloned: {err:#}",
-                    planned.original
+                    "sub-task {} {}: {err:#}",
+                    planned.original,
+                    if is_unconfirmed(&err) {
+                        "may or may not have been cloned"
+                    } else {
+                        "was not cloned"
+                    }
                 ));
                 created.push(None);
             }
@@ -1221,8 +1227,13 @@ async fn copy_attachments(
     match client.upload_attachments_named(key, &files).await {
         Ok(uploaded) => (uploaded.into_iter().map(|a| a.filename).collect(), failed),
         Err(err) => {
+            let copied = if is_unconfirmed(&err) {
+                "may or may not have been copied"
+            } else {
+                "were not copied"
+            };
             failed.push(format!(
-                "the attachments of {original} were not copied to {key}: {err:#}"
+                "the attachments of {original} {copied} to {key}: {err:#}"
             ));
             (Vec::new(), failed)
         }
@@ -2292,6 +2303,53 @@ mod tests {
             "{failed}"
         );
         assert!(report.to_yaml().unwrap().contains("failed:"));
+    }
+
+    /// A lost response does not say a clone or its attachments were not made
+    /// (rust-works/jiraiya#778).
+    #[tokio::test]
+    async fn a_lost_response_after_the_clone_does_not_say_what_was_not_made() {
+        let server = MockServer::start().await;
+        mount_original(&server).await;
+        mount_create(&server, "CLONE - Original", "PROJ-10").await;
+        mount_links(&server, 201).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/attachment/content/30"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"hello".to_vec()))
+            .mount(&server)
+            .await;
+        let reset =
+            |_: &wiremock::Request| std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue"))
+            .and(body_partial_json(json!({"fields": {"summary": "Sub"}})))
+            .respond_with_err(reset)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/PROJ-10/attachments"))
+            .respond_with_err(reset)
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = client(&server);
+
+        let plan = plan_clone(&client, "PROJ-1", &everything()).await.unwrap();
+        let report = run_clone(&client, plan).await.unwrap();
+
+        let failed = report.failed.join("\n");
+        assert!(
+            failed.contains("sub-task PROJ-2 may or may not have been cloned: The issue"),
+            "{failed}"
+        );
+        assert!(
+            failed.contains(
+                "the attachments of PROJ-1 may or may not have been copied to PROJ-10: The \
+                 attachment(s) \"note.txt\" may have been added to PROJ-10"
+            ),
+            "{failed}"
+        );
     }
 
     #[tokio::test]

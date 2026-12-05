@@ -16,6 +16,7 @@ use crate::atlassian::jira_filter_share::{
     FilterSharePermission, FilterShareSpec, SharePermissionEntry, ShareResolver,
 };
 use crate::atlassian::request_url::{path_segment, query_value};
+use crate::atlassian::unconfirmed_create::Create;
 
 /// Filters requested per page of `GET /rest/api/3/filter/search`.
 const FILTER_PAGE_SIZE: u32 = 100;
@@ -323,10 +324,16 @@ impl AtlassianClient {
             body["sharePermissions"] =
                 serde_json::Value::Array(resolver.share_inputs(shares).await?);
         }
-        let response = self.post_json(&url, &body).await?;
-        let entry: FilterEntry = Self::parse_json(
+        let create = Create::new(
+            format!("The filter {name:?} may have been created"),
+            "with `jira filter list --mine --limit 0` (MCP: `jira_filter_list` with \
+             `mine: true`)",
+        );
+        let response = self.post_create(&url, &body, &create).await?;
+        let entry: FilterEntry = Self::parse_created(
             Self::ensure_success(response).await?,
             "Failed to parse filter create response",
+            &create,
         )
         .await?;
         Ok(entry.into())

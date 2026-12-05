@@ -430,6 +430,10 @@ reason to standard error; an invalid command line exits with `2`. A command
 whose output is closed before it finishes, as in
 `jiraiya jira search --project PROJ | head -1`, exits with `141`.
 
+A create that exits non-zero may still have happened, when its [response was
+lost](troubleshooting.md#a-create-whose-response-is-lost); the error then says
+so and what to check.
+
 ## Authentication
 
 ```bash
@@ -1496,7 +1500,9 @@ jiraiya jira bulk create batch.yaml
   (`project`, `summary`, and optional `description` in JFM, `issue_type` and
   `alias`), `links` (`link_type`, `inward`, `outward`, each an alias or a key)
   and `fail_fast`. It creates them one request at a time, prints a YAML report,
-  and exits non-zero if anything failed.
+  and exits non-zero if anything failed. An issue marked `may_exist` in the
+  report may have been created although its [response was
+  lost](troubleshooting.md#a-create-whose-response-is-lost).
 
 ### Projects
 

@@ -688,6 +688,10 @@ call to a tool that does not exist is a JSON-RPC error (`-32602`, `tool not
 found`), as is a malformed request. The [request log](log.md) records every
 failed call with exit code 1 and the error.
 
+A failed create is not always one that did not happen: when its response is
+lost, the error says that the content may exist and what to check [before
+creating it again](troubleshooting.md#a-create-whose-response-is-lost).
+
 ### Cancellation
 
 A client cancels a call with `notifications/cancelled`.
@@ -1420,12 +1424,14 @@ them in one call, for example when decomposing an epic.
   when `true`, the first failure stops further calls.
 
 The tool returns a YAML report: `issues[]` (`alias`, `ok`, `key`, `self_url`
-or `error`), `links[]` (`ok` or `error`, including `skipped` when an
-endpoint's create failed), and a `summary` (`issues_created`,
+or `error`, and `may_exist: true` for a [create whose response was
+lost](troubleshooting.md#a-create-whose-response-is-lost)), `links[]` (`ok` or `error`, including
+`skipped` when an endpoint's create failed), and a `summary` (`issues_created`,
 `issues_failed`, `links_created`, `links_failed`, `stopped_early`).
 
 There is no rollback: Jira has no cross-call transaction. The report lists
-exactly what succeeded, so a retry can send only the remainder. A
+what succeeded, so a retry can send only the remainder, once any issue marked
+`may_exist` has been looked for. A
 [cancelled](#cancellation) call creates no further issue or link; since its
 report never reaches the client, read what it created in the request log.
 

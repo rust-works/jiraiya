@@ -73,6 +73,7 @@ use crate::atlassian::query_literal::cql_literal;
 use crate::atlassian::request_url::{
     confluence_next_url, list_items, path_segment, query_list, query_value,
 };
+use crate::atlassian::unconfirmed_create::{Create, UnreadBody};
 use crate::atlassian::warnings;
 use crate::atlassian::worklog_started::WorklogStarted;
 use crate::request_log;
@@ -175,6 +176,10 @@ fn transport_error(error: RetryError, what: &str) -> anyhow::Error {
         RetryError::Build(error) => error,
         RetryError::Send(error) => anyhow::Error::new(error)
             .context(format!("Failed to send {what} request to Atlassian API")),
+        RetryError::Read { status, error } => anyhow::Error::new(error).context(UnreadBody {
+            status,
+            request: what.to_string(),
+        }),
         RetryError::WaitTooLong(wait) => anyhow::Error::new(wait),
         RetryError::NotResent(not_resent) => anyhow::Error::new(not_resent),
     }
@@ -14809,6 +14814,32 @@ impl AtlassianClient {
         response.json().await.context(context)
     }
 
+    /// Sends `create` as a `POST` of `body`. A failure that may have left it
+    /// made says so ([`Create::send_failed`]).
+    pub(crate) async fn post_create<T: serde::Serialize + Sync + ?Sized>(
+        &self,
+        url: &str,
+        body: &T,
+        create: &Create,
+    ) -> Result<reqwest::Response> {
+        self.post_json(url, body)
+            .await
+            .map_err(|error| create.send_failed(error))
+    }
+
+    /// [`Self::parse_json`] of what answered `create`, once its status is
+    /// known to be a success: a response that cannot be read says the create
+    /// may have been made ([`Create::response_unread`]).
+    pub(crate) async fn parse_created<T: serde::de::DeserializeOwned>(
+        response: reqwest::Response,
+        context: &'static str,
+        create: &Create,
+    ) -> Result<T> {
+        Self::parse_json(response, context)
+            .await
+            .map_err(|error| create.response_unread(error))
+    }
+
     /// `{instance}/rest/api/{3,2}/issue/{key}` (see [`Self::jira_api_url`]),
     /// with the key encoded as one path segment.
     fn issue_url(&self, key: &str) -> Result<String> {
@@ -15137,10 +15168,17 @@ impl AtlassianClient {
 
         let body = serde_json::json!({ "fields": &fields });
 
-        let response = self
-            .post_json(&url, &body)
-            .await
-            .context("Failed to send create request to JIRA API")?;
+        let named = summary.map_or_else(String::new, |summary| format!(" {summary:?}"));
+        let create = Create::new(
+            format!("The issue{named} may have been created in project {project_key}"),
+            format!(
+                "with `jira search --jql 'project = \"{project_key}\" ORDER BY created DESC'` \
+                 (MCP: `jira_search`), where a new issue can take a moment to appear"
+            ),
+        );
+        let response = self.post_json(&url, &body).await.map_err(|error| {
+            create.send_failed(error.context("Failed to send create request to JIRA API"))
+        })?;
 
         Self::ensure_credentials_accepted(&response)?;
         if !response.status().is_success() {
@@ -15152,10 +15190,8 @@ impl AtlassianClient {
             return Err(jira_write_error(status, body, &fields));
         }
 
-        let create_response: JiraCreateResponse = response
-            .json()
-            .await
-            .context("Failed to parse JIRA create response")?;
+        let create_response: JiraCreateResponse =
+            Self::parse_created(response, "Failed to parse JIRA create response", &create).await?;
 
         Ok(JiraCreatedIssue {
             key: create_response.key,
@@ -15688,7 +15724,11 @@ impl AtlassianClient {
 
         let body = comment_body(body_adf, visibility)?;
 
-        let response = self.post_json(&url, &body).await?;
+        let create = Create::new(
+            format!("The comment may have been added to {key}"),
+            format!("with `jira comment list {key}` (MCP: `jira_comment` with `action: list`)"),
+        );
+        let response = self.post_create(&url, &body, &create).await?;
 
         let entry: JiraCommentEntry = Self::parse_json(
             Self::ensure_success(response).await?,
@@ -15876,7 +15916,11 @@ impl AtlassianClient {
                 .context("Failed to serialize worklog visibility")?;
         }
 
-        let response = self.post_json(&url, &body).await?;
+        let create = Create::new(
+            format!("The worklog may have been added to {key}"),
+            format!("with `jira worklog list {key} --limit 0` (MCP: `jira_worklog_list`)"),
+        );
+        let response = self.post_create(&url, &body, &create).await?;
 
         let entry: JiraWorklogEntry = Self::parse_json(
             Self::ensure_success(response).await?,
@@ -17455,11 +17499,19 @@ impl AtlassianClient {
             body["goal"] = serde_json::Value::String(g.to_string());
         }
 
-        let response = self.post_json(&url, &body).await?;
+        let create = Create::new(
+            format!("The sprint {name:?} may have been created on board {board_id}"),
+            format!(
+                "with `jira sprint list --board-id {board_id} --state future --limit 0` (MCP: \
+                 `jira_sprint_list`)"
+            ),
+        );
+        let response = self.post_create(&url, &body, &create).await?;
 
-        let entry: AgileSprintEntry = Self::parse_json(
+        let entry: AgileSprintEntry = Self::parse_created(
             Self::ensure_success(response).await?,
             "Failed to parse sprint create response",
+            &create,
         )
         .await?;
 
@@ -18049,11 +18101,16 @@ impl AtlassianClient {
             body["startDate"] = serde_json::Value::String(sd.to_string());
         }
 
-        let response = self.post_json(&url, &body).await?;
+        let create = Create::new(
+            format!("The version {name:?} may have been created in project {project_key}"),
+            format!("with `jira version list --project {project_key}` (MCP: `jira_version_list`)"),
+        );
+        let response = self.post_create(&url, &body, &create).await?;
 
-        let entry: JiraProjectVersionEntry = Self::parse_json(
+        let entry: JiraProjectVersionEntry = Self::parse_created(
             Self::ensure_success(response).await?,
             "Failed to parse version create response",
+            &create,
         )
         .await?;
 
@@ -18468,10 +18525,17 @@ impl AtlassianClient {
         if let Some(d) = description {
             body["description"] = serde_json::Value::String(d.to_string());
         }
-        let response = self.post_json(&url, &body).await?;
-        let entry: JiraComponentEntry = Self::parse_json(
+        let create = Create::new(
+            format!("The component {name:?} may have been created in project {project_key}"),
+            format!(
+                "with `jira component list --project {project_key}` (MCP: `jira_component_list`)"
+            ),
+        );
+        let response = self.post_create(&url, &body, &create).await?;
+        let entry: JiraComponentEntry = Self::parse_created(
             Self::ensure_success(response).await?,
             "Failed to parse component create response",
+            &create,
         )
         .await?;
         Ok(JiraComponent {
@@ -18681,14 +18745,31 @@ impl AtlassianClient {
             );
         }
 
+        // With a global ID, Jira updates the link that has it, so the request
+        // can be repeated.
+        let create = global_id.is_none().then(|| {
+            Create::new(
+                format!("The remote link to {url:?} may have been added to {key}"),
+                format!("with `jira link remote list {key}` (MCP: `jira_link_remote_list`)"),
+            )
+        });
         let response = self
             .post_json(&endpoint, &serde_json::Value::Object(body))
-            .await?;
+            .await
+            .map_err(|error| match &create {
+                Some(create) => create.send_failed(error),
+                None => error,
+            })?;
 
         let response = Self::ensure_success(response).await?;
         let updated = response.status() == reqwest::StatusCode::OK;
         let created: JiraRemoteLinkCreateResponse =
-            Self::parse_json(response, "Failed to parse remote link create response").await?;
+            Self::parse_json(response, "Failed to parse remote link create response")
+                .await
+                .map_err(|error| match &create {
+                    Some(create) => create.response_unread(error),
+                    None => error,
+                })?;
 
         let id = match created.id {
             serde_json::Value::String(s) => s,
@@ -19135,17 +19216,38 @@ impl AtlassianClient {
     ) -> Result<Vec<JiraAttachment>> {
         let url = format!("{}/attachments", self.issue_url(key)?);
 
+        let names: Vec<String> = files
+            .iter()
+            .map(|(file, name)| match name {
+                Some(name) => format!("{name:?}"),
+                None => format!(
+                    "{:?}",
+                    file.file_name()
+                        .unwrap_or(file.as_os_str())
+                        .to_string_lossy()
+                ),
+            })
+            .collect();
+        let create = Create::new(
+            format!(
+                "The attachment(s) {} may have been added to {key}",
+                names.join(", ")
+            ),
+            format!("with `jira attachment list {key}` (MCP: `jira_attachment_list`)"),
+        );
         let response = self
             .post_multipart(
                 &url,
                 || attachments_form(files),
                 &[("X-Atlassian-Token", "no-check")],
             )
-            .await?;
+            .await
+            .map_err(|error| create.send_failed(error))?;
 
-        let entries: Vec<JiraAttachmentEntry> = Self::parse_json(
+        let entries: Vec<JiraAttachmentEntry> = Self::parse_created(
             Self::ensure_success(response).await?,
             "Failed to parse attachment upload response",
+            &create,
         )
         .await?;
 
