@@ -26,7 +26,7 @@ use crate::atlassian::adf_validated::{
 };
 use crate::atlassian::api::AtlassianApi;
 use crate::atlassian::client::AtlassianClient;
-use crate::atlassian::comment_body::check_comment_body;
+use crate::atlassian::comment_body::{check_comment_body, render_comment_body_jfm};
 use crate::atlassian::create::{
     create_planned_jira_issue, plan_create_fields, resolve_create_custom_fields,
     resolve_jira_create, summary_field,
@@ -48,8 +48,8 @@ use crate::atlassian::jira_hierarchy::{
 use crate::atlassian::jira_marks::{check_field_marks, check_marks};
 use crate::atlassian::jira_named_ids::{check_unlisted_ids, resolve_naming_held, WriteTarget};
 use crate::atlassian::jira_types::{
-    AssignableScope, FieldSelection, JiraTransition, JiraVisibility, JiraVisibilityChange,
-    JiraVisibilityType,
+    AssignableScope, FieldSelection, JiraComment, JiraReportedVisibility, JiraTransition,
+    JiraVisibility, JiraVisibilityChange, JiraVisibilityType,
 };
 use crate::atlassian::jira_write::{
     compare_description_field, plan_document_fields, DescriptionEffect, FieldPlan, JiraDocument,
@@ -461,6 +461,11 @@ pub struct JiraCommentParams {
     /// as the call would. Defaults to `false`.
     #[serde(default)]
     pub dry_run: bool,
+    /// Body format for listed comments (`action = "list"` only) — `"jfm"`
+    /// (default) renders each comment's `body` as JFM markdown; `"adf"`
+    /// returns the raw ADF JSON as `body_adf`.
+    #[serde(default)]
+    pub format: Option<String>,
 }
 
 /// A visibility restriction, as the `jira_comment` (add),
@@ -1696,12 +1701,84 @@ fn resolve_transition<'a>(
     }
 }
 
-/// How `jira_comment` adds a comment: the `internal` and `dry_run`
-/// parameters.
+/// Options for `jira_comment`: `internal` and `dry_run` for `add`, and
+/// `format` for `list`.
 #[derive(Debug, Default, Clone, Copy)]
-struct CommentMode {
+struct CommentMode<'a> {
     internal: bool,
     dry_run: bool,
+    format: Option<&'a str>,
+}
+
+/// A listed JIRA comment with its body rendered as JFM markdown instead of raw
+/// ADF. Returned by `jira_comment` (`action = "list"`) when `format` is `"jfm"`
+/// (the default).
+#[derive(Serialize)]
+struct JiraCommentJfmView<'a> {
+    id: &'a str,
+    author: &'a str,
+    author_account_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    body: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    body_unrendered: Option<String>,
+    created: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    updated: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    visibility: Option<&'a JiraReportedVisibility>,
+}
+
+/// Serializes listed JIRA comments as YAML in `format`: JFM markdown (`body`)
+/// by default, or raw ADF (`body_adf`) when `format` is [`ReadFormat::Adf`].
+///
+/// Under JFM, a comment whose body cannot be parsed or converted omits `body`,
+/// sets `body_unrendered`, and reports a warning through
+/// [`crate::atlassian::warnings`].
+fn render_jira_comments_yaml(
+    key: &str,
+    comments: &[JiraComment],
+    format: ReadFormat,
+) -> Result<String> {
+    match format {
+        ReadFormat::Adf => yaml_result(&comments),
+        ReadFormat::Jfm => {
+            let views: Vec<JiraCommentJfmView<'_>> = comments
+                .iter()
+                .map(|comment| {
+                    let (body, body_unrendered) =
+                        match render_comment_body_jfm(comment.body_adf.as_ref()) {
+                            Ok(body) => (body, None),
+                            Err(err) => {
+                                crate::atlassian::warnings::report(format!(
+                                    "comment {} on {key} has a body that could not be rendered as \
+                                     JFM ({err}); pass `format: \"adf\"` for the raw ADF",
+                                    comment.id
+                                ));
+                                (
+                                    None,
+                                    Some(format!(
+                                        "the comment body could not be rendered as JFM (pass \
+                                         `format: \"adf\"` for the raw ADF): {err}"
+                                    )),
+                                )
+                            }
+                        };
+                    JiraCommentJfmView {
+                        id: &comment.id,
+                        author: &comment.author,
+                        author_account_id: comment.author_account_id.as_deref(),
+                        body,
+                        body_unrendered,
+                        created: &comment.created,
+                        updated: comment.updated.as_deref(),
+                        visibility: comment.visibility.as_ref(),
+                    }
+                })
+                .collect();
+            yaml_result(&views)
+        }
+    }
 }
 
 /// List or add a comment on an issue; an added comment is restricted when
@@ -1714,7 +1791,7 @@ async fn run_jira_comment(
     body: Option<&str>,
     limit: u32,
     visibility: Option<&JiraVisibilityParam>,
-    mode: CommentMode,
+    mode: CommentMode<'_>,
 ) -> Result<String> {
     match action {
         "list" => {
@@ -1724,10 +1801,14 @@ async fn run_jira_comment(
             if mode.internal || mode.dry_run {
                 anyhow::bail!("`internal` and `dry_run` apply only when action is \"add\"");
             }
+            let format = ReadFormat::parse(mode.format)?;
             let comments = client.get_comments(key, limit).await?;
-            yaml_result(&comments)
+            render_jira_comments_yaml(key, &comments, format)
         }
         "add" => {
+            if mode.format.is_some() {
+                anyhow::bail!("`format` applies only when action is \"list\"");
+            }
             let text =
                 body.ok_or_else(|| anyhow::anyhow!("`body` is required when action is \"add\""))?;
             let adf = body_to_validated_adf(text)?;
@@ -2341,7 +2422,11 @@ impl JiraiyaServer {
     /// Tool: list or add comments on a JIRA issue.
     #[tool(
         description = "Manage JIRA issue comments on `key` (e.g. `PROJ-123`). \
-                       `action = \"list\"` returns comments as YAML; `action = \"add\"` posts the \
+                       `action = \"list\"` returns comments as YAML, with each comment's `body` \
+                       rendered as JFM markdown by default (`format = \"jfm\"`), or the raw ADF \
+                       JSON as `body_adf` when `format = \"adf\"`. A comment whose body cannot be \
+                       rendered as JFM omits `body`, sets `body_unrendered` (why), and adds a \
+                       warning. `action = \"add\"` posts the \
                        given `body` (JFM markdown — GitHub-style, see resource \
                        `jiraiya://specs/jfm`). Supply the body as `body` (inline) OR `body_path` \
                        (a filesystem path the server reads) — not both. A blank body (no \
@@ -2388,6 +2473,7 @@ impl JiraiyaServer {
             CommentMode {
                 internal: params.internal,
                 dry_run: params.dry_run,
+                format: params.format.as_deref(),
             },
         )
         .await
@@ -8196,6 +8282,198 @@ mod tests {
             ),
             "{yaml}"
         );
+        assert!(!yaml.contains("body_adf"), "{yaml}");
+        assert!(!yaml.contains("body:"), "{yaml}");
+    }
+
+    #[tokio::test]
+    async fn run_jira_comment_list_renders_jfm_by_default_and_adf_when_requested() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/comment"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "startAt": 0,
+                "maxResults": 100,
+                "total": 1,
+                "comments": [{
+                    "id": "10",
+                    "author": {
+                        "displayName": "Alice",
+                        "accountId": "123456:00000000-0000-0000-0000-00000000000a"
+                    },
+                    "created": "2026-04-01T10:00:00.000+0000",
+                    "updated": "2026-04-02T11:00:00.000+0000",
+                    "visibility": {"type": "role", "value": "Developers"},
+                    "body": {
+                        "version": 1,
+                        "type": "doc",
+                        "content": [{
+                            "type": "paragraph",
+                            "content": [
+                                {"type": "text", "text": "Hello "},
+                                {"type": "text", "text": "world", "marks": [{"type": "strong"}]}
+                            ]
+                        }]
+                    }
+                }]
+            })))
+            .mount(&server)
+            .await;
+
+        let client = mock_client(&server.uri());
+        for format in [None, Some("jfm"), Some("JFM")] {
+            let yaml = run_jira_comment(
+                &client,
+                "PROJ-1",
+                "list",
+                None,
+                0,
+                None,
+                CommentMode {
+                    format,
+                    ..CommentMode::default()
+                },
+            )
+            .await
+            .unwrap();
+            let parsed: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
+            let item = &parsed.as_sequence().unwrap()[0];
+            assert_eq!(item["id"].as_str(), Some("10"), "{yaml}");
+            assert_eq!(item["body"].as_str(), Some("Hello **world**"), "{yaml}");
+            assert!(item.get("body_adf").is_none(), "{yaml}");
+            assert!(item.get("body_unrendered").is_none(), "{yaml}");
+            assert_eq!(
+                item["updated"].as_str(),
+                Some("2026-04-02T11:00:00.000+0000"),
+                "{yaml}"
+            );
+            assert_eq!(item["visibility"]["value"].as_str(), Some("Developers"));
+        }
+
+        let adf_yaml = run_jira_comment(
+            &client,
+            "PROJ-1",
+            "list",
+            None,
+            0,
+            None,
+            CommentMode {
+                format: Some("adf"),
+                ..CommentMode::default()
+            },
+        )
+        .await
+        .unwrap();
+        let parsed: serde_norway::Value = serde_norway::from_str(&adf_yaml).unwrap();
+        let item = &parsed.as_sequence().unwrap()[0];
+        assert!(item.get("body").is_none(), "{adf_yaml}");
+        assert_eq!(item["body_adf"]["type"].as_str(), Some("doc"), "{adf_yaml}");
+    }
+
+    #[tokio::test]
+    async fn run_jira_comment_list_marks_unrenderable_body_and_warns() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/comment"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "startAt": 0,
+                "maxResults": 100,
+                "total": 2,
+                "comments": [
+                    {
+                        "id": "10",
+                        "author": {"displayName": "Alice"},
+                        "created": "2026-04-01T10:00:00.000+0000",
+                        "body": {"version": 1, "type": "doc", "content": [{"content": []}]}
+                    },
+                    {
+                        "id": "11",
+                        "author": {"displayName": "Bob"},
+                        "created": "2026-04-01T11:00:00.000+0000",
+                        "body": {
+                            "version": 1,
+                            "type": "doc",
+                            "content": [{"type": "paragraph", "content": [{"type": "text", "text": "ok"}]}]
+                        }
+                    }
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        let client = mock_client(&server.uri());
+        let (result, warned) = crate::atlassian::warnings::collect(run_jira_comment(
+            &client,
+            "PROJ-1",
+            "list",
+            None,
+            0,
+            None,
+            CommentMode::default(),
+        ))
+        .await;
+        let yaml = result.unwrap();
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        assert!(warned[0].contains("comment 10 on PROJ-1"), "{warned:?}");
+        assert!(warned[0].contains("`format: \"adf\"`"), "{warned:?}");
+
+        let parsed: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
+        let items = parsed.as_sequence().unwrap();
+        assert!(items[0].get("body").is_none(), "{yaml}");
+        assert!(
+            items[0]["body_unrendered"]
+                .as_str()
+                .unwrap()
+                .contains("format: \"adf\""),
+            "{yaml}"
+        );
+        assert_eq!(items[1]["body"].as_str(), Some("ok"), "{yaml}");
+        assert!(items[1].get("body_unrendered").is_none(), "{yaml}");
+    }
+
+    #[tokio::test]
+    async fn run_jira_comment_rejects_invalid_format_and_format_on_add() {
+        let server = MockServer::start().await;
+        let client = mock_client(&server.uri());
+
+        let bad_list = run_jira_comment(
+            &client,
+            "PROJ-1",
+            "list",
+            None,
+            0,
+            None,
+            CommentMode {
+                format: Some("xml"),
+                ..CommentMode::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            bad_list.to_string().contains("unknown format"),
+            "{bad_list}"
+        );
+
+        let bad_add = run_jira_comment(
+            &client,
+            "PROJ-1",
+            "add",
+            Some("hello"),
+            0,
+            None,
+            CommentMode {
+                format: Some("adf"),
+                ..CommentMode::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            bad_add.to_string().contains("only when action is \"list\""),
+            "{bad_add}"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -8836,6 +9114,7 @@ mod tests {
         let mode = CommentMode {
             internal: false,
             dry_run: true,
+            format: None,
         };
         let (result, warned) = crate::atlassian::warnings::collect(run_jira_comment(
             &client,
@@ -8871,6 +9150,7 @@ mod tests {
                 CommentMode {
                     internal: true,
                     dry_run: false,
+                    format: None,
                 },
                 "internal",
             ),
@@ -8878,6 +9158,7 @@ mod tests {
                 CommentMode {
                     internal: false,
                     dry_run: true,
+                    format: None,
                 },
                 "dry_run",
             ),

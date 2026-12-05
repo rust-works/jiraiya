@@ -1441,6 +1441,215 @@ async fn confluence_comment_add_returns_link_and_conversion_warnings() -> Result
     Ok(())
 }
 
+/// Issue #512: MCP comment listings (`jira_comment` list,
+/// `confluence_comment_list`, `confluence_comment_replies`) return JFM bodies
+/// by default and raw `body_adf` when `format: "adf"` is requested.
+#[tokio::test]
+async fn mcp_comment_listings_return_jfm_by_default_and_adf_on_request() -> Result<()> {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let rich_adf = serde_json::json!({
+        "version": 1,
+        "type": "doc",
+        "content": [{
+            "type": "paragraph",
+            "content": [
+                {"type": "text", "text": "Hello "},
+                {"type": "text", "text": "world", "marks": [{"type": "strong"}]}
+            ]
+        }]
+    });
+    let reply_adf = serde_json::json!({
+        "version": 1,
+        "type": "doc",
+        "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Agreed"}]}]
+    });
+
+    Mock::given(method("GET"))
+        .and(path("/rest/api/3/issue/PROJ-1/comment"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "startAt": 0,
+            "maxResults": 100,
+            "total": 2,
+            "comments": [
+                {
+                    "id": "1",
+                    "author": {"displayName": "Alice", "accountId": "acct-1"},
+                    "created": "2026-04-01T10:00:00.000+0000",
+                    "body": rich_adf
+                },
+                {
+                    "id": "2",
+                    "author": {"displayName": "Bob", "accountId": "acct-2"},
+                    "created": "2026-04-01T11:00:00.000+0000",
+                    "body": {"version": 1, "type": "doc", "content": [{"content": []}]}
+                }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/wiki/api/v2/pages/12345/footer-comments"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "results": []
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/wiki/api/v2/pages/12345/inline-comments"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "results": [{
+                "id": "ic1",
+                "version": {"authorId": "acct-1", "createdAt": "2026-04-01T10:00:00Z", "number": 1},
+                "resolutionStatus": "open",
+                "body": {"atlas_doc_format": {"value": rich_adf.to_string()}},
+                "properties": {
+                    "inlineMarkerRef": "mark-1",
+                    "inlineOriginalSelection": "rollout plan"
+                }
+            }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/wiki/api/v2/inline-comments/ic1/children"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "results": [{
+                "id": "r1",
+                "version": {"authorId": "acct-2", "createdAt": "2026-04-01T11:00:00Z", "number": 1},
+                "body": {"atlas_doc_format": {"value": reply_adf.to_string()}}
+            }]
+        })))
+        .mount(&server)
+        .await;
+
+    let _env = AtlassianEnvGuard::new(&server.uri(), "user@test.com", "token")?;
+    let (client, server_handle) = spawn_server().await;
+
+    // 1. Jira comment list: JFM default (with warning block for comment 2) vs ADF
+    let jira_jfm = client
+        .call_tool(
+            CallToolRequestParams::new("jira_comment").with_arguments(
+                serde_json::json!({"key": "PROJ-1", "action": "list"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        )
+        .await?;
+    assert!(!jira_jfm.is_error.unwrap_or(false), "{jira_jfm:?}");
+    let texts = block_texts(&jira_jfm);
+    assert_eq!(texts.len(), 2, "{texts:?}");
+    let parsed: serde_norway::Value = serde_norway::from_str(&texts[0])?;
+    let items = parsed.as_sequence().unwrap();
+    assert_eq!(items[0]["body"].as_str(), Some("Hello **world**"));
+    assert!(items[0].get("body_adf").is_none());
+    assert!(items[1].get("body").is_none());
+    assert!(items[1]["body_unrendered"]
+        .as_str()
+        .unwrap()
+        .contains("format: \"adf\""));
+    assert!(texts[1].contains("comment 2 on PROJ-1"), "{texts:?}");
+
+    let jira_adf = client
+        .call_tool(
+            CallToolRequestParams::new("jira_comment").with_arguments(
+                serde_json::json!({"key": "PROJ-1", "action": "list", "format": "adf"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        )
+        .await?;
+    assert!(!jira_adf.is_error.unwrap_or(false), "{jira_adf:?}");
+    let adf_texts = block_texts(&jira_adf);
+    assert_eq!(adf_texts.len(), 1, "{adf_texts:?}");
+    let parsed: serde_norway::Value = serde_norway::from_str(&adf_texts[0])?;
+    assert_eq!(
+        parsed.as_sequence().unwrap()[0]["body_adf"]["type"].as_str(),
+        Some("doc")
+    );
+
+    // 2. Confluence comment list: JFM default vs ADF
+    let conf_jfm = client
+        .call_tool(
+            CallToolRequestParams::new("confluence_comment_list").with_arguments(
+                serde_json::json!({"id": "12345"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        )
+        .await?;
+    assert!(!conf_jfm.is_error.unwrap_or(false), "{conf_jfm:?}");
+    let parsed: serde_norway::Value = serde_norway::from_str(&confluence_tool_text(&conf_jfm))?;
+    let item = &parsed.as_sequence().unwrap()[0];
+    assert_eq!(item["body"].as_str(), Some("Hello **world**"));
+    assert_eq!(
+        item["inline_original_selection"].as_str(),
+        Some("rollout plan")
+    );
+    assert!(item.get("body_adf").is_none());
+
+    let conf_adf = client
+        .call_tool(
+            CallToolRequestParams::new("confluence_comment_list").with_arguments(
+                serde_json::json!({"id": "12345", "format": "adf"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        )
+        .await?;
+    assert!(!conf_adf.is_error.unwrap_or(false), "{conf_adf:?}");
+    let parsed: serde_norway::Value = serde_norway::from_str(&confluence_tool_text(&conf_adf))?;
+    assert_eq!(
+        parsed.as_sequence().unwrap()[0]["body_adf"]["type"].as_str(),
+        Some("doc")
+    );
+
+    // 3. Confluence comment replies: JFM default vs ADF
+    let replies_jfm = client
+        .call_tool(
+            CallToolRequestParams::new("confluence_comment_replies").with_arguments(
+                serde_json::json!({"comment_id": "ic1", "kind": "inline"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        )
+        .await?;
+    assert!(!replies_jfm.is_error.unwrap_or(false), "{replies_jfm:?}");
+    let parsed: serde_norway::Value = serde_norway::from_str(&confluence_tool_text(&replies_jfm))?;
+    let reply = &parsed.as_sequence().unwrap()[0];
+    assert_eq!(reply["body"].as_str(), Some("Agreed"));
+    assert!(reply.get("body_adf").is_none());
+
+    let replies_adf = client
+        .call_tool(
+            CallToolRequestParams::new("confluence_comment_replies").with_arguments(
+                serde_json::json!({"comment_id": "ic1", "kind": "inline", "format": "adf"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        )
+        .await?;
+    assert!(!replies_adf.is_error.unwrap_or(false), "{replies_adf:?}");
+    let parsed: serde_norway::Value = serde_norway::from_str(&confluence_tool_text(&replies_adf))?;
+    assert_eq!(
+        parsed.as_sequence().unwrap()[0]["body_adf"]["type"].as_str(),
+        Some("doc")
+    );
+
+    client.cancel().await?;
+    let _ = server_handle.await;
+    Ok(())
+}
+
 #[tokio::test]
 async fn atlassian_convert_invalid_direction_returns_error() -> Result<()> {
     let (client, server_handle) = spawn_server().await;
