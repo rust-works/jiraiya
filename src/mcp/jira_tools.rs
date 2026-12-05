@@ -30,7 +30,7 @@ use super::error::tool_error;
 use super::local_path::resolve_local_path;
 use super::server::JiraiyaServer;
 use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocument};
-use crate::atlassian::client::{board_types, AtlassianClient};
+use crate::atlassian::client::{board_types, text_filter, AtlassianClient};
 use crate::atlassian::delete_target::{capitalised, with_worklog_effects};
 use crate::atlassian::error::with_subtask_delete_hint;
 use crate::atlassian::jira_assign::JiraAssignment;
@@ -340,6 +340,10 @@ pub struct BoardListParams {
     /// comma-separated list (e.g. `scrum,kanban`). Any other type is an error.
     #[serde(default)]
     pub board_type: Option<String>,
+    /// Filter by board name: boards whose name contains this text. A blank
+    /// value filters nothing.
+    #[serde(default)]
+    pub name: Option<String>,
     /// Maximum number of boards to return. `0` means unlimited (default 50).
     #[serde(default = "default_limit_50")]
     pub limit: u32,
@@ -369,18 +373,23 @@ pub struct BoardIssuesParams {
 /// A `project` filter goes to Jira as `projectKeyOrId`, which returns the
 /// boards *relevant* to the project (their filter references it), not only
 /// the boards located in it; the cached catalogue (ADR-0024) knows only each
-/// board's location, so it cannot answer that. Other calls filter the cached
-/// catalogue by type.
+/// board's location, so it cannot answer that. A `name` goes to Jira too,
+/// which decides what matches it. Other calls filter the cached catalogue by
+/// type.
 pub(crate) async fn board_list_yaml(
     client: &AtlassianClient,
     cache: &CatalogueCache,
     project: Option<&str>,
     board_type: Option<&str>,
+    name: Option<&str>,
     limit: u32,
 ) -> Result<String> {
-    let view = if let Some(project) = project {
-        // `get_boards` reads the types as `board_types` does.
-        client.get_boards(Some(project), board_type, limit).await?
+    let name = text_filter(name);
+    let view = if project.is_some() || name.is_some() {
+        // `search_boards` reads the types as `board_types` does.
+        client
+            .search_boards(project, board_type, name, limit)
+            .await?
     } else {
         let types = board_types(board_type)?;
         let cached = cache.boards(client).await?;
@@ -2406,6 +2415,10 @@ pub(crate) async fn field_options_yaml(
 /// Parameters for the `jira_project_list` tool.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ProjectListParams {
+    /// Filter by key or name: projects whose key or name contains this text,
+    /// in any case. A blank value filters nothing.
+    #[serde(default)]
+    pub query: Option<String>,
     /// Maximum number of projects to return. `0` means unlimited (default 50).
     #[serde(default = "default_limit_50")]
     pub limit: u32,
@@ -2475,11 +2488,21 @@ pub(crate) async fn resolution_list_yaml(client: &AtlassianClient) -> Result<Str
     serde_norway::to_string(&resolutions).context("Failed to serialize resolutions as YAML")
 }
 
+/// Lists projects as `jira project list` does.
+///
+/// A `query` goes to [`AtlassianClient::search_projects`], so that Jira Cloud
+/// decides what matches it; a call without one is served from the cached
+/// catalogue (ADR-0024).
 pub(crate) async fn project_list_yaml(
     client: &AtlassianClient,
     cache: &CatalogueCache,
+    query: Option<&str>,
     limit: u32,
 ) -> Result<String> {
+    if let Some(query) = text_filter(query) {
+        let view = client.search_projects(Some(query), limit).await?;
+        return serde_norway::to_string(&view).context("Failed to serialize projects as YAML");
+    }
     let cached = cache.projects(client).await?;
     let effective_limit = if limit == 0 {
         usize::MAX
@@ -2871,8 +2894,9 @@ impl JiraiyaServer {
     #[tool(
         description = "List JIRA agile boards, optionally only those relevant to a project (key \
                        or ID; Jira's `projectKeyOrId`, which includes boards located elsewhere \
-                       whose filter covers the project; an unknown project is an error) and/or \
-                       of a board type (`scrum`, `kanban`, `simple`, or a comma-separated list). \
+                       whose filter covers the project; an unknown project is an error), \
+                       of a board type (`scrum`, `kanban`, `simple`, or a comma-separated list) \
+                       and/or whose name contains `name`. \
                        Returns YAML: `boards`, `total` \
                        (how many boards match) and `has_more` (the limit cut the list). Mirrors \
                        `jiraiya jira board list`.",
@@ -2896,6 +2920,7 @@ impl JiraiyaServer {
                 &cache,
                 params.project.as_deref(),
                 params.board_type.as_deref(),
+                params.name.as_deref(),
                 params.limit,
             )
             .await
@@ -4634,8 +4659,9 @@ impl JiraiyaServer {
 
     /// Tool: list JIRA projects.
     #[tool(
-        description = "List JIRA projects. Returns YAML: `projects`, `total` (how many \
-                       projects there are) and `has_more` (the limit cut the list). Mirrors \
+        description = "List JIRA projects, optionally only those whose key or name contains \
+                       `query` (any case). Returns YAML: `projects`, `total` (how many \
+                       projects match) and `has_more` (the limit cut the list). Mirrors \
                        `jiraiya jira project list`.",
         annotations(
             title = "List Jira projects",
@@ -4652,7 +4678,7 @@ impl JiraiyaServer {
         let cache = self.catalogue_cache.clone();
         let yaml = (async {
             let (client, _) = create_client()?;
-            project_list_yaml(&client, &cache, params.limit).await
+            project_list_yaml(&client, &cache, params.query.as_deref(), params.limit).await
         })
         .await
         .map_err(tool_error)?;
@@ -5592,7 +5618,7 @@ mod tests {
             .await;
         let client = mock_client(&server.uri());
         let cache = CatalogueCache::new(std::time::Duration::from_secs(60));
-        let yaml = board_list_yaml(&client, &cache, None, None, 50)
+        let yaml = board_list_yaml(&client, &cache, None, None, None, 50)
             .await
             .unwrap();
         assert!(yaml.contains("scrum"));
@@ -5623,7 +5649,7 @@ mod tests {
         let cache = CatalogueCache::new(std::time::Duration::from_secs(60));
 
         // One type.
-        let yaml = board_list_yaml(&client, &cache, None, Some("kanban"), 0)
+        let yaml = board_list_yaml(&client, &cache, None, Some("kanban"), None, 0)
             .await
             .unwrap();
         assert!(yaml.contains("Beta"), "{yaml}");
@@ -5632,7 +5658,7 @@ mod tests {
 
         // A comma-separated list matches any listed type, spaces, case or not.
         for types in ["scrum,kanban", " scrum , kanban ", "Scrum,KANBAN"] {
-            let yaml = board_list_yaml(&client, &cache, None, Some(types), 0)
+            let yaml = board_list_yaml(&client, &cache, None, Some(types), None, 0)
                 .await
                 .unwrap();
             assert!(
@@ -5644,7 +5670,7 @@ mod tests {
         }
 
         // The limit cuts the list but not the count.
-        let yaml = board_list_yaml(&client, &cache, None, Some("scrum,kanban"), 2)
+        let yaml = board_list_yaml(&client, &cache, None, Some("scrum,kanban"), None, 2)
             .await
             .unwrap();
         assert!(yaml.contains("Alpha") && yaml.contains("Beta"), "{yaml}");
@@ -5653,7 +5679,7 @@ mod tests {
 
         // No listed type is no type filter; a board without a project shows
         // neither its key nor its ID, both as null.
-        let yaml = board_list_yaml(&client, &cache, None, Some(" , "), 0)
+        let yaml = board_list_yaml(&client, &cache, None, Some(" , "), None, 0)
             .await
             .unwrap();
         assert!(yaml.contains("Gamma"), "{yaml}");
@@ -5664,6 +5690,75 @@ mod tests {
             ),
             "{yaml}"
         );
+    }
+
+    #[tokio::test]
+    async fn board_list_yaml_asks_jira_which_boards_match_a_name() {
+        // What matches a name is Jira's to say, so a call with one goes to
+        // Jira each time; a blank name is served from the cached catalogue.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/agile/1.0/board"))
+            .and(wiremock::matchers::query_param("name", "Web Shop"))
+            .and(wiremock::matchers::query_param("type", "kanban"))
+            .and(wiremock::matchers::query_param_is_missing("projectKeyOrId"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "values": [{"id": 7, "name": "Web Shop flow", "type": "kanban"}],
+                "total": 3,
+                "isLast": false
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/agile/1.0/board"))
+            .and(wiremock::matchers::query_param_is_missing("name"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "values": [{"id": 1, "name": "Every", "type": "scrum"}],
+                "total": 1,
+                "isLast": true
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let cache = CatalogueCache::new(std::time::Duration::from_secs(60));
+
+        for _ in 0..2 {
+            let yaml = board_list_yaml(&client, &cache, None, Some("kanban"), Some("Web Shop"), 1)
+                .await
+                .unwrap();
+            assert!(yaml.contains("Web Shop flow"), "{yaml}");
+            assert!(yaml.contains("total: 3\nhas_more: true"), "{yaml}");
+        }
+        for blank in ["", "  "] {
+            let yaml = board_list_yaml(&client, &cache, None, None, Some(blank), 0)
+                .await
+                .unwrap();
+            assert!(yaml.contains("Every"), "{blank:?}: {yaml}");
+        }
+    }
+
+    #[tokio::test]
+    async fn board_list_yaml_sends_a_name_with_a_project() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/agile/1.0/board"))
+            .and(wiremock::matchers::query_param("projectKeyOrId", "PROJ"))
+            .and(wiremock::matchers::query_param("name", "flow"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "values": [], "total": 0, "isLast": true
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let cache = CatalogueCache::new(std::time::Duration::from_secs(60));
+
+        let yaml = board_list_yaml(&client, &cache, Some("PROJ"), None, Some("flow"), 0)
+            .await
+            .unwrap();
+        assert!(yaml.contains("total: 0\nhas_more: false"), "{yaml}");
     }
 
     #[tokio::test]
@@ -5699,9 +5794,16 @@ mod tests {
         let client = mock_client(&server.uri());
         let cache = CatalogueCache::new(std::time::Duration::from_secs(60));
 
-        let yaml = board_list_yaml(&client, &cache, Some("PROJ"), Some("scrum, kanban"), 0)
-            .await
-            .unwrap();
+        let yaml = board_list_yaml(
+            &client,
+            &cache,
+            Some("PROJ"),
+            Some("scrum, kanban"),
+            None,
+            0,
+        )
+        .await
+        .unwrap();
         assert!(yaml.contains("Alpha") && yaml.contains("Cross"), "{yaml}");
         assert!(yaml.contains("project_key: OTHER"), "{yaml}");
         assert!(yaml.contains("total: 2\nhas_more: false"), "{yaml}");
@@ -5731,7 +5833,7 @@ mod tests {
         let client = mock_client(&server.uri());
         let cache = CatalogueCache::new(std::time::Duration::from_secs(60));
 
-        let yaml = board_list_yaml(&client, &cache, Some("10010"), Some(","), 1)
+        let yaml = board_list_yaml(&client, &cache, Some("10010"), Some(","), None, 1)
             .await
             .unwrap();
         assert!(yaml.contains("Alpha"), "{yaml}");
@@ -5749,11 +5851,11 @@ mod tests {
             .await;
         let client = mock_client(&server.uri());
         let cache = CatalogueCache::new(std::time::Duration::from_secs(60));
-        let err = board_list_yaml(&client, &cache, None, None, 50)
+        let err = board_list_yaml(&client, &cache, None, None, None, 50)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("403"));
-        let err = board_list_yaml(&client, &cache, Some("PROJ"), None, 50)
+        let err = board_list_yaml(&client, &cache, Some("PROJ"), None, None, 50)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("403"));
@@ -5772,7 +5874,7 @@ mod tests {
         let client = mock_client(&server.uri());
         let cache = CatalogueCache::new(std::time::Duration::from_secs(60));
         for project in [None, Some("PROJ")] {
-            let err = board_list_yaml(&client, &cache, project, Some("scrum,kanbn"), 50)
+            let err = board_list_yaml(&client, &cache, project, Some("scrum,kanbn"), None, 50)
                 .await
                 .unwrap_err();
             assert!(
@@ -5799,7 +5901,7 @@ mod tests {
             .await;
         let client = mock_client(&server.uri());
         let cache = CatalogueCache::new(std::time::Duration::from_secs(60));
-        let err = board_list_yaml(&client, &cache, Some("99999"), None, 0)
+        let err = board_list_yaml(&client, &cache, Some("99999"), None, None, 0)
             .await
             .unwrap_err()
             .to_string();
@@ -9443,7 +9545,7 @@ mod tests {
             .await;
         let client = mock_client(&server.uri());
         let cache = CatalogueCache::new(std::time::Duration::from_secs(60));
-        let yaml = project_list_yaml(&client, &cache, 50).await.unwrap();
+        let yaml = project_list_yaml(&client, &cache, None, 50).await.unwrap();
         assert!(yaml.contains("PROJ"));
     }
 
@@ -9465,7 +9567,7 @@ mod tests {
             .await;
         let client = mock_client(&server.uri());
         let cache = CatalogueCache::new(std::time::Duration::from_secs(60));
-        let yaml = project_list_yaml(&client, &cache, 0).await.unwrap();
+        let yaml = project_list_yaml(&client, &cache, None, 0).await.unwrap();
         assert!(yaml.contains("PROJ"));
         assert!(yaml.contains("OTHER"));
     }
@@ -9488,12 +9590,73 @@ mod tests {
         let client = mock_client(&server.uri());
         let cache = CatalogueCache::new(std::time::Duration::from_secs(60));
 
-        let yaml = project_list_yaml(&client, &cache, 1).await.unwrap();
+        let yaml = project_list_yaml(&client, &cache, None, 1).await.unwrap();
         assert!(yaml.contains("PROJ") && !yaml.contains("OTHER"), "{yaml}");
         assert!(yaml.contains("total: 2\nhas_more: true"), "{yaml}");
 
-        let yaml = project_list_yaml(&client, &cache, 2).await.unwrap();
+        let yaml = project_list_yaml(&client, &cache, None, 2).await.unwrap();
         assert!(yaml.contains("total: 2\nhas_more: false"), "{yaml}");
+    }
+
+    #[tokio::test]
+    async fn project_list_yaml_asks_jira_which_projects_match_a_query() {
+        // What matches a query is Jira's to say, so a call with one goes to
+        // Jira each time; a blank query is served from the cached catalogue.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/search"))
+            .and(wiremock::matchers::query_param("query", "shop"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "values": [{"id": "10001", "key": "SHOP", "name": "Web"}],
+                "total": 4,
+                "isLast": false
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/search"))
+            .and(wiremock::matchers::query_param_is_missing("query"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "values": [{"id": "10002", "key": "EVERY", "name": "Every"}],
+                "total": 1,
+                "isLast": true
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let cache = CatalogueCache::new(std::time::Duration::from_secs(60));
+
+        for _ in 0..2 {
+            let yaml = project_list_yaml(&client, &cache, Some("shop"), 1)
+                .await
+                .unwrap();
+            assert!(yaml.contains("SHOP"), "{yaml}");
+            assert!(yaml.contains("total: 4\nhas_more: true"), "{yaml}");
+        }
+        for blank in ["", "  "] {
+            let yaml = project_list_yaml(&client, &cache, Some(blank), 0)
+                .await
+                .unwrap();
+            assert!(yaml.contains("EVERY"), "{blank:?}: {yaml}");
+        }
+    }
+
+    #[tokio::test]
+    async fn project_list_yaml_propagates_errors_of_a_query() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/search"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let cache = CatalogueCache::new(std::time::Duration::from_secs(60));
+        let err = project_list_yaml(&client, &cache, Some("shop"), 50)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("500"));
     }
 
     #[tokio::test]
@@ -9506,7 +9669,9 @@ mod tests {
             .await;
         let client = mock_client(&server.uri());
         let cache = CatalogueCache::new(std::time::Duration::from_secs(60));
-        let err = project_list_yaml(&client, &cache, 50).await.unwrap_err();
+        let err = project_list_yaml(&client, &cache, None, 50)
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("500"));
     }
 

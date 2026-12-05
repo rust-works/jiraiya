@@ -752,6 +752,18 @@ mod builder_tests {
         );
         sends!(
             s,
+            c.search_boards(None, None, Some(RAW), 1),
+            format!("GET /rest/agile/1.0/board?maxResults=1&startAt=0&name={ENC}")
+        );
+        sends!(
+            s,
+            c.search_projects(Some(RAW), 1),
+            format!(
+                "GET /rest/api/3/project/search?maxResults=1&startAt=0&expand=lead&query={ENC}"
+            )
+        );
+        sends!(
+            s,
             c.get_sprints(1, Some(RAW), 1),
             format!("GET /rest/agile/1.0/board/1/sprint?maxResults=1&startAt=0&state={ENC}")
         );

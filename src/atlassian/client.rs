@@ -154,6 +154,12 @@ pub(crate) fn board_types(board_type: Option<&str>) -> Result<Vec<String>> {
     Ok(types)
 }
 
+/// A free-text list filter as it is sent: as typed, or `None` when it is
+/// blank and so filters nothing.
+pub(crate) fn text_filter(text: Option<&str>) -> Option<&str> {
+    text.filter(|t| !t.trim().is_empty())
+}
+
 /// The login failure Jira reports in `X-Seraph-LoginReason` when it did not
 /// accept the credentials. The response then describes what an anonymous user
 /// would see.
@@ -7285,6 +7291,117 @@ mod tests {
             requested(&server).await,
             ["/rest/agile/1.0/board?maxResults=2&startAt=0"]
         );
+    }
+
+    #[tokio::test]
+    async fn search_boards_sends_the_name_on_every_page() {
+        let server = wiremock::MockServer::start().await;
+        for (start_at, id, is_last) in [("0", 1, false), ("1", 2, true)] {
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path("/rest/agile/1.0/board"))
+                .and(wiremock::matchers::query_param("name", "Team A & B"))
+                .and(wiremock::matchers::query_param("startAt", start_at))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({
+                        "values": [{"id": id, "name": "Team A & B", "type": "scrum"}],
+                        "total": 2, "isLast": is_last
+                    }),
+                ))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let result = client
+            .search_boards(None, None, Some("Team A & B"), 0)
+            .await
+            .unwrap();
+
+        let ids: Vec<u64> = result.boards.iter().map(|b| b.id).collect();
+        assert_eq!(ids, [1, 2]);
+        assert_eq!(result.total, 2);
+        assert!(!result.has_more);
+    }
+
+    #[tokio::test]
+    async fn search_filters_send_nothing_for_a_blank_text() {
+        let server = wiremock::MockServer::start().await;
+        for (route, param) in [
+            ("/rest/agile/1.0/board", "name"),
+            ("/rest/api/3/project/search", "query"),
+        ] {
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(route))
+                .and(wiremock::matchers::query_param_is_missing(param))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({
+                        "values": [], "total": 0, "isLast": true
+                    }),
+                ))
+                .expect(3)
+                .mount(&server)
+                .await;
+        }
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        for blank in [None, Some(""), Some(" \t")] {
+            client.search_boards(None, None, blank, 50).await.unwrap();
+            client.search_projects(blank, 50).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn search_projects_sends_the_query_on_every_page() {
+        let server = wiremock::MockServer::start().await;
+        for (start_at, id, is_last) in [("0", "1", false), ("1", "2", true)] {
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path("/rest/api/3/project/search"))
+                .and(wiremock::matchers::query_param("query", " web shop"))
+                .and(wiremock::matchers::query_param("startAt", start_at))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({
+                        "values": [{"id": id, "key": format!("P{id}"), "name": "A web shop"}],
+                        "total": 2, "isLast": is_last
+                    }),
+                ))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        // The text goes as typed, a leading space and all.
+        let result = client.search_projects(Some(" web shop"), 0).await.unwrap();
+
+        let keys: Vec<&str> = result.projects.iter().map(|p| p.key.as_str()).collect();
+        assert_eq!(keys, ["P1", "P2"]);
+        assert_eq!(result.total, 2);
+        assert!(!result.has_more);
+    }
+
+    #[tokio::test]
+    async fn search_projects_cut_by_the_limit_reports_jiras_count_of_matches() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/project/search"))
+            .and(wiremock::matchers::query_param("query", "web"))
+            .and(wiremock::matchers::query_param("maxResults", "1"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "values": [{"id": "1", "key": "WEB", "name": "Web"}],
+                    "total": 5, "isLast": false
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let result = client.search_projects(Some("web"), 1).await.unwrap();
+
+        assert_eq!(result.total, 5);
+        assert!(result.has_more);
     }
 
     #[tokio::test]
@@ -17165,18 +17282,33 @@ impl AtlassianClient {
         Ok(ConfluenceUserGetResults { users })
     }
 
-    /// Lists agile boards with auto-pagination.
-    ///
-    /// `board_type` is one type or a comma-separated list (`scrum, kanban`),
-    /// read by `board_types`: a list that names no type filters nothing,
-    /// and an unknown type is an error before any request.
+    /// Lists agile boards with auto-pagination: [`Self::search_boards`]
+    /// without a name.
     pub async fn get_boards(
         &self,
         project: Option<&str>,
         board_type: Option<&str>,
         limit: u32,
     ) -> Result<AgileBoardList> {
+        self.search_boards(project, board_type, None, limit).await
+    }
+
+    /// Lists the agile boards that match the filters, with auto-pagination.
+    ///
+    /// `board_type` is one type or a comma-separated list (`scrum, kanban`),
+    /// read by `board_types`: a list that names no type filters nothing,
+    /// and an unknown type is an error before any request. `name` is sent as
+    /// Jira's `name`, which keeps the boards whose name contains it, wholly or
+    /// in part, as Jira matches it; a blank one filters nothing.
+    pub async fn search_boards(
+        &self,
+        project: Option<&str>,
+        board_type: Option<&str>,
+        name: Option<&str>,
+        limit: u32,
+    ) -> Result<AgileBoardList> {
         let types = board_types(board_type)?;
+        let name = text_filter(name);
         let effective_limit = if limit == 0 { u32::MAX } else { limit };
         let mut all_boards = Vec::new();
         let mut start_at: u32 = 0;
@@ -17203,6 +17335,9 @@ impl AtlassianClient {
                     "&type={}",
                     query_list(types.iter().map(String::as_str))
                 ));
+            }
+            if let Some(name) = name {
+                url.push_str(&format!("&name={}", query_value(name)));
             }
 
             let response = self.get_json(&url).await?;
@@ -19500,14 +19635,28 @@ impl AtlassianClient {
         Ok(field_options(options))
     }
 
-    /// Lists JIRA projects.
-    ///
-    /// Jira Cloud pages `GET /rest/api/3/project/search`. Server and Data
-    /// Center answer `GET /rest/api/2/project` with every project at once, so
-    /// the limit is applied here and `total` is the number Jira sent.
+    /// Lists JIRA projects: [`Self::search_projects`] without a query.
     pub async fn get_projects(&self, limit: u32) -> Result<JiraProjectList> {
+        self.search_projects(None, limit).await
+    }
+
+    /// Lists the JIRA projects whose key or name matches `query`; a blank or
+    /// absent one lists every project.
+    ///
+    /// Jira Cloud pages `GET /rest/api/3/project/search` and does the
+    /// matching (`query`: a literal string, case-insensitive). Server and
+    /// Data Center answer `GET /rest/api/2/project` with every project at
+    /// once and take no query, so the projects whose key or name contains it,
+    /// in any case, are picked here, then the limit is applied; `total` is the
+    /// number that match.
+    pub async fn search_projects(
+        &self,
+        query: Option<&str>,
+        limit: u32,
+    ) -> Result<JiraProjectList> {
+        let query = text_filter(query);
         if self.auth_mode == AuthMode::Bearer {
-            return self.get_projects_unpaged(limit).await;
+            return self.get_projects_unpaged(query, limit).await;
         }
         let effective_limit = if limit == 0 { u32::MAX } else { limit };
         let mut all_projects = Vec::new();
@@ -19523,10 +19672,13 @@ impl AtlassianClient {
             }
             let page_size = remaining.min(PAGE_SIZE);
 
-            let url = format!(
+            let mut url = format!(
                 "{}/rest/api/3/project/search?maxResults={}&startAt={}&expand=lead",
                 self.instance_url, page_size, start_at
             );
+            if let Some(query) = query {
+                url.push_str(&format!("&query={}", query_value(query)));
+            }
 
             let response = self.get_json(&url).await?;
 
@@ -19554,17 +19706,29 @@ impl AtlassianClient {
         })
     }
 
-    /// [`Self::get_projects`] on Server and Data Center:
-    /// `GET /rest/api/2/project?expand=lead`, which is not paged.
-    async fn get_projects_unpaged(&self, limit: u32) -> Result<JiraProjectList> {
+    /// [`Self::search_projects`] on Server and Data Center:
+    /// `GET /rest/api/2/project?expand=lead`, which is not paged and takes no
+    /// query.
+    async fn get_projects_unpaged(
+        &self,
+        query: Option<&str>,
+        limit: u32,
+    ) -> Result<JiraProjectList> {
         let response = self
             .get_json(&self.jira_api_url("project?expand=lead"))
             .await?;
-        let entries: Vec<JiraProjectEntry> = Self::parse_json(
+        let mut entries: Vec<JiraProjectEntry> = Self::parse_json(
             Self::ensure_success(response).await?,
             "Failed to parse project list response",
         )
         .await?;
+        if let Some(query) = query.map(str::to_lowercase) {
+            entries.retain(|p| {
+                [&p.key, &p.name]
+                    .iter()
+                    .any(|text| text.to_lowercase().contains(&query))
+            });
+        }
         let total = u32::try_from(entries.len()).unwrap_or(u32::MAX);
         let effective_limit = if limit == 0 {
             usize::MAX
@@ -20722,6 +20886,49 @@ mod server_dc_tests {
             list.truncation_note().as_deref(),
             Some("Showing 2 of 3 projects. Raise --limit, or pass 0 for all, to see more.")
         );
+    }
+
+    #[tokio::test]
+    async fn projects_query_matches_the_key_or_the_name_of_the_v2_list() {
+        for (query, expected) in [
+            // A key, in another case.
+            ("abc", &["ABC"][..]),
+            // The middle of a name.
+            ("RATION", &["OPS"]),
+            // A key and a name of the same project.
+            ("ex", &["EX"]),
+            ("a", &["EX", "ABC", "OPS"]),
+            ("nothing", &[]),
+            // The lead is not searched.
+            ("fred", &[]),
+            ("  ", &["EX", "ABC", "OPS"]),
+        ] {
+            let server = projects_server().await;
+            let list = pat(&server).search_projects(Some(query), 0).await.unwrap();
+            let keys: Vec<&str> = list.projects.iter().map(|p| p.key.as_str()).collect();
+            assert_eq!(keys, expected, "{query:?}");
+            assert_eq!(list.total as usize, expected.len(), "{query:?}");
+            assert!(!list.has_more, "{query:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn projects_query_picks_before_the_limit_cuts() {
+        // `p` is in the names of `Example`, `Alphabetical` and `Operations`;
+        // `al` only in the second.
+        let server = projects_server().await;
+        let list = pat(&server).search_projects(Some("al"), 1).await.unwrap();
+        let keys: Vec<&str> = list.projects.iter().map(|p| p.key.as_str()).collect();
+        assert_eq!(keys, ["ABC"]);
+        assert_eq!(list.total, 1);
+        assert!(!list.has_more);
+
+        let server = projects_server().await;
+        let list = pat(&server).search_projects(Some("p"), 2).await.unwrap();
+        let keys: Vec<&str> = list.projects.iter().map(|p| p.key.as_str()).collect();
+        assert_eq!(keys, ["EX", "ABC"]);
+        assert_eq!(list.total, 3);
+        assert!(list.has_more);
     }
 
     /// A user as Server/Data Center name them: by user name and key, with no

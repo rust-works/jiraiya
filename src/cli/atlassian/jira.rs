@@ -430,6 +430,7 @@ mod tests {
         let cmd = JiraCommand {
             command: JiraSubcommands::Project(project::ProjectCommand {
                 command: project::ProjectSubcommands::List(project::ListCommand {
+                    query: None,
                     limit: 50,
                     output: OutputFormat::Table,
                 }),
@@ -460,6 +461,7 @@ mod tests {
                 command: board::BoardSubcommands::List(board::ListCommand {
                     project: None,
                     r#type: None,
+                    name: None,
                     limit: 50,
                     output: OutputFormat::Table,
                 }),

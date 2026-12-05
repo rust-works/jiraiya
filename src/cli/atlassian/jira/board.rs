@@ -70,6 +70,11 @@ pub struct ListCommand {
     #[arg(long, value_name = "TYPE")]
     pub r#type: Option<String>,
 
+    /// Filter by board name: boards whose name contains this text. A blank
+    /// value filters nothing.
+    #[arg(long, value_name = "TEXT")]
+    pub name: Option<String>,
+
     /// Maximum number of results, 0 for unlimited (default: 50).
     #[arg(long, default_value_t = 50)]
     pub limit: u32,
@@ -87,6 +92,7 @@ impl ListCommand {
             &client,
             self.project.as_deref(),
             self.r#type.as_deref(),
+            self.name.as_deref(),
             self.limit,
             &self.output,
         )
@@ -273,10 +279,13 @@ async fn run_list_boards(
     client: &AtlassianClient,
     project: Option<&str>,
     board_type: Option<&str>,
+    name: Option<&str>,
     limit: u32,
     output: &OutputFormat,
 ) -> Result<()> {
-    let result = client.get_boards(project, board_type, limit).await?;
+    let result = client
+        .search_boards(project, board_type, name, limit)
+        .await?;
     print_listing(&result, output, || boards_listing(&result))
 }
 
@@ -598,6 +607,7 @@ mod tests {
             command: BoardSubcommands::List(ListCommand {
                 project: None,
                 r#type: None,
+                name: None,
                 limit: 50,
                 output: OutputFormat::Table,
             }),
@@ -624,6 +634,7 @@ mod tests {
         let cmd = ListCommand {
             project: Some("PROJ".to_string()),
             r#type: Some("scrum".to_string()),
+            name: None,
             limit: 25,
             output: OutputFormat::Table,
         };
@@ -669,7 +680,7 @@ mod tests {
 
         let client = mock_client(&server.uri());
         assert!(
-            run_list_boards(&client, None, None, 50, &OutputFormat::Table)
+            run_list_boards(&client, None, None, None, 50, &OutputFormat::Table)
                 .await
                 .is_ok()
         );
@@ -692,6 +703,7 @@ mod tests {
             &client,
             Some("PROJ"),
             Some("scrum"),
+            None,
             50,
             &OutputFormat::Json
         )
@@ -718,8 +730,42 @@ mod tests {
             &client,
             None,
             Some("scrum, kanban"),
+            None,
             50,
             &OutputFormat::Json,
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn run_list_boards_sends_the_name_flag() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/agile/1.0/board"))
+            .and(wiremock::matchers::query_param("name", "Team Board"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"values": [], "total": 0, "isLast": true})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let command = BoardCommand::try_parse_from(["board", "list", "--name", "Team Board"])
+            .unwrap()
+            .command;
+        let BoardSubcommands::List(list) = command else {
+            panic!("not the list subcommand");
+        };
+        let client = mock_client(&server.uri());
+        run_list_boards(
+            &client,
+            None,
+            None,
+            list.name.as_deref(),
+            list.limit,
+            &list.output,
         )
         .await
         .unwrap();
@@ -735,7 +781,7 @@ mod tests {
             .await;
 
         let client = mock_client(&server.uri());
-        let err = run_list_boards(&client, None, None, 50, &OutputFormat::Table)
+        let err = run_list_boards(&client, None, None, None, 50, &OutputFormat::Table)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("403"));

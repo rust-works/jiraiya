@@ -12,8 +12,10 @@
 //! `get_boards(project, board_type, limit)`) are cached by **fetching the full
 //! unfiltered result** and applying limits/filters at the caller; this keeps
 //! the cache hit rate independent of caller arguments. A board `project`
-//! filter is the exception: Jira decides which boards are relevant to a
+//! filter is an exception: Jira decides which boards are relevant to a
 //! project, so `jira_board_list` sends it to Jira and does not use the cache.
+//! So is a text filter (a board `name`, a project `query`), whose matching
+//! is Jira's too.
 //!
 //! Every entry is tagged with the instance it came from and, for an MCP tool
 //! call that selected a `profile` (issue rust-works/jiraiya#176), that profile: responses are
