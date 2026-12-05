@@ -75,6 +75,14 @@ pub enum BulkSubcommands {
     /// `multipleVersionPickerFields` before any in `singleVersionPickerFields`,
     /// and only that one is checked.
     ///
+    /// On a custom field that picks a single version, Jira does not remove what a
+    /// `multipleVersionPickerFields` removal lists: it sets the field to it. So
+    /// `--edits` refuses a `REMOVE` there, and a `REMOVE_ALL` that lists a
+    /// version, in a dry run too; the field list is read for such an entry of any
+    /// custom field. `REMOVE_ALL` with an empty `versions` list empties the field
+    /// (Jira refuses that where the field is required), and
+    /// `singleVersionPickerFields` sets a version.
+    ///
     /// Jira keeps an archived version the issues hold when an edit sets, clears
     /// or removes either field. Such an edit reads the selected issues, in a dry
     /// run too, and warns of each archived version they would keep.
@@ -3339,9 +3347,9 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn edit_refuses_edits_of_a_picker_or_a_removal_that_jira_would_refuse() {
-        // rust-works/jiraiya#783, rust-works/jiraiya#784: in the dry run and
-        // the real run.
+    async fn edit_refuses_edits_of_a_picker_or_an_archived_removal() {
+        // rust-works/jiraiya#783, rust-works/jiraiya#784, rust-works/jiraiya#788:
+        // in the dry run and the real run.
         let server = MockServer::start().await;
         crate::test_support::mount_bulk_archived_holder(&server).await;
         crate::test_support::mount_bulk_project_versions(&server).await;

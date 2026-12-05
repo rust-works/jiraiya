@@ -984,6 +984,10 @@ impl JiraiyaServer {
                        IDs of which none is the project's. Such a component ID beside a good \
                        one is warned of, as is such a version ID in a \
                        `multipleVersionPickerFields` entry of a version picker custom field. \
+                       On a picker of a single version Jira sets the field to what a removal \
+                       there lists, so `REMOVE`, and `REMOVE_ALL` listing a version, are \
+                       refused: `REMOVE_ALL` with `versions: []` empties the field (unless it \
+                       is required), and `singleVersionPickerFields` sets it. \
                        Edits of \
                        the `comment` field add a comment to each issue, public in a Jira \
                        Service Management project: such an edit reads the issues' projects, in \
@@ -3118,9 +3122,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn edit_refuses_edits_of_a_picker_or_a_removal_that_jira_would_refuse() {
-        // rust-works/jiraiya#783, rust-works/jiraiya#784: in the dry run and
-        // the real run.
+    async fn edit_refuses_edits_of_a_picker_or_an_archived_removal() {
+        // rust-works/jiraiya#783, rust-works/jiraiya#784, rust-works/jiraiya#788:
+        // in the dry run and the real run.
         let server = MockServer::start().await;
         crate::test_support::mount_bulk_archived_holder(&server).await;
         crate::test_support::mount_bulk_project_versions(&server).await;

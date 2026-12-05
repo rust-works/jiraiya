@@ -1443,7 +1443,7 @@ pub(crate) async fn mount_bulk_picker_and_unheld(server: &wiremock::MockServer) 
 
 /// The bulk edits written by hand that [`mount_bulk_picker_and_unheld`] has
 /// refused, each with what its refusal says.
-pub(crate) fn refused_picker_and_removal_edits() -> [(serde_json::Value, &'static str); 2] {
+pub(crate) fn refused_picker_and_removal_edits() -> [(serde_json::Value, &'static str); 3] {
     [
         (
             serde_json::json!({"singleVersionPickerFields": [
@@ -1459,6 +1459,14 @@ pub(crate) fn refused_picker_and_removal_edits() -> [(serde_json::Value, &'stati
             ]}),
             "Cannot clear field \"Affects versions\" (versions) in a bulk edit: the version \
              \"0.9\" (ID 10) is archived",
+        ),
+        (
+            serde_json::json!({"multipleVersionPickerFields": [
+                {"fieldId": "customfield_1", "bulkEditMultiSelectFieldOption": "REMOVE",
+                    "versions": [{"versionId": "11"}]}
+            ]}),
+            "Cannot remove from field \"Target\" (customfield_1) with `REMOVE` in a bulk edit: \
+             it picks a single version",
         ),
     ]
 }
