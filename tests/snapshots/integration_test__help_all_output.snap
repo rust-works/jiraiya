@@ -2852,7 +2852,7 @@ Usage: component <COMMAND>
 Commands:
   list    Lists components for a project (mirrors the `jira_component_list` MCP tool)
   create  Creates a new project component (mirrors the `jira_component_create` MCP tool)
-  update  Updates a component's name/description (mirrors the `jira_component_update` MCP tool)
+  update  Updates a component's name, description, lead or assignee type (mirrors the `jira_component_update` MCP tool)
   delete  Deletes a component (mirrors the `jira_component_delete` MCP tool)
   help    Print this message or the help of the given subcommand(s)
 
@@ -2869,10 +2869,12 @@ Creates a new project component (mirrors the `jira_component_create` MCP tool)
 Usage: create [OPTIONS] --project <PROJECT> --name <NAME>
 
 Options:
-      --project <PROJECT>          Project key (e.g., "PROJ"). Also takes the project's URL
-      --name <NAME>                Component name
-      --description <DESCRIPTION>  Component description
-  -h, --help                       Print help
+      --project <PROJECT>              Project key (e.g., "PROJ"). Also takes the project's URL
+      --name <NAME>                    Component name
+      --description <DESCRIPTION>      Component description
+      --lead <USER>                    Component lead: an account ID (a user name on Jira Server and Data Center) or `me`
+      --assignee-type <ASSIGNEE_TYPE>  Whom new issues of the component are assigned by default [possible values: project-default, component-lead, project-lead, unassigned]
+  -h, --help                           Print help (see more with '--help')
 
 
 ================================================================================
@@ -2913,9 +2915,9 @@ Options:
 
 ================================================================================
 
-jiraiya jira component update - Updates a component's name/description (mirrors the `jira_component_update` MCP tool)
+jiraiya jira component update - Updates a component's name, description, lead or assignee type (mirrors the `jira_component_update` MCP tool)
 
-Updates a component's name/description (mirrors the `jira_component_update` MCP tool)
+Updates a component's name, description, lead or assignee type (mirrors the `jira_component_update` MCP tool)
 
 Usage: update [OPTIONS] <COMPONENT_ID>
 
@@ -2923,9 +2925,12 @@ Arguments:
   <COMPONENT_ID>  Component ID (from `component list`)
 
 Options:
-      --name <NAME>                New component name
-      --description <DESCRIPTION>  New component description
-  -h, --help                       Print help
+      --name <NAME>                    New component name
+      --description <DESCRIPTION>      New component description
+      --lead <USER>                    New component lead: an account ID (a user name on Jira Server and Data Center) or `me`
+      --clear-lead                     Removes the component's lead
+      --assignee-type <ASSIGNEE_TYPE>  Whom new issues of the component are assigned by default [possible values: project-default, component-lead, project-lead, unassigned]
+  -h, --help                           Print help (see more with '--help')
 
 
 ================================================================================

@@ -1516,7 +1516,7 @@ pub struct JiraVersionRelease {
 
 /// A project component (`GET /rest/api/3/project/{key}/components`,
 /// `POST /rest/api/3/component`).
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct JiraComponent {
     /// Component ID.
     pub id: String,
@@ -1525,16 +1525,174 @@ pub struct JiraComponent {
     /// Component description.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// The lead's display name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lead: Option<String>,
+    /// The lead's account ID (Jira Cloud).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lead_account_id: Option<String>,
+    /// The lead's user name (Server and Data Center).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lead_user_name: Option<String>,
+    /// Whom a new issue of the component is nominally assigned, as Jira
+    /// spells it: `PROJECT_DEFAULT`, `COMPONENT_LEAD`, `PROJECT_LEAD` or
+    /// `UNASSIGNED`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assignee_type: Option<String>,
+    /// The assignee type Jira applies, which differs from
+    /// [`assignee_type`](Self::assignee_type) when that one cannot be.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub real_assignee_type: Option<String>,
+}
+
+impl JiraComponent {
+    /// The assignee type Jira applies in place of the component's own, when
+    /// it cannot apply that one.
+    pub fn assignee_fallback(&self) -> Option<&str> {
+        let kept = self.assignee_type.as_deref()?;
+        self.real_assignee_type
+            .as_deref()
+            .filter(|real| *real != kept)
+    }
 }
 
 /// Wire shape for a component (`GET`/`POST`/`PUT` component responses).
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct JiraComponentEntry {
     pub(crate) id: String,
     #[serde(default)]
     pub(crate) name: String,
     #[serde(default)]
     pub(crate) description: Option<String>,
+    #[serde(default)]
+    pub(crate) lead: Option<JiraComponentLeadEntry>,
+    #[serde(default)]
+    pub(crate) assignee_type: Option<String>,
+    #[serde(default)]
+    pub(crate) real_assignee_type: Option<String>,
+}
+
+/// Wire shape for a component's lead: a user, named by account ID on Jira
+/// Cloud and by user name on Server and Data Center.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct JiraComponentLeadEntry {
+    #[serde(default)]
+    pub(crate) display_name: Option<String>,
+    #[serde(default)]
+    pub(crate) account_id: Option<String>,
+    #[serde(default)]
+    pub(crate) name: Option<String>,
+}
+
+impl From<JiraComponentEntry> for JiraComponent {
+    fn from(entry: JiraComponentEntry) -> Self {
+        let filled = |value: Option<String>| value.filter(|value| !value.is_empty());
+        let (lead, lead_account_id, lead_user_name) =
+            entry.lead.map_or((None, None, None), |lead| {
+                (
+                    filled(lead.display_name),
+                    filled(lead.account_id),
+                    filled(lead.name),
+                )
+            });
+        Self {
+            id: entry.id,
+            name: entry.name,
+            description: entry.description,
+            lead,
+            lead_account_id,
+            lead_user_name,
+            assignee_type: filled(entry.assignee_type),
+            real_assignee_type: filled(entry.real_assignee_type),
+        }
+    }
+}
+
+/// Whom Jira nominally assigns a new issue of a component: its
+/// `assigneeType`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JiraComponentAssigneeType {
+    /// The project's default assignee.
+    ProjectDefault,
+    /// The component's lead.
+    ComponentLead,
+    /// The project's lead.
+    ProjectLead,
+    /// Nobody.
+    Unassigned,
+}
+
+impl JiraComponentAssigneeType {
+    /// Jira's spelling.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ProjectDefault => "PROJECT_DEFAULT",
+            Self::ComponentLead => "COMPONENT_LEAD",
+            Self::ProjectLead => "PROJECT_LEAD",
+            Self::Unassigned => "UNASSIGNED",
+        }
+    }
+}
+
+/// A change to a component's lead.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum JiraComponentLeadChange<'a> {
+    /// Leaves the lead as it is.
+    #[default]
+    Keep,
+    /// Makes this user the lead: an account ID (Jira Cloud), a user name
+    /// (Server and Data Center) or `me`.
+    Set(&'a str),
+    /// Removes the lead.
+    Clear,
+}
+
+impl<'a> JiraComponentLeadChange<'a> {
+    /// The change a caller asked for with an optional new lead and a request
+    /// to clear it, or `None` when it asked for both.
+    pub fn from_request(lead: Option<&'a str>, clear: bool) -> Option<Self> {
+        match (lead, clear) {
+            (None, false) => Some(Self::Keep),
+            (Some(lead), false) => Some(Self::Set(lead)),
+            (None, true) => Some(Self::Clear),
+            (Some(_), true) => None,
+        }
+    }
+}
+
+/// A component for [`AtlassianClient::create_component_with`] to create. What
+/// is left at its default Jira chooses.
+///
+/// [`AtlassianClient::create_component_with`]: crate::atlassian::client::AtlassianClient::create_component_with
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct JiraNewComponent<'a> {
+    /// Name.
+    pub name: &'a str,
+    /// Description.
+    pub description: Option<&'a str>,
+    /// Lead: an account ID (Jira Cloud), a user name (Server and Data Center)
+    /// or `me`.
+    pub lead: Option<&'a str>,
+    /// Default assignee type.
+    pub assignee_type: Option<JiraComponentAssigneeType>,
+}
+
+/// The changes [`AtlassianClient::edit_component`] makes to a component. What
+/// is left at its default keeps its value.
+///
+/// [`AtlassianClient::edit_component`]: crate::atlassian::client::AtlassianClient::edit_component
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct JiraComponentEdit<'a> {
+    /// New name.
+    pub name: Option<&'a str>,
+    /// New description.
+    pub description: Option<&'a str>,
+    /// What to do with the lead.
+    pub lead: JiraComponentLeadChange<'a>,
+    /// New default assignee type.
+    pub assignee_type: Option<JiraComponentAssigneeType>,
 }
 
 /// A JIRA issue changelog entry, returned in the `changelog.histories` array
