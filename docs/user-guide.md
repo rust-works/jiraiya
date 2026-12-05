@@ -2697,6 +2697,13 @@ jiraiya confluence template list --space ENG           # the space's templates
 jiraiya confluence template list --blueprints          # blueprint templates
 jiraiya confluence template read 123456                # the body as JFM
 jiraiya confluence template read 123456 --format storage
+jiraiya confluence template create body.md --name "Retro" --space ENG \
+  --description "Sprint retrospective" --label retro
+jiraiya confluence template create body.md --name "Global Retro" --dry-run
+jiraiya confluence template update 123456 --name "Retro v2" --description ""
+jiraiya confluence template update 123456 --file body.md --clear-labels
+jiraiya confluence template delete 123456 --dry-run
+jiraiya confluence template delete 123456 --force
 
 jiraiya confluence create --template 123456 --space ENG --title "Retro 12" \
   --var date=2026-12-01 --var "attendees=Ann, Bo"
@@ -2735,9 +2742,21 @@ is refused, as a document holding it is (see
 [creating pages](#creating-moving-and-copying-pages)), unless `--unlink-media`
 is given.
 
-Templates are read through the v1 REST API (`/wiki/rest/api/template`), since
-REST API v2 has none. With a personal access token (Server or Data Center), the
-template commands and `create --template` are refused before anything is sent.
+Templates are managed through the v1 REST API (`/wiki/rest/api/template`), since
+REST API v2 has none. `template create` creates a content template from `FILE`
+(or stdin when omitted or `-`) in `jfm` (default, body-only markdown with no
+frontmatter), `adf` or `storage` format; omit `--space` for a global template
+(requires Confluence Administrator permission) or pass `--space KEY` for a space
+template (requires space Admin permission). `template update` reads the template
+first so omitted fields keep their current values (and the existing storage body
+is preserved verbatim when `--file` is omitted), accepts `--description ""` to
+clear the description and `--clear-labels` to remove all labels, and refuses
+blueprint templates. `template delete` permanently deletes a content template
+(templates do not go to the trash and cannot be restored), prompting for
+confirmation and rechecking the template unless `--force` is given; `--dry-run`
+previews the request on all three commands. With a personal access token (Server
+or Data Center), the template commands and `create --template` are refused
+before anything is sent.
 
 ### Deleting pages
 

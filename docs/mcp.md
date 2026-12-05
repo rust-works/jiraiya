@@ -343,7 +343,7 @@ Every tool is in at least one toolset.
 | `confluence-restrictions` | 7     | Page restrictions, general access and specific access                                                                  |
 | `confluence-bulk`         | 7     | One change to every page a CQL query matches                                                                           |
 | `confluence-analytics`    | 2     | Page view counts, and finding stale pages                                                                              |
-| `confluence-templates`    | 2     | Page templates                                                                                                         |
+| `confluence-templates`    | 5     | Page templates                                                                                                         |
 | `atlassian`               | 3     | Cross-product search, offline JFM and ADF conversion, and the credential status                                        |
 | `log`                     | 1     | Search the local request log                                                                                           |
 
@@ -481,7 +481,7 @@ of `account_id` in their output. `jira_notify` calls v2 too, but refuses
 `users`, which it names by account ID. The user guide lists
 [what works on Jira Server and Data Center](user-guide.md#jira-server-and-data-center).
 
-### Confluence (89 tools)
+### Confluence (92 tools)
 
 | Family       | Tools                                                                                                                                                                                                                                                                                                                                                              |
 |--------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -501,7 +501,7 @@ of `account_id` in their output. `jira_notify` calls v2 too, but refuses
 | Watchers     | `confluence_watcher_list` (a page or a space), `confluence_watcher_add`, `confluence_watcher_remove`, `confluence_watcher_status` (a page, a space or a label)                                                                                                                                                                                                     |
 | Restrictions | `confluence_restriction_get`, `confluence_restriction_grant`, `confluence_restriction_revoke`                                                                                                                                                                                                                                                                      |
 | Access       | `confluence_access_get`, `confluence_access_set`, `confluence_access_grant`, `confluence_access_revoke` (general access and specific access)                                                                                                                                                                                                                       |
-| Templates    | `confluence_template_list` (global, a space's, or blueprints), `confluence_template_read` (JFM, ADF or storage format); `confluence_create` with `template_id` creates a page from one                                                                                                                                                                             |
+| Templates    | `confluence_template_list` (global, a space's, or blueprints), `confluence_template_read` (JFM, ADF or storage format), `confluence_template_create`, `confluence_template_update` (read-modify-write; preserves storage body when omitted), `confluence_template_delete` (permanent, requires `confirm: true`); `confluence_create` with `template_id` creates a page from one |
 | Bulk         | `confluence_bulk_label_add`, `confluence_bulk_label_remove`, `confluence_bulk_move`, `confluence_bulk_delete` (to the trash), `confluence_bulk_restrict`, `confluence_bulk_watch`, `confluence_bulk_unwatch`. See [Confluence bulk changes](#confluence-bulk-changes-confluence_bulk_)                                                                             |
 | Analytics    | `confluence_views` (views and distinct viewers of pages and blog posts, as counts), `confluence_stale_pages` (pages unchanged in `days` days, with views; `max_views` filters); both only read                                                                                                                                                                     |
 
