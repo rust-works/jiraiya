@@ -387,7 +387,7 @@ the query with Jira's JQL parser first, so a query that names an unknown field,
 project or value is an error with Jira's message (`Jira rejected the JQL query:
 ...`), not an empty result. See [Searching](user-guide.md#searching).
 
-### Jira: everything else (90 tools)
+### Jira: everything else (94 tools)
 
 | Family      | Tools                                                                                                                                                                                                                                                 |
 |-------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|

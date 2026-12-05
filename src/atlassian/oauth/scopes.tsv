@@ -113,8 +113,8 @@ jira-platform	GET	/rest/api/3/user/assignable/multiProjectSearch	read:jira-user	
 jira-platform	GET	/rest/api/3/user/assignable/search	read:jira-user	spec
 jira-platform	GET	/rest/api/3/user/properties	read:jira-user	spec
 jira-platform	GET	/rest/api/3/user/properties/{propertyKey}	read:jira-user	spec
-jira-platform	PUT	/rest/api/3/user/properties/{propertyKey}	manage:jira-configuration	spec
-jira-platform	DELETE	/rest/api/3/user/properties/{propertyKey}	manage:jira-configuration	spec
+jira-platform	PUT	/rest/api/3/user/properties/{propertyKey}	write:jira-work	spec
+jira-platform	DELETE	/rest/api/3/user/properties/{propertyKey}	write:jira-work	spec
 jira-platform	GET	/rest/api/3/user/search	read:jira-user	spec
 jira-platform	POST	/rest/api/3/version	manage:jira-project	spec
 jira-platform	GET	/rest/api/3/version/{id}	read:jira-work	spec
