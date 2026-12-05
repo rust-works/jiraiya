@@ -1,6 +1,7 @@
-//! What a JQL query can name: the fields and functions of
-//! `GET /rest/api/3/jql/autocompletedata`, and the values
-//! `GET /rest/api/3/jql/autocompletedata/suggestions` suggests for a field
+//! What a JQL query can name, and the values Jira suggests for it.
+//!
+//! The fields and functions come from `GET /rest/api/3/jql/autocompletedata`,
+//! and the values from `GET /rest/api/3/jql/autocompletedata/suggestions`
 //! (rust-works/jiraiya#452).
 //!
 //! Server and Data Center serve both under `/rest/api/2`, with the same
