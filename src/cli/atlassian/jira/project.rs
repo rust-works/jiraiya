@@ -521,8 +521,9 @@ mod tests {
         assert!(err.to_string().contains("403"));
     }
 
-    #[tokio::test]
-    async fn run_list_projects_sends_the_query_flag() {
+    #[tokio::test(flavor = "current_thread")]
+    #[allow(clippy::await_holding_lock)]
+    async fn project_list_command_sends_the_query_flag() {
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path("/rest/api/3/project/search"))
@@ -535,14 +536,11 @@ mod tests {
             .mount(&server)
             .await;
 
-        let command = ProjectCommand::try_parse_from(["project", "list", "--query", "Web Shop"])
+        let guard = EnvGuard::take();
+        let _home = guard.set_credentials(&server.uri());
+        ProjectCommand::try_parse_from(["project", "list", "--query", "Web Shop"])
             .unwrap()
-            .command;
-        let ProjectSubcommands::List(list) = command else {
-            panic!("not the list subcommand");
-        };
-        let client = mock_client(&server.uri());
-        run_list_projects(&client, list.query.as_deref(), list.limit, &list.output)
+            .execute()
             .await
             .unwrap();
     }
