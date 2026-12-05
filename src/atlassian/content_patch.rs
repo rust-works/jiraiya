@@ -1341,6 +1341,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_edit_that_changes_nothing_says_nothing_of_unlinking_media() {
+        // Issue rust-works/jiraiya#808.
+        let mut page_body = body();
+        page_body["content"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type": "mediaSingle", "attrs": {"layout": "center"}, "content": [
+                {"type": "media", "attrs": {"type": "file", "id": UNKNOWN_MEDIA_ID, "collection": ""}}
+            ]}));
+        let server = mock_page_with(3, "current", &page_body).await;
+        for on_unknown_media in [REFUSE.on_unknown_media, OnUnknownMedia::Unlink] {
+            let checks = PatchChecks {
+                on_unknown_media,
+                ..REFUSE
+            };
+            let [edit, _] = no_ops("Install", "Run it.", PatchProduct::Confluence);
+            let plan = patch_page(&server, &edit, checks).await.unwrap();
+            assert!(plan.unchanged);
+            assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+        }
+        assert!(sent(&server).await.is_empty());
+    }
+
+    #[tokio::test]
     async fn an_edit_that_changes_nothing_still_checks_the_version_read() {
         let server = mock_page(3, "current").await;
         let checks = PatchChecks {

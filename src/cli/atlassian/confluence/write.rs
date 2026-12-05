@@ -170,7 +170,8 @@ impl WriteCommand {
         } else {
             OnUnknownMedia::Refuse(Some("pass --unlink-media"))
         };
-        // Shown with the write's other warnings, once the write is planned.
+        // Shown with the write's other warnings, once there is a write to
+        // make: a skipped one unlinks nothing (rust-works/jiraiya#808).
         let media_warnings = check_unknown_media(
             &content.adf,
             BodyWrite::Document,
@@ -209,10 +210,10 @@ impl WriteCommand {
             on_mismatch,
             on_stale,
         )?;
-        plan.warnings.extend(media_warnings);
         if self.skips_unchanged(&plan, content_type) {
             return Ok(());
         }
+        plan.warnings.extend(media_warnings);
         // The update checks the title again, but a taken one is better found
         // before the question is asked.
         api.check_title_change(&self.id, &current, plan.title.as_deref())
@@ -269,10 +270,10 @@ impl WriteCommand {
                     checks.on_mismatch,
                     checks.on_stale,
                 )?;
-                plan.warnings.extend(media_warnings);
                 if self.skips_unchanged(&plan, content_type) {
                     return Ok(());
                 }
+                plan.warnings.extend(media_warnings);
                 print_write_warnings(&plan.warnings);
                 // The write checks the new title against the space as it sends it.
                 api.check_title_change(&self.id, &current, plan.title.as_deref())

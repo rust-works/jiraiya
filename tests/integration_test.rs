@@ -528,6 +528,98 @@ async fn binary_create_warns_of_a_document_value_a_set_field_replaces() {
     assert!(!stdout.contains("theirs"), "{stdout}");
 }
 
+/// A write skipped as unchanged says nothing of unlinking the media Confluence
+/// cannot find, which it leaves as it is; one sent with `--allow-unchanged`
+/// warns of it (rust-works/jiraiya#808).
+#[tokio::test(flavor = "multi_thread")]
+async fn binary_warns_of_unlinked_media_only_when_it_writes() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let body = serde_json::json!({"version": 1, "type": "doc", "content": [
+        {"type": "paragraph", "content": [
+            {"type": "mediaInline", "attrs": {"id": "UNKNOWN_MEDIA_ID", "collection": ""}}]}]});
+    let dir = TempDir::new().unwrap();
+    let document = dir.path().join("body.json");
+    fs::write(&document, body.to_string()).unwrap();
+    let warning = "warning: an inline file whose attachment Confluence cannot find is stored as \
+                   `UNKNOWN_ATTACHMENT`, unlinking it for good\n";
+
+    for (command, endpoint, noun) in [
+        (&["confluence", "write"][..], "pages", "page"),
+        (
+            &["confluence", "blog", "write"][..],
+            "blogposts",
+            "blog post",
+        ),
+    ] {
+        let server = MockServer::start().await;
+        let content = format!("/wiki/api/v2/{endpoint}/12345");
+        Mock::given(method("GET"))
+            .and(path(content.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "12345", "title": "Plan", "status": "current", "spaceId": "98765",
+                "version": {"number": 3},
+                "body": {"atlas_doc_format": {"value": body.to_string()}}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/spaces/98765"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"key": "ENG"})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path(content.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&server)
+            .await;
+        let write = |flags: &[&str]| {
+            let output = jiraiya_unlogged()
+                .args(command)
+                .arg("12345")
+                .arg(&document)
+                .args(["--format", "adf", "--unlink-media", "--force"])
+                .args(flags)
+                .env("ATLASSIAN_EMAIL", "user@example.com")
+                .env("ATLASSIAN_API_TOKEN", "token")
+                .env("ATLASSIAN_INSTANCE_URL", server.uri())
+                .output()
+                .expect("failed to run binary");
+            let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+            assert!(output.status.success(), "{stderr}");
+            (stdout, stderr)
+        };
+
+        for flags in [&[][..], &["--dry-run"]] {
+            let (stdout, stderr) = write(flags);
+            assert_eq!(stderr, "", "{command:?} {flags:?}");
+            assert!(
+                stdout.starts_with(&format!("No changes detected: {noun} 12345 ")),
+                "{stdout}"
+            );
+        }
+        for flags in [
+            &["--allow-unchanged", "--dry-run"][..],
+            &["--allow-unchanged"],
+        ] {
+            let (_, stderr) = write(flags);
+            assert_eq!(stderr, warning, "{command:?} {flags:?}");
+        }
+        let puts = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| request.method.as_str() == "PUT")
+            .count();
+        assert_eq!(puts, 1, "only the write that was not a dry run");
+    }
+}
+
 /// Every request of a command is logged, not just the command.
 #[tokio::test(flavor = "multi_thread")]
 async fn issue_reads_and_writes_are_logged() {

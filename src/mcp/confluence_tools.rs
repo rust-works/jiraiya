@@ -6155,7 +6155,6 @@ pub(super) async fn write_content(
         .hint_content_type(api.get_content(id).await, content_type, id, WRITE_MCP)
         .await?;
     let mut plan = plan_page_write(&content, id, &current, &instance_url, on_mismatch, on_stale)?;
-    plan.warnings.extend(media_warnings);
     if plan.unchanged && !allow_unchanged {
         let mut report = warning_lines(&plan.warnings);
         report.push_str(&unchanged_message(
@@ -6165,6 +6164,9 @@ pub(super) async fn write_content(
         ));
         return Ok(report);
     }
+    // Only now is there a write to make: a skipped one unlinks nothing
+    // (rust-works/jiraiya#808).
+    plan.warnings.extend(media_warnings);
     if dry_run {
         // The write checks the new title against the space as it sends it.
         api.check_title_change(id, &current, plan.title.as_deref())
@@ -10723,10 +10725,17 @@ mod tests {
     /// Confluence's `null` for the paragraph's `localId`, and accepting
     /// updates. Credentials point at it while the guard lives.
     async fn mock_unchanged_page() -> (wiremock::MockServer, EnvGuard) {
-        let srv = wiremock::MockServer::start().await;
-        let body = serde_json::json!({"version": 1, "type": "doc", "content": [
+        mock_unchanged_page_holding(serde_json::json!({"version": 1, "type": "doc", "content": [
             {"type": "paragraph", "attrs": {"localId": null},
-             "content": [{"type": "text", "text": "Same body"}]}]});
+             "content": [{"type": "text", "text": "Same body"}]}]}))
+        .await
+    }
+
+    /// [`mock_unchanged_page`], holding the ADF `body`.
+    async fn mock_unchanged_page_holding(
+        body: serde_json::Value,
+    ) -> (wiremock::MockServer, EnvGuard) {
+        let srv = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
             .respond_with(
@@ -10855,6 +10864,49 @@ mod tests {
         );
         assert!(text.ends_with("set `allow_unchanged: true`"), "{text}");
         assert!(sent_beyond_reads(&srv).await.is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_write_says_nothing_of_unlinking_media_it_does_not_write() {
+        // Issue rust-works/jiraiya#808: it warned that the media was being
+        // unlinked for good, and then that nothing was written.
+        let _lock = env_lock();
+        let body = serde_json::json!({"version": 1, "type": "doc", "content": [
+            {"type": "paragraph", "content": [
+                {"type": "mediaInline", "attrs": {"id": "UNKNOWN_MEDIA_ID", "collection": ""}}]}]});
+        let params = |allow_unchanged: bool, dry_run: bool| ConfluenceWriteParams {
+            content: Some(body.to_string()),
+            format: Some("adf".to_string()),
+            unlink_media: true,
+            ..unchanged_write(allow_unchanged, dry_run)
+        };
+        for dry_run in [false, true] {
+            let (srv, _env) = mock_unchanged_page_holding(body.clone()).await;
+            let result = make_server()
+                .confluence_write(Parameters(params(false, dry_run)))
+                .await
+                .unwrap();
+            assert_eq!(
+                result_text(&result),
+                "No changes detected: page 12345 already has this title and body, so nothing \
+                 was written. To send it anyway, set `allow_unchanged: true`"
+            );
+            assert!(sent_beyond_reads(&srv).await.is_empty());
+
+            // Sent regardless, the write warns as any other does.
+            let result = make_server()
+                .confluence_write(Parameters(params(true, dry_run)))
+                .await
+                .unwrap();
+            let text = result_text(&result);
+            assert!(
+                text.contains(
+                    "an inline file whose attachment Confluence cannot find is stored as \
+                     `UNKNOWN_ATTACHMENT`, unlinking it for good"
+                ),
+                "{text}"
+            );
+        }
     }
 
     /// Page `12345` at version 3, whose body anchors open inline comment 101
