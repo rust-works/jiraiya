@@ -1762,6 +1762,7 @@ jiraiya jira version list --project PROJ --unreleased      # also --released, --
 jiraiya jira version show 10000                            # with its issue counts
 jiraiya jira version create --project PROJ --name 1.0.0 --release-date 2027-02-01
 jiraiya jira version edit 10000 --start-date 2027-01-04 --description "First release"
+jiraiya jira version edit 10000 --clear-release-date       # also --clear-start-date
 jiraiya jira version release 10000 --release-date 2027-02-01
 jiraiya jira version release 10000 --require-resolved      # refuse while issues are unresolved
 jiraiya jira version unrelease 10000
@@ -1775,6 +1776,11 @@ jiraiya jira version delete 10000 --move-custom-field customfield_10010=10001
 `version create` also takes `--description`, `--start-date`, `--released` and
 `--archived`. `version edit` takes any of `--name`, `--description`,
 `--start-date` and `--release-date`, and leaves the others as they are.
+`--clear-start-date` and `--clear-release-date` remove a date; each can be
+combined with other changes, but not with the flag that sets the same date. An
+empty date (`--release-date ""`) is refused, so an unset shell variable cannot
+remove one. If Jira's answer to the edit still has a date you removed, the
+command fails and says so.
 
 `version show` lists how many issues have the version in Fix versions
 (`fixed`), in Affects versions (`affected`) and in version-picker custom fields

@@ -3946,7 +3946,7 @@ Commands:
   list       Lists versions for a project (mirrors the `jira_version_list` MCP tool)
   show       Shows a version and how many issues it holds (mirrors the `jira_version_get` MCP tool)
   create     Creates a new project version (mirrors the `jira_version_create` MCP tool)
-  edit       Changes a version's name, description or dates (mirrors the `jira_version_edit` MCP tool)
+  edit       Changes a version's name, description or dates, or removes a date (mirrors the `jira_version_edit` MCP tool)
   release    Marks a version as released (mirrors the `jira_version_release` MCP tool)
   unrelease  Marks a released version as unreleased (mirrors the `jira_version_unrelease` MCP tool)
   archive    Archives a version (mirrors the `jira_version_archive` MCP tool)
@@ -4021,11 +4021,11 @@ Options:
 
 ================================================================================
 
-jiraiya jira version edit - Changes a version's name, description or dates (mirrors the `jira_version_edit` MCP tool)
+jiraiya jira version edit - Changes a version's name, description or dates, or removes a date (mirrors the `jira_version_edit` MCP tool)
 
-Changes a version's name, description or dates (mirrors the `jira_version_edit` MCP tool)
+Changes a version's name, description or dates, or removes a date (mirrors the `jira_version_edit` MCP tool)
 
-Usage: edit <--name <NAME>|--description <DESCRIPTION>|--start-date <START_DATE>|--release-date <RELEASE_DATE>> <VERSION_ID>
+Usage: edit <--name <NAME>|--description <DESCRIPTION>|--start-date <START_DATE>|--release-date <RELEASE_DATE>|--clear-start-date|--clear-release-date> <VERSION_ID>
 
 Arguments:
   <VERSION_ID>  Version ID (from `version list`)
@@ -4035,6 +4035,8 @@ Options:
       --description <DESCRIPTION>    New description
       --start-date <START_DATE>      New start date (ISO 8601, "YYYY-MM-DD")
       --release-date <RELEASE_DATE>  New release date (ISO 8601, "YYYY-MM-DD")
+      --clear-start-date             Removes the start date
+      --clear-release-date           Removes the release date
   -h, --help                         Print help
 
 

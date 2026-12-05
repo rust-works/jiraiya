@@ -45,8 +45,8 @@ use crate::atlassian::jira_types::{
     AgileBoard, AgileIssueResults, JiraAttachment, JiraProject, RankPosition,
 };
 use crate::atlassian::jira_types::{
-    JiraVersionRelease, JiraVisibilityChange, JiraWorklog, WorklogEstimate, WorklogEstimateMode,
-    WorklogWrite, WorklogWriteOptions,
+    JiraVersionDateChange, JiraVersionEdit, JiraVersionRelease, JiraVisibilityChange, JiraWorklog,
+    WorklogEstimate, WorklogEstimateMode, WorklogWrite, WorklogWriteOptions,
 };
 use crate::atlassian::request_url::{path_segment, query_value};
 use crate::cli::atlassian::helpers::create_client;
@@ -962,6 +962,22 @@ pub struct VersionEditParams {
     /// New release date (ISO 8601, `YYYY-MM-DD`). Validated client-side.
     #[serde(default)]
     pub release_date: Option<String>,
+    /// `true` removes the start date. Not with `start_date`.
+    #[serde(default)]
+    pub clear_start_date: bool,
+    /// `true` removes the release date. Not with `release_date`.
+    #[serde(default)]
+    pub clear_release_date: bool,
+}
+
+/// What `<field>` and `clear_<field>` ask to do with a version's date.
+fn version_date_change<'a>(
+    date: Option<&'a str>,
+    clear: bool,
+    field: &str,
+) -> Result<JiraVersionDateChange<'a>> {
+    JiraVersionDateChange::from_request(date, clear)
+        .with_context(|| format!("Pass `{field}` or `clear_{field}`, not both."))
 }
 
 /// Parameters for the `jira_version_unrelease` tool.
@@ -1057,28 +1073,31 @@ pub(crate) async fn version_get_yaml(client: &AtlassianClient, version_id: &str)
 
 pub(crate) async fn version_edit_yaml(
     client: &AtlassianClient,
-    version_id: &str,
-    name: Option<&str>,
-    description: Option<&str>,
-    start_date: Option<&str>,
-    release_date: Option<&str>,
+    params: &VersionEditParams,
 ) -> Result<String> {
-    if name.is_none() && description.is_none() && start_date.is_none() && release_date.is_none() {
+    let edit = JiraVersionEdit {
+        name: params.name.as_deref(),
+        description: params.description.as_deref(),
+        start_date: version_date_change(
+            params.start_date.as_deref(),
+            params.clear_start_date,
+            "start_date",
+        )?,
+        release_date: version_date_change(
+            params.release_date.as_deref(),
+            params.clear_release_date,
+            "release_date",
+        )?,
+        ..JiraVersionEdit::default()
+    };
+    if edit == JiraVersionEdit::default() {
         return Err(anyhow!(
-            "Nothing to change: pass at least one of `name`, `description`, `start_date` or \
-             `release_date`."
+            "Nothing to change: pass at least one of `name`, `description`, `start_date`, \
+             `release_date`, `clear_start_date` or `clear_release_date`."
         ));
     }
     client
-        .update_project_version(
-            version_id,
-            name,
-            description,
-            None,
-            release_date,
-            None,
-            start_date,
-        )
+        .edit_project_version(&params.version_id, &edit)
         .await?;
     serde_norway::to_string(&STATUS_OK).context("Failed to serialize status as YAML")
 }
@@ -3543,8 +3562,9 @@ impl JiraiyaServer {
     /// Tool: edit a project version's name, description or dates.
     #[tool(
         description = "Change a JIRA project version's `name`, `description`, `start_date` or \
-                       `release_date` (dates `YYYY-MM-DD`, validated client-side); fields not \
-                       given keep their value, and at least one is required. Returns YAML \
+                       `release_date` (dates `YYYY-MM-DD`, validated client-side), or remove a \
+                       date with `clear_start_date` or `clear_release_date`; fields not given \
+                       keep their value, and at least one change is required. Returns YAML \
                        `{status: ok}`. Mirrors `jiraiya jira version edit`.",
         annotations(
             title = "Edit Jira version",
@@ -3560,15 +3580,7 @@ impl JiraiyaServer {
     ) -> Result<CallToolResult, McpError> {
         let yaml = (async {
             let (client, _) = create_client()?;
-            version_edit_yaml(
-                &client,
-                &params.version_id,
-                params.name.as_deref(),
-                params.description.as_deref(),
-                params.start_date.as_deref(),
-                params.release_date.as_deref(),
-            )
-            .await
+            version_edit_yaml(&client, &params).await
         })
         .await
         .map_err(tool_error)?;
@@ -6608,7 +6620,8 @@ mod tests {
             .and(path("/rest/api/3/version/100"))
             .and(body_json(body))
             .respond_with(
-                ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": "100"})),
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "100", "name": "1.0"})),
             )
             .expect(times)
     }
@@ -6696,6 +6709,13 @@ mod tests {
         );
     }
 
+    /// The arguments of a `jira_version_edit` call on version 100.
+    fn version_edit_params(arguments: serde_json::Value) -> VersionEditParams {
+        let mut arguments = arguments;
+        arguments["version_id"] = "100".into();
+        serde_json::from_value(arguments).unwrap()
+    }
+
     #[tokio::test]
     async fn version_edit_yaml_sends_only_the_given_fields() {
         let server = MockServer::start().await;
@@ -6714,27 +6734,79 @@ mod tests {
         let client = mock_client(&server.uri());
         let yaml = version_edit_yaml(
             &client,
-            "100",
-            Some("1.1"),
-            Some("Patch"),
-            Some("2027-01-01"),
-            Some("2027-01-31"),
+            &version_edit_params(serde_json::json!({
+                "name": "1.1", "description": "Patch",
+                "start_date": "2027-01-01", "release_date": "2027-01-31"
+            })),
         )
         .await
         .unwrap();
         assert_eq!(yaml, "status: ok\n");
-        version_edit_yaml(&client, "100", None, Some("Only this"), None, None)
-            .await
-            .unwrap();
+        version_edit_yaml(
+            &client,
+            &version_edit_params(serde_json::json!({"description": "Only this"})),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn version_edit_yaml_removes_the_dates_asked_to() {
+        let server = MockServer::start().await;
+        version_put(
+            serde_json::json!({"startDate": null, "releaseDate": null}),
+            1,
+        )
+        .mount(&server)
+        .await;
+        version_put(
+            serde_json::json!({"startDate": "2027-01-01", "releaseDate": null}),
+            1,
+        )
+        .mount(&server)
+        .await;
+        let client = mock_client(&server.uri());
+        for arguments in [
+            serde_json::json!({"clear_start_date": true, "clear_release_date": true}),
+            serde_json::json!({"start_date": "2027-01-01", "clear_release_date": true}),
+        ] {
+            // The mock's answer holds neither date.
+            let yaml = version_edit_yaml(&client, &version_edit_params(arguments))
+                .await
+                .unwrap();
+            assert_eq!(yaml, "status: ok\n");
+        }
+    }
+
+    #[tokio::test]
+    async fn version_edit_yaml_refuses_a_date_and_its_removal() {
+        let client = mock_client("http://127.0.0.1:1");
+        for field in ["start_date", "release_date"] {
+            let mut arguments = serde_json::json!({});
+            arguments[field] = "2027-01-01".into();
+            arguments[format!("clear_{field}")] = true.into();
+            let err = version_edit_yaml(&client, &version_edit_params(arguments))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("Pass `{field}` or `clear_{field}`, not both.")
+            );
+        }
     }
 
     #[tokio::test]
     async fn version_edit_yaml_with_nothing_to_change_refuses() {
         let client = mock_client("http://127.0.0.1:1");
-        let err = version_edit_yaml(&client, "100", None, None, None, None)
-            .await
-            .unwrap_err();
-        assert!(err.to_string().starts_with("Nothing to change"), "{err}");
+        for arguments in [
+            serde_json::json!({}),
+            serde_json::json!({"clear_start_date": false, "clear_release_date": false}),
+        ] {
+            let err = version_edit_yaml(&client, &version_edit_params(arguments))
+                .await
+                .unwrap_err();
+            assert!(err.to_string().starts_with("Nothing to change"), "{err}");
+        }
     }
 
     #[tokio::test]
@@ -10811,6 +10883,8 @@ mod tests {
                     description: None,
                     start_date: None,
                     release_date: None,
+                    clear_start_date: false,
+                    clear_release_date: false,
                 }))
                 .await
                 .unwrap(),
