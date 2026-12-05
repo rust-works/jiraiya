@@ -14490,6 +14490,12 @@ impl AtlassianClient {
         }
     }
 
+    /// The scopes an OAuth login records it was granted: none for any other
+    /// credentials, or a login that records none.
+    pub(crate) fn oauth_granted(&self) -> &[String] {
+        self.oauth.as_deref().map_or(&[], OAuthTransport::granted)
+    }
+
     /// A request for `url` carrying the Basic or Bearer credentials.
     fn request(&self, method: Method, url: &str) -> RequestBuilder {
         self.request_with(method, url, Some(&self.auth_header))

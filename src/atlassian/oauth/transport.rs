@@ -59,6 +59,11 @@ struct Followed {
 }
 
 impl OAuthTransport {
+    /// The scopes the login records it was granted.
+    pub(crate) fn granted(&self) -> &[String] {
+        &self.granted
+    }
+
     /// The transport for `credentials` on the site at `site_url`.
     ///
     /// # Errors
