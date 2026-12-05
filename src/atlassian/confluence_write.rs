@@ -268,8 +268,16 @@ pub struct PageWritePlan {
     /// The page's title before the write.
     pub current_title: String,
 
-    /// What the document asked for that will not be applied.
+    /// Warnings to show when the write is sent (including warnings about
+    /// changes the write will make, such as overwriting a newer version or
+    /// applying a mismatched document).
     pub warnings: Vec<String>,
+
+    /// Subset of [`Self::warnings`] that still holds when an unchanged write is
+    /// skipped (rust-works/jiraiya#815): an empty title kept as is, a document
+    /// naming another site without a `page_id`, or any caller warning added
+    /// through [`Self::push_warning`].
+    pub skipped_warnings: Vec<String>,
 
     /// Those of [`Self::warnings`] that decline something the document asks
     /// for, rather than inform. `confluence edit` keeps its document when
@@ -285,6 +293,13 @@ pub struct PageWritePlan {
 }
 
 impl PageWritePlan {
+    /// Adds a warning that holds whether the write is sent or skipped as
+    /// unchanged.
+    pub fn push_warning(&mut self, warning: String) {
+        self.skipped_warnings.push(warning.clone());
+        self.warnings.push(warning);
+    }
+
     /// Whether the version `message` asks for the write even when it changes
     /// nothing: the message needs a version to go in, which a draft's write
     /// never makes.
@@ -439,6 +454,7 @@ pub fn plan_page_write(
         base_version,
         current_title: current.title.clone(),
         warnings: Vec::new(),
+        skipped_warnings: Vec::new(),
         not_applied: Vec::new(),
         unchanged: false,
     };
@@ -468,8 +484,8 @@ pub fn plan_page_write(
         if !frontmatter.instance.trim().is_empty()
             && !same_site(&frontmatter.instance, instance_url)
         {
-            plan.warnings.push(format!(
-                "the document's `instance` is {}, but it is being written to {instance_url}",
+            plan.push_warning(format!(
+                "the document's `instance` is {}, but the target is on {instance_url}",
                 frontmatter.instance
             ));
         }
@@ -487,7 +503,7 @@ pub fn plan_page_write(
             if !current.title.trim().is_empty() {
                 plan.not_applied.push(warning.clone());
             }
-            plan.warnings.push(warning);
+            plan.push_warning(warning);
         }
     }
     plan.unchanged = unchanged(&plan, content, current);
@@ -1943,6 +1959,163 @@ mod tests {
         assert_eq!(
             unrecorded_message_note(Some("why")),
             " The version message was not recorded."
+        );
+    }
+
+    #[test]
+    fn write_only_warnings_are_omitted_from_skipped_warnings() {
+        // Issue rust-works/jiraiya#815: a skipped unchanged write must not warn
+        // about overwrites, replacements, applied mismatches or body rewrites
+        // it did not perform, while still keeping those warnings for a write
+        // that is sent (e.g. `--allow-unchanged`).
+        let target = page_with_body("Body");
+
+        // Stale version (`--ignore-version`).
+        let stale = plan_on(&content("version: 3", "version: 1"), &target);
+        assert!(stale.unchanged);
+        assert!(
+            stale
+                .warnings
+                .iter()
+                .any(|w| w.contains("overwriting version 3")),
+            "{:?}",
+            stale.warnings
+        );
+        assert!(
+            stale.skipped_warnings.is_empty(),
+            "{:?}",
+            stale.skipped_warnings
+        );
+
+        // Allowed mismatch (`--allow-mismatch`).
+        let mismatch = plan_on(&content("page_id: '12345'", "page_id: '999'"), &target);
+        assert!(mismatch.unchanged);
+        assert!(
+            mismatch
+                .warnings
+                .iter()
+                .any(|w| w.contains("only its title and body are applied")),
+            "{:?}",
+            mismatch.warnings
+        );
+        assert!(
+            mismatch.skipped_warnings.is_empty(),
+            "{:?}",
+            mismatch.skipped_warnings
+        );
+
+        // Live doc without a digest.
+        let live = live_doc("Plan", crate::test_support::paragraph_body("Read."));
+        let no_digest = planned_over(&live, &live, OnStaleVersion::Refuse(None), |d| {
+            d.split_inclusive('\n')
+                .filter(|l| !l.starts_with("digest: "))
+                .collect()
+        })
+        .unwrap();
+        assert!(no_digest.unchanged);
+        assert!(
+            no_digest
+                .warnings
+                .iter()
+                .any(|w| w.contains("what it holds now is replaced")),
+            "{:?}",
+            no_digest.warnings
+        );
+        assert!(
+            no_digest.skipped_warnings.is_empty(),
+            "{:?}",
+            no_digest.skipped_warnings
+        );
+
+        // Live doc with a stale digest (`--ignore-version`), whose title and
+        // body happen to match what the live doc now holds.
+        let stale_digest = planned_over(&live, &live, OnStaleVersion::Overwrite, |d| {
+            d.split_inclusive('\n')
+                .map(|l| {
+                    if l.starts_with("digest: ") {
+                        "digest: sha256:0000\n"
+                    } else {
+                        l
+                    }
+                })
+                .collect()
+        })
+        .unwrap();
+        assert!(stale_digest.unchanged);
+        assert!(
+            stale_digest
+                .warnings
+                .iter()
+                .any(|w| w.contains("overwriting page 12345")),
+            "{:?}",
+            stale_digest.warnings
+        );
+        assert!(
+            stale_digest.skipped_warnings.is_empty(),
+            "{:?}",
+            stale_digest.skipped_warnings
+        );
+
+        // Body rewrite warning on an unchanged body.
+        let tel_body = "[desk](tel:+1555)";
+        let body_warn = plan_on(&content("Body", tel_body), &page_with_body(tel_body));
+        assert!(body_warn.unchanged);
+        assert!(
+            body_warn
+                .warnings
+                .iter()
+                .any(|w| w.contains("\"desk\" as `#`")),
+            "{:?}",
+            body_warn.warnings
+        );
+        assert!(
+            body_warn.skipped_warnings.is_empty(),
+            "{:?}",
+            body_warn.skipped_warnings
+        );
+    }
+
+    #[test]
+    fn always_applicable_warnings_stay_in_skipped_warnings() {
+        let target = page_with_body("Body");
+
+        // Empty title kept as is.
+        let empty_title = plan_on(&content("title: Old Title", "title: ''"), &target);
+        assert!(empty_title.unchanged);
+        assert_eq!(empty_title.skipped_warnings, empty_title.warnings);
+        assert!(empty_title.skipped_warnings[0].contains("title is empty"));
+
+        // Mismatched instance without `page_id` is worded accurately whether
+        // written or skipped.
+        let other_site = PageContent::from_document(
+            "---\ntype: confluence\ninstance: https://other.atlassian.net\ntitle: Old Title\nspace_key: ENG\n---\n\nBody\n",
+        )
+        .unwrap();
+        let mut plan = plan_on(&other_site, &target);
+        assert!(plan.unchanged);
+        assert_eq!(plan.skipped_warnings, plan.warnings);
+        assert!(
+            plan.skipped_warnings[0].contains(
+                "the document's `instance` is https://other.atlassian.net, but the target is on"
+            ),
+            "{:?}",
+            plan.skipped_warnings
+        );
+        assert!(
+            !plan.skipped_warnings[0].contains("being written to"),
+            "{:?}",
+            plan.skipped_warnings
+        );
+
+        // Caller warnings added via `push_warning` appear in both lists.
+        plan.push_warning("draft warning".to_string());
+        assert_eq!(
+            plan.warnings.last().map(String::as_str),
+            Some("draft warning")
+        );
+        assert_eq!(
+            plan.skipped_warnings.last().map(String::as_str),
+            Some("draft warning")
         );
     }
 }

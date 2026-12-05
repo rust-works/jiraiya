@@ -6324,11 +6324,12 @@ pub(super) async fn write_content(
         .hint_content_type(api.get_content(id).await, content_type, id, WRITE_MCP)
         .await?;
     let mut plan = plan_page_write(&content, id, &current, &instance_url, on_mismatch, on_stale)?;
-    plan.warnings
-        .extend(draft_message_warning(api.version_message(), &current));
+    if let Some(warning) = draft_message_warning(api.version_message(), &current) {
+        plan.push_warning(warning);
+    }
     if plan.unchanged && !allow_unchanged && !plan.message_asks_for_a_version(api.version_message())
     {
-        let mut report = warning_lines(&plan.warnings);
+        let mut report = warning_lines(&plan.skipped_warnings);
         report.push_str(&unchanged_message(
             content_type,
             id,
@@ -11098,6 +11099,62 @@ mod tests {
                 ),
                 "{text}"
             );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_write_omits_write_only_warnings_when_skipped_as_unchanged() {
+        // Issue rust-works/jiraiya#815: a skipped unchanged write must not warn
+        // that it is overwriting a newer version or applying a mismatched
+        // document, while `allow_unchanged: true` still warns as usual.
+        let _lock = env_lock();
+        let cases = [
+            (
+                "version: 3",
+                "version: 1",
+                true,
+                false,
+                "overwriting version 3 of page 12345 with a document based on version 1",
+            ),
+            (
+                "page_id: '12345'",
+                "page_id: '999'",
+                false,
+                true,
+                "writing a document that does not describe page 12345",
+            ),
+        ];
+        for (from, to, ignore_version, allow_mismatch, expected_warning) in cases {
+            for dry_run in [false, true] {
+                let (srv, _env) = mock_unchanged_page().await;
+                let base = unchanged_write(false, dry_run);
+                let doc = base.content.clone().unwrap().replace(from, to);
+                let params = |allow_unchanged: bool| ConfluenceWriteParams {
+                    content: Some(doc.clone()),
+                    ignore_version,
+                    allow_mismatch,
+                    allow_unchanged,
+                    ..unchanged_write(allow_unchanged, dry_run)
+                };
+
+                let skipped = make_server()
+                    .confluence_write(Parameters(params(false)))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    result_text(&skipped),
+                    "No changes detected: page 12345 already has this title and body, so nothing \
+                     was written. To send it anyway, set `allow_unchanged: true`"
+                );
+                assert!(sent_beyond_reads(&srv).await.is_empty());
+
+                let sent = make_server()
+                    .confluence_write(Parameters(params(true)))
+                    .await
+                    .unwrap();
+                let text = result_text(&sent);
+                assert!(text.contains(expected_warning), "{text}");
+            }
         }
     }
 

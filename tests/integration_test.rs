@@ -620,6 +620,125 @@ async fn binary_warns_of_unlinked_media_only_when_it_writes() {
     }
 }
 
+/// A write skipped as unchanged omits write-only warnings such as overwriting a
+/// newer version (`--ignore-version`) or applying a mismatched document
+/// (`--allow-mismatch`), while `--allow-unchanged` sends the update and warns
+/// as before (rust-works/jiraiya#815).
+#[tokio::test(flavor = "multi_thread")]
+async fn binary_omits_write_only_warnings_when_skipped_as_unchanged() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let body = serde_json::json!({"version": 1, "type": "doc", "content": [
+        {"type": "paragraph", "content": [{"type": "text", "text": "Same body"}]}]});
+    let dir = TempDir::new().unwrap();
+
+    for (command, endpoint, noun, content_type_line) in [
+        (&["confluence", "write"][..], "pages", "page", ""),
+        (
+            &["confluence", "blog", "write"][..],
+            "blogposts",
+            "blog post",
+            "content_type: blogpost\n",
+        ),
+    ] {
+        let server = MockServer::start().await;
+        let content = format!("/wiki/api/v2/{endpoint}/12345");
+        Mock::given(method("GET"))
+            .and(path(content.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "12345", "title": "Plan", "status": "current", "spaceId": "98765",
+                "version": {"number": 3},
+                "body": {"atlas_doc_format": {"value": body.to_string()}}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/spaces/98765"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"key": "ENG"})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path(content.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&server)
+            .await;
+
+        let stale_doc = dir.path().join(format!("stale-{endpoint}.md"));
+        fs::write(
+            &stale_doc,
+            format!(
+                "---\ntype: confluence\n{content_type_line}page_id: '12345'\ntitle: Plan\n\
+                 space_key: ENG\nstatus: current\nversion: 1\n---\n\nSame body\n"
+            ),
+        )
+        .unwrap();
+        let mismatch_doc = dir.path().join(format!("mismatch-{endpoint}.md"));
+        fs::write(
+            &mismatch_doc,
+            format!(
+                "---\ntype: confluence\n{content_type_line}page_id: '999'\ntitle: Plan\n\
+                 space_key: ENG\n---\n\nSame body\n"
+            ),
+        )
+        .unwrap();
+
+        let cases = [
+            (
+                &stale_doc,
+                "--ignore-version",
+                format!("overwriting version 3 of {noun} 12345 with a document based on version 1"),
+            ),
+            (
+                &mismatch_doc,
+                "--allow-mismatch",
+                format!("writing a document that does not describe {noun} 12345"),
+            ),
+        ];
+
+        for (doc, flag, expected_warning) in &cases {
+            let run = |extra: &[&str]| {
+                let output = jiraiya_unlogged()
+                    .args(command)
+                    .arg("12345")
+                    .arg(doc)
+                    .args([flag, "--force"])
+                    .args(extra)
+                    .env("ATLASSIAN_EMAIL", "user@example.com")
+                    .env("ATLASSIAN_API_TOKEN", "token")
+                    .env("ATLASSIAN_INSTANCE_URL", server.uri())
+                    .output()
+                    .expect("failed to run binary");
+                let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+                let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+                assert!(output.status.success(), "{stderr}");
+                (stdout, stderr)
+            };
+
+            for extra in [&[][..], &["--dry-run"]] {
+                let (stdout, stderr) = run(extra);
+                assert_eq!(stderr, "", "{command:?} {flag} {extra:?}");
+                assert!(
+                    stdout.starts_with(&format!("No changes detected: {noun} 12345 ")),
+                    "{stdout}"
+                );
+            }
+            for extra in [
+                &["--allow-unchanged", "--dry-run"][..],
+                &["--allow-unchanged"],
+            ] {
+                let (_, stderr) = run(extra);
+                assert!(
+                    stderr.contains(expected_warning),
+                    "{command:?} {flag} {extra:?}: {stderr}"
+                );
+            }
+        }
+    }
+}
+
 /// Every request of a command is logged, not just the command.
 #[tokio::test(flavor = "multi_thread")]
 async fn issue_reads_and_writes_are_logged() {
