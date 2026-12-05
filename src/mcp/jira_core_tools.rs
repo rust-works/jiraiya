@@ -7299,9 +7299,8 @@ mod tests {
         ))
         .await;
         result.unwrap();
-        let [warning] = warned.as_slice() else {
-            panic!("{warned:?}")
-        };
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        let warning = &warned[0];
         assert!(warning.contains("ordinary comment is public"), "{warning}");
         assert!(warning.contains("`internal: true`"), "{warning}");
     }
@@ -8848,9 +8847,8 @@ mod tests {
         .await;
         let yaml = result.unwrap();
         assert!(yaml.contains("/rest/api/3/issue/SD-1/comment"), "{yaml}");
-        let [warning] = warned.as_slice() else {
-            panic!("{warned:?}")
-        };
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        let warning = &warned[0];
         assert!(warning.contains("ordinary comment is public"), "{warning}");
         assert!(warning.contains("`internal: true`"), "{warning}");
         let requests = server.received_requests().await.unwrap();

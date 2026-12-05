@@ -1347,6 +1347,27 @@ mod tests {
         assert!(crate::test_support::writes_sent(&server).await.is_empty());
     }
 
+    /// A dry run that cannot be printed is an error.
+    #[tokio::test]
+    async fn run_add_comment_dry_run_reports_a_failed_write() {
+        let server = wiremock::MockServer::start().await;
+        mount_project_type(&server, "SD-1", "software").await;
+        let client = mock_client(&server.uri());
+        let adf = body_to_validated_adf("note").unwrap();
+        let comment = NewComment::Ordinary {
+            adf: &adf,
+            visibility: None,
+        };
+        let mut writer = crate::test_support::failing_io::FailingWriter;
+        let err = run_add_comment(&client, "SD-1", &comment, true, &mut writer)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("simulated write failure"),
+            "{err:#}"
+        );
+    }
+
     /// `--internal` refuses a restriction at the command line.
     #[test]
     fn internal_conflicts_with_a_restriction() {
@@ -1354,17 +1375,17 @@ mod tests {
             AddCommand::try_parse_from(std::iter::once("add").chain(args.iter().copied()))
         };
         assert!(parse(&["PROJ-1", "--internal", "--dry-run"]).is_ok());
-        let Err(err) = parse(&[
+        let refused = parse(&[
             "PROJ-1",
             "--internal",
             "--visibility-type",
             "role",
             "--visibility-value",
             "Developers",
-        ]) else {
-            panic!("a restriction was taken with --internal");
-        };
-        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+        ])
+        .err()
+        .map(|err| err.kind());
+        assert_eq!(refused, Some(clap::error::ErrorKind::ArgumentConflict));
     }
 
     #[tokio::test]

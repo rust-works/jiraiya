@@ -1713,9 +1713,8 @@ mod tests {
         .await;
         let preview = preview.unwrap();
         assert!(preview.contains("- comment"), "{preview}");
-        let [warning] = warned.as_slice() else {
-            panic!("{warned:?}")
-        };
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        let warning = &warned[0];
         assert!(warning.contains("where it is public"), "{warning}");
         assert!(warning.contains("(P-1)"), "{warning}");
         assert!(warning.contains("`internal: true`"), "{warning}");

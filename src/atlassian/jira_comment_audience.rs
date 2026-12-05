@@ -563,6 +563,15 @@ mod tests {
         }
     }
 
+    /// An error that is no answer of Jira's leaves the comment's fate open.
+    #[test]
+    fn a_lost_connection_does_not_say_the_comment_was_not_added() {
+        let err = internal_post_failed("SD-1", anyhow!("connection reset"));
+        let text = format!("{err:#}");
+        assert!(text.contains("did not confirm"), "{text}");
+        assert!(text.contains("No public comment was posted"), "{text}");
+    }
+
     #[test]
     fn a_missing_oauth_scope_is_a_refusal() {
         let err = internal_post_failed(
