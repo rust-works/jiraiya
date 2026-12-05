@@ -4014,7 +4014,8 @@ mod tests {
                     .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
                         serde_json::json!({"id": "777", "title": "Old", "status": "trashed"}),
                     ))
-                    .expect(1)
+                    // Read as a root to download, then again to name it.
+                    .expect(2)
                     .mount(&server)
                     .await;
             }

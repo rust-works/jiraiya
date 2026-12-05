@@ -367,8 +367,10 @@ content reads and writes (`GET`, `PUT` and `DELETE /wiki/rest/api/content/{id}` 
 the comment listing), which are given the content scopes of the operations next to
 them, and the `dev-status` endpoints of Jira are not described at all (listed
 with `read:jira-work`, though [they refuse an OAuth
-token](#what-oauth-cannot-do)). Nothing compares the table with the published descriptions
-automatically.
+token](#what-oauth-cannot-do)). When jiraiya still calls the content endpoints,
+and why, is in [Endpoints Atlassian does not
+publish](user-guide.md#endpoints-atlassian-does-not-publish). Nothing compares the
+table with the published descriptions automatically.
 
 ## What is not verified
 

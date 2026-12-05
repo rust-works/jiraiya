@@ -53,6 +53,7 @@ use crate::atlassian::confluence_types::{
     ConfluenceCommentEntry,
     ConfluenceCommentVersion,
     ConfluenceContainerEntry,
+    ConfluenceContentSpace,
     ConfluenceContentSpaceResponse,
     ConfluenceContentType,
     ConfluenceCreateRequest,
@@ -74,6 +75,7 @@ use crate::atlassian::confluence_types::{
     ConfluencePageResponse,
     ConfluencePageStatus,
     ConfluenceParentResponse,
+    ConfluenceParentSpace,
     ConfluenceSpace,
     ConfluenceSpaceDetails,
     ConfluenceSpaceDetailsEntry,
@@ -94,6 +96,7 @@ use crate::atlassian::confluence_types::{
     ConfluenceUpdateVersion,
     ConfluenceV1AttachmentEntry,
     ConfluenceV1AttachmentResponse,
+    ConfluenceV2ContentState,
     ConfluenceVersionRestoreParams,
     ConfluenceVersionRestoreRequest,
     ConfluenceVersionRestoreResponse,
@@ -401,6 +404,19 @@ const TREE_COLLECTIONS: [(&str, &str); 6] = [
     ("embed", "embeds"),
     ("slide", "slides"),
 ];
+
+/// Content types, each with the v2 collection serving it, whose published read
+/// is asked before the v1 content resource ([`ConfluenceApi::read_v2_content`]).
+type V2Reads = &'static [(&'static str, &'static str)];
+
+/// The reads for what a page or folder can go under, or be moved.
+const TREE_READS: V2Reads = &[("page", "pages"), ("folder", "folders")];
+
+/// The reads for content that may be a draft taking attachments.
+const DRAFT_READS: V2Reads = &[("page", "pages"), ("blogpost", "blogposts")];
+
+/// The reads for naming content already known to be no page or blog post.
+const NAMING_READS: V2Reads = &[("folder", "folders")];
 
 /// The v2 collections of the content that can hold attachments, the usual one
 /// first.
@@ -1376,8 +1392,8 @@ impl ConfluenceApi {
     async fn other_content(&self, id: &str) -> Option<OtherContent> {
         self.require_cloud("Asking what kind of content an ID is", Gap::CloudOnly)
             .ok()?;
-        let content = self.read_v1_content(id).await.ok()?;
-        OtherContent::from_type(content.content_type.as_deref()?)
+        let (content_type, _) = self.content_type_and_status(id, NAMING_READS).await.ok()?;
+        OtherContent::from_type(content_type.as_deref()?)
     }
 }
 
@@ -2508,8 +2524,9 @@ impl ConfluenceApi {
     /// Fails when a page or folder (`what`) could not be created under
     /// `parent_id` in space `space_key` (ID `space_id`): the parent is missing,
     /// trashed or archived, in another space, or of a kind that has no
-    /// children (a blog post, comment or attachment). Reads it with the v1
-    /// content resource, which serves folders as well as pages.
+    /// children (a blog post, comment or attachment). It is read as
+    /// [`Self::read_v2_content`] reads content, and else with the v1 content
+    /// resource, which serves every kind.
     async fn check_parent(
         &self,
         what: &str,
@@ -2517,28 +2534,10 @@ impl ConfluenceApi {
         space_key: &str,
         space_id: &str,
     ) -> Result<()> {
-        // Without a status, v1 finds neither drafts, which can be parents, nor
-        // trashed pages, which are worth naming.
-        let url = format!("{}?expand=space&status=any", self.content_url(parent_id)?);
-        let response = self
-            .client
-            .get_json(&url)
-            .await
-            .context("Failed to fetch the parent")?;
-        let status = response.status().as_u16();
-        if matches!(status, 403 | 404) {
-            let body = response.text().await.unwrap_or_default();
-            anyhow::bail!(
-                "Parent {parent_id} not found, or you may not view it (HTTP {status}). \
-                 Confluence response: {}",
-                summarize_body(&body)
-            );
-        }
-        let parent: ConfluenceParentResponse = AtlassianClient::parse_json(
-            AtlassianClient::ensure_success(response).await?,
-            "Failed to parse Confluence parent response",
-        )
-        .await?;
+        let parent = match self.read_v2_parent(parent_id, space_key, space_id).await {
+            Some(parent) => parent,
+            None => self.read_v1_parent(parent_id).await?,
+        };
 
         // Only what Confluence is known to refuse is refused here; anything
         // else is left to the create.
@@ -2575,6 +2574,59 @@ impl ConfluenceApi {
             );
         }
         Ok(())
+    }
+
+    /// The parent of new content from the v2 reads, for a create in space
+    /// `space_key` (ID `space_id`). `None` leaves the answer to
+    /// [`Self::read_v1_parent`]: when [`Self::read_v2_content`] has none, and
+    /// when the key of another space the parent is in cannot be read.
+    async fn read_v2_parent(
+        &self,
+        parent_id: &str,
+        space_key: &str,
+        space_id: &str,
+    ) -> Option<ConfluenceParentResponse> {
+        let (content_type, state) = self.read_v2_content(parent_id, TREE_READS).await?;
+        // The key only names another space in the refusal.
+        let key = if state.space_id == space_id {
+            space_key.to_string()
+        } else {
+            self.resolve_space_key(&state.space_id).await.ok()?
+        };
+        Some(ConfluenceParentResponse {
+            content_type: Some(content_type.to_string()),
+            status: Some(state.status),
+            space: Some(ConfluenceParentSpace {
+                id: Some(serde_json::Value::String(state.space_id)),
+                key,
+            }),
+        })
+    }
+
+    /// The parent of new content from the v1 content resource.
+    async fn read_v1_parent(&self, parent_id: &str) -> Result<ConfluenceParentResponse> {
+        // Without a status, v1 finds neither drafts, which can be parents, nor
+        // trashed pages, which are worth naming.
+        let url = format!("{}?expand=space&status=any", self.content_url(parent_id)?);
+        let response = self
+            .client
+            .get_json(&url)
+            .await
+            .context("Failed to fetch the parent")?;
+        let status = response.status().as_u16();
+        if matches!(status, 403 | 404) {
+            let body = response.text().await.unwrap_or_default();
+            anyhow::bail!(
+                "Parent {parent_id} not found, or you may not view it (HTTP {status}). \
+                 Confluence response: {}",
+                summarize_body(&body)
+            );
+        }
+        AtlassianClient::parse_json(
+            AtlassianClient::ensure_success(response).await?,
+            "Failed to parse Confluence parent response",
+        )
+        .await
     }
 
     /// Fetches a blog post with its ADF body.
@@ -2822,7 +2874,7 @@ impl ConfluenceApi {
 
         // It has moved, so a failure to read it back is not a failure of the
         // move. Its type says which endpoint serves it.
-        let after = self.read_v1_content(page_id).await;
+        let after = self.read_content_space(page_id).await;
         let content_type = after
             .as_ref()
             .ok()
@@ -2922,13 +2974,13 @@ impl ConfluenceApi {
             // change, and goes ahead without it. The reads still refuse what
             // Confluence would.
             CrossSpaceMove::Allow => {
-                let source = self.read_v1_content(page_id).await;
+                let source = self.read_content_space(page_id).await;
                 if let Ok(source) = &source {
                     ensure_movable(source, MoveRole::Source, page_id)?;
                 }
                 // The target is read only for this check, so a failure to
                 // read it leaves the answer to the move itself.
-                match self.read_v1_content(target_id).await {
+                match self.read_content_space(target_id).await {
                     Ok(target) => ensure_movable(&target, MoveRole::Target, target_id)?,
                     Err(error) => debug!(%error, "The target of the move was not checked"),
                 }
@@ -2954,7 +3006,7 @@ impl ConfluenceApi {
             MoveRole::Target => "target",
         };
         let unread = || format!("Failed to read the space of {name} {id}; nothing was moved");
-        let content = self.read_v1_content(id).await.map_err(|error| {
+        let content = self.read_content_space(id).await.map_err(|error| {
             match error.downcast_ref::<AtlassianError>() {
                 Some(AtlassianError::ApiRequestFailed {
                     status: status @ (403 | 404),
@@ -2972,12 +3024,91 @@ impl ConfluenceApi {
         Ok((content.content_type, space_key))
     }
 
-    /// Reads the type, status and space of a page, folder or other content
-    /// item, whatever it is: one a move names, or one whose ID a command for
-    /// a page or blog post was given.
+    /// The type, status and space ID of content `content_id`, from the v2
+    /// read of its type, asking each of `reads` in turn until one has it.
+    /// Atlassian publishes those reads, and not the v1 content resource
+    /// (rust-works/jiraiya#759).
     ///
-    /// Uses the v1 content resource because the v2 page endpoint does not
-    /// return folders, and v2 reads no ID without being told its type.
+    /// `None` leaves the answer to [`Self::read_v1_content`]: for an ID that
+    /// is not a number, which v2 does not take, for content of no type asked
+    /// for, and whenever v2 does not answer with the content. Confluence
+    /// Cloud only.
+    async fn read_v2_content(
+        &self,
+        content_id: &str,
+        reads: V2Reads,
+    ) -> Option<(&'static str, ConfluenceV2ContentState)> {
+        if content_id.is_empty() || !content_id.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        for &(content_type, collection) in reads {
+            let url = self.container_url(collection, content_id).ok()?;
+            let response = match self.client.get_json(&url).await {
+                Ok(response) => response,
+                Err(error) => {
+                    debug!(%error, collection, "The v2 read of the content failed");
+                    return None;
+                }
+            };
+            match response.status().as_u16() {
+                200..=299 => {
+                    return match response.json().await {
+                        Ok(state) => Some((content_type, state)),
+                        Err(error) => {
+                            debug!(%error, collection, "The v2 content could not be parsed");
+                            None
+                        }
+                    };
+                }
+                // No content of this type has the ID.
+                404 => {}
+                status => {
+                    debug!(status, collection, "The v2 read of the content was refused");
+                    return None;
+                }
+            }
+        }
+        None
+    }
+
+    /// The type and status of content `content_id`, whatever it is, on
+    /// Confluence Cloud, asking the v2 `reads` first.
+    async fn content_type_and_status(
+        &self,
+        content_id: &str,
+        reads: V2Reads,
+    ) -> Result<(Option<String>, Option<String>)> {
+        if let Some((content_type, state)) = self.read_v2_content(content_id, reads).await {
+            return Ok((Some(content_type.to_string()), Some(state.status)));
+        }
+        let content = self.read_v1_content(content_id).await?;
+        Ok((content.content_type, content.status))
+    }
+
+    /// The type, status and space of a page, folder or other content item,
+    /// whatever it is, on Confluence Cloud, as for the two a move names. The
+    /// v2 reads are used where they give all three.
+    async fn read_content_space(&self, content_id: &str) -> Result<ConfluenceContentSpaceResponse> {
+        if let Some((content_type, state)) = self.read_v2_content(content_id, TREE_READS).await {
+            match self.resolve_space_key(&state.space_id).await {
+                Ok(key) => {
+                    return Ok(ConfluenceContentSpaceResponse {
+                        content_type: Some(content_type.to_string()),
+                        status: Some(state.status),
+                        space: Some(ConfluenceContentSpace { key }),
+                    })
+                }
+                Err(error) => debug!(%error, "The space of the v2 content could not be read"),
+            }
+        }
+        self.read_v1_content(content_id).await
+    }
+
+    /// Reads the type, status and space of a page, folder or other content
+    /// item with the v1 content resource, which serves every kind without
+    /// being told which. On Confluence Cloud, where Atlassian does not publish
+    /// it, it is asked only for what [`Self::read_v2_content`] does not answer
+    /// (see "Endpoints Atlassian does not publish" in the user guide).
     async fn read_v1_content(&self, content_id: &str) -> Result<ConfluenceContentSpaceResponse> {
         // Without a status, v1 finds only current and archived content: a
         // draft can be moved too, and trashed content is worth naming.
@@ -5991,9 +6122,9 @@ impl ConfluenceApi {
         let response = self.client.post_multipart(&url, &form, &headers).await?;
         let stored = match AtlassianClient::ensure_success(response).await {
             Err(refused) if is_not_found(&refused) && !self.client.is_confluence_server_dc() => {
-                match self.read_v1_content(page_id).await {
+                match self.content_type_and_status(page_id, DRAFT_READS).await {
                     // A 404 stored nothing, so the file can be sent again.
-                    Ok(content) if content.status.as_deref() == Some("draft") => {
+                    Ok((_, status)) if status.as_deref() == Some("draft") => {
                         let url = format!("{url}?status=draft");
                         let response = self.client.post_multipart(&url, &form, &headers).await?;
                         AtlassianClient::ensure_success(response).await
@@ -6543,7 +6674,9 @@ impl ConfluenceApi {
         };
         let status = async {
             match owner.await? {
-                Some(owner) => anyhow::Ok(self.read_v1_content(&owner).await?.status),
+                Some(owner) => {
+                    anyhow::Ok(self.content_type_and_status(&owner, DRAFT_READS).await?.1)
+                }
                 None => Ok(None),
             }
         };
@@ -11775,24 +11908,28 @@ mod tests {
     }
 
     /// Mounts the read-back of content 12345 from v2 `collection`: itself, then
-    /// its ancestors, each answered with the status and body given.
+    /// its ancestors, each answered with the status and body given. A folder is
+    /// asked for in v2 before the move and for its type after it too; these
+    /// bodies do not say enough, so v1 answers those two reads.
     async fn mount_container_read_back(
         server: &wiremock::MockServer,
         collection: &str,
         item: (u16, serde_json::Value),
         ancestors: (u16, serde_json::Value),
     ) {
-        for (path, (status, body)) in [
-            (format!("/wiki/api/v2/{collection}/12345"), item),
+        let item_reads = if collection == "folders" { 3 } else { 1 };
+        for (path, (status, body), reads) in [
+            (format!("/wiki/api/v2/{collection}/12345"), item, item_reads),
             (
                 format!("/wiki/api/v2/{collection}/12345/ancestors"),
                 ancestors,
+                1,
             ),
         ] {
             wiremock::Mock::given(wiremock::matchers::method("GET"))
                 .and(wiremock::matchers::path(path))
                 .respond_with(wiremock::ResponseTemplate::new(status).set_body_json(body))
-                .expect(1)
+                .expect(reads)
                 .mount(server)
                 .await;
         }
@@ -11817,14 +11954,16 @@ mod tests {
         .await;
     }
 
-    /// The requests a move sent that read a page through the v2 page endpoints.
-    async fn page_reads(server: &wiremock::MockServer) -> usize {
+    /// The requests a move sent that read ancestors through the v2 page
+    /// endpoint, as only a moved page's are.
+    async fn page_ancestor_reads(server: &wiremock::MockServer) -> usize {
         server
             .received_requests()
             .await
             .unwrap()
             .iter()
-            .filter(|request| request.url.path().starts_with("/wiki/api/v2/pages/"))
+            .map(|request| request.url.path())
+            .filter(|path| path.starts_with("/wiki/api/v2/pages/") && path.ends_with("/ancestors"))
             .count()
     }
 
@@ -11863,7 +12002,7 @@ mod tests {
             );
             assert_eq!(moved.space_key.as_deref(), Some("ENG"));
             assert_eq!(moved.warning, None);
-            assert_eq!(page_reads(&server).await, 0, "{content_type}");
+            assert_eq!(page_ancestor_reads(&server).await, 0, "{content_type}");
         }
     }
 
@@ -11976,7 +12115,7 @@ mod tests {
                 "{:?}",
                 moved.warning
             );
-            assert_eq!(page_reads(&server).await, 0);
+            assert_eq!(page_ancestor_reads(&server).await, 0);
         }
     }
 
@@ -12003,7 +12142,7 @@ mod tests {
             warning.starts_with("Folder 12345 was moved, but the space it was in"),
             "{warning}"
         );
-        assert_eq!(page_reads(&server).await, 0);
+        assert_eq!(page_ancestor_reads(&server).await, 0);
     }
 
     #[tokio::test]
@@ -12393,27 +12532,6 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(requested(&server).await.len(), 1);
-    }
-
-    #[tokio::test]
-    async fn check_new_content_reads_the_parent_with_any_status() {
-        let (server, api) = mock_api().await;
-        crate::test_support::mount_title_lookup(&server, "98765", serde_json::json!([])).await;
-        crate::test_support::mount_parent(&server, "11111", "draft", 98765, "ENG").await;
-
-        api.check_new_content(
-            ConfluenceContentType::Page,
-            "ENG",
-            "Child",
-            Some("11111"),
-            PageStatus::Current,
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            requested(&server).await.last().unwrap(),
-            "GET /wiki/rest/api/content/11111?expand=space&status=any"
-        );
     }
 
     #[tokio::test]
@@ -17171,9 +17289,9 @@ mod tests {
                                       status [current], there is a content object with status : \
                                       draft";
 
-    /// Mounts content 12345, with no attachments, whose status reads as
-    /// `status` (`None` for a read answered 404). An upload that says
-    /// `status=draft` is answered `as_draft`, and any other 404.
+    /// Mounts page 12345, with no attachments, whose status reads as `status`
+    /// (`None` for reads answered 404). An upload that says `status=draft` is
+    /// answered `as_draft`, and any other 404.
     async fn mount_draft_upload(
         server: &wiremock::MockServer,
         status: Option<&str>,
@@ -17181,20 +17299,13 @@ mod tests {
     ) {
         use wiremock::matchers::{method, path, query_param};
         crate::test_support::mount_page_attachments(server, "12345", serde_json::json!([])).await;
-        let read = status.map_or_else(
-            || wiremock::ResponseTemplate::new(404),
-            |status| {
-                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                    "type": "page", "status": status, "space": {"key": "ENG"}
-                }))
-            },
-        );
-        wiremock::Mock::given(method("GET"))
-            .and(path("/wiki/rest/api/content/12345"))
-            .and(query_param("status", "any"))
-            .respond_with(read)
-            .mount(server)
-            .await;
+        if let Some(status) = status {
+            wiremock::Mock::given(method("GET"))
+                .and(path("/wiki/api/v2/pages/12345"))
+                .respond_with(content_reading(status))
+                .mount(server)
+                .await;
+        }
         wiremock::Mock::given(method("POST"))
             .and(path("/wiki/rest/api/content/12345/child/attachment"))
             .and(query_param("status", "draft"))
@@ -17211,7 +17322,12 @@ mod tests {
     }
 
     const UPLOAD: &str = "POST /wiki/rest/api/content/12345/child/attachment";
-    const STATUS_READ: &str = "GET /wiki/rest/api/content/12345?expand=space&status=any";
+    /// The read of page 12345's status.
+    const STATUS_READ: &str = "GET /wiki/api/v2/pages/12345";
+    /// The v1 read of content 12345, made when v2 does not answer with it.
+    const V1_READ: &str = "GET /wiki/rest/api/content/12345?expand=space&status=any";
+    /// The v2 read made after [`STATUS_READ`] for what is no page.
+    const BLOG_STATUS_READ: &str = "GET /wiki/api/v2/blogposts/12345";
     const NAME_CHECK: &str = "GET /wiki/api/v2/pages/12345/attachments?limit=250";
 
     #[tokio::test]
@@ -17255,7 +17371,11 @@ mod tests {
     /// came, whatever the read of the content says.
     #[tokio::test]
     async fn an_upload_answered_404_is_not_repeated_unless_the_content_is_a_draft() {
-        for status in [Some("current"), Some("trashed"), None] {
+        for (status, reads) in [
+            (Some("current"), &[STATUS_READ][..]),
+            (Some("trashed"), &[STATUS_READ]),
+            (None, &[STATUS_READ, BLOG_STATUS_READ, V1_READ]),
+        ] {
             let server = wiremock::MockServer::start().await;
             mount_draft_upload(&server, status, wiremock::ResponseTemplate::new(200)).await;
             let (_dir, path) = local_file("a.txt");
@@ -17272,7 +17392,7 @@ mod tests {
             );
             assert_eq!(
                 requests_of(&server).await,
-                [NAME_CHECK, UPLOAD, STATUS_READ],
+                [&[NAME_CHECK, UPLOAD][..], reads].concat(),
                 "{status:?}"
             );
         }
@@ -17283,9 +17403,11 @@ mod tests {
     #[tokio::test]
     async fn an_upload_says_why_the_status_could_not_be_read() {
         let server = wiremock::MockServer::start().await;
-        mount_draft_upload(&server, Some("draft"), wiremock::ResponseTemplate::new(200)).await;
+        mount_draft_upload(&server, None, wiremock::ResponseTemplate::new(200)).await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path("/wiki/rest/api/content/12345"))
+            .and(wiremock::matchers::path_regex(
+                "^/wiki/(api/v2/pages|rest/api/content)/12345$",
+            ))
             .respond_with(wiremock::ResponseTemplate::new(403).set_body_string("no read"))
             .with_priority(1)
             .mount(&server)
@@ -18744,19 +18866,21 @@ mod tests {
 
     // ── downloads from a draft (rust-works/jiraiya#649) ───────────
 
-    /// Mounts an attachment of content 12345, whose status reads as `status`.
-    /// Its link is answered 404 unless it says `status=draft`.
+    /// Mounts an attachment of content 12345, whose reads, as a page in v2 and
+    /// in v1, are answered `status`. Its link is answered 404 unless it says
+    /// `status=draft`.
     async fn mount_draft_download(
         server: &wiremock::MockServer,
         status: wiremock::ResponseTemplate,
     ) {
         use wiremock::matchers::{method, path, query_param};
-        wiremock::Mock::given(method("GET"))
-            .and(path("/wiki/rest/api/content/12345"))
-            .and(query_param("status", "any"))
-            .respond_with(status)
-            .mount(server)
-            .await;
+        for content in ["/wiki/api/v2/pages/12345", "/wiki/rest/api/content/12345"] {
+            wiremock::Mock::given(method("GET"))
+                .and(path(content))
+                .respond_with(status.clone())
+                .mount(server)
+                .await;
+        }
         wiremock::Mock::given(method("GET"))
             .and(path(DRAFT_LINK_PATH))
             .and(query_param("status", "draft"))
@@ -18774,9 +18898,10 @@ mod tests {
     const DRAFT_LINK: &str = "/rest/api/content/12345/child/attachment/att-1/download";
     const DRAFT_LINK_PATH: &str = "/wiki/rest/api/content/12345/child/attachment/att-1/download";
 
+    /// A v2 read of content in `status`.
     fn content_reading(status: &str) -> wiremock::ResponseTemplate {
         wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "type": "page", "status": status, "space": {"key": "ENG"}
+            "id": "12345", "status": status, "spaceId": "98"
         }))
     }
 
@@ -18832,7 +18957,12 @@ mod tests {
     #[tokio::test]
     async fn a_download_from_a_draft_blog_post_reads_the_owner_first() {
         let server = wiremock::MockServer::start().await;
-        mount_draft_download(&server, content_reading("draft")).await;
+        mount_draft_download(&server, wiremock::ResponseTemplate::new(404)).await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/blogposts/12345"))
+            .respond_with(content_reading("draft"))
+            .mount(&server)
+            .await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path("/wiki/api/v2/attachments/att-1"))
             .respond_with(
@@ -18855,6 +18985,7 @@ mod tests {
                 format!("GET {DRAFT_LINK_PATH}"),
                 "GET /wiki/api/v2/attachments/att-1".to_string(),
                 STATUS_READ.to_string(),
+                BLOG_STATUS_READ.to_string(),
                 format!("GET {DRAFT_LINK_PATH}?status=draft"),
             ]
         );
@@ -18864,10 +18995,13 @@ mod tests {
     /// whatever is read about the content.
     #[tokio::test]
     async fn a_download_answered_404_is_not_repeated_unless_the_content_is_a_draft() {
-        for status in [
-            content_reading("current"),
-            content_reading("trashed"),
-            wiremock::ResponseTemplate::new(404),
+        for (status, reads) in [
+            (content_reading("current"), &[STATUS_READ][..]),
+            (content_reading("trashed"), &[STATUS_READ]),
+            (
+                wiremock::ResponseTemplate::new(404),
+                &[STATUS_READ, BLOG_STATUS_READ, V1_READ],
+            ),
         ] {
             let server = wiremock::MockServer::start().await;
             mount_draft_download(&server, status).await;
@@ -18881,7 +19015,7 @@ mod tests {
             assert!(error.to_string().contains(NO_CURRENT_CONTENT), "{error:#}");
             assert_eq!(
                 requests_of(&server).await,
-                [format!("GET {DRAFT_LINK_PATH}"), STATUS_READ.to_string()]
+                [&[format!("GET {DRAFT_LINK_PATH}").as_str()][..], reads].concat()
             );
         }
 
@@ -18934,7 +19068,11 @@ mod tests {
         ] {
             assert!(shown.contains(part), "{part} missing from {shown}");
         }
-        assert_eq!(requests_of(&server).await.len(), 2);
+        // A v2 read that is refused leaves the answer to v1.
+        assert_eq!(
+            requests_of(&server).await,
+            [&format!("GET {DRAFT_LINK_PATH}"), STATUS_READ, V1_READ]
+        );
     }
 
     #[tokio::test]
@@ -23647,7 +23785,313 @@ mod tests {
         );
     }
 
-    /// The request that asks what content 777 is.
+    // ── published reads before v1 content (rust-works/jiraiya#759) ───
+
+    /// Mounts `response` for `GET path`.
+    async fn mount_answer(
+        server: &wiremock::MockServer,
+        path: &str,
+        response: wiremock::ResponseTemplate,
+    ) {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(path))
+            .respond_with(response)
+            .mount(server)
+            .await;
+    }
+
+    /// A v2 read of content in `status` in space `space_id`.
+    fn v2_content(status: &str, space_id: &str) -> wiremock::ResponseTemplate {
+        wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "11111", "status": status, "spaceId": space_id
+        }))
+    }
+
+    /// A v1 read of content of `content_type` in space `key` (ID `98765`).
+    fn v1_content(content_type: &str, key: &str) -> wiremock::ResponseTemplate {
+        wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "type": content_type, "status": "current", "space": {"id": 98765, "key": key}
+        }))
+    }
+
+    const PARENT_AS_PAGE: &str = "GET /wiki/api/v2/pages/11111";
+    const PARENT_AS_FOLDER: &str = "GET /wiki/api/v2/folders/11111";
+    const PARENT_FROM_V1: &str = "GET /wiki/rest/api/content/11111?expand=space&status=any";
+
+    /// Checks a new page in `ENG` (ID `98765`) under `parent`, and returns the
+    /// result with the requests that read the parent.
+    async fn check_under(
+        server: &wiremock::MockServer,
+        api: &ConfluenceApi,
+        parent: &str,
+    ) -> (Result<NewContentCheck>, Vec<String>) {
+        crate::test_support::mount_title_lookup(server, "98765", serde_json::json!([])).await;
+        let result = api
+            .check_new_content(
+                ConfluenceContentType::Page,
+                "ENG",
+                "Child",
+                Some(parent),
+                PageStatus::Current,
+            )
+            .await;
+        let read = requested(server)
+            .await
+            .into_iter()
+            .filter(|request| request.contains(parent))
+            .collect();
+        (result, read)
+    }
+
+    #[tokio::test]
+    async fn a_page_or_folder_parent_is_read_through_v2_alone() {
+        for (found, reads) in [
+            ("/wiki/api/v2/pages/11111", &[PARENT_AS_PAGE][..]),
+            (
+                "/wiki/api/v2/folders/11111",
+                &[PARENT_AS_PAGE, PARENT_AS_FOLDER],
+            ),
+        ] {
+            let (server, api) = mock_api().await;
+            // A draft can be a parent, and the space ID is enough to place it.
+            mount_answer(&server, found, v2_content("draft", "98765")).await;
+
+            let (result, read) = check_under(&server, &api, "11111").await;
+
+            result.unwrap();
+            assert_eq!(read, reads);
+            assert!(requested(&server)
+                .await
+                .iter()
+                .all(|request| !request.contains("/spaces/98765?")
+                    && !request.ends_with("/spaces/98765")));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_parent_v2_does_not_answer_with_is_read_through_v1() {
+        let not_found = || wiremock::ResponseTemplate::new(404);
+        for (page, reads) in [
+            // Neither a page nor a folder.
+            (
+                not_found(),
+                &[PARENT_AS_PAGE, PARENT_AS_FOLDER, PARENT_FROM_V1][..],
+            ),
+            // Refused, as for a login without the scope, or failing: no other
+            // collection is asked.
+            (
+                wiremock::ResponseTemplate::new(401),
+                &[PARENT_AS_PAGE, PARENT_FROM_V1],
+            ),
+            (
+                wiremock::ResponseTemplate::new(403),
+                &[PARENT_AS_PAGE, PARENT_FROM_V1],
+            ),
+            (
+                wiremock::ResponseTemplate::new(400),
+                &[PARENT_AS_PAGE, PARENT_FROM_V1],
+            ),
+            // An answer that does not say what is needed.
+            (
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "11111"})),
+                &[PARENT_AS_PAGE, PARENT_FROM_V1],
+            ),
+        ] {
+            let (server, api) = mock_api().await;
+            mount_answer(&server, "/wiki/api/v2/pages/11111", page).await;
+            mount_answer(
+                &server,
+                "/wiki/rest/api/content/11111",
+                v1_content("whiteboard", "ENG"),
+            )
+            .await;
+
+            let (result, read) = check_under(&server, &api, "11111").await;
+
+            result.unwrap();
+            assert_eq!(read, reads);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_parent_id_that_is_not_a_number_is_not_asked_of_v2() {
+        let (server, api) = mock_api().await;
+        mount_answer(
+            &server,
+            "/wiki/rest/api/content/att11111",
+            v1_content("attachment", "ENG"),
+        )
+        .await;
+
+        let (result, read) = check_under(&server, &api, "att11111").await;
+
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("is an attachment"), "{error}");
+        assert_eq!(
+            read,
+            ["GET /wiki/rest/api/content/att11111?expand=space&status=any"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_parent_in_another_space_whose_key_v2_does_not_give_is_read_through_v1() {
+        let (server, api) = mock_api().await;
+        mount_answer(
+            &server,
+            "/wiki/api/v2/pages/11111",
+            v2_content("current", "4242"),
+        )
+        .await;
+        mount_answer(
+            &server,
+            "/wiki/api/v2/spaces/4242",
+            wiremock::ResponseTemplate::new(403),
+        )
+        .await;
+        mount_answer(
+            &server,
+            "/wiki/rest/api/content/11111",
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "type": "page", "status": "current", "space": {"id": 4242, "key": "OPS"}
+            })),
+        )
+        .await;
+
+        let (result, read) = check_under(&server, &api, "11111").await;
+
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.starts_with("Parent 11111 is in space OPS, not ENG"),
+            "{error}"
+        );
+        assert_eq!(read, [PARENT_AS_PAGE, PARENT_FROM_V1]);
+    }
+
+    /// Mounts page `id` and its space, as v2 reads them.
+    async fn mount_v2_page_in(server: &wiremock::MockServer, id: &str, space_id: &str, key: &str) {
+        mount_answer(
+            server,
+            &format!("/wiki/api/v2/pages/{id}"),
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": id, "title": "Moved Page", "status": "current",
+                "spaceId": space_id, "parentId": "456"
+            })),
+        )
+        .await;
+        mount_answer(
+            server,
+            &format!("/wiki/api/v2/spaces/{space_id}"),
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"id": space_id, "key": key})),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_page_move_reads_no_v1_content() {
+        let (server, api) = mock_api().await;
+        mount_v2_page_in(&server, "12345", "1", "ENG").await;
+        mount_v2_page_in(&server, "456", "1", "ENG").await;
+        mount_move(&server, 1).await;
+        mount_ancestors(&server, "12345", &["10", "456"]).await;
+
+        let moved = api
+            .move_page(
+                "12345",
+                "456",
+                MovePosition::Append,
+                CrossSpaceMove::Refuse(None),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(moved.space_key.as_deref(), Some("ENG"));
+        assert_eq!(moved.title.as_deref(), Some("Moved Page"));
+        assert_eq!(moved.warning, None);
+        assert!(requested(&server)
+            .await
+            .iter()
+            .all(|request| !request.starts_with("GET /wiki/rest/")));
+    }
+
+    #[tokio::test]
+    async fn a_move_into_another_space_is_refused_from_the_v2_reads() {
+        let (server, api) = mock_api().await;
+        mount_v2_page_in(&server, "12345", "1", "ENG").await;
+        mount_v2_page_in(&server, "456", "2", "OPS").await;
+        mount_move(&server, 0).await;
+
+        let error = api
+            .move_page(
+                "12345",
+                "456",
+                MovePosition::Append,
+                CrossSpaceMove::Refuse(None),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("from space ENG to space OPS"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_move_whose_space_key_v2_does_not_give_reads_v1() {
+        let (server, api) = mock_api().await;
+        mount_answer(
+            &server,
+            "/wiki/api/v2/pages/12345",
+            v2_content("current", "1"),
+        )
+        .await;
+        mount_answer(
+            &server,
+            "/wiki/api/v2/spaces/1",
+            wiremock::ResponseTemplate::new(404),
+        )
+        .await;
+        mount_move_content(&server, "12345", "page", "current", Some("ENG"), None).await;
+        mount_v2_page_in(&server, "456", "2", "OPS").await;
+        mount_move(&server, 0).await;
+
+        let error = api
+            .move_page(
+                "12345",
+                "456",
+                MovePosition::Append,
+                CrossSpaceMove::Refuse(None),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("from space ENG to space OPS"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_folder_is_named_from_its_v2_read_alone() {
+        let (server, api) = mock_api().await;
+        mount_answer(
+            &server,
+            "/wiki/api/v2/folders/777",
+            v2_content("trashed", "1"),
+        )
+        .await;
+
+        let error = api
+            .hint_page_or_blog_post(failure(404, NOT_FOUND_404), "777", ATTACHMENTS_CLI)
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.starts_with("777 is a folder"), "{error}");
+        assert_eq!(requested(&server).await, [FOLDER_LOOKUP]);
+    }
+
+    /// The two reads that say what content 777, no page or blog post, is: the
+    /// published folder read, then v1 for what it does not have.
+    const FOLDER_LOOKUP: &str = "GET /wiki/api/v2/folders/777";
     const TYPE_LOOKUP: &str = "GET /wiki/rest/api/content/777?expand=space&status=any";
 
     #[tokio::test]
@@ -23686,6 +24130,7 @@ mod tests {
                         requested(&server).await,
                         [
                             format!("GET /wiki/api/v2/{}/777", asked.other().collection()),
+                            FOLDER_LOOKUP.to_string(),
                             TYPE_LOOKUP.to_string(),
                         ]
                     );
@@ -23708,7 +24153,7 @@ mod tests {
              (`confluence_folder_get` shows it)"
         );
         // Neither type is asked for: the request took both.
-        assert_eq!(requested(&server).await, [TYPE_LOOKUP]);
+        assert_eq!(requested(&server).await, [FOLDER_LOOKUP, TYPE_LOOKUP]);
     }
 
     #[tokio::test]
@@ -23755,7 +24200,13 @@ mod tests {
             assert_eq!(format!("{error:#}"), kept);
             assert_eq!(
                 requested(&server).await,
-                ["GET /wiki/api/v2/blogposts/777", TYPE_LOOKUP, TYPE_LOOKUP]
+                [
+                    "GET /wiki/api/v2/blogposts/777",
+                    FOLDER_LOOKUP,
+                    TYPE_LOOKUP,
+                    FOLDER_LOOKUP,
+                    TYPE_LOOKUP
+                ]
             );
         }
     }
@@ -23826,6 +24277,7 @@ mod tests {
                     requested(&server).await,
                     [
                         format!("GET /wiki/api/v2/{}/777", asked.other().collection()),
+                        FOLDER_LOOKUP.to_string(),
                         TYPE_LOOKUP.to_string(),
                     ]
                 );
