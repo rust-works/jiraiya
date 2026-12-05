@@ -42,7 +42,7 @@ use crate::atlassian::jira_bulk_edit::{field_edits_from_maps, resolve_field_edit
 use crate::atlassian::jira_bulk_move::{resolve_move_mappings, status_pair};
 use crate::atlassian::jira_marks::check_documents;
 use crate::atlassian::jira_move_subtasks::{plan_move_subtasks, MoveDestination, SubtaskChoices};
-use crate::atlassian::jira_named_ids::{refuse_bulk_archived, warn_of_bulk_kept_versions};
+use crate::atlassian::jira_named_ids::{check_bulk_ids, warn_of_bulk_kept_versions};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::jira::comment_audience::check_bulk_comment;
 use crate::cli::atlassian::jira::visibility::Caller;
@@ -609,7 +609,7 @@ pub(crate) async fn bulk_edit_yaml(
                 };
                 let keys =
                     resolve_issue_selection(client, &params.keys, params.jql.as_deref()).await?;
-                refuse_bulk_archived(client, &keys, edits, &actions).await?;
+                check_bulk_ids(client, &keys, edits, &actions).await?;
                 (keys, edits.clone(), actions)
             }
             (None, false) => {
@@ -977,11 +977,14 @@ impl JiraiyaServer {
                        issues hold there when an edit sets, clears or removes either field: \
                        such an edit reads the issues, in a dry run too, and warns of each. \
                        Or pass the API's `editedFieldsInput` object as `edits` (with \
-                       optional `actions`, the field IDs to change). Edits of the `comment` \
-                       field add a comment to each issue, public in a Jira Service Management \
-                       project: such an edit reads the issues' projects, in a dry run too, warns \
-                       of those, and sends nothing when one cannot be read. `jira_bulk_fields` lists \
-                       the fields. Requires `confirm: true`; `dry_run: true` returns the request \
+                       optional `actions`, the field IDs to change); a version ID there that \
+                       is none of the project's is refused, as are component IDs of which none \
+                       is, and one such component ID beside a good one is warned of. Edits of \
+                       the `comment` field add a comment to each issue, public in a Jira \
+                       Service Management project: such an edit reads the issues' projects, in \
+                       a dry run too, warns of those, and sends nothing when one cannot be \
+                       read. `jira_bulk_fields` lists the fields. Requires `confirm: true`; \
+                       `dry_run: true` returns the request \
                        instead. Returns YAML {operation, issue_count, task_id}, plus `progress` \
                        and any `failure` when `wait: true` (it waits up to 60 s). Mirrors \
                        `jiraiya jira bulk edit`.",
@@ -3054,6 +3057,48 @@ mod tests {
             let err = result.unwrap_err().to_string();
             assert!(
                 err.starts_with("Cannot set field \"Fix versions\" (fixVersions)"),
+                "{err}"
+            );
+        }
+
+        let requests = server.received_requests().await.unwrap();
+        assert!(
+            requests
+                .iter()
+                .all(|r| r.url.path() != "/rest/api/3/bulk/issues/fields"),
+            "{requests:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_refuses_edits_that_give_a_component_the_project_lacks() {
+        // rust-works/jiraiya#775: in the dry run and the real run.
+        let server = MockServer::start().await;
+        crate::test_support::mount_bulk_archived_holder(&server).await;
+        crate::test_support::mount_bulk_project_versions(&server).await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/project/P/components"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!([{"id": "20", "name": "API"}])),
+            )
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+
+        for dry_run in [true, false] {
+            let mut params = field_edit_params(&[], &[]);
+            params.edits = Some(serde_json::json!({"multiselectComponents": {
+                "fieldId": "components", "bulkEditMultiSelectFieldOption": "ADD",
+                "components": [{"componentId": 99}]
+            }}));
+            params.dry_run = dry_run;
+
+            let result = Box::pin(bulk_edit_yaml(&client, &params, Wait::default())).await;
+
+            let err = result.unwrap_err().to_string();
+            assert!(
+                err.contains("project P has no component with the ID 99"),
                 "{err}"
             );
         }

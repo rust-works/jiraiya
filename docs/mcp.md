@@ -1544,10 +1544,9 @@ them, are of the issues so named.
   types, select options, components and versions are named or given by ID. An
   archived version given for Fix versions or Affects versions is refused, since
   Jira refuses to set or add one, and removes none. With `edits`, only one that
-  is set or added is refused: such a call reads the first issue's project and its
-  versions, in a dry run too, and goes ahead with a warning when it cannot. A
-  call that sets, clears or removes either field reads those fields of the issues, in a dry run too, and
-  warns in its result of each archived version they would keep (see the
+  is set or added is refused. A call that sets, clears or removes either field
+  reads those fields of the issues, in a dry run too, and warns in its result of
+  each archived version they would keep (see the
   [user guide](user-guide.md#moving-issues-and-bulk-changes)).
   Rich-text fields take JFM. The names are resolved against
   `jira_bulk_fields`, which lists the fields, their IDs and the `options` they
@@ -1555,7 +1554,11 @@ them, are of the issues so named.
   up among the issues' project's components and versions. Instead of the maps, `edits` takes the API's `editedFieldsInput`
   object, for example
   `{"labelsFields": [{"fieldId": "labels", "bulkEditMultiSelectFieldOption": "ADD", "labels": [{"name": "triaged"}]}]}`,
-  with the fields to change (`actions`) taken from it unless given.
+  with the fields to change (`actions`) taken from it unless given. Version and
+  component IDs given there are checked against the first issue's project, in a
+  dry run too: an unknown version ID is refused, as are component IDs of which
+  none is the project's, and an unknown component ID beside a good one is warned
+  of (see the [user guide](user-guide.md#ids-in-raw-bulk-edits)).
 
 - **`jira_bulk_delete`** deletes the issues permanently; they cannot be
   restored. Sub-tasks of the selected issues go with them: Jira deletes a

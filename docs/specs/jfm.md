@@ -1079,10 +1079,12 @@ on a transition screen or in a multi-version picker has not been seen: it is
 sent as written, as are the raw `fields` of MCP `jira_write`. A bulk edit
 refuses an archived version named for either field, even to remove it. One
 written as Jira's `editedFieldsInput` (`--edits`, MCP `edits`) is refused an
-archived version it sets or adds, once the first issue's project and its versions
-are read; if they cannot be, it is sent as written, with a warning. A bulk edit
-that sets, clears or removes either field warns of the archived versions the
-issues [keep](../user-guide.md#moving-issues-and-bulk-changes).
+archived version it sets or adds, and some component and version
+[IDs that are not the project's](../user-guide.md#ids-in-raw-bulk-edits), once
+the first issue's project and its versions or components are read; if they
+cannot be, it is sent as written, with a warning. A bulk edit that sets, clears
+or removes either field warns of the archived versions the issues
+[keep](../user-guide.md#moving-issues-and-bulk-changes).
 
 ### Writing a JIRA Document Back
 
