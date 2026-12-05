@@ -246,7 +246,7 @@ mod tests {
     fn listing_handles_empty_results() {
         let result = CombinedSearchResults {
             results: vec![],
-            total: 0,
+            returned: 0,
             has_more: false,
             sources: CombinedSearchSources::default(),
         };
@@ -270,7 +270,7 @@ mod tests {
         let conf_hit = sample_hit(SearchSource::Confluence, "page", "42", "Orphan page");
         let result = CombinedSearchResults {
             results: vec![jira_hit, conf_hit],
-            total: 2,
+            returned: 2,
             has_more: true,
             sources: CombinedSearchSources {
                 jira: Some(SourceSearchSummary {

@@ -3737,7 +3737,7 @@ async fn atlassian_search_tool_merges_results_and_resolves_urls() -> Result<()> 
     assert_ne!(results[0]["isError"], true, "{:?}", results[0]);
     let text = results[0]["content"][0]["text"].as_str().unwrap();
     let parsed: serde_norway::Value = serde_norway::from_str(text)?;
-    assert_eq!(parsed["total"].as_u64(), Some(2));
+    assert_eq!(parsed["returned"].as_u64(), Some(2));
     assert_eq!(parsed["results"][0]["source"].as_str(), Some("confluence"));
     assert_eq!(parsed["results"][0]["id"].as_str(), Some("77"));
     assert_eq!(parsed["results"][1]["source"].as_str(), Some("jira"));

@@ -293,7 +293,7 @@ mod tests {
         let parsed = ParsedSearchParams::parse(&p).unwrap();
         let yaml = run_atlassian_search_parsed(&client, &parsed).await.unwrap();
         let value: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
-        assert_eq!(value["total"].as_u64(), Some(2));
+        assert_eq!(value["returned"].as_u64(), Some(2));
         assert_eq!(value["has_more"].as_bool(), Some(false));
         assert_eq!(value["results"][0]["source"].as_str(), Some("jira"));
         assert_eq!(value["results"][0]["id"].as_str(), Some("PROJ-7"));
@@ -331,6 +331,6 @@ mod tests {
             .unwrap();
         assert!(!result.is_error.unwrap_or(false));
         let text = result.content[0].as_text().unwrap().text.as_str();
-        assert!(text.contains("total: 0"), "{text}");
+        assert!(text.contains("returned: 0"), "{text}");
     }
 }

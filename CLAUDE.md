@@ -50,7 +50,7 @@ not jiraiya ones.
   the struct. `src/cli/long_help_guard.rs` fails when a struct's long help would be hidden.
 - Attach a flag to the narrowest command whose whole subtree reads it. Only `--profile` is
   global; `--instance` is subtree-global on `jira` and `confluence` and a plain flag on
-  `auth status`. A structural test in `src/cli.rs` pins the placement.
+  `search` and `auth status`. A structural test in `src/cli.rs` pins the placement.
 - After any change to `src/cli/**`, `src/main.rs` or a clap derive, run the
   [`update-snapshots`](.claude/skills/update-snapshots/SKILL.md) skill and review
   `tests/snapshots/integration_test__help_all_output.snap`. Accept a snapshot only when the
