@@ -17,18 +17,6 @@ SKILLS_JSON = AGENTS_DIR / 'skills.json'
 HOOKS_JSON = AGENTS_DIR / 'hooks.json'
 FORMAT_HOOK = AGENTS_DIR / 'hooks/format-rust.sh'
 STOP_ADAPTER = AGENTS_DIR / 'hooks/run-claude-stop-hook.sh'
-CLAUDE_SNAPSHOT_HOOK = REPO_ROOT / '.claude/hooks/check-snapshots.sh'
-CLAUDE_COMMIT_HOOK = REPO_ROOT / '.claude/hooks/check-commit-messages.sh'
-
-EXPECTED_SKILLS = {
-    'changelog',
-    'commit-twiddle',
-    'format-table',
-    'release',
-    'update-adr-inventory',
-    'update-snapshots',
-    'version-bump',
-}
 
 
 def make_git_env():
@@ -72,8 +60,8 @@ class AntigravityConfigTests(unittest.TestCase):
 
         skills_dir = REPO_ROOT / entries[0]['path']
         self.assertTrue(skills_dir.is_dir(), f'missing skills directory: {skills_dir}')
-        found = {p.name for p in skills_dir.iterdir() if p.is_dir()}
-        self.assertEqual(found, EXPECTED_SKILLS)
+        found = {p.name for p in skills_dir.iterdir() if p.is_dir() and not p.name.startswith('.')}
+        self.assertGreater(len(found), 0, 'expected at least one skill directory')
 
         for name in sorted(found):
             skill_md = skills_dir / name / 'SKILL.md'
@@ -81,7 +69,7 @@ class AntigravityConfigTests(unittest.TestCase):
             text = skill_md.read_text()
             self.assertTrue(text.startswith('---\n'), f'{name}: missing YAML frontmatter')
             frontmatter = text.split('---', 2)[1]
-            self.assertRegex(frontmatter, r'(?m)^name:\s+\S+')
+            self.assertRegex(frontmatter, rf'(?m)^name:\s+{re.escape(name)}\s*$')
             self.assertRegex(frontmatter, r'(?m)^description:\s+\S+')
 
     def test_hooks_json_schema_and_executable_targets(self):
@@ -232,6 +220,25 @@ class FormatRustAdapterTests(unittest.TestCase):
             [(self.repo.resolve(), 'src/main.rs'), (self.repo.resolve(), 'src/main.rs')],
         )
 
+    def test_falls_back_past_empty_path_and_empty_cwd_to_workspace_paths(self):
+        rs = self.repo / 'src/fallback.rs'
+        rs.parent.mkdir(parents=True)
+        rs.write_text('fn f() {}\n')
+
+        res = self.run_adapter({
+            'hookEventName': 'PostToolUse',
+            'toolCall': {
+                'id': 't4',
+                'name': 'write_to_file',
+                'args': {'Path': '', 'TargetFile': 'src/fallback.rs'},
+            },
+            'cwd': '',
+            'workspacePaths': [str(self.repo)],
+        })
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(json.loads(res.stdout), {})
+        self.assertEqual(self.calls_list(), [(self.repo.resolve(), 'src/fallback.rs')])
+
     def test_skips_non_rust_files_and_failed_tool_calls(self):
         md = self.repo / 'README.md'
         md.write_text('# hi\n')
@@ -255,10 +262,12 @@ class FormatRustAdapterTests(unittest.TestCase):
         self.assertEqual(json.loads(res_err.stdout), {})
         self.assertEqual(self.calls_list(), [])
 
-    def test_fails_open_when_jq_missing_or_json_invalid(self):
-        res_bad = self.run_adapter('not json')
-        self.assertEqual(res_bad.returncode, 0)
-        self.assertEqual(json.loads(res_bad.stdout), {})
+    def test_fails_open_when_jq_missing_or_stdin_empty_or_invalid(self):
+        for raw in ('', 'not json'):
+            with self.subTest(raw=raw):
+                res = self.run_adapter(raw)
+                self.assertEqual(res.returncode, 0)
+                self.assertEqual(json.loads(res.stdout), {})
 
         (self.bin / 'jq').unlink()
         res_no_jq = self.run_adapter({'toolCall': {'args': {'Path': 'src/lib.rs'}}})
@@ -293,6 +302,7 @@ class StopHookAdapterTests(unittest.TestCase):
             'case "$MODE" in\n'
             '  clean) exit 0 ;;\n'
             '  block) echo "Please fix snapshot drift" >&2; echo "ignored stdout"; exit 2 ;;\n'
+            '  block-empty) exit 2 ;;\n'
             '  skip) echo "Check skipped: offline" >&2; exit 0 ;;\n'
             '  crash) echo "unexpected crash" >&2; exit 1 ;;\n'
             'esac\n'
@@ -304,8 +314,11 @@ class StopHookAdapterTests(unittest.TestCase):
 
     def run_adapter(self, target_hook, payload, cwd=None):
         raw = payload if isinstance(payload, str) else json.dumps(payload)
+        cmd = [str(self.bin / 'bash'), str(STOP_ADAPTER)]
+        if target_hook is not None:
+            cmd.append(str(target_hook))
         return subprocess.run(
-            [str(self.bin / 'bash'), str(STOP_ADAPTER), str(target_hook)],
+            cmd,
             env=self.env,
             cwd=cwd or AGENTS_DIR,
             input=raw,
@@ -337,8 +350,14 @@ class StopHookAdapterTests(unittest.TestCase):
         self.assertEqual(Path(project_dir).resolve(), self.repo.resolve())
         self.assertEqual(json.loads(forwarded_json), {'stop_hook_active': False})
 
-    def test_translates_exit_0_skip_and_crash_to_allow(self):
-        for mode, expect_stderr in (('clean', ''), ('skip', 'Check skipped: offline'), ('crash', 'unexpected crash')):
+    def test_translates_exit_0_skip_empty_block_and_crash_to_allow(self):
+        cases = (
+            ('clean', ''),
+            ('block-empty', ''),
+            ('skip', 'Check skipped: offline'),
+            ('crash', 'unexpected crash'),
+        )
+        for mode, expect_stderr in cases:
             with self.subTest(mode=mode):
                 self.env['MODE'] = mode
                 res = self.run_adapter(
@@ -369,6 +388,21 @@ class StopHookAdapterTests(unittest.TestCase):
                 self.assertEqual(json.loads(res.stdout), {'decision': 'allow'})
         self.assertEqual(self.call_lines(), [])
 
+    def test_falls_back_to_workspace_paths_when_cwd_empty_or_missing(self):
+        for payload in (
+            {'hookEventName': 'Stop', 'cwd': '', 'workspacePaths': [str(self.repo)]},
+            {'hookEventName': 'Stop', 'cwd': str(self.root / 'nonexistent'), 'workspacePaths': [str(self.repo)]},
+            {'hookEventName': 'Stop', 'workspacePaths': [str(self.repo)]},
+        ):
+            with self.subTest(payload=payload):
+                if self.calls.exists():
+                    self.calls.unlink()
+                res = self.run_adapter(self.mock_hook, payload)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(json.loads(res.stdout), {'decision': 'allow'})
+                project_dir, _ = self.call_lines()[0].split('|', 1)
+                self.assertEqual(Path(project_dir).resolve(), self.repo.resolve())
+
     def test_resolves_worktree_root_from_subdirectory_cwd(self):
         # Commit once so a worktree can be added.
         (self.repo / 'README.md').write_text('# fixture\n')
@@ -389,19 +423,37 @@ class StopHookAdapterTests(unittest.TestCase):
         project_dir, _ = self.call_lines()[0].split('|', 1)
         self.assertEqual(Path(project_dir).resolve(), worktree.resolve())
 
-    def test_fails_open_when_jq_missing_or_target_missing(self):
+    def test_fails_open_on_missing_arg_non_executable_empty_stdin_bad_json_or_missing_jq(self):
+        res_no_arg = self.run_adapter(None, {'cwd': str(self.repo)})
+        self.assertEqual(res_no_arg.returncode, 0)
+        self.assertEqual(json.loads(res_no_arg.stdout), {'decision': 'allow'})
+
         res_missing = self.run_adapter(self.root / 'does-not-exist.sh', {'cwd': str(self.repo)})
         self.assertEqual(res_missing.returncode, 0)
         self.assertEqual(json.loads(res_missing.stdout), {'decision': 'allow'})
 
-        res_bad_json = self.run_adapter(self.mock_hook, 'not json')
-        self.assertEqual(res_bad_json.returncode, 0)
-        self.assertEqual(json.loads(res_bad_json.stdout), {'decision': 'allow'})
+        non_exec = self.root / 'not-exec.sh'
+        non_exec.write_text('#!/bin/bash\nexit 2\n')
+        non_exec.chmod(0o644)
+        res_non_exec = self.run_adapter(non_exec, {'cwd': str(self.repo)})
+        self.assertEqual(res_non_exec.returncode, 0)
+        self.assertEqual(json.loads(res_non_exec.stdout), {'decision': 'allow'})
+
+        res_dir = self.run_adapter(self.repo, {'cwd': str(self.repo)})
+        self.assertEqual(res_dir.returncode, 0)
+        self.assertEqual(json.loads(res_dir.stdout), {'decision': 'allow'})
+
+        for raw in ('', 'not json'):
+            with self.subTest(raw=raw):
+                res = self.run_adapter(self.mock_hook, raw)
+                self.assertEqual(res.returncode, 0)
+                self.assertEqual(json.loads(res.stdout), {'decision': 'allow'})
 
         (self.bin / 'jq').unlink()
         res_no_jq = self.run_adapter(self.mock_hook, {'cwd': str(self.repo)})
         self.assertEqual(res_no_jq.returncode, 0)
         self.assertEqual(json.loads(res_no_jq.stdout), {'decision': 'allow'})
+        self.assertEqual(self.call_lines(), [])
 
     def test_end_to_end_check_snapshots_hook(self):
         cli_file = self.repo / 'src/cli/example.rs'

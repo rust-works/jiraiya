@@ -12,35 +12,48 @@ finish() {
 }
 
 input="$(cat)"
+[ -n "$input" ] || finish
 command -v jq >/dev/null 2>&1 || finish
 
 # Skip formatting when the edit/write tool itself failed.
-if [ -n "$(jq -r '.error // empty' <<<"$input" 2>/dev/null)" ]; then
+err="$(jq -r '.error? | select(type == "string" and length > 0)' <<<"$input" 2>/dev/null)" || finish
+if [ -n "$err" ]; then
   finish
 fi
 
 file_path="$(jq -r '
-  .toolCall.args.Path //
-  .toolCall.args.TargetFile //
-  .toolCall.args.targetFile //
-  .toolCall.args.path //
-  .toolCall.args.file_path //
-  .tool_input.file_path //
-  empty
-' <<<"$input" 2>/dev/null)"
+  [
+    .toolCall?.args?.Path?,
+    .toolCall?.args?.TargetFile?,
+    .toolCall?.args?.targetFile?,
+    .toolCall?.args?.path?,
+    .toolCall?.args?.file_path?,
+    .tool_input?.file_path?
+  ] | map(select(type == "string" and length > 0)) | first // empty
+' <<<"$input" 2>/dev/null)" || finish
 
 case "$file_path" in
   *.rs) ;;
   *) finish ;;
 esac
 
-script_dir="$(cd "$(dirname "$0")" && pwd)" || finish
-repo_root="$(cd "$script_dir/../.." && pwd)" || finish
+script_dir="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)" || finish
+repo_root="$(CDPATH='' cd -- "$script_dir/../.." && pwd)" || finish
 claude_hook="$repo_root/.claude/hooks/format-rust.sh"
-[ -x "$claude_hook" ] || finish
+[ -f "$claude_hook" ] && [ -x "$claude_hook" ] || finish
 
-work_dir="$(jq -r '.cwd // .workspacePaths[0] // empty' <<<"$input" 2>/dev/null)"
-if [ -z "$work_dir" ] || [ ! -d "$work_dir" ]; then
+work_dir=""
+while IFS= read -r dir; do
+  if [ -n "$dir" ] && [ -d "$dir" ]; then
+    work_dir="$dir"
+    break
+  fi
+done < <(jq -r '
+  [.cwd?, (.workspacePaths? | if type == "array" then .[0]? else empty end)]
+  | .[] | select(type == "string" and length > 0)
+' <<<"$input" 2>/dev/null)
+
+if [ -z "$work_dir" ]; then
   work_dir="$repo_root"
 fi
 
