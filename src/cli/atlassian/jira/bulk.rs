@@ -61,15 +61,19 @@ pub enum BulkSubcommands {
     /// edit that sets or adds one is refused, in a dry run too, and so is one
     /// that removes one by name.
     ///
-    /// With `--edits`, an edit that gives version IDs for either field, or
-    /// component IDs, reads the first issue's project and its versions or
-    /// components to check them, in a dry run too. It is refused for a version
-    /// ID that is none of the project's, for an archived version set or added,
-    /// for a component name, and for component IDs of which none is the
-    /// project's. A component ID that is not the project's beside one that is
-    /// only warns: Jira ignores it, or refuses the edit if it is another
-    /// project's. Of several entries for one version field Jira applies the
-    /// last, and only that one is checked.
+    /// With `--edits`, an edit that gives version IDs for either field or a
+    /// version picker custom field, or component IDs, reads the first issue's
+    /// project and its versions or components to check them, in a dry run too.
+    /// It is refused for a version ID that is none of the project's, for an
+    /// archived version set or added in either field, or removed from it when
+    /// none of the issues holds it, for a component name, and for component IDs
+    /// of which none is the project's. A component ID that is not the project's
+    /// beside one that is only warns: Jira ignores it, or refuses the edit if
+    /// it is another project's. So does such a version ID in a
+    /// `multipleVersionPickerFields` entry of a version picker custom field. Of
+    /// several entries for one version field Jira applies the last, one in
+    /// `multipleVersionPickerFields` before any in `singleVersionPickerFields`,
+    /// and only that one is checked.
     ///
     /// Jira keeps an archived version the issues hold when an edit sets, clears
     /// or removes either field. Such an edit reads the selected issues, in a dry
@@ -3331,6 +3335,78 @@ pub(crate) mod tests {
                 .iter()
                 .all(|r| r.url.path() != "/rest/api/3/bulk/issues/fields"),
             "{requests:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_refuses_edits_of_a_picker_or_a_removal_that_jira_would_refuse() {
+        // rust-works/jiraiya#783, rust-works/jiraiya#784: in the dry run and
+        // the real run.
+        let server = MockServer::start().await;
+        crate::test_support::mount_bulk_archived_holder(&server).await;
+        crate::test_support::mount_bulk_project_versions(&server).await;
+        crate::test_support::mount_bulk_picker_and_unheld(&server).await;
+        let client = mock_client(&server.uri());
+
+        for (edits, refusal) in crate::test_support::refused_picker_and_removal_edits() {
+            let edits = edits.to_string();
+            for dry_run in [true, false] {
+                let write = BulkWriteArgs {
+                    dry_run,
+                    ..forced()
+                };
+                let mut cmd = set_field_cmd(&[], &[], write);
+                cmd.selection = selection(&["P-1"]);
+                cmd.edits = Some("-".to_string());
+
+                let (result, out) =
+                    run_out(async |r, w| cmd.run_with_io(&client, Some(&edits), FAST, r, w).await)
+                        .await;
+
+                let err = result.unwrap_err().to_string();
+                assert!(err.starts_with(refusal), "{err}");
+                assert!(out.is_empty(), "{out}");
+            }
+        }
+
+        let requests = server.received_requests().await.unwrap();
+        assert!(
+            requests
+                .iter()
+                .all(|r| r.url.path() != "/rest/api/3/bulk/issues/fields"),
+            "{requests:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_sends_the_removal_of_an_archived_version_an_issue_holds() {
+        // rust-works/jiraiya#784: a company-managed project completes it and
+        // keeps the version, which is warned of.
+        let server = MockServer::start().await;
+        crate::test_support::mount_bulk_archived_holder(&server).await;
+        crate::test_support::mount_bulk_project_versions(&server).await;
+        mount_task(&server, "fields", "COMPLETE").await;
+        let client = mock_client(&server.uri());
+        let edits = serde_json::json!({"multipleVersionPickerFields": [
+            {"fieldId": "fixVersions", "bulkEditMultiSelectFieldOption": "REMOVE_ALL",
+                "versions": [{"versionId": "10"}]}
+        ]})
+        .to_string();
+        let mut cmd = set_field_cmd(&[], &[], forced());
+        cmd.selection = selection(&["P-1"]);
+        cmd.edits = Some("-".to_string());
+
+        let ((result, out), warned) = crate::atlassian::warnings::collect(run_out(async |r, w| {
+            cmd.run_with_io(&client, Some(&edits), FAST, r, w).await
+        }))
+        .await;
+
+        result.unwrap();
+        assert!(out.contains("Submitted bulk edit task 77."), "{out}");
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        assert!(
+            warned[0].starts_with("Fix versions keeps the archived version \"0.9\" (ID 10)"),
+            "{warned:?}"
         );
     }
 }

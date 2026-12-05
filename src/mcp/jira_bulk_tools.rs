@@ -978,8 +978,13 @@ impl JiraiyaServer {
                        such an edit reads the issues, in a dry run too, and warns of each. \
                        Or pass the API's `editedFieldsInput` object as `edits` (with \
                        optional `actions`, the field IDs to change); a version ID there that \
-                       is none of the project's is refused, as are component IDs of which none \
-                       is, and one such component ID beside a good one is warned of. Edits of \
+                       is none of the project's is refused, for Fix versions, Affects versions \
+                       or a version picker custom field, as are an archived version removed \
+                       from either of the two when none of the issues holds it and component \
+                       IDs of which none is the project's. Such a component ID beside a good \
+                       one is warned of, as is such a version ID in a \
+                       `multipleVersionPickerFields` entry of a version picker custom field. \
+                       Edits of \
                        the `comment` field add a comment to each issue, public in a Jira \
                        Service Management project: such an edit reads the issues' projects, in \
                        a dry run too, warns of those, and sends nothing when one cannot be \
@@ -3101,6 +3106,38 @@ mod tests {
                 err.contains("project P has no component with the ID 99"),
                 "{err}"
             );
+        }
+
+        let requests = server.received_requests().await.unwrap();
+        assert!(
+            requests
+                .iter()
+                .all(|r| r.url.path() != "/rest/api/3/bulk/issues/fields"),
+            "{requests:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_refuses_edits_of_a_picker_or_a_removal_that_jira_would_refuse() {
+        // rust-works/jiraiya#783, rust-works/jiraiya#784: in the dry run and
+        // the real run.
+        let server = MockServer::start().await;
+        crate::test_support::mount_bulk_archived_holder(&server).await;
+        crate::test_support::mount_bulk_project_versions(&server).await;
+        crate::test_support::mount_bulk_picker_and_unheld(&server).await;
+        let client = mock_client(&server.uri());
+
+        for (edits, refusal) in crate::test_support::refused_picker_and_removal_edits() {
+            for dry_run in [true, false] {
+                let mut params = field_edit_params(&[], &[]);
+                params.edits = Some(edits.clone());
+                params.dry_run = dry_run;
+
+                let result = Box::pin(bulk_edit_yaml(&client, &params, Wait::default())).await;
+
+                let err = result.unwrap_err().to_string();
+                assert!(err.starts_with(refusal), "{err}");
+            }
         }
 
         let requests = server.received_requests().await.unwrap();

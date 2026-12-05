@@ -1437,8 +1437,9 @@ jiraiya jira bulk create batch.yaml
     removes none (it refuses that edit, or, seen in a company-managed project,
     reports it done and keeps the version). There, setting or clearing either
     field also leaves the archived versions the issues hold. `jira version
-    unarchive` restores a version. With `--edits`, only one that is set or added
-    is refused (see below); one that is removed goes to Jira.
+    unarchive` restores a version. With `--edits`, one that is set or added is
+    refused, and so is one that is removed when none of the issues holds it (see
+    [below](#ids-in-raw-bulk-edits)).
   - A bulk edit that sets, clears or removes Fix versions or Affects versions,
     with these options or `--edits`, reads those fields of the selected issues
     (one request for every 100), in a dry run too, and warns of each archived
@@ -1467,26 +1468,43 @@ jiraiya jira bulk create batch.yaml
   ```
 
   <a id="ids-in-raw-bulk-edits"></a>An edit that gives version IDs for Fix
-  versions or Affects versions, or component IDs, reads the first issue's project
-  and its versions or components, in a dry run too, and is refused what Jira
-  refused on Jira Cloud:
+  versions, Affects versions or a version picker custom field, or component IDs,
+  reads the first issue's project and its versions or components, in a dry run
+  too, and is refused what Jira refused on Jira Cloud:
 
-  | Given in the edits                                    | Jira                             | jiraiya                  |
-  |-------------------------------------------------------|----------------------------------|--------------------------|
-  | A version ID that is none of the project's, or a name | Refuses the edit                 | Refuses it               |
-  | An archived version, set or added                     | Refuses the edit                 | Refuses it               |
-  | Component IDs, none of them the project's             | Refuses the edit                 | Refuses it               |
-  | A name as a component ID                              | Refuses the edit                 | Refuses it               |
-  | A component ID of no component, beside a good one     | Applies the edit, and ignores it | Sends it, with a warning |
-  | Another project's component ID, beside a good one     | Refuses the edit                 | Sends it, with a warning |
+  | Given in the edits                                                      | Jira                             | jiraiya                  |
+  |-------------------------------------------------------------------------|----------------------------------|--------------------------|
+  | Fix or Affects versions: an ID that is none of the project's, or a name | Refuses the edit                 | Refuses it               |
+  | Fix or Affects versions: an archived version, set or added              | Refuses the edit                 | Refuses it               |
+  | An archived version removed from either that none of the issues holds   | Refuses the edit                 | Refuses it               |
+  | An archived version removed from either that an issue holds             | Keeps it (company-managed)       | Sends it, with a warning |
+  | `singleVersionPickerFields`, version picker: an unknown ID, or a name   | Refuses the edit                 | Refuses it               |
+  | `multipleVersionPickerFields`, version picker: no ID of the project's   | Refuses the edit                 | Refuses it               |
+  | `multipleVersionPickerFields`, version picker: a name                   | Refuses the edit                 | Refuses it               |
+  | The same: an ID of no version, beside a good one                        | Applies the edit, and ignores it | Sends it, with a warning |
+  | The same: another project's version, beside a good one                  | Refuses the edit                 | Sends it, with a warning |
+  | Component IDs, none of them the project's                               | Refuses the edit                 | Refuses it               |
+  | A name as a component ID                                                | Refuses the edit                 | Refuses it               |
+  | A component ID of no component, beside a good one                       | Applies the edit, and ignores it | Sends it, with a warning |
+  | Another project's component ID, beside a good one                       | Refuses the edit                 | Sends it, with a warning |
 
-  A good ID beside an unknown version ID does not save the edit. Jira takes an
-  unknown component ID with `REMOVE_ALL`, so components are not checked there.
-  A version value that is neither a whole number nor has a letter in it (a
-  blank, `1.0`, or `-1`, which Jira reads as no version) is left to Jira. When
+  In Fix versions and Affects versions a good ID beside an unknown version ID
+  does not save the edit, and a `singleVersionPickerFields` entry of either adds
+  the version. A custom field's type is read, from the field list, only when it
+  is given an ID that is none of the project's; Jira takes such an entry for
+  some fields that are no version picker, so nothing else is judged. The
+  `multipleVersionPickerFields` rows were seen on a picker of one version; a
+  picker of several is treated alike but has not been tried. For an archived
+  version that is removed, the selected issues are read (one request for every
+  100). Jira takes an unknown component ID with `REMOVE_ALL`, so components are
+  not checked there. A version value that is neither a whole number nor has a
+  letter in it (a blank, `1.0`, `-1`) is left to Jira, which takes some (`-1`
+  is read as no version in Fix versions) and refuses others. When
   `multipleVersionPickerFields` names a field in more than one entry, Jira
-  applies the last, and only that one is checked. If the project or a list cannot
-  be read, the edit goes ahead with a warning that the IDs were not checked.
+  applies the last; it applies a `singleVersionPickerFields` entry, again the
+  last, only to a field the other list does not name. Only the entry it applies
+  is checked. If the project, a list, the fields or the issues cannot be read,
+  the edit goes ahead with a warning of what was not checked.
 
 - Move, transition and edit [ask first](#commands-that-ask-first), naming the
   issues; `--dry-run` prints the request instead of sending it. Jira emails a
