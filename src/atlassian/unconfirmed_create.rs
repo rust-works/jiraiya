@@ -909,6 +909,40 @@ mod tests {
         }
     }
 
+    /// Jira was seen to create the link when it refused its comment with
+    /// `400`, which is no less true when the body of that answer is lost.
+    #[tokio::test]
+    async fn a_refused_link_comment_whose_body_was_lost_says_the_link_may_exist() {
+        let test = async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server = async {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                read_request(&mut socket).await;
+                socket
+                    .write_all(b"HTTP/1.1 400 X\r\ncontent-length: 100\r\n\r\n{")
+                    .await
+                    .unwrap();
+            };
+            let client = AtlassianClient::new(&url, "user@example.com", "token").unwrap();
+            let content = body();
+            let sent =
+                client.create_issue_link_with_comment("Blocks", "PROJ-1", "PROJ-2", &content);
+            let ((), result) = tokio::join!(server, sent);
+            let error = result.unwrap_err();
+            assert!(!is_unconfirmed(&error), "{error:#}");
+            assert!(
+                error
+                    .to_string()
+                    .starts_with("the comment was not added, but Jira may have created the link"),
+                "{error:#}"
+            );
+        };
+        tokio::time::timeout(Duration::from_secs(30), test)
+            .await
+            .expect("the test timed out");
+    }
+
     /// Asking again for a link alone makes no second one, so its failure is
     /// reported as it was.
     #[tokio::test]

@@ -137,17 +137,20 @@ pub(crate) async fn check_link_comment(
     let on_outward = read_audience(client, outward).await?;
     let warn =
         |key, audience| public_comment_warning(key, audience, false, AddedBy::LinkCreate, caller);
-    let warning = warn(inward, &on_inward).or_else(|| {
-        warn(outward, &on_outward).map(|warning| {
-            format!(
-                "Jira has been seen to add a link's comment to the inward issue ({inward}), but \
-                 Atlassian describes it as added to the outward one, so check where it lands. \
-                 {warning}"
-            )
-        })
-    });
-    if let Some(warning) = warning {
+    if let Some(warning) = warn(inward, &on_inward) {
         warnings::report(warning);
+    }
+    // With customers on the inward issue, the outward one adds nothing. A
+    // type that is only unrecognised there does not stand in for it.
+    if on_inward == CommentAudience::Customers {
+        return Ok(());
+    }
+    if let Some(warning) = warn(outward, &on_outward) {
+        warnings::report(format!(
+            "Jira has been seen to add a link's comment to the inward issue ({inward}), but \
+             Atlassian describes it as added to the outward one, so check where it lands. \
+             {warning}"
+        ));
     }
     Ok(())
 }

@@ -1137,18 +1137,22 @@ mod tests {
         assert_eq!(requests(&server).await, [READS[0], READS[1], POST]);
     }
 
-    /// The one warning of a commented link between issues in projects of
-    /// the types `inward` and `outward`, made or only previewed.
-    async fn link_warning(inward: &str, outward: &str, dry_run: bool) -> String {
+    /// The warnings of a commented link between issues in projects of the
+    /// types `inward` and `outward`, made or only previewed.
+    async fn link_warnings(inward: &str, outward: &str, dry_run: bool) -> Vec<String> {
         let server = wiremock::MockServer::start().await;
         mount_project_types(&server, inward, outward).await;
         mount_commented_link(&server, 201, u64::from(!dry_run)).await;
         let client = mock_client(&server.uri());
-        let (result, mut warned) = run_link(&client, "Blocks", Some("note"), dry_run).await;
+        let (result, warned) = run_link(&client, "Blocks", Some("note"), dry_run).await;
         result.unwrap();
-        assert_eq!(warned.len(), 1, "{warned:?}");
-        warned.remove(0)
+        warned
     }
+
+    /// How a warning of the outward issue begins.
+    const OUTWARD: &str = "Jira has been seen to add a link's comment to the inward issue \
+                           (PROJ-1), but Atlassian describes it as added to the outward one, so \
+                           check where it lands. PROJ-2 is in a ";
 
     #[tokio::test]
     async fn a_link_comment_on_a_service_project_is_warned_of() {
@@ -1157,18 +1161,19 @@ mod tests {
             ("customer_service", "does not know whether"),
         ] {
             for dry_run in [false, true] {
-                for outward in ["software", "service_desk"] {
-                    let warning = link_warning(kind, outward, dry_run).await;
-                    assert!(warning.starts_with("PROJ-1 is in a"), "{warning}");
-                    assert!(warning.contains(says), "{warning}");
-                    assert!(
-                        warning.ends_with(
-                            "create the link without `--comment` and add the note with `jira \
-                             comment add --internal`"
-                        ),
-                        "{warning}"
-                    );
-                }
+                let warned = link_warnings(kind, "software", dry_run).await;
+                let [warning] = warned.as_slice() else {
+                    panic!("{warned:?}")
+                };
+                assert!(warning.starts_with("PROJ-1 is in a"), "{warning}");
+                assert!(warning.contains(says), "{warning}");
+                assert!(
+                    warning.ends_with(
+                        "create the link without `--comment` and add the note with `jira \
+                         comment add --internal`"
+                    ),
+                    "{warning}"
+                );
             }
         }
     }
@@ -1176,15 +1181,31 @@ mod tests {
     /// Atlassian's description names the outward issue as the commented one.
     #[tokio::test]
     async fn a_service_project_on_the_outward_side_is_warned_of_too() {
-        let warning = link_warning("software", "service_desk", false).await;
+        let warned = link_warnings("software", "service_desk", false).await;
+        let [warning] = warned.as_slice() else {
+            panic!("{warned:?}")
+        };
         assert!(
-            warning.starts_with(
-                "Jira has been seen to add a link's comment to the inward issue (PROJ-1), but \
-                 Atlassian describes it as added to the outward one, so check where it lands. \
-                 PROJ-2 is in a Jira Service Management project"
-            ),
+            warning.starts_with(&format!("{OUTWARD}Jira Service Management project")),
             "{warning}"
         );
+    }
+
+    /// An inward type that is only unrecognised does not hide the customers
+    /// of the outward issue; customers on the inward one need no more said.
+    #[tokio::test]
+    async fn only_customers_on_the_inward_side_end_the_warnings() {
+        let warned = link_warnings("customer_service", "service_desk", false).await;
+        let [inward, outward] = warned.as_slice() else {
+            panic!("{warned:?}")
+        };
+        assert!(inward.starts_with("PROJ-1 is in a project"), "{inward}");
+        assert!(
+            outward.starts_with(&format!("{OUTWARD}Jira Service Management project")),
+            "{outward}"
+        );
+        let warned = link_warnings("service_desk", "service_desk", false).await;
+        assert_eq!(warned.len(), 1, "{warned:?}");
     }
 
     #[tokio::test]
