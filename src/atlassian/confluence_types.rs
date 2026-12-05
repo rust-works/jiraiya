@@ -2049,9 +2049,20 @@ pub fn check_page_title(title: &str) -> Result<()> {
     Ok(())
 }
 
+/// The status and space of a page, folder or blog post, from the v2 read of
+/// its type (`GET /wiki/api/v2/{pages,folders,blogposts}/{id}`). The
+/// collection that has it says what it is.
+#[derive(Deserialize)]
+pub(crate) struct ConfluenceV2ContentState {
+    pub(crate) status: String,
+    #[serde(rename = "spaceId")]
+    pub(crate) space_id: String,
+}
+
 /// `GET /wiki/rest/api/content/{id}?expand=space&status=any`, read for the
 /// parent of a new page: its type, status and space. A trashed item has no
-/// space.
+/// space. On Cloud it is built from the v2 read where one answers
+/// ([`ConfluenceV2ContentState`]).
 #[derive(Deserialize)]
 pub(crate) struct ConfluenceParentResponse {
     /// `page`, `blogpost`, `folder`, `comment`, `attachment` and so on.
@@ -2124,7 +2135,8 @@ pub enum CrossSpaceMove {
 
 /// `GET /wiki/rest/api/content/{id}?expand=space&status=any`: what is read
 /// about a page, folder or other content item whatever it is, as for the two a
-/// move names.
+/// move names. On Cloud it is built from the v2 reads where they answer
+/// ([`ConfluenceV2ContentState`]).
 #[derive(Deserialize)]
 pub(crate) struct ConfluenceContentSpaceResponse {
     /// `page`, `folder`, `blogpost`, `whiteboard`, ...

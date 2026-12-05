@@ -667,7 +667,7 @@ mod tests {
             );
             // Nothing is uploaded, and neither type is asked for twice.
             assert_content_type_looked_up(&server, "777").await;
-            assert_eq!(server.received_requests().await.unwrap().len(), 4);
+            assert_eq!(server.received_requests().await.unwrap().len(), 5);
         }
     }
 

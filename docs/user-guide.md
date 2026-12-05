@@ -3166,6 +3166,48 @@ Error: Deleting attachment att98765 (diagram.png on page 12345678) would be refu
   Caused by: Attachment att98765 is already in the trash; pass --purge (MCP: `purge`) to delete it permanently
 ```
 
+### Endpoints Atlassian does not publish
+
+A few calls to Confluence Cloud use endpoints that Atlassian's published API
+descriptions do not list, so they can change or go without notice. jiraiya keeps
+them where no published operation does the same:
+
+- **`GET /wiki/rest/api/content/{id}`**, which reads any content by ID alone.
+  jiraiya needs to read content without knowing its type in four places, and
+  first asks the published v2 reads of the types that matter there:
+
+  | Read for                                                  | v2 reads asked first |
+  |-----------------------------------------------------------|----------------------|
+  | The parent of a new page or folder                        | pages, folders       |
+  | A move: what moves, its target, and the read-back         | pages, folders       |
+  | Whether content refusing an upload or download is a draft | pages, blog posts    |
+  | What an ID that is no page or blog post is                | folders              |
+
+  It uses the v1 read only when those do not answer with the content: for any
+  other type (such as a whiteboard, database, Smart Link, slide, comment or
+  attachment), for an ID that does not exist or that you may not view, and when
+  a v2 read, or the read of the space's key, fails.
+- **`PUT /wiki/rest/api/content/{id}`**, for `confluence folder restore`. v2
+  publishes folder create, read and delete, but no update or restore.
+- **`/wiki/api/v2/slides/{id}`** with its `ancestors` and `direct-children`, for
+  the children, download root and ancestors of slide content. v2 publishes no
+  slide operations.
+
+Atlassian listed the v1 content read and update for removal in
+[RFC-19](https://community.developer.atlassian.com/t/rfc-19-deprecation-of-confluence-cloud-rest-api-v1-endpoints/71752).
+They answered an API token when last tried (December 2026). Others have
+[reported](https://github.com/sooperset/mcp-atlassian/issues/1598) `410 Gone`
+for v1 content reads made with an [OAuth login](oauth.md); jiraiya has not tried
+them with one. If that is so, what only these endpoints serve fails with that
+login, and needs an API token.
+
+Attachment downloads follow the link Confluence gives for each attachment. When
+tried on Cloud, for a page, a draft and a blog post, it was
+`/wiki/rest/api/content/{id}/child/attachment/{attachmentId}/download`, which v1
+publishes. The [development information](#history-and-development-information)
+of Jira uses endpoints that are not published either. On Server and Data Center,
+`/rest/api/content/{id}` is that product's own REST API.
+
 ### Confluence Server and Data Center
 
 With a personal access token (`--auth-mode bearer`, `ATLASSIAN_PAT`), jiraiya

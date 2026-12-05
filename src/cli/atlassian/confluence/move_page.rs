@@ -354,21 +354,26 @@ mod tests {
     #[tokio::test]
     async fn run_move_reads_a_folder_back_through_the_folder_endpoints() {
         let server = wiremock::MockServer::start().await;
-        for (id, content_type) in [("12345", "folder"), ("456", "page")] {
-            wiremock::Mock::given(wiremock::matchers::method("GET"))
-                .and(wiremock::matchers::path(format!(
-                    "/wiki/rest/api/content/{id}"
-                )))
-                .and(wiremock::matchers::query_param("expand", "space"))
-                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
-                    serde_json::json!({
-                        "id": id, "type": content_type, "status": "current",
-                        "space": {"key": "ENG"}
-                    }),
-                ))
-                .mount(&server)
-                .await;
-        }
+        // Folder 12345 is read from the v2 folder endpoint; page 456, which v2
+        // does not answer here, from v1.
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/rest/api/content/456"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "456", "type": "page", "status": "current",
+                    "space": {"key": "ENG"}
+                })),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/spaces/98"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "98", "key": "ENG"})),
+            )
+            .mount(&server)
+            .await;
         wiremock::Mock::given(wiremock::matchers::method("PUT"))
             .and(wiremock::matchers::path(
                 "/wiki/rest/api/content/12345/move/append/456",
@@ -381,10 +386,10 @@ mod tests {
             .and(wiremock::matchers::path("/wiki/api/v2/folders/12345"))
             .respond_with(
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                    "id": "12345", "title": "Plans", "parentId": "456"
+                    "id": "12345", "status": "current", "spaceId": "98", "title": "Plans", "parentId": "456"
                 })),
             )
-            .expect(1)
+            .expect(3)
             .mount(&server)
             .await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
@@ -412,9 +417,11 @@ mod tests {
         .unwrap();
 
         let requests = server.received_requests().await.unwrap();
-        assert!(requests
-            .iter()
-            .all(|request| !request.url.path().starts_with("/wiki/api/v2/pages/")));
+        // A folder is not read back as a page, and needs no v1 read.
+        assert!(requests.iter().all(|request| {
+            let path = request.url.path();
+            path != "/wiki/api/v2/pages/12345/ancestors" && path != "/wiki/rest/api/content/12345"
+        }));
     }
 
     #[tokio::test]
