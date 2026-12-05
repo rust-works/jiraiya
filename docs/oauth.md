@@ -447,7 +447,9 @@ Not settled:
   the operations that were not tried, including the assumed rows above.
 - What Atlassian answers for **whiteboards, databases, Smart Links and slides**:
   no OAuth login has tried them. That includes whether the v1 content read, which
-  jiraiya uses to say what an ID is after such a read is refused, serves them.
+  jiraiya uses to say what an ID is after such a read is refused, serves them. If
+  it answers [`410 Gone`](user-guide.md#endpoints-atlassian-does-not-publish),
+  jiraiya takes that as not saying.
 - The form of `_links.next` in **Confluence REST v2** listings. jiraiya keeps
   only the path of a next-page link, drops any `/ex/<product>/<cloud ID>` prefix
   and appends the rest to the site, which the client maps to the gateway again as
