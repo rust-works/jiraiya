@@ -550,8 +550,9 @@ successfully, and the `confluence_write` and `confluence_blog_write` MCP tools
 return the same message. A dry run reports it in place of the request.
 `--allow-unchanged` (`allow_unchanged: true` over MCP) sends the update anyway,
 and so does a version message (`--message`, `version_message`), which needs a
-version to go in. A skipped write unlinks no media, so `--unlink-media` on it
-warns of none (see [Media Confluence Cannot Find](#media-confluence-cannot-find)).
+version to go in, except on a draft. A skipped write unlinks no media, so
+`--unlink-media` on it warns of none (see
+[Media Confluence Cannot Find](#media-confluence-cannot-find)).
 
 The document's frontmatter is checked first, so a document that describes
 another page, or asks for a change a write cannot make, is still refused. The

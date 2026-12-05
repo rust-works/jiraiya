@@ -2248,7 +2248,8 @@ the page first:
   the same for what you changed, and keeps your document.
 - A document with the page's own title and body is not written, since there is
   nothing to change. The write says `No changes detected` and sends nothing;
-  `--allow-unchanged` sends it anyway. Confluence may accept an update without
+  `--allow-unchanged` sends it anyway, as does a
+  [version message](#version-messages). Confluence may accept an update without
   making a new version, and jiraiya then says so (see
   [Unchanged Writes](specs/jfm.md#unchanged-writes)). `edit` writes nothing
   either when you only respell the document, and has no such flag.
@@ -2282,13 +2283,15 @@ refused.
 
 - A `write` with a message is sent even when the document has the page's own
   title and body, as `--allow-unchanged` would send it, so the message has a
-  version to go in.
+  version to go in. A draft makes no version, so an unchanged one is not
+  written for a message.
 - `edit` and `patch` send nothing, the message included, when the edit changes
   nothing.
 - When Confluence accepts an update without making a version, the message is not
   recorded, and the command says so.
 - A draft has no version history and keeps no message: publishing it does not
-  bring one along. The command warns.
+  bring one along. The command warns, and `edit` does so before the editor
+  opens.
 
 A version cannot be marked a minor edit: Confluence Cloud ignores the flag on
 writes of pages and blog posts. Creating a page or blog post takes no version

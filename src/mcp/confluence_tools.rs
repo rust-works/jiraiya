@@ -303,9 +303,10 @@ pub struct ConfluenceWriteParams {
     #[serde(default)]
     pub unlink_media: bool,
     /// Sends the write even when the content has the page's own title and
-    /// body. Without it such a write is skipped, and the result says so.
-    /// Confluence may accept the sent write without making a new version, and
-    /// the result then says that. Defaults to `false`.
+    /// body. Without it such a write is skipped, and the result says so,
+    /// unless `version_message` is given. Confluence may accept the sent write
+    /// without making a new version, and the result then says that. Defaults
+    /// to `false`.
     #[serde(default)]
     pub allow_unchanged: bool,
     /// Writes even though the page's draft in the Confluence editor differs
@@ -316,7 +317,8 @@ pub struct ConfluenceWriteParams {
     pub overwrite_editor_draft: bool,
     /// A message to store with the new version, which `confluence_history`
     /// shows. A write with one is sent even when the content has the page's
-    /// own title and body. Cannot be blank. A draft keeps no message.
+    /// own title and body, except to a draft, which keeps no message. Cannot
+    /// be blank.
     #[serde(default)]
     pub version_message: Option<String>,
     /// When true, validate, read the page to check the content against it, and
@@ -3556,7 +3558,8 @@ impl JiraiyaServer {
                        archived page is not written. Content with the page's own title and body is \
                        not written: the result says no changes were detected (`allow_unchanged: \
                        true` sends it anyway). `version_message` is stored with the new \
-                       version; a write with one is sent even when nothing else changes. \
+                       version; a write with one is sent even when nothing else changes, \
+                       except to a draft, which keeps no message. \
                        When Confluence accepts a write but makes no new \
                        version, the result says which version the page is still at. Set `dry_run: \
                        true` first when uncertain about required fields or formatting — validates \
@@ -6321,21 +6324,26 @@ pub(super) async fn write_content(
         .hint_content_type(api.get_content(id).await, content_type, id, WRITE_MCP)
         .await?;
     let mut plan = plan_page_write(&content, id, &current, &instance_url, on_mismatch, on_stale)?;
-    // A version message asks for a version to keep it in.
-    if plan.unchanged && !allow_unchanged && api.version_message().is_none() {
+    plan.warnings
+        .extend(draft_message_warning(api.version_message(), &current));
+    if plan.unchanged && !allow_unchanged && !plan.message_asks_for_a_version(api.version_message())
+    {
         let mut report = warning_lines(&plan.warnings);
         report.push_str(&unchanged_message(
             content_type,
             id,
             "set `allow_unchanged: true`",
         ));
+        let unrecorded = unrecorded_message_note(api.version_message());
+        if !unrecorded.is_empty() {
+            report.push('.');
+            report.push_str(unrecorded);
+        }
         return Ok(report);
     }
     // Only now is there a write to make: a skipped one unlinks nothing
     // (rust-works/jiraiya#808).
     plan.warnings.extend(media_warnings);
-    plan.warnings
-        .extend(draft_message_warning(api.version_message(), &current));
     if dry_run {
         // The write checks the new title against the space as it sends it.
         api.check_title_change(id, &current, plan.title.as_deref())
@@ -20379,6 +20387,40 @@ mod tests {
             text.contains("is a draft, which has no version history"),
             "{text}"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_write_does_not_write_an_unchanged_draft_for_a_message() {
+        let _lock = env_lock();
+        let (srv, _env) = mock_unchanged_page().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                crate::test_support::content_answer(
+                    "12345",
+                    "98765",
+                    ("draft", 1),
+                    "Old",
+                    &crate::test_support::paragraph_body("Same body"),
+                ),
+            ))
+            .with_priority(1)
+            .mount(&srv)
+            .await;
+        let result = make_server()
+            .confluence_write(Parameters(noted_write("Same body", "Why", false)))
+            .await
+            .unwrap();
+        let text = &result.content[0].as_text().unwrap().text;
+        assert!(
+            text.contains("is a draft, which has no version history"),
+            "{text}"
+        );
+        assert!(
+            text.ends_with("set `allow_unchanged: true`. The version message was not recorded."),
+            "{text}"
+        );
+        assert!(crate::test_support::put_bodies(&srv).await.is_empty());
     }
 
     #[tokio::test(flavor = "current_thread")]

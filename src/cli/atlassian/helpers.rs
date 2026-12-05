@@ -690,6 +690,11 @@ async fn run_edit_with(
     {
         PageStatus::of_content(*content_type, id, status.as_deref())?;
     }
+    // Say now that a draft keeps no message, while the edit can still be
+    // left. The write says it again of the draft it then reads.
+    if let Some(warning) = draft_message_warning(api.version_message(), &item) {
+        print_write_warnings(&[warning]);
+    }
 
     // Convert to a JFM document
     let doc = content_item_to_document(&item, instance_url)?;

@@ -64,8 +64,9 @@ pub struct WriteCommand {
     #[arg(long)]
     pub unlink_media: bool,
     /// Sends the write even when the document has the page's own title and
-    /// body. Without it such a write is skipped. Confluence may accept the
-    /// sent write without making a new version, and the command then says so.
+    /// body. Without it such a write is skipped, unless `--message` is given.
+    /// Confluence may accept the sent write without making a new version, and
+    /// the command then says so.
     #[arg(long)]
     pub allow_unchanged: bool,
 
@@ -77,7 +78,7 @@ pub struct WriteCommand {
 
     /// A message to store with the new version, which `confluence history`
     /// shows. A write with a message is sent even when the document has the
-    /// page's own title and body. A draft keeps no message.
+    /// page's own title and body, except to a draft, which keeps no message.
     #[arg(long, value_name = "TEXT")]
     pub message: Option<String>,
 
@@ -220,12 +221,12 @@ impl WriteCommand {
             on_mismatch,
             on_stale,
         )?;
+        plan.warnings
+            .extend(draft_message_warning(api.version_message(), &current));
         if self.skips_unchanged(&plan, content_type) {
             return Ok(());
         }
         plan.warnings.extend(media_warnings);
-        plan.warnings
-            .extend(draft_message_warning(api.version_message(), &current));
         // The update checks the title again, but a taken one is better found
         // before the question is asked.
         api.check_title_change(&self.id, &current, plan.title.as_deref())
@@ -284,12 +285,12 @@ impl WriteCommand {
                     checks.on_mismatch,
                     checks.on_stale,
                 )?;
+                plan.warnings
+                    .extend(draft_message_warning(api.version_message(), &current));
                 if self.skips_unchanged(&plan, content_type) {
                     return Ok(());
                 }
                 plan.warnings.extend(media_warnings);
-                plan.warnings
-                    .extend(draft_message_warning(api.version_message(), &current));
                 print_write_warnings(&plan.warnings);
                 // The write checks the new title against the space as it sends it.
                 api.check_title_change(&self.id, &current, plan.title.as_deref())
@@ -331,17 +332,21 @@ impl WriteCommand {
 
 impl WriteCommand {
     /// Reports, and returns `true`, when `plan` changes nothing and neither
-    /// `--allow-unchanged` nor `--message`, which asks for a version, was
-    /// given, so the write is to be skipped.
+    /// `--allow-unchanged` nor a `--message` that needs a version asks for it
+    /// anyway, so the write is to be skipped.
     fn skips_unchanged(&self, plan: &PageWritePlan, content_type: ConfluenceContentType) -> bool {
-        if !plan.unchanged || self.allow_unchanged || self.message.is_some() {
+        let message = self.message.as_deref();
+        if !plan.unchanged || self.allow_unchanged || plan.message_asks_for_a_version(message) {
             return false;
         }
         print_write_warnings(&plan.warnings);
-        safe_println!(
-            "{}",
-            unchanged_message(content_type, &self.id, "pass --allow-unchanged")
-        );
+        let mut report = unchanged_message(content_type, &self.id, "pass --allow-unchanged");
+        let unrecorded = unrecorded_message_note(message);
+        if !unrecorded.is_empty() {
+            report.push('.');
+            report.push_str(unrecorded);
+        }
+        safe_println!("{report}");
         true
     }
 }
@@ -2185,6 +2190,24 @@ mod tests {
             .await;
             result.unwrap();
             assert_eq!(sent.len(), usize::from(!dry_run), "{sent:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_message_does_not_write_a_draft_that_changes_nothing() {
+        let body = serde_json::json!({"version": 1, "type": "doc", "content": [
+            {"type": "paragraph", "content": [{"type": "text", "text": "Page body"}]}
+        ]});
+        for dry_run in [false, true] {
+            let server =
+                mock_page_holding("My Page", &body, "draft", 1, serde_json::json!([])).await;
+            let (result, sent) = write_to(server, DOCUMENT, |cmd| {
+                cmd.message = Some("Why".to_string());
+                cmd.dry_run = dry_run;
+            })
+            .await;
+            result.unwrap();
+            assert!(sent.is_empty(), "{sent:?}");
         }
     }
 

@@ -1087,7 +1087,7 @@ overwritten. Only the description is sent.
 `confluence_blog_patch` take `version_message`, a message stored with the new
 version, which `confluence_history` shows. A blank one is refused. A write with a
 message is sent even when the content has the current title and body, as with
-`allow_unchanged: true`; a patch that changes nothing still sends nothing, and a
+`allow_unchanged: true` (except to a draft); a patch that changes nothing still sends nothing, and a
 warning says the message was not recorded, as it also does when Confluence
 accepts an update but makes no new version. A draft keeps no message, and the
 result warns. `dry_run: true` shows the message in the request (writes) or as
