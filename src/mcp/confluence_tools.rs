@@ -45,8 +45,9 @@ use crate::atlassian::confluence_types::{
     SearchExcerpt, TitleOptions, WatchTarget, WatcherListOptions, PAGE_CONTENT_TYPE,
 };
 use crate::atlassian::confluence_write::{
-    check_target, describes_other_target, name_refused_target, no_new_version_message,
-    plan_page_write, unchanged_message, OnMismatch, OnStaleVersion, PageContent,
+    check_target, check_version_message, describes_other_target, draft_message_warning,
+    name_refused_target, no_new_version_message, plan_page_write, unchanged_message,
+    unrecorded_message_note, OnMismatch, OnStaleVersion, PageContent,
 };
 use crate::atlassian::create::{
     prepend_warnings, resolve_confluence_create, DocumentSite, ShadowedField,
@@ -313,6 +314,11 @@ pub struct ConfluenceWriteParams {
     /// refused. Defaults to `false`.
     #[serde(default)]
     pub overwrite_editor_draft: bool,
+    /// A message to store with the new version, which `confluence_history`
+    /// shows. A write with one is sent even when the content has the page's
+    /// own title and body. Cannot be blank. A draft keeps no message.
+    #[serde(default)]
+    pub version_message: Option<String>,
     /// When true, validate, read the page to check the content against it, and
     /// return the would-be request (method, path, body) without updating the
     /// page. Defaults to `false`.
@@ -3549,7 +3555,9 @@ impl JiraiyaServer {
                        doc has another title or body. A draft is updated as a draft; a trashed or \
                        archived page is not written. Content with the page's own title and body is \
                        not written: the result says no changes were detected (`allow_unchanged: \
-                       true` sends it anyway). When Confluence accepts a write but makes no new \
+                       true` sends it anyway). `version_message` is stored with the new \
+                       version; a write with one is sent even when nothing else changes. \
+                       When Confluence accepts a write but makes no new \
                        version, the result says which version the page is still at. Set `dry_run: \
                        true` first when uncertain about required fields or formatting — validates \
                        the input, reads the page, and returns the request that would be sent \
@@ -3586,6 +3594,7 @@ impl JiraiyaServer {
                 unlink_media: params.unlink_media,
                 allow_unchanged: params.allow_unchanged,
                 overwrite_editor_draft: params.overwrite_editor_draft,
+                version_message: params.version_message,
                 dry_run: params.dry_run,
             },
         )
@@ -6203,7 +6212,7 @@ pub(super) fn on_editor_draft(overwrite: bool) -> OnEditorDraft {
 }
 
 /// The switches of a `confluence_write` or `confluence_blog_write` call.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(super) struct WriteOptions {
     pub(super) allow_mismatch: bool,
     pub(super) ignore_version: bool,
@@ -6211,6 +6220,7 @@ pub(super) struct WriteOptions {
     pub(super) unlink_media: bool,
     pub(super) allow_unchanged: bool,
     pub(super) overwrite_editor_draft: bool,
+    pub(super) version_message: Option<String>,
     pub(super) dry_run: bool,
 }
 
@@ -6229,8 +6239,10 @@ pub(super) async fn write_content(
         unlink_media,
         allow_unchanged,
         overwrite_editor_draft,
+        version_message,
         dry_run,
     } = options;
+    check_version_message(version_message.as_deref())?;
     let content = parse_page_content(content, format)?;
     let adf =
         ValidatedAdfDocument::try_new_with_source(content.adf.clone(), content.source.as_deref())?;
@@ -6289,6 +6301,7 @@ pub(super) async fn write_content(
                 content.title(),
                 content.status().unwrap_or_default(),
                 None,
+                version_message.as_deref(),
                 &adf,
             )?;
             let mut warnings = vec![format!(
@@ -6301,12 +6314,15 @@ pub(super) async fn write_content(
         Err(err) => return Err(err),
     };
     let confluence = ConfluenceApi::new(client);
-    let api = confluence.content(content_type);
+    let api = confluence
+        .content(content_type)
+        .with_version_message(version_message);
     let current = confluence
         .hint_content_type(api.get_content(id).await, content_type, id, WRITE_MCP)
         .await?;
     let mut plan = plan_page_write(&content, id, &current, &instance_url, on_mismatch, on_stale)?;
-    if plan.unchanged && !allow_unchanged {
+    // A version message asks for a version to keep it in.
+    if plan.unchanged && !allow_unchanged && api.version_message().is_none() {
         let mut report = warning_lines(&plan.warnings);
         report.push_str(&unchanged_message(
             content_type,
@@ -6318,6 +6334,8 @@ pub(super) async fn write_content(
     // Only now is there a write to make: a skipped one unlinks nothing
     // (rust-works/jiraiya#808).
     plan.warnings.extend(media_warnings);
+    plan.warnings
+        .extend(draft_message_warning(api.version_message(), &current));
     if dry_run {
         // The write checks the new title against the space as it sends it.
         api.check_title_change(id, &current, plan.title.as_deref())
@@ -6336,6 +6354,7 @@ pub(super) async fn write_content(
             Some(plan.resulting_title()),
             plan.status,
             plan.next_version(),
+            api.version_message(),
             &adf,
         )?;
         return Ok(prepend_warnings_key(&plan.warnings, preview));
@@ -6348,6 +6367,11 @@ pub(super) async fn write_content(
         .await?;
     if let Some(version) = kept {
         report.push_str(&no_new_version_message(content_type.noun(), id, version));
+        let unrecorded = unrecorded_message_note(api.version_message());
+        if !unrecorded.is_empty() {
+            report.push('.');
+            report.push_str(unrecorded);
+        }
         return Ok(report);
     }
     report.push_str(&format!("Updated {id}"));
@@ -6368,6 +6392,7 @@ fn confluence_write_dry_run_preview(
     title: Option<&str>,
     status: PageStatus,
     version: Option<u32>,
+    message: Option<&str>,
     adf: &ValidatedAdfDocument,
 ) -> Result<String> {
     let mut body = serde_json::json!({
@@ -6380,7 +6405,10 @@ fn confluence_write_dry_run_preview(
         },
     });
     if let Some(version) = version {
-        body["version"] = serde_json::json!({ "number": version });
+        body["version"]["number"] = serde_json::json!(version);
+    }
+    if let Some(message) = message {
+        body["version"]["message"] = serde_json::json!(message);
     }
     let what = match content_type {
         ConfluenceContentType::Page => "page ID",
@@ -6894,6 +6922,7 @@ mod tests {
             content,
             format,
             WriteOptions {
+                version_message: None,
                 allow_mismatch,
                 ignore_version,
                 detach_comments: false,
@@ -10651,6 +10680,7 @@ mod tests {
         let server = make_server();
         let result = server
             .confluence_write(Parameters(ConfluenceWriteParams {
+                version_message: None,
                 allow_mismatch: false,
                 ignore_version: false,
                 detach_comments: false,
@@ -10708,6 +10738,7 @@ mod tests {
         let server = make_server();
         let result = server
             .confluence_write(Parameters(ConfluenceWriteParams {
+                version_message: None,
                 allow_mismatch: false,
                 ignore_version: false,
                 detach_comments: false,
@@ -10767,6 +10798,7 @@ mod tests {
 
     fn media_write(content: &str, unlink_media: bool, dry_run: bool) -> ConfluenceWriteParams {
         ConfluenceWriteParams {
+            version_message: None,
             allow_mismatch: false,
             ignore_version: false,
             detach_comments: false,
@@ -10920,6 +10952,7 @@ mod tests {
 
     fn unchanged_write(allow_unchanged: bool, dry_run: bool) -> ConfluenceWriteParams {
         ConfluenceWriteParams {
+            version_message: None,
             allow_mismatch: false,
             ignore_version: false,
             detach_comments: false,
@@ -11115,6 +11148,7 @@ mod tests {
 
     fn commented_write(detach_comments: bool, dry_run: bool) -> ConfluenceWriteParams {
         ConfluenceWriteParams {
+            version_message: None,
             allow_mismatch: false,
             ignore_version: false,
             detach_comments,
@@ -11295,6 +11329,7 @@ mod tests {
         let server = make_server();
         let err = server
             .confluence_write(Parameters(ConfluenceWriteParams {
+                version_message: None,
                 allow_mismatch: false,
                 ignore_version: false,
                 detach_comments: false,
@@ -11320,6 +11355,7 @@ mod tests {
         let server = make_server();
         let err = server
             .confluence_write(Parameters(ConfluenceWriteParams {
+                version_message: None,
                 allow_mismatch: false,
                 ignore_version: false,
                 detach_comments: false,
@@ -11344,6 +11380,7 @@ mod tests {
         let server = make_server();
         let result = server
             .confluence_write(Parameters(ConfluenceWriteParams {
+                version_message: None,
                 allow_mismatch: false,
                 ignore_version: false,
                 detach_comments: false,
@@ -11368,6 +11405,7 @@ mod tests {
         let server = make_server();
         let result = server
             .confluence_write(Parameters(ConfluenceWriteParams {
+                version_message: None,
                 allow_mismatch: false,
                 ignore_version: false,
                 detach_comments: false,
@@ -15498,6 +15536,7 @@ mod tests {
             None,
             PageStatus::Draft,
             None,
+            None,
             &ValidatedAdfDocument::empty(),
         )
         .unwrap();
@@ -19315,6 +19354,7 @@ mod tests {
                             "A body",
                             ContentFormat::Jfm,
                             WriteOptions {
+                                version_message: None,
                                 allow_mismatch: false,
                                 ignore_version: false,
                                 detach_comments: false,
@@ -20250,5 +20290,107 @@ mod tests {
             assert!(text.contains(part), "{part}: {text}");
         }
         assert_eq!(access_writes(&srv).await, ["PUT", "POST", "DELETE"]);
+    }
+
+    fn noted_write(content: &str, message: &str, dry_run: bool) -> ConfluenceWriteParams {
+        ConfluenceWriteParams {
+            version_message: Some(message.to_string()),
+            ..media_write(content, false, dry_run)
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_write_stores_the_version_message_even_when_nothing_else_changes() {
+        // Issue rust-works/jiraiya#509.
+        let _lock = env_lock();
+        for dry_run in [true, false] {
+            let (srv, _env) = mock_unchanged_page().await;
+            let result = make_server()
+                .confluence_write(Parameters(noted_write("Same body", "Reviewed", dry_run)))
+                .await
+                .unwrap();
+            let text = &result.content[0].as_text().unwrap().text;
+            let sent = crate::test_support::put_bodies(&srv).await;
+            if dry_run {
+                assert!(sent.is_empty());
+                assert!(text.contains("message: Reviewed"), "{text}");
+            } else {
+                assert_eq!(
+                    sent[0]["version"],
+                    serde_json::json!({"number": 4, "message": "Reviewed"})
+                );
+                assert!(text.starts_with("Updated 12345"), "{text}");
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_write_says_when_the_version_message_was_not_recorded() {
+        let _lock = env_lock();
+        let (srv, _env) = mock_unchanged_page().await;
+        crate::test_support::mount_kept_version(&srv, "pages", "12345", 3).await;
+        let result = make_server()
+            .confluence_write(Parameters(noted_write("Same body", "Reviewed", false)))
+            .await
+            .unwrap();
+        let text = &result.content[0].as_text().unwrap().text;
+        assert!(
+            text.ends_with("it is still at version 3. The version message was not recorded."),
+            "{text}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_write_refuses_a_blank_version_message_before_any_request() {
+        let _lock = env_lock();
+        let (srv, _env) = mock_empty_page().await;
+        let err = make_server()
+            .confluence_write(Parameters(noted_write("Body", " ", false)))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("is blank"), "{}", err.message);
+        assert!(srv.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_write_warns_that_a_draft_keeps_no_version_message() {
+        let _lock = env_lock();
+        let (srv, _env) = mock_empty_page().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                crate::test_support::content_answer(
+                    "12345",
+                    "98765",
+                    ("draft", 1),
+                    "Old",
+                    &crate::test_support::paragraph_body("Old body."),
+                ),
+            ))
+            .with_priority(1)
+            .mount(&srv)
+            .await;
+        let result = make_server()
+            .confluence_write(Parameters(noted_write("Body", "Why", false)))
+            .await
+            .unwrap();
+        let text = &result.content[0].as_text().unwrap().text;
+        assert!(
+            text.contains("is a draft, which has no version history"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_write_dry_run_without_credentials_shows_the_version_message() {
+        let guard = crate::atlassian::auth::test_util::EnvGuard::take();
+        let _home = guard.clear_credentials();
+        let result = make_server()
+            .confluence_write(Parameters(noted_write("Body", "Why", true)))
+            .await
+            .unwrap();
+        let text = &result.content[0].as_text().unwrap().text;
+        assert!(text.contains("message: Why"), "{text}");
+        assert!(!text.contains("number:"), "{text}");
     }
 }

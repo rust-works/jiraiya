@@ -222,6 +222,12 @@ pub struct ConfluenceBlogWriteParams {
     /// refused. Defaults to `false`.
     #[serde(default)]
     pub overwrite_editor_draft: bool,
+    /// A message to store with the new version, which `confluence_history`
+    /// with `blog: true` shows. A write with one is sent even when the content
+    /// has the blog post's own title and body. Cannot be blank. A draft keeps
+    /// no message.
+    #[serde(default)]
+    pub version_message: Option<String>,
     /// When true, validate, read the blog post to check the content against
     /// it, and return the would-be request without updating it. Defaults to
     /// `false`.
@@ -549,6 +555,8 @@ impl JiraiyaServer {
                        `version` is an optimistic lock (`ignore_version: true` overwrites a newer \
                        version). A draft is updated as a draft. Content with the blog post's own \
                        title and body is not written (`allow_unchanged: true` sends it anyway). \
+                       `version_message` is stored with the new version; a write with one is \
+                       sent even when nothing else changes. \
                        When Confluence accepts a write but makes no new version, the result says \
                        which version the blog post is still at. Set `dry_run: true` to validate, \
                        read the blog post and return the request that would be sent. Mirrors \
@@ -584,6 +592,7 @@ impl JiraiyaServer {
                 unlink_media: params.unlink_media,
                 allow_unchanged: params.allow_unchanged,
                 overwrite_editor_draft: params.overwrite_editor_draft,
+                version_message: params.version_message,
                 dry_run: params.dry_run,
             },
         )
@@ -869,6 +878,7 @@ mod tests {
 
     fn write(content: &str) -> ConfluenceBlogWriteParams {
         ConfluenceBlogWriteParams {
+            version_message: None,
             id: "777".to_string(),
             content: Some(content.to_string()),
             content_path: None,
@@ -2273,5 +2283,20 @@ mod tests {
             cut_answer(&restored),
             format!("{CUT}\nRestored blog post 777 (Launch) from the trash.")
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_blog_write_stores_the_version_message() {
+        // Issue rust-works/jiraiya#509.
+        let (server, _guard, _home) = mock_site().await;
+        let mut params = write("New body");
+        params.version_message = Some("Why".to_string());
+        params.detach_comments = true;
+        JiraiyaServer::new()
+            .confluence_blog_write(Parameters(params))
+            .await
+            .unwrap();
+        let sent = crate::test_support::put_bodies(&server).await;
+        assert_eq!(sent[0]["version"]["message"], "Why");
     }
 }

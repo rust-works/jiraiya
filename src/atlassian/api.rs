@@ -124,6 +124,15 @@ pub trait AtlassianApi: Send + Sync {
         base_version: Option<u32>,
     ) -> Pin<Box<dyn Future<Output = Result<Option<u32>>> + Send + 'a>>;
 
+    /// The message each update through this backend stores with the version
+    /// it makes, as [`ConfluenceContent::with_version_message`] gave it. A
+    /// backend without versions (JIRA) has none.
+    ///
+    /// [`ConfluenceContent::with_version_message`]: crate::atlassian::confluence_api::ConfluenceContent::with_version_message
+    fn version_message(&self) -> Option<&str> {
+        None
+    }
+
     /// Verifies authentication and returns a display name.
     fn verify_auth<'a>(&'a self) -> Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>>;
 

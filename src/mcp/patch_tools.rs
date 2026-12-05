@@ -14,7 +14,9 @@ use crate::atlassian::api::{AtlassianApi, ContentMetadata};
 use crate::atlassian::confluence_api::{ConfluenceApi, PATCH_MCP};
 use crate::atlassian::confluence_media::OnUnknownMedia;
 use crate::atlassian::confluence_types::ConfluenceContentType;
-use crate::atlassian::confluence_write::no_new_version_message;
+use crate::atlassian::confluence_write::{
+    check_version_message, no_new_version_message, unrecorded_message_note,
+};
 use crate::atlassian::content_patch::{
     hold_to_read, parse_fragment, plan_patch, send_patch, Fragment, OnChangedSection, PatchChecks,
     PatchPlan, PatchProduct,
@@ -68,6 +70,11 @@ pub struct ConfluencePatchParams {
     /// `false`.
     #[serde(default)]
     pub overwrite_editor_draft: bool,
+    /// A message to store with the new version, which `confluence_history`
+    /// shows. Nothing is sent, the message included, when the edit leaves the
+    /// body as it is. Cannot be blank. A draft keeps no message.
+    #[serde(default)]
+    pub version_message: Option<String>,
 }
 
 /// Parameters for the `jira_patch` tool.
@@ -283,13 +290,22 @@ struct PatchReport<'a> {
     target: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     matches: Option<usize>,
+    /// The message of the version the edit makes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version_message: Option<&'a str>,
     diff: &'a str,
 }
 
 /// Renders `plan`, sent or not, as the tool's YAML reply. `kept` is the
 /// version the `noun` edited is still at when Confluence accepted the edit but
-/// made no new one.
-fn report(plan: &PatchPlan, noun: &str, dry_run: bool, kept: Option<u32>) -> Result<String> {
+/// made no new one, and `message` that of the version it makes.
+fn report(
+    plan: &PatchPlan,
+    noun: &str,
+    dry_run: bool,
+    kept: Option<u32>,
+    message: Option<&str>,
+) -> Result<String> {
     let yaml = serde_norway::to_string(&PatchReport {
         id: &plan.id,
         dry_run,
@@ -303,11 +319,23 @@ fn report(plan: &PatchPlan, noun: &str, dry_run: bool, kept: Option<u32>) -> Res
         edit: &plan.summary,
         target: &plan.target,
         matches: plan.matches,
+        version_message: message.filter(|_| !plan.unchanged && kept.is_none()),
         diff: &plan.diff,
     })
     .context("Failed to serialize the edit as YAML")?;
     let mut warnings = plan.warnings.clone();
-    warnings.extend(kept.map(|version| no_new_version_message(noun, &plan.id, version)));
+    let unrecorded = unrecorded_message_note(message);
+    warnings.extend(kept.map(|version| {
+        let kept = no_new_version_message(noun, &plan.id, version);
+        if unrecorded.is_empty() {
+            kept
+        } else {
+            format!("{kept}.{unrecorded}")
+        }
+    }));
+    if plan.unchanged && !unrecorded.is_empty() {
+        warnings.push(unrecorded.trim_start().to_string());
+    }
     Ok(prepend_warnings_key(&warnings, yaml))
 }
 
@@ -346,7 +374,7 @@ async fn run(
         ContentMetadata::Confluence { content_type, .. } => content_type.noun(),
         ContentMetadata::Jira { .. } => "issue",
     };
-    report(&plan, noun, dry_run, kept)
+    report(&plan, noun, dry_run, kept, api.version_message())
 }
 
 /// Edits the page or blog post `params.id`.
@@ -354,6 +382,7 @@ pub(super) async fn patch_confluence(
     content_type: ConfluenceContentType,
     params: &ConfluencePatchParams,
 ) -> Result<String> {
+    check_version_message(params.version_message.as_deref())?;
     let (edit, read) = params.edit.edit(PatchProduct::Confluence)?;
     let checks = PatchChecks {
         expected_version: params.version,
@@ -375,7 +404,9 @@ pub(super) async fn patch_confluence(
     };
     let (client, instance_url) = create_client()?;
     let confluence = ConfluenceApi::new(client);
-    let api = confluence.content(content_type);
+    let api = confluence
+        .content(content_type)
+        .with_version_message(params.version_message.clone());
     let current = confluence
         .hint_content_type(
             api.get_content(&params.id).await,
@@ -444,6 +475,7 @@ impl JiraiyaServer {
                        published page whose draft in the Confluence editor differs from it, and \
                        may hold unpublished changes, is refused unless \
                        `overwrite_editor_draft: true` (ask the user first). \
+                       `version_message` is stored with the new version. \
                        Returns YAML: the edit, its `target` (heading, level, container and \
                        blocks, or the matches), `matches`, the new `version` and a JFM `diff`. \
                        An edit that leaves the body as it is sends nothing, and returns \
@@ -483,7 +515,8 @@ impl JiraiyaServer {
                        replace text (`find` + `replace`). Everything outside the edited part is \
                        written back exactly as it is in ADF, inline-comment highlights \
                        included; the same checks apply (`version`, `detach_comments`, \
-                       `unlink_media`, `overwrite_editor_draft`, `dry_run`). Returns the same \
+                       `unlink_media`, `overwrite_editor_draft`, `dry_run`, and \
+                       `version_message`, stored with the new version). Returns the same \
                        YAML. Use `confluence_patch` for a page. \
                        Mirrors `jiraiya confluence blog patch --force` (and `--dry-run`).",
         annotations(
@@ -1361,5 +1394,74 @@ mod tests {
             "\n\n[output truncated]\nid: PROJ-1\nupdated: true\n\n\n[output truncated]"
         );
         assert_eq!(put_bodies(&server).await.len(), 1);
+    }
+
+    fn noted_patch(edit: PatchEditParams, message: &str) -> ConfluencePatchParams {
+        ConfluencePatchParams {
+            id: "12345".to_string(),
+            edit,
+            version_message: Some(message.to_string()),
+            ..ConfluencePatchParams::default()
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_patch_stores_the_version_message_with_the_new_version() {
+        // Issue rust-works/jiraiya#509.
+        for content_type in [ConfluenceContentType::Page, ConfluenceContentType::BlogPost] {
+            let server = wiremock::MockServer::start().await;
+            mount_sectioned_content(&server, content_type, "12345").await;
+            let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+            for dry_run in [true, false] {
+                let edit = PatchEditParams {
+                    dry_run,
+                    ..find("Call", "Use")
+                };
+                let reply = patch_confluence(content_type, &noted_patch(edit, "Why"))
+                    .await
+                    .unwrap();
+                let (yaml, warnings) = parse_with_warnings(&reply);
+                assert!(warnings.is_empty(), "{warnings:?}");
+                assert_eq!(yaml["version_message"], "Why", "{reply}");
+            }
+            let sent = put_bodies(&server).await;
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0]["version"]["message"], "Why");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_patch_says_when_the_version_message_was_not_recorded() {
+        for (replace, kept) in [("Call", false), ("Use", true)] {
+            let server = wiremock::MockServer::start().await;
+            mount_sectioned_content(&server, ConfluenceContentType::Page, "12345").await;
+            if kept {
+                crate::test_support::mount_kept_version(&server, "pages", "12345", 3).await;
+            }
+            let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+            let params = noted_patch(find("Call", replace), "Why");
+            let reply = patch_confluence(ConfluenceContentType::Page, &params)
+                .await
+                .unwrap();
+            let (yaml, warnings) = parse_with_warnings(&reply);
+            assert!(yaml.get("version_message").is_none(), "{reply}");
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(
+                warnings[0].ends_with("The version message was not recorded."),
+                "{warnings:?}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_patch_with_a_blank_version_message_is_refused_before_any_request() {
+        let server = wiremock::MockServer::start().await;
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        let params = noted_patch(find("Call", "Use"), "");
+        let err = patch_confluence(ConfluenceContentType::Page, &params)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("is blank"), "{err}");
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 }
