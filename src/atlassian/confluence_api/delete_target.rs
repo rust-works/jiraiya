@@ -12,7 +12,10 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::comment_kind::holder;
-use super::{is_not_found, ConfluenceApi, ContentTypeHint, ResolvedRestriction, WatchTarget};
+use super::restrictions::content_noun;
+use super::{
+    is_not_found, ConfluenceApi, ContentTypeHint, ResolvedRestriction, WatchTarget, TRASHABLE_READS,
+};
 use crate::atlassian::adf_compare::same_document;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_types::{CommentKind, ConfluenceContentType};
@@ -275,6 +278,15 @@ pub fn partition_labels(names: Vec<String>, on: &[String]) -> (Vec<String>, Vec<
     })
 }
 
+/// The content a restriction is about to be revoked from, as read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestrictionRemovalTarget {
+    /// `folder 456`.
+    pub name: String,
+    /// Whether the user or group holds the restriction on it.
+    pub in_place: bool,
+}
+
 /// A reply, as far as counting the replies of a comment reads it.
 #[derive(Deserialize)]
 struct ReplyEntry {
@@ -463,55 +475,81 @@ impl ConfluenceApi {
         Ok((found, labels.into_iter().map(|label| label.name).collect()))
     }
 
-    /// Whether `restriction` is in place on page `page_id`, failing when the
-    /// page does not exist, or when that cannot be read.
+    /// Names content `content_id` and reads whether `restriction` is in place
+    /// on it, before the restriction is revoked. Fails when the content is not
+    /// there or is in the trash, or when either cannot be read.
     ///
     /// `GET` of the restriction's own URL answers 200 when the user or group
-    /// holds it, and 404 when it does not or when the page is missing, so a
-    /// 404 is followed by a read of the page.
-    pub async fn restriction_in_place(
+    /// holds it, and 404 when it does not, when the content is missing and
+    /// when it is in the trash, so the content is read first: through its
+    /// restrictions, which every type that has them serves
+    /// (rust-works/jiraiya#796).
+    pub async fn restriction_removal_target(
         &self,
-        page_id: &str,
+        content_id: &str,
         restriction: &ResolvedRestriction,
-    ) -> Result<bool> {
+    ) -> Result<RestrictionRemovalTarget> {
         self.require_cloud(
             "Reading Confluence page restrictions",
             super::Gap::CloudOnly,
         )?;
-        let unread =
-            || format!("Could not read the restriction on page {page_id}, so nothing was revoked");
+        let name = match self.restricted_content_type(content_id).await {
+            Ok(content_type) => format!(
+                "{} {content_id}",
+                terminal::line(content_noun(content_type.as_deref()))
+            ),
+            Err(err) => return Err(self.explain_unread_restrictions(err, content_id).await),
+        };
+        let unread = || unread_restriction(&name);
         let response = self
             .client
             .get_json(&restriction.url)
             .await
             .with_context(unread)?;
-        match AtlassianClient::ensure_success(response).await {
-            Ok(_) => Ok(true),
-            Err(err) if is_not_found(&err) => {
-                // Restrictions take any content ID, so a blog post's is read
-                // as one before the page is called missing.
-                match self
-                    .get_metadata_of(ConfluenceContentType::Page, page_id)
-                    .await
-                {
-                    Err(err) if is_not_found(&err) => self
-                        .get_metadata_of(ConfluenceContentType::BlogPost, page_id)
-                        .await
-                        .map_err(|other| if is_not_found(&other) { err } else { other }),
-                    read => read,
+        let in_place = match AtlassianClient::ensure_success(response).await {
+            Ok(_) => true,
+            Err(err) if is_not_found(&err) => false,
+            Err(err) => return Err(err.context(unread())),
+        };
+        Ok(RestrictionRemovalTarget { name, in_place })
+    }
+
+    /// Why the restrictions of content `content_id` could not be read before a
+    /// revocation, given the failure `err` of that read.
+    ///
+    /// Confluence keeps the restrictions of trashed content but answers 404
+    /// for them, so a 404 is followed by a read of the content, to tell the
+    /// trash from content that is missing.
+    async fn explain_unread_restrictions(
+        &self,
+        err: anyhow::Error,
+        content_id: &str,
+    ) -> anyhow::Error {
+        let content = format!("content {content_id}");
+        if !is_not_found(&err) {
+            return err.context(unread_restriction(&content));
+        }
+        match self.read_v2_content(content_id, TRASHABLE_READS).await {
+            None => missing_target_of(err, &content, "revoked"),
+            Some((content_type, state)) => {
+                let name = format!("{} {content_id}", content_noun(Some(content_type)));
+                if state.status == "trashed" {
+                    err.context(format!(
+                        "{} is in the trash, and Confluence does not give the restrictions of \
+                         trashed content, so nothing was revoked: restore it first",
+                        capitalised(&name)
+                    ))
+                } else {
+                    err.context(unread_restriction(&name))
                 }
-                .map_err(|err| {
-                    if is_not_found(&err) {
-                        missing_target_of(err, &format!("page {page_id}"), "revoked")
-                    } else {
-                        err.context(unread())
-                    }
-                })?;
-                Ok(false)
             }
-            Err(err) => Err(err.context(unread())),
         }
     }
+}
+
+/// What a failed read before a revocation says of the content `name`.
+fn unread_restriction(name: &str) -> String {
+    format!("Could not read the restriction on {name}, so nothing was revoked")
 }
 
 #[cfg(test)]
@@ -520,7 +558,7 @@ mod tests {
     use super::*;
     use crate::atlassian::confluence_api::LABELS_CLI;
     use serde_json::Value;
-    use wiremock::matchers::{method, path};
+    use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     /// A delete's default: a comment with replies is refused.
@@ -1160,108 +1198,256 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn a_restriction_is_in_place_or_not_or_its_page_is_missing() {
-        let server = MockServer::start().await;
-        let user = "0123456789abcdef01234567";
+    const RESTRICTED_USER: &str = "0123456789abcdef01234567";
+
+    /// Mounts the read of the restrictions of content `id`, naming it as
+    /// `content_type` content.
+    async fn serve_restricted(server: &MockServer, id: &str, content_type: &str) {
+        let content = serde_json::json!({"type": content_type, "title": "T"});
         Mock::given(method("GET"))
-            .and(path(
-                "/wiki/rest/api/content/456/restriction/byOperation/read/user",
-            ))
-            .respond_with(ResponseTemplate::new(200))
-            .mount(&server)
+            .and(path(format!("/wiki/rest/api/content/{id}/restriction")))
+            .and(query_param("expand", "content"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": [
+                    {"operation": "read", "content": content},
+                    {"operation": "update", "content": content}
+                ]
+            })))
+            .mount(server)
             .await;
+    }
+
+    /// Mounts a user's read restriction on content `id` as in place.
+    async fn serve_in_place(server: &MockServer, id: &str) {
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "/wiki/rest/api/content/{id}/restriction/byOperation/read/user"
+            )))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(server)
+            .await;
+    }
+
+    /// What [`ConfluenceApi::restriction_removal_target`] says of a user's
+    /// read restriction on content `id`.
+    async fn removal_target(api: &ConfluenceApi, id: &str) -> Result<RestrictionRemovalTarget> {
+        let restriction = api
+            .resolve_restriction(id, "read", Some(RESTRICTED_USER), None)
+            .await
+            .unwrap();
+        api.restriction_removal_target(id, &restriction).await
+    }
+
+    async fn requested(server: &MockServer) -> Vec<String> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|request| request.url.path().to_string())
+            .collect()
+    }
+
+    /// rust-works/jiraiya#796: any content that serves restrictions, whatever
+    /// its type, is named by that type, with the restriction in place or not.
+    #[tokio::test]
+    async fn a_restriction_is_in_place_or_not_on_content_of_any_type() {
+        for (content_type, noun) in [
+            ("page", "page"),
+            ("blogpost", "blog post"),
+            ("folder", "folder"),
+            ("comment", "comment"),
+            ("whiteboard", "whiteboard"),
+        ] {
+            let server = MockServer::start().await;
+            serve_restricted(&server, "456", content_type).await;
+            serve_restricted(&server, "457", content_type).await;
+            serve_in_place(&server, "456").await;
+            let api = api(&server.uri());
+
+            assert_eq!(
+                removal_target(&api, "456").await.unwrap(),
+                RestrictionRemovalTarget {
+                    name: format!("{noun} 456"),
+                    in_place: true
+                }
+            );
+            assert_eq!(
+                removal_target(&api, "457").await.unwrap(),
+                RestrictionRemovalTarget {
+                    name: format!("{noun} 457"),
+                    in_place: false
+                }
+            );
+            assert_eq!(
+                requested(&server).await,
+                [
+                    "/wiki/rest/api/content/456/restriction",
+                    "/wiki/rest/api/content/456/restriction/byOperation/read/user",
+                    "/wiki/rest/api/content/457/restriction",
+                    "/wiki/rest/api/content/457/restriction/byOperation/read/user",
+                ]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn content_of_an_unsaid_type_is_called_content() {
+        let server = MockServer::start().await;
         serve(
             &server,
-            "/wiki/api/v2/pages/457",
-            serde_json::json!({"id": "457", "status": "current", "title": "T", "spaceId": "1", "version": {"number": 1}}),
+            "/wiki/rest/api/content/456/restriction",
+            serde_json::json!({"results": [{"operation": "read"}]}),
         )
         .await;
-        let api = api(&server.uri());
-        let resolve = |page: &'static str| {
-            let api = &api;
-            async move {
-                api.resolve_restriction(page, "read", Some(user), None)
-                    .await
-                    .unwrap()
-            }
-        };
-        assert!(api
-            .restriction_in_place("456", &resolve("456").await)
-            .await
-            .unwrap());
-        assert!(!api
-            .restriction_in_place("457", &resolve("457").await)
-            .await
-            .unwrap());
-        // A blog post's ID is read as one before the page is called missing.
-        serve(
-            &server,
-            "/wiki/api/v2/blogposts/459",
-            serde_json::json!({"id": "459", "status": "current", "title": "B", "spaceId": "1", "version": {"number": 1}}),
-        )
-        .await;
-        assert!(!api
-            .restriction_in_place("459", &resolve("459").await)
-            .await
-            .unwrap());
-        let err = api
-            .restriction_in_place("458", &resolve("458").await)
+        let target = removal_target(&api(&server.uri()), "456").await.unwrap();
+        assert_eq!(target.name, "content 456");
+        assert!(!target.in_place);
+    }
+
+    /// Content that is nothing: the restriction is not asked about.
+    #[tokio::test]
+    async fn a_restriction_of_missing_content_is_not_asked_about() {
+        let server = MockServer::start().await;
+        let err = removal_target(&api(&server.uri()), "458")
             .await
             .unwrap_err();
         assert_eq!(
             err.to_string(),
-            "Page 458 does not exist, or you cannot see it, so nothing was revoked"
+            "Content 458 does not exist, or you cannot see it, so nothing was revoked"
         );
+        assert!(format!("{err:#}").contains("404"), "{err:#}");
+        assert_eq!(
+            requested(&server).await,
+            [
+                "/wiki/rest/api/content/458/restriction",
+                "/wiki/api/v2/pages/458",
+                "/wiki/api/v2/blogposts/458",
+                "/wiki/api/v2/folders/458",
+            ]
+        );
+    }
+
+    /// An ID the v2 reads do not take is not asked of them.
+    #[tokio::test]
+    async fn a_missing_attachment_id_is_not_read_through_v2() {
+        let server = MockServer::start().await;
+        let err = removal_target(&api(&server.uri()), "att458")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Content att458 does not exist, or you cannot see it, so nothing was revoked"
+        );
+        assert_eq!(requested(&server).await.len(), 1);
+    }
+
+    /// Confluence answers 404 for the restrictions of trashed content, which
+    /// it keeps, so that is not taken for content without the restriction, nor
+    /// for content that is not there.
+    #[tokio::test]
+    async fn trashed_content_is_not_said_to_be_without_the_restriction() {
+        for (collection, name) in [
+            ("pages", "Page 456"),
+            ("blogposts", "Blog post 456"),
+            ("folders", "Folder 456"),
+        ] {
+            let server = MockServer::start().await;
+            serve(
+                &server,
+                &format!("/wiki/api/v2/{collection}/456"),
+                serde_json::json!({"id": "456", "status": "trashed", "title": "T", "spaceId": "1"}),
+            )
+            .await;
+            let err = removal_target(&api(&server.uri()), "456")
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "{name} is in the trash, and Confluence does not give the restrictions of \
+                     trashed content, so nothing was revoked: restore it first"
+                )
+            );
+            assert!(format!("{err:#}").contains("404"), "{err:#}");
+        }
+    }
+
+    /// Content that is there and not trashed, whose restrictions answer 404
+    /// all the same, is not called missing.
+    #[tokio::test]
+    async fn restrictions_not_found_on_content_that_is_there_are_unread() {
+        let server = MockServer::start().await;
+        serve(
+            &server,
+            "/wiki/api/v2/folders/456",
+            serde_json::json!({"id": "456", "status": "current", "title": "T", "spaceId": "1"}),
+        )
+        .await;
+        let err = removal_target(&api(&server.uri()), "456")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Could not read the restriction on folder 456, so nothing was revoked"
+        );
+        assert!(format!("{err:#}").contains("404"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn a_content_read_that_fails_otherwise_is_reported() {
+        for response in [
+            ResponseTemplate::new(403),
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({})),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(response)
+                .mount(&server)
+                .await;
+            let err = removal_target(&api(&server.uri()), "456")
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "Could not read the restriction on content 456, so nothing was revoked"
+            );
+            assert_eq!(requested(&server).await.len(), 1);
+        }
     }
 
     #[tokio::test]
     async fn a_restriction_read_that_fails_otherwise_is_reported() {
         let server = MockServer::start().await;
+        serve_restricted(&server, "456", "folder").await;
         Mock::given(method("GET"))
             .respond_with(ResponseTemplate::new(400))
             .mount(&server)
             .await;
-        let api = api(&server.uri());
-        let restriction = api
-            .resolve_restriction("456", "read", Some("0123456789abcdef01234567"), None)
-            .await
-            .unwrap();
-        let err = api
-            .restriction_in_place("456", &restriction)
+        let err = removal_target(&api(&server.uri()), "456")
             .await
             .unwrap_err();
         assert_eq!(
             err.to_string(),
-            "Could not read the restriction on page 456, so nothing was revoked"
+            "Could not read the restriction on folder 456, so nothing was revoked"
         );
         assert!(format!("{err:#}").contains("400"), "{err:#}");
     }
 
-    /// After the restriction's 404, a page read that fails otherwise does not
-    /// call the page missing.
     #[tokio::test]
-    async fn a_page_read_that_fails_after_the_restriction_is_reported() {
+    async fn a_restriction_removal_is_not_read_on_server_dc() {
         let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/wiki/api/v2/pages/456"))
-            .respond_with(ResponseTemplate::new(403))
-            .mount(&server)
-            .await;
-        let api = api(&server.uri());
-        let restriction = api
-            .resolve_restriction("456", "read", Some("0123456789abcdef01234567"), None)
+        let cloud = api(&server.uri());
+        let restriction = cloud
+            .resolve_restriction("456", "read", Some(RESTRICTED_USER), None)
             .await
             .unwrap();
-        let err = api
-            .restriction_in_place("456", &restriction)
+        let dc = ConfluenceApi::new(crate::test_support::pat_client(&server.uri()));
+        assert!(dc
+            .restriction_removal_target("456", &restriction)
             .await
-            .unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "Could not read the restriction on page 456, so nothing was revoked"
-        );
-        assert!(format!("{err:#}").contains("403"), "{err:#}");
+            .is_err());
+        assert!(requested(&server).await.is_empty());
     }
 
     /// rust-works/jiraiya#728: a body is compared by what it says, so a

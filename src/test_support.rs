@@ -1015,6 +1015,26 @@ pub(crate) async fn mount_delete_target(
         .await;
 }
 
+/// Answers the read of content `id` through its restrictions, which names it
+/// as `content_type` content before a restriction is revoked
+/// (rust-works/jiraiya#796).
+pub(crate) async fn mount_restricted_content(
+    server: &wiremock::MockServer,
+    id: &str,
+    content_type: &str,
+) {
+    let content = serde_json::json!({"type": content_type});
+    mount_delete_target(
+        server,
+        &format!("/wiki/rest/api/content/{id}/restriction"),
+        serde_json::json!({"results": [
+            {"operation": "read", "content": content},
+            {"operation": "update", "content": content},
+        ]}),
+    )
+    .await;
+}
+
 /// Answers `GET route` with `before` once, the read a delete's question is
 /// asked from, and with `after` once, the read made after the answer: a target
 /// that changed while the question waited (rust-works/jiraiya#728).
