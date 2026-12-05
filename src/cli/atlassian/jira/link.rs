@@ -724,6 +724,8 @@ mod tests {
     use crate::atlassian::client::ISSUE_LINK_COMMENT;
     use crate::atlassian::jira_comment_audience::mount_project_type;
     use crate::atlassian::warnings;
+    use crate::test_support::atlassian_env::AtlassianEnvGuard;
+    use crate::test_support::failing_io::FailingWriter;
 
     fn sample_link_type(id: &str, name: &str, inward: &str, outward: &str) -> JiraLinkType {
         JiraLinkType {
@@ -1182,12 +1184,10 @@ mod tests {
     #[tokio::test]
     async fn a_service_project_on_the_outward_side_is_warned_of_too() {
         let warned = link_warnings("software", "service_desk", false).await;
-        let [warning] = warned.as_slice() else {
-            panic!("{warned:?}")
-        };
+        assert_eq!(warned.len(), 1, "{warned:?}");
         assert!(
-            warning.starts_with(&format!("{OUTWARD}Jira Service Management project")),
-            "{warning}"
+            warned[0].starts_with(&format!("{OUTWARD}Jira Service Management project")),
+            "{warned:?}"
         );
     }
 
@@ -1196,13 +1196,14 @@ mod tests {
     #[tokio::test]
     async fn only_customers_on_the_inward_side_end_the_warnings() {
         let warned = link_warnings("customer_service", "service_desk", false).await;
-        let [inward, outward] = warned.as_slice() else {
-            panic!("{warned:?}")
-        };
-        assert!(inward.starts_with("PROJ-1 is in a project"), "{inward}");
+        assert_eq!(warned.len(), 2, "{warned:?}");
         assert!(
-            outward.starts_with(&format!("{OUTWARD}Jira Service Management project")),
-            "{outward}"
+            warned[0].starts_with("PROJ-1 is in a project"),
+            "{warned:?}"
+        );
+        assert!(
+            warned[1].starts_with(&format!("{OUTWARD}Jira Service Management project")),
+            "{warned:?}"
         );
         let warned = link_warnings("service_desk", "service_desk", false).await;
         assert_eq!(warned.len(), 1, "{warned:?}");
@@ -1326,6 +1327,50 @@ mod tests {
         assert!(requests(&server).await.is_empty());
         // A link without one is made as before.
         run_link(&client, "Blocks", None, true).await.0.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_link_report_that_cannot_be_written_is_an_error() {
+        for dry_run in [true, false] {
+            let server = wiremock::MockServer::start().await;
+            mount_project_types(&server, "software", "software").await;
+            mount_commented_link(&server, 201, u64::from(!dry_run)).await;
+            let client = mock_client(&server.uri());
+            let link =
+                NewLink::new("Blocks", "PROJ-1", "PROJ-2", Some("note"), Caller::Cli).unwrap();
+            let error = run_create_link(&client, &link, dry_run, &mut FailingWriter)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("simulated"), "{error:#}");
+        }
+    }
+
+    #[test]
+    fn a_comment_that_is_not_valid_adf_is_refused() {
+        let nested = ":::panel{type=info}\n:::expand{title=t}\nx\n:::\n:::";
+        assert!(body_to_validated_adf(nested).is_err());
+        assert!(NewLink::new("Blocks", "PROJ-1", "PROJ-2", Some(nested), Caller::Cli).is_err());
+    }
+
+    #[tokio::test]
+    async fn create_link_command_sends_the_comment_to_the_configured_site() {
+        let server = wiremock::MockServer::start().await;
+        mount_project_types(&server, "software", "software").await;
+        mount_commented_link(&server, 201, 1).await;
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        let cmd = CreateLinkCommand::try_parse_from([
+            "create",
+            "--type",
+            "Blocks",
+            "--inward",
+            "PROJ-1",
+            "--outward",
+            "PROJ-2",
+            "--comment",
+            "note",
+        ])
+        .unwrap();
+        cmd.execute().await.unwrap();
     }
 
     #[tokio::test]
