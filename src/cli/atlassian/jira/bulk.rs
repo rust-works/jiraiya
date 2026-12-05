@@ -22,7 +22,7 @@ use crate::atlassian::jira_bulk::{
 };
 use crate::atlassian::jira_bulk_edit::{parse_field_edits, resolve_field_edits};
 use crate::atlassian::jira_marks::check_documents;
-use crate::atlassian::jira_named_ids::{check_bulk_ids, warn_of_bulk_kept_versions};
+use crate::atlassian::jira_named_ids::{check_bulk_held_versions, check_bulk_ids};
 use crate::cli::atlassian::format::{
     write_listing, write_scalar_jsonl, Cell, Column, JsonlSerialize, Listing, OutputFormat, Table,
 };
@@ -653,7 +653,7 @@ impl EditCommand {
         reader: &mut (dyn BufRead + Send),
         writer: &mut (dyn Write + Send),
     ) -> Result<()> {
-        let (keys, edits, actions) = if let Some(text) = edits {
+        let (keys, edits, actions, removals) = if let Some(text) = edits {
             let edits = parse_edits(text)?;
             check_documents(&edits).context("The edits cannot be sent")?;
             let actions = if self.actions.is_empty() {
@@ -662,8 +662,8 @@ impl EditCommand {
                 self.actions.clone()
             };
             let keys = self.selection.resolve(client).await?;
-            check_bulk_ids(client, &keys, &edits, &actions).await?;
-            (keys, edits, actions)
+            let removals = check_bulk_ids(client, &keys, &edits, &actions).await?;
+            (keys, edits, actions, removals)
         } else {
             let field_edits =
                 parse_field_edits(&self.set_fields, &self.add_fields, &self.remove_fields)?;
@@ -675,9 +675,9 @@ impl EditCommand {
             }
             let keys = self.selection.resolve(client).await?;
             let (edits, actions) = resolve_field_edits(client, &keys, &field_edits).await?;
-            (keys, edits, actions)
+            (keys, edits, actions, Vec::new())
         };
-        warn_of_bulk_kept_versions(client, &keys, &edits, &actions).await;
+        check_bulk_held_versions(client, &keys, &edits, &actions, &removals).await?;
         check_bulk_comment(client, &keys, &edits, &actions, Caller::Cli).await?;
         let submission = Submission {
             operation: BulkOperation::Edit,

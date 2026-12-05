@@ -15,7 +15,7 @@
 //! takes a list that keeps one the issue holds. It reports an edit that leaves
 //! a held one out as done, and keeps the version, so that is warned of. So is a
 //! bulk edit that sets, clears or removes either field of issues that hold one
-//! it would not take away ([`warn_of_bulk_kept_versions`]). A version picker
+//! it would not take away ([`check_bulk_held_versions`]). A version picker
 //! custom field takes an archived version like any other.
 //!
 //! A screen that leaves out the archived version an issue holds cannot name it
@@ -25,10 +25,10 @@
 //!
 //! A bulk edit given by field name is refused an archived version in
 //! [`crate::atlassian::jira_bulk_edit`]; one written as Jira's
-//! `editedFieldsInput` is refused here ([`check_bulk_ids`]) one it sets or
-//! adds, or removes when none of the issues holds it, along with the component
-//! and version IDs Jira would not take. Jira reads those differently from the
-//! ones above (seen live): it refuses a version ID that is none of the
+//! `editedFieldsInput` is refused here one it sets or adds ([`check_bulk_ids`])
+//! or removes when none of the issues holds it ([`check_bulk_held_versions`]),
+//! along with the component and version IDs Jira would not take. Jira reads
+//! those differently from the ones above (seen live): it refuses a version ID that is none of the
 //! project's wherever Fix versions or Affects versions are given it, but drops
 //! a component ID that no component has, if another one given is good, and
 //! does the same in the list of versions it is given for a version picker
@@ -705,7 +705,8 @@ enum Unknown<'a> {
     /// A name given for an ID, which Jira refuses.
     Name(&'a str),
     /// Numbers that are none of the project's, and no other value: Jira
-    /// refuses the edit.
+    /// refuses the edit. A picker entry that gives no ID is no value; Jira
+    /// refuses such a number beside one too.
     Only(String),
     /// Such numbers beside another value. Jira ignores one that nothing has,
     /// and refuses one of another project, which the project's list cannot
@@ -873,78 +874,69 @@ async fn check_bulk_pickers(
     Ok(())
 }
 
-/// Refuses an archived one of `versions` that `given`, the entries of a bulk
-/// edit for fields of [`ARCHIVE_BOUND`], list under `REMOVE` or `REMOVE_ALL`,
-/// when none of the issues `keys` holds it in that field: Jira refuses the
-/// whole edit (seen live on Cloud). When an issue holds it, a company-managed
-/// project completes the removal and keeps the version, so that goes to Jira.
-/// The issues are read only for such a listing; when one cannot be read, and
-/// none of the others holds the version, the edit goes on with a warning.
-///
-/// # Errors
-///
-/// When Jira would refuse the edit for such a version.
-async fn check_bulk_removals(
-    client: &AtlassianClient,
-    keys: &[String],
+/// An archived version that a bulk edit written by hand lists for removal from
+/// a field of [`ARCHIVE_BOUND`], which Jira takes only when one of the issues
+/// holds it there.
+#[derive(Debug)]
+pub(crate) struct ArchivedRemoval {
+    field: &'static str,
+    /// Whether the entry that lists it is a `REMOVE_ALL`, not a `REMOVE`.
+    clears: bool,
+    id: String,
+    name: String,
+}
+
+/// The archived ones of `versions` that `given`, the entries of a bulk edit,
+/// list under `REMOVE` or `REMOVE_ALL` for a field of [`ARCHIVE_BOUND`].
+fn archived_removals(
     given: &[&BulkVersions<'_>],
     versions: &[JiraProjectVersion],
-) -> Result<()> {
-    let listed: Vec<(&'static str, &str, &JiraProjectVersion)> = given
-        .iter()
-        .filter_map(|entry| {
-            let field = ARCHIVE_BOUND.into_iter().find(|id| *id == entry.field)?;
-            let verb = match entry.operation? {
-                "REMOVE" => "remove from",
-                "REMOVE_ALL" => "clear",
-                _ => return None,
-            };
-            Some(
-                versions
-                    .iter()
-                    .filter(|v| v.archived && entry.ids.contains(&v.id))
-                    .map(move |version| (field, verb, version)),
-            )
-        })
-        .flatten()
-        .collect();
-    if listed.is_empty() {
-        return Ok(());
+) -> Vec<ArchivedRemoval> {
+    let mut removals = Vec::new();
+    for entry in given {
+        let Some(field) = ARCHIVE_BOUND.into_iter().find(|id| *id == entry.field) else {
+            continue;
+        };
+        let clears = match entry.operation {
+            Some("REMOVE") => false,
+            Some("REMOVE_ALL") => true,
+            _ => continue,
+        };
+        removals.extend(
+            versions
+                .iter()
+                .filter(|v| v.archived && entry.ids.contains(&v.id))
+                .map(|version| ArchivedRemoval {
+                    field,
+                    clears,
+                    id: version.id.clone(),
+                    name: version.name.clone(),
+                }),
+        );
     }
-    let takes: Vec<(&'static str, Takes)> = listed
-        .iter()
-        .map(|(field, _, version)| (*field, Takes::These(BTreeSet::from([version.id.clone()]))))
-        .collect();
-    let (held, missing) = match kept_versions(client, keys, &takes).await {
-        Ok(read) => read,
-        Err(err) => {
-            warnings::report(format!(
-                "removal of archived versions not checked: the issues were not read: {err:#}"
-            ));
-            return Ok(());
-        }
+    removals
+}
+
+/// Why Jira refuses a bulk edit that lists `removal`, an archived version none
+/// of the issues holds (seen live on Cloud).
+fn refused_removal(removal: &ArchivedRemoval) -> String {
+    let (verb, without) = if removal.clears {
+        ("clear", "`REMOVE_ALL` needs none")
+    } else {
+        (
+            "remove from",
+            "dropping the entry if it lists no other, since Jira refuses an empty `REMOVE`",
+        )
     };
-    let unheld = listed
-        .iter()
-        .find(|(field, _, version)| !held.contains_key(&(*field, version.id.clone())));
-    let Some((field, verb, version)) = unheld else {
-        return Ok(());
-    };
-    if !missing.is_empty() {
-        warnings::report(format!(
-            "removal of archived versions not checked: {} could not be read",
-            describe_keys(&missing)
-        ));
-        return Ok(());
-    }
-    bail!(
-        "Cannot {verb} field \"{}\" ({field}) in a bulk edit: the version {:?} (ID {id}) is \
-         archived and none of the issues holds it there, and Jira refuses a bulk edit that lists \
-         such a version for removal. Leave it out of the list (`REMOVE_ALL` needs none), or \
-         restore it with `jira version unarchive {id}` (MCP: `jira_version_unarchive`)",
-        archive_bound_name(field),
-        version.name,
-        id = version.id
+    format!(
+        "Cannot {verb} field \"{}\" ({}) in a bulk edit: the version {:?} (ID {id}) is archived \
+         and none of the issues holds it there, and Jira refuses a bulk edit that lists such a \
+         version for removal. Leave it out of the list ({without}), or restore it with `jira \
+         version unarchive {id}` (MCP: `jira_version_unarchive`)",
+        archive_bound_name(removal.field),
+        removal.field,
+        removal.name,
+        id = removal.id
     )
 }
 
@@ -953,18 +945,18 @@ async fn check_bulk_removals(
 /// for what they give in Fix versions, Affects versions, Components or a
 /// version picker custom field: a version ID that is none of the project's
 /// ([`check_bulk_versions`], [`check_bulk_pickers`]), an archived version set
-/// or added to Fix versions or Affects versions, or removed from them when none
-/// of the issues holds it ([`check_bulk_removals`]), a component name, or
-/// component IDs of which none is the project's ([`check_bulk_components`]).
-/// Removing an archived version that an issue holds is left to Jira, which in a
-/// company-managed project completes the task and keeps the version, so it is
-/// warned of instead ([`warn_of_bulk_kept_versions`]).
+/// or added to Fix versions or Affects versions, a component name, or component
+/// IDs of which none is the project's ([`check_bulk_components`]).
+///
+/// Returns the archived versions that `edits` removes from Fix versions or
+/// Affects versions, which [`check_bulk_held_versions`] judges by what the
+/// issues hold.
 ///
 /// Only an edit that gives such an ID reads anything: the project of the first
 /// of `keys`, the issues edited (Jira bulk edits these fields only on issues of
 /// one project), and its versions or components; then the fields, for an
-/// unknown ID given to a custom field, and the issues, for an archived version
-/// removed. What cannot be read is warned of, and the edit goes on.
+/// unknown ID given to a custom field. What cannot be read is warned of, and
+/// the edit goes on.
 ///
 /// # Errors
 ///
@@ -974,14 +966,15 @@ pub(crate) async fn check_bulk_ids(
     keys: &[String],
     edits: &serde_json::Value,
     actions: &[String],
-) -> Result<()> {
+) -> Result<Vec<ArchivedRemoval>> {
+    let mut removals = Vec::new();
     let versions: Vec<BulkVersions<'_>> = bulk_versions(edits, actions)
         .filter(|entry| entry.ids.iter().any(|id| is_checked(id)))
         .collect();
     let components = bulk_components(edits, actions);
     let asked = !versions.is_empty() || components.iter().any(Option::is_some);
     let Some(first) = keys.first().filter(|_| asked) else {
-        return Ok(());
+        return Ok(removals);
     };
     let project = match issue_project(client, first).await {
         Ok(project) => project,
@@ -989,7 +982,7 @@ pub(crate) async fn check_bulk_ids(
             warnings::report(format!(
                 "IDs not checked: the project of {first} was not read: {err:#}"
             ));
-            return Ok(());
+            return Ok(removals);
         }
     };
     if !versions.is_empty() {
@@ -1000,7 +993,7 @@ pub(crate) async fn check_bulk_ids(
                     .partition(|entry| ARCHIVE_BOUND.contains(&entry.field));
                 check_bulk_versions(&project, &bound, &listed)?;
                 check_bulk_pickers(client, &project, &custom, &listed).await?;
-                check_bulk_removals(client, keys, &bound, &listed).await?;
+                removals = archived_removals(&bound, &listed);
             }
             Err(err) => warnings::report(format!("version IDs not checked: {err:#}")),
         }
@@ -1016,7 +1009,7 @@ pub(crate) async fn check_bulk_ids(
             )),
         }
     }
-    Ok(())
+    Ok(removals)
 }
 
 /// An archived version, by the field it is held in and its ID, with its name
@@ -1053,21 +1046,30 @@ async fn kept_versions(
     Ok((kept, read.missing))
 }
 
-/// Warns of each archived version that the issues `keys` would keep through a
-/// bulk edit of `edits` and `actions` (its `editedFieldsInput` and
-/// `selectedActions`) that sets, clears or removes Fix versions or Affects
-/// versions: Jira does not remove it, and a company-managed project reports the
-/// task as complete (seen live on Cloud). The issues are read only for such an
-/// edit, and one that cannot be read is warned of as not checked, not refused.
-pub(crate) async fn warn_of_bulk_kept_versions(
+/// Checks what a bulk edit of `edits` and `actions` (its `editedFieldsInput`
+/// and `selectedActions`) that sets, clears or removes Fix versions or Affects
+/// versions does to the archived versions the issues `keys` hold there.
+///
+/// Refuses one of `removals`, as [`check_bulk_ids`] returns them, that none of
+/// the issues holds in its field: Jira refuses the whole edit. Warns of each
+/// archived version the issues would keep: Jira does not remove it, and a
+/// company-managed project reports the task as complete (both seen live on
+/// Cloud). The issues are read once, and only for such an edit; one that cannot
+/// be read is warned of as not checked, and then nothing is refused.
+///
+/// # Errors
+///
+/// When Jira would refuse the edit for a removal.
+pub(crate) async fn check_bulk_held_versions(
     client: &AtlassianClient,
     keys: &[String],
     edits: &serde_json::Value,
     actions: &[String],
-) {
+    removals: &[ArchivedRemoval],
+) -> Result<()> {
     let takes = bulk_takes(edits, actions);
     if takes.is_empty() {
-        return;
+        return Ok(());
     }
     let (kept, missing) = match kept_versions(client, keys, &takes).await {
         Ok(read) => read,
@@ -1075,7 +1077,7 @@ pub(crate) async fn warn_of_bulk_kept_versions(
             warnings::report(format!(
                 "archived versions not checked: the issues were not read: {err:#}"
             ));
-            return;
+            return Ok(());
         }
     };
     if !missing.is_empty() {
@@ -1083,6 +1085,11 @@ pub(crate) async fn warn_of_bulk_kept_versions(
             "archived versions not checked: {} could not be read",
             describe_keys(&missing)
         ));
+    } else if let Some(removal) = removals
+        .iter()
+        .find(|r| !kept.contains_key(&(r.field, r.id.clone())))
+    {
+        bail!(refused_removal(removal));
     }
     for ((field, id), (name, issues)) in kept {
         let field = archive_bound_name(field);
@@ -1095,6 +1102,7 @@ pub(crate) async fn warn_of_bulk_kept_versions(
             describe_keys(&issues)
         ));
     }
+    Ok(())
 }
 
 /// Checks what a change of `key` does to the archived versions of Fix versions
@@ -1677,9 +1685,16 @@ mod tests {
         let client = client(server);
         let keys = strings(&["P-1", "P-2", "P-3"]);
         let actions = strings(actions);
-        warnings::collect(warn_of_bulk_kept_versions(&client, &keys, &edits, &actions))
-            .await
-            .1
+        let (result, warned) = warnings::collect(check_bulk_held_versions(
+            &client,
+            &keys,
+            &edits,
+            &actions,
+            &[],
+        ))
+        .await;
+        result.unwrap();
+        warned
     }
 
     #[tokio::test]
@@ -2144,7 +2159,28 @@ mod tests {
         let client = client(server);
         let keys = strings(&["P-1", "P-2"]);
         let actions = strings(actions);
-        warnings::collect(check_bulk_ids(&client, &keys, &edits, &actions)).await
+        warnings::collect(async {
+            check_bulk_ids(&client, &keys, &edits, &actions).await?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// [`bulk_check`], then the check of what the issues hold, as the callers
+    /// run them.
+    async fn bulk_checks(
+        server: &MockServer,
+        edits: serde_json::Value,
+        actions: &[&str],
+    ) -> (Result<()>, Vec<String>) {
+        let client = client(server);
+        let keys = strings(&["P-1", "P-2"]);
+        let actions = strings(actions);
+        warnings::collect(async {
+            let removals = check_bulk_ids(&client, &keys, &edits, &actions).await?;
+            check_bulk_held_versions(&client, &keys, &edits, &actions, &removals).await
+        })
+        .await
     }
 
     #[tokio::test]
@@ -2866,7 +2902,7 @@ mod tests {
                 mount_removal(&server, [current, json!([])]).await;
 
                 let edits = bulk(&[version_edit("fixVersions", option, ids)]);
-                let (result, warned) = bulk_check(&server, edits, &["fixVersions"]).await;
+                let (result, warned) = bulk_checks(&server, edits, &["fixVersions"]).await;
 
                 let err = result.unwrap_err().to_string();
                 assert!(
@@ -2877,6 +2913,12 @@ mod tests {
                     "{err}"
                 );
                 assert!(err.contains("jira version unarchive 10"), "{err}");
+                let without = if option == "REMOVE" {
+                    "dropping the entry if it lists no other"
+                } else {
+                    "`REMOVE_ALL` needs none"
+                };
+                assert!(err.contains(without), "{err}");
                 assert!(warned.is_empty(), "{warned:?}");
             }
         }
@@ -2890,10 +2932,17 @@ mod tests {
             mount_removal(&server, [json!([]), archived]).await;
 
             let edits = bulk(&[version_edit("fixVersions", option, &["10"])]);
-            let (result, warned) = bulk_check(&server, edits, &["fixVersions"]).await;
+            let (result, warned) = bulk_checks(&server, edits, &["fixVersions"]).await;
 
+            // Read once, to send it and to warn of what stays.
             result.unwrap();
-            assert!(warned.is_empty(), "{warned:?}");
+            assert_eq!(warned.len(), 1, "{warned:?}");
+            assert!(
+                warned[0].starts_with(
+                    "Fix versions keeps the archived version \"0.9\" (ID 10) on 1 issue (P-2)"
+                ),
+                "{warned:?}"
+            );
         }
     }
 
@@ -2928,7 +2977,7 @@ mod tests {
             version_edit("versions", "REMOVE_ALL", &["10"]),
         ]);
         let actions = ["fixVersions", "versions"];
-        let (result, _) = bulk_check(&server, edits, &actions).await;
+        let (result, _) = bulk_checks(&server, edits, &actions).await;
 
         let err = result.unwrap_err().to_string();
         assert!(
@@ -2945,12 +2994,12 @@ mod tests {
         for (response, warning) in [
             (
                 ResponseTemplate::new(403),
-                "removal of archived versions not checked: the issues were not read",
+                "archived versions not checked: the issues were not read",
             ),
             // `P-2` is neither returned nor found on its own.
             (
                 ok(json!({"issues": [{"id": "1", "key": "P-1", "fields": {}}]})),
-                "removal of archived versions not checked: P-2 could not be read",
+                "archived versions not checked: P-2 could not be read",
             ),
         ] {
             let server = MockServer::start().await;
@@ -2968,7 +3017,7 @@ mod tests {
                 .await;
 
             let edits = bulk(&[version_edit("fixVersions", "REMOVE_ALL", &["10"])]);
-            let (result, warned) = bulk_check(&server, edits, &["fixVersions"]).await;
+            let (result, warned) = bulk_checks(&server, edits, &["fixVersions"]).await;
 
             result.unwrap();
             assert_eq!(warned.len(), 1, "{warned:?}");
