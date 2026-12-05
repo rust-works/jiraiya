@@ -192,8 +192,8 @@ pub struct CombinedSearchSources {
 pub struct CombinedSearchResults {
     /// Merged hits from the queried products.
     pub results: Vec<CombinedSearchHit>,
-    /// Number of hits returned.
-    pub total: u32,
+    /// Number of hits returned in `results`.
+    pub returned: u32,
     /// Whether more results match than were returned.
     pub has_more: bool,
     /// Per-source counts and any partial failure details.
@@ -460,11 +460,11 @@ fn assemble_results(
 
     let has_more = jira_summary.as_ref().is_some_and(|s| s.has_more)
         || conf_summary.as_ref().is_some_and(|s| s.has_more);
-    let total = merged.len() as u32;
+    let returned = merged.len() as u32;
 
     Ok(CombinedSearchResults {
         results: merged,
-        total,
+        returned,
         has_more,
         sources: CombinedSearchSources {
             jira: jira_summary,
@@ -1073,7 +1073,7 @@ mod tests {
         let rel = search_all(&client, &default_opts("login")).await.unwrap();
         let ids: Vec<_> = rel.results.iter().map(|h| h.id.as_str()).collect();
         assert_eq!(ids, ["PROJ-1", "100", "PROJ-2"]);
-        assert_eq!(rel.total, 3);
+        assert_eq!(rel.returned, 3);
         assert!(!rel.has_more);
         assert_eq!(rel.results[0].source, SearchSource::Jira);
         assert_eq!(rel.results[0].content_type, "issue");
@@ -1125,7 +1125,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(limited.total, 2);
+        assert_eq!(limited.returned, 2);
         assert!(limited.has_more);
         assert!(limited.sources.jira.as_ref().unwrap().has_more);
         assert!(!limited.sources.confluence.as_ref().unwrap().has_more);
@@ -1154,7 +1154,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(res.total, 1);
+        assert_eq!(res.returned, 1);
         assert!(res.sources.jira.is_some());
         assert!(res.sources.confluence.is_none());
         assert_eq!(res.results[0].excerpt, None);
@@ -1198,7 +1198,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(res.total, 1);
+        assert_eq!(res.returned, 1);
         assert!(res.sources.jira.is_none());
         let conf = res.sources.confluence.unwrap();
         assert_eq!(conf.returned, 1);
@@ -1226,7 +1226,7 @@ mod tests {
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let (res, warned) = warnings::collect(search_all(&client, &default_opts("only"))).await;
         let res = res.unwrap();
-        assert_eq!(res.total, 1);
+        assert_eq!(res.returned, 1);
         assert_eq!(res.results[0].id, "P-1");
         assert!(res.sources.confluence.as_ref().unwrap().error.is_some());
         assert_eq!(warned.len(), 1);
@@ -1250,7 +1250,7 @@ mod tests {
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let (res, warned) = warnings::collect(search_all(&client, &default_opts("only"))).await;
         let res = res.unwrap();
-        assert_eq!(res.total, 1);
+        assert_eq!(res.returned, 1);
         assert_eq!(res.results[0].id, "77");
         assert!(res.sources.jira.as_ref().unwrap().error.is_some());
         assert_eq!(warned.len(), 1);
