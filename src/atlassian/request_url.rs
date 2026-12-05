@@ -353,8 +353,8 @@ mod builder_tests {
     use crate::atlassian::confluence_api::ConfluenceApi;
     use crate::atlassian::confluence_api::OnReplies;
     use crate::atlassian::confluence_types::{
-        CommentKind, CopyDestination, CopyOptions, CrossSpaceMove, MovePosition, TitleOptions,
-        WatchTarget,
+        CommentKind, CopyDestination, CopyOptions, CrossSpaceMove, MovePosition,
+        RestrictionReadOptions, TitleOptions, WatchTarget,
     };
     use crate::atlassian::jira_types::{FieldSelection, WorklogWriteOptions};
 
@@ -959,8 +959,8 @@ mod builder_tests {
         );
         sends!(
             s,
-            api.get_content_restrictions(RAW),
-            format!("GET {content}/restriction")
+            api.get_content_restrictions(RAW, RestrictionReadOptions::default()),
+            format!("GET {content}/restriction?expand=restrictions.user,restrictions.group,content&limit=100")
         );
         sends!(
             s,
@@ -1085,7 +1085,11 @@ mod builder_tests {
                 api.copy_page_hierarchy(bad, "1", CopyOptions::default(), &TitleOptions::default())
             );
             rejects!(s, bad, api.get_long_task(bad));
-            rejects!(s, bad, api.get_content_restrictions(bad));
+            rejects!(
+                s,
+                bad,
+                api.get_content_restrictions(bad, RestrictionReadOptions::default())
+            );
             rejects!(
                 s,
                 bad,

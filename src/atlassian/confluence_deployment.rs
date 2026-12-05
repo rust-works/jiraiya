@@ -138,6 +138,7 @@ mod tests {
     use crate::atlassian::auth::AtlassianAuth;
     use crate::atlassian::confluence_api::{ConfluenceApi, ContentRemoval, OnReplies, StaleQuery};
     use crate::atlassian::confluence_task::{TaskFilter, TaskQuery, TaskStatus};
+    use crate::atlassian::confluence_types::RestrictionReadOptions;
     use crate::atlassian::confluence_types::{
         CommentKind, ConfluenceAttachment, ConfluenceContentType, ConfluenceUpdateBody,
         ConfluenceUpdateRequest, ConfluenceUpdateVersion, ConfluenceVersionRestoreParams,
@@ -736,7 +737,11 @@ mod tests {
             .resolve_restriction("12345", "read", Some("000000000000000000000abc"), None)
             .await
             .unwrap();
-        refused!(s, |c| c.get_content_restrictions("12345"), CloudOnly);
+        refused!(
+            s,
+            |c| c.get_content_restrictions("12345", RestrictionReadOptions::default()),
+            CloudOnly
+        );
         refused!(
             s,
             |c| c.resolve_restriction("12345", "read", Some("abc"), None),
