@@ -2049,11 +2049,13 @@ pub fn check_page_title(title: &str) -> Result<()> {
     Ok(())
 }
 
-/// The status and space of a page, folder or blog post, from the v2 read of
-/// its type (`GET /wiki/api/v2/{pages,folders,blogposts}/{id}`). The
+/// The status, space and title of a page, folder or blog post, from the v2
+/// read of its type (`GET /wiki/api/v2/{pages,folders,blogposts}/{id}`). The
 /// collection that has it says what it is.
 #[derive(Deserialize)]
 pub(crate) struct ConfluenceV2ContentState {
+    #[serde(default)]
+    pub(crate) title: Option<String>,
     pub(crate) status: String,
     #[serde(rename = "spaceId")]
     pub(crate) space_id: String,
@@ -2142,6 +2144,8 @@ pub(crate) struct ConfluenceContentSpaceResponse {
     /// `page`, `folder`, `blogpost`, `whiteboard`, ...
     #[serde(rename = "type", default)]
     pub(crate) content_type: Option<String>,
+    #[serde(default)]
+    pub(crate) title: Option<String>,
     #[serde(default)]
     pub(crate) status: Option<String>,
     /// Trashed content has none.

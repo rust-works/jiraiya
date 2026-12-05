@@ -8,7 +8,10 @@
 # documents and when they were read are in docs/oauth.md). Any other row says
 # why it is an assumption. Nothing compares this file
 # with the published documents. A `{name}` in a path stands for one segment.
+# In test builds, a request for a Cloud operation with no row fails its test
+# (scopes.rs).
 jira-platform	GET	/rest/api/3/attachment/content/{id}	read:jira-work	spec
+jira-platform	GET	/rest/api/3/attachment/{id}	read:jira-work	spec
 jira-platform	DELETE	/rest/api/3/attachment/{id}	write:jira-work	spec
 jira-platform	POST	/rest/api/3/bulk/issues/delete	write:jira-work	spec
 jira-platform	GET	/rest/api/3/bulk/issues/fields	read:jira-work	spec
@@ -21,6 +24,7 @@ jira-platform	POST	/rest/api/3/bulk/issues/watch	write:jira-work	spec
 jira-platform	GET	/rest/api/3/bulk/queue/{taskId}	read:jira-work	spec
 jira-platform	POST	/rest/api/3/changelog/bulkfetch	read:jira-work	spec
 jira-platform	POST	/rest/api/3/component	manage:jira-project	spec
+jira-platform	GET	/rest/api/3/component/{id}	read:jira-work	spec
 jira-platform	PUT	/rest/api/3/component/{id}	manage:jira-project	spec
 jira-platform	DELETE	/rest/api/3/component/{id}	manage:jira-project	spec
 jira-platform	GET	/rest/api/3/field	read:jira-work	spec
@@ -52,24 +56,30 @@ jira-platform	POST	/rest/api/3/issue/{issueIdOrKey}/attachments	write:jira-work	
 jira-platform	GET	/rest/api/3/issue/{issueIdOrKey}/changelog	read:jira-work	spec
 jira-platform	GET	/rest/api/3/issue/{issueIdOrKey}/comment	read:jira-work	spec
 jira-platform	POST	/rest/api/3/issue/{issueIdOrKey}/comment	write:jira-work	spec
+jira-platform	GET	/rest/api/3/issue/{issueIdOrKey}/comment/{id}	read:jira-work	spec
 jira-platform	PUT	/rest/api/3/issue/{issueIdOrKey}/comment/{id}	write:jira-work	spec
 jira-platform	DELETE	/rest/api/3/issue/{issueIdOrKey}/comment/{id}	write:jira-work	spec
 jira-platform	GET	/rest/api/3/issue/{issueIdOrKey}/editmeta	read:jira-work	spec
 jira-platform	POST	/rest/api/3/issue/{issueIdOrKey}/notify	write:jira-work	spec
 jira-platform	GET	/rest/api/3/issue/{issueIdOrKey}/remotelink	read:jira-work	spec
 jira-platform	POST	/rest/api/3/issue/{issueIdOrKey}/remotelink	write:jira-work	spec
+jira-platform	GET	/rest/api/3/issue/{issueIdOrKey}/remotelink/{linkId}	read:jira-work	spec
 jira-platform	DELETE	/rest/api/3/issue/{issueIdOrKey}/remotelink/{linkId}	write:jira-work	spec
 jira-platform	GET	/rest/api/3/issue/{issueIdOrKey}/transitions	read:jira-work	spec
 jira-platform	POST	/rest/api/3/issue/{issueIdOrKey}/transitions	write:jira-work	spec
 jira-platform	GET	/rest/api/3/issue/{issueIdOrKey}/votes	read:jira-work	spec
+jira-platform	POST	/rest/api/3/issue/{issueIdOrKey}/votes	write:jira-work	spec
+jira-platform	DELETE	/rest/api/3/issue/{issueIdOrKey}/votes	write:jira-work	spec
 jira-platform	GET	/rest/api/3/issue/{issueIdOrKey}/watchers	read:jira-work	spec
 jira-platform	POST	/rest/api/3/issue/{issueIdOrKey}/watchers	write:jira-work	spec
 jira-platform	DELETE	/rest/api/3/issue/{issueIdOrKey}/watchers	write:jira-work	spec
 jira-platform	GET	/rest/api/3/issue/{issueIdOrKey}/worklog	read:jira-work	spec
 jira-platform	POST	/rest/api/3/issue/{issueIdOrKey}/worklog	write:jira-work	spec
+jira-platform	GET	/rest/api/3/issue/{issueIdOrKey}/worklog/{id}	read:jira-work	spec
 jira-platform	PUT	/rest/api/3/issue/{issueIdOrKey}/worklog/{id}	write:jira-work	spec
 jira-platform	DELETE	/rest/api/3/issue/{issueIdOrKey}/worklog/{id}	write:jira-work	spec
 jira-platform	POST	/rest/api/3/issueLink	write:jira-work	spec
+jira-platform	GET	/rest/api/3/issueLink/{linkId}	read:jira-work	spec
 jira-platform	DELETE	/rest/api/3/issueLink/{linkId}	write:jira-work	spec
 jira-platform	GET	/rest/api/3/issueLinkType	read:jira-work	spec
 jira-platform	POST	/rest/api/3/jql/parse	read:jira-work	spec
@@ -102,6 +112,7 @@ jira-software	GET	/rest/agile/1.0/board	read:board-scope:jira-software read:proj
 jira-software	GET	/rest/agile/1.0/board/{boardId}/backlog	read:board-scope:jira-software read:issue-details:jira	spec
 jira-software	GET	/rest/agile/1.0/board/{boardId}/configuration	read:board-scope.admin:jira-software read:project:jira	spec
 jira-software	GET	/rest/agile/1.0/board/{boardId}/epic	read:epic:jira-software	spec
+jira-software	GET	/rest/agile/1.0/board/{boardId}/issue	read:board-scope:jira-software read:issue-details:jira	spec
 jira-software	POST	/rest/agile/1.0/board/{boardId}/issue	write:board-scope:jira-software	spec
 jira-software	GET	/rest/agile/1.0/board/{boardId}/sprint	read:sprint:jira-software	spec
 jira-software	PUT	/rest/agile/1.0/issue/rank	write:issue:jira-software	spec
@@ -121,6 +132,7 @@ confluence-v1	PUT	/wiki/rest/api/content/{id}	write:confluence-content	assumed: 
 confluence-v1	DELETE	/wiki/rest/api/content/{id}	write:confluence-content	assumed: not in the published spec; as above
 confluence-v1	POST	/wiki/rest/api/content/{id}/child/attachment	write:confluence-file	spec
 confluence-v1	POST	/wiki/rest/api/content/{id}/child/attachment/{attachmentId}/data	write:confluence-file	spec
+confluence-v1	GET	/wiki/rest/api/content/{id}/child/attachment/{attachmentId}/download	readonly:content.attachment:confluence	spec
 confluence-v1	GET	/wiki/rest/api/content/{id}/child/comment	read:confluence-content.all	assumed: not in the published spec; as above
 confluence-v1	POST	/wiki/rest/api/content/{id}/copy	write:confluence-content	spec
 confluence-v1	POST	/wiki/rest/api/content/{id}/label	write:confluence-content	spec
@@ -132,6 +144,7 @@ confluence-v1	PUT	/wiki/rest/api/content/{id}/restriction/byOperation/{operation
 confluence-v1	DELETE	/wiki/rest/api/content/{id}/restriction/byOperation/{operationKey}/byGroupId/{groupId}	write:confluence-content	spec
 confluence-v1	GET	/wiki/rest/api/content/{id}/restriction/byOperation/{operationKey}/user	read:confluence-content.all	spec
 confluence-v1	PUT	/wiki/rest/api/content/{id}/restriction/byOperation/{operationKey}/user	write:confluence-content	spec
+confluence-v1	DELETE	/wiki/rest/api/content/{id}/restriction/byOperation/{operationKey}/user	write:confluence-content	spec
 confluence-v1	POST	/wiki/rest/api/content/{id}/version	write:confluence-content	spec
 confluence-v1	PUT	/wiki/rest/api/content/{pageId}/move/{position}/{targetId}	write:confluence-content	spec
 confluence-v1	GET	/wiki/rest/api/group/by-id	read:confluence-groups	spec
@@ -150,7 +163,10 @@ confluence-v1	POST	/wiki/rest/api/user/watch/content/{contentId}	write:confluenc
 confluence-v1	DELETE	/wiki/rest/api/user/watch/content/{contentId}	write:confluence-content	spec
 confluence-v1	GET	/wiki/rest/api/user/watch/label/{labelName}	read:confluence-content.summary	spec
 confluence-v1	POST	/wiki/rest/api/user/watch/label/{labelName}	write:confluence-content	spec
+confluence-v1	DELETE	/wiki/rest/api/user/watch/label/{labelName}	write:confluence-content	spec
 confluence-v1	GET	/wiki/rest/api/user/watch/space/{spaceKey}	read:confluence-content.summary	spec
+confluence-v1	POST	/wiki/rest/api/user/watch/space/{spaceKey}	write:confluence-content	spec
+confluence-v1	DELETE	/wiki/rest/api/user/watch/space/{spaceKey}	write:confluence-content	spec
 confluence-v2	GET	/wiki/api/v2/attachments/{id}	read:attachment:confluence	spec
 confluence-v2	DELETE	/wiki/api/v2/attachments/{id}	delete:attachment:confluence	spec
 confluence-v2	GET	/wiki/api/v2/blogposts	read:page:confluence	spec
@@ -159,9 +175,17 @@ confluence-v2	GET	/wiki/api/v2/blogposts/{id}	read:page:confluence	spec
 confluence-v2	PUT	/wiki/api/v2/blogposts/{id}	write:page:confluence	spec
 confluence-v2	DELETE	/wiki/api/v2/blogposts/{id}	delete:page:confluence	spec
 confluence-v2	GET	/wiki/api/v2/blogposts/{id}/attachments	read:attachment:confluence	spec
+confluence-v2	GET	/wiki/api/v2/blogposts/{id}/footer-comments	read:comment:confluence	spec
 confluence-v2	GET	/wiki/api/v2/blogposts/{id}/inline-comments	read:comment:confluence	spec
 confluence-v2	GET	/wiki/api/v2/blogposts/{id}/labels	read:page:confluence	spec
 confluence-v2	GET	/wiki/api/v2/blogposts/{id}/versions	read:page:confluence	spec
+confluence-v2	GET	/wiki/api/v2/custom-content/{id}/attachments	read:attachment:confluence	spec
+confluence-v2	GET	/wiki/api/v2/databases/{id}	read:database:confluence	spec
+confluence-v2	GET	/wiki/api/v2/databases/{id}/ancestors	read:content.metadata:confluence	spec
+confluence-v2	GET	/wiki/api/v2/databases/{id}/direct-children	read:hierarchical-content:confluence	spec
+confluence-v2	GET	/wiki/api/v2/embeds/{id}	read:embed:confluence	spec
+confluence-v2	GET	/wiki/api/v2/embeds/{id}/ancestors	read:content.metadata:confluence	spec
+confluence-v2	GET	/wiki/api/v2/embeds/{id}/direct-children	read:hierarchical-content:confluence	spec
 confluence-v2	POST	/wiki/api/v2/folders	write:folder:confluence	spec
 confluence-v2	GET	/wiki/api/v2/folders/{id}	read:folder:confluence	spec
 confluence-v2	DELETE	/wiki/api/v2/folders/{id}	delete:folder:confluence	spec
@@ -178,6 +202,7 @@ confluence-v2	GET	/wiki/api/v2/inline-comments/{comment-id}	read:comment:conflue
 confluence-v2	PUT	/wiki/api/v2/inline-comments/{comment-id}	write:comment:confluence	spec
 confluence-v2	DELETE	/wiki/api/v2/inline-comments/{comment-id}	delete:comment:confluence	spec
 confluence-v2	GET	/wiki/api/v2/inline-comments/{id}/children	read:comment:confluence	spec
+confluence-v2	GET	/wiki/api/v2/inline-comments/{id}/versions/{version-number}	read:comment:confluence	spec
 confluence-v2	POST	/wiki/api/v2/pages	write:page:confluence	spec
 confluence-v2	GET	/wiki/api/v2/pages/{id}	read:page:confluence	spec
 confluence-v2	PUT	/wiki/api/v2/pages/{id}	write:page:confluence	spec
@@ -189,6 +214,8 @@ confluence-v2	GET	/wiki/api/v2/pages/{id}/footer-comments	read:comment:confluenc
 confluence-v2	GET	/wiki/api/v2/pages/{id}/inline-comments	read:comment:confluence	spec
 confluence-v2	GET	/wiki/api/v2/pages/{id}/labels	read:page:confluence	spec
 confluence-v2	GET	/wiki/api/v2/pages/{id}/versions	read:page:confluence	spec
+confluence-v2	GET	/wiki/api/v2/slides/{id}/ancestors	read:content.metadata:confluence	assumed: not in the published spec (an undocumented endpoint); the scope the same listing of every other container needs
+confluence-v2	GET	/wiki/api/v2/slides/{id}/direct-children	read:hierarchical-content:confluence	assumed: not in the published spec (an undocumented endpoint); the scope the same listing of every other container needs
 confluence-v2	GET	/wiki/api/v2/spaces	read:space:confluence	spec
 confluence-v2	GET	/wiki/api/v2/spaces/{id}	read:space:confluence	spec
 confluence-v2	GET	/wiki/api/v2/spaces/{id}/blogposts	read:page:confluence	spec
@@ -198,3 +225,6 @@ confluence-v2	GET	/wiki/api/v2/spaces/{id}/pages	read:page:confluence	spec
 confluence-v2	GET	/wiki/api/v2/tasks	read:task:confluence	spec
 confluence-v2	GET	/wiki/api/v2/tasks/{id}	read:task:confluence	spec
 confluence-v2	PUT	/wiki/api/v2/tasks/{id}	write:task:confluence	spec
+confluence-v2	GET	/wiki/api/v2/whiteboards/{id}	read:whiteboard:confluence	spec
+confluence-v2	GET	/wiki/api/v2/whiteboards/{id}/ancestors	read:content.metadata:confluence	spec
+confluence-v2	GET	/wiki/api/v2/whiteboards/{id}/direct-children	read:hierarchical-content:confluence	spec

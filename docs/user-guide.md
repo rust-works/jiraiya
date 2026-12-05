@@ -2701,7 +2701,9 @@ Error: 34567890 is a folder, not a page: use `confluence folder delete` for a fo
 the same, without asking for either type again. `confluence download` takes a
 current folder, whiteboard or the like as its root; given one with `--blog`, or
 one that is trashed or archived, it says that only a current one is downloaded,
-and without the flag. `children` and `move` take a folder as it is.
+and without the flag. `children` and `move` take a folder as it is. A default
+[OAuth login](oauth.md#scopes-the-default-set-leaves-out) lacks the scopes to
+take a whiteboard, database or embed as a download's root.
 
 As above, these requests follow only a failure (a 404 or 400). An ID that is no
 content's, content of another kind, or a lookup that Confluence refuses or fails
