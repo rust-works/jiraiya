@@ -151,6 +151,7 @@ mod content_state;
 mod delete_target;
 mod owner;
 mod rendered;
+mod restriction_grant;
 mod restrictions;
 mod server_dc;
 mod templates;
@@ -176,6 +177,7 @@ pub use delete_target::{
     RestrictionRemovalTarget,
 };
 pub use owner::{owner_unchanged_message, OwnerChange};
+pub use restriction_grant::RestrictionGrantPlan;
 pub(crate) use restrictions::content_noun;
 pub use templates::TemplatePage;
 
@@ -3758,7 +3760,8 @@ impl ConfluenceApi {
         Ok(ResolvedRestriction { url, subject })
     }
 
-    /// Grants a resolved restriction.
+    /// Grants a resolved restriction, and nothing else: see
+    /// [`Self::plan_restriction_grant`] for keeping the caller's own access.
     ///
     /// `PUT /wiki/rest/api/content/{id}/restriction/byOperation/{op}/{user?accountId=…|byGroupId/…}`.
     pub async fn grant_restriction(&self, restriction: &ResolvedRestriction) -> Result<()> {
@@ -3784,7 +3787,10 @@ impl ConfluenceApi {
     /// Grants a user or group a restriction for an operation (`read`/`update`)
     /// on a Confluence page, and returns the subject it resolved.
     ///
-    /// See [`Self::resolve_restriction`] and [`Self::grant_restriction`].
+    /// See [`Self::resolve_restriction`] and [`Self::grant_restriction`]: this
+    /// one grant is all that is sent, which can leave the caller unable to
+    /// edit. [`Self::plan_restriction_grant`] grants what keeps the caller's
+    /// access too, as the commands and tools do.
     pub async fn grant_content_restriction(
         &self,
         content_id: &str,

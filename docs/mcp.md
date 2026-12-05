@@ -1204,6 +1204,16 @@ These behave as the CLI does:
   when there is nothing to change sends nothing and adds `changed: false` and a
   `message` to `status: ok`. Confluence refuses a change that would remove the
   caller's own edit access, and none of them can override that.
+- `confluence_restriction_grant` keeps the caller from being shut out, as
+  `confluence restriction grant` does: where the operation has no user or group
+  yet and the one named is not the caller, the caller is granted it first, and
+  the first `read` restriction on content not restricted for editing grants the
+  caller `update` first. A `message` says what the caller was granted too. A
+  user or group already named is sent nothing, and the result adds
+  `changed: false` and a `message`. A dry run returns the `outcome` and the
+  `requests` it would send, in order, as `method` and `path`. If a grant fails
+  after one to the caller was made, the error says that the caller's stays.
+  Content that is missing or in the trash fails the call.
 - `confluence_restriction_revoke` reads what the content is and whether the
   restriction is in place first. When it is not, nothing is sent, and the
   result adds `changed: false` and a `message` to `status: ok`. A user is not
@@ -1276,8 +1286,8 @@ These tools accept `dry_run`, mirroring the CLI's `--dry-run`: `jira_create`,
 `confluence_blog_restore`, `confluence_comment_delete`,
 `confluence_comment_reanchor`, `confluence_attachment_delete`,
 `confluence_label_remove`, `confluence_watcher_remove`,
-`confluence_restriction_revoke`, `confluence_access_set`,
-`confluence_access_revoke`, `confluence_folder_create`,
+`confluence_restriction_grant`, `confluence_restriction_revoke`,
+`confluence_access_set`, `confluence_access_revoke`, `confluence_folder_create`,
 `confluence_folder_delete`, `confluence_folder_restore`,
 `confluence_status_set`, `confluence_status_clear`, `confluence_archive` and the
 seven [`confluence_bulk_*`](#confluence-bulk-changes-confluence_bulk_) tools,
@@ -1423,6 +1433,7 @@ where that call would fail before writing. These read from the site:
 | `confluence_attachment_delete`  | the attachment                                                                                                                                                                                                    |
 | `confluence_label_remove`       | the page's or blog post's labels                                                                                                                                                                                  |
 | `confluence_watcher_remove`     | the watch                                                                                                                                                                                                         |
+| `confluence_restriction_grant`  | the group, when one is given; your account; a user named other than you; the content's restrictions; a page, blog post or folder that may be in the trash                                                          |
 | `confluence_restriction_revoke` | the content; the restriction; the group, when one is given; a page, blog post or folder that may be in the trash                                                                                                  |
 | `confluence_access_set`         | the general access, trying each content type until one has the ID                                                                                                                                                 |
 | `confluence_access_revoke`      | the general access, as above; the group, when one is given; how it is listed                                                                                                                                      |

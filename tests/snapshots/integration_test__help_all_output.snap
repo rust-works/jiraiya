@@ -1591,6 +1591,7 @@ Options:
       --operation <OPERATION>    Operation the restriction applies to [possible values: read, update]
       --account-id <ACCOUNT_ID>  Atlassian `accountId` of the user. Mutually exclusive with `--group`
       --group <GROUP>            Group ID or name; a name is looked up to find its ID (see `confluence group search`). Mutually exclusive with `--account-id`
+      --dry-run                  Prints what would be granted, to you as well, without granting it. Makes the reads the grant makes
   -h, --help                     Print help (see more with '--help')
 
 

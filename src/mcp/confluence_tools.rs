@@ -82,6 +82,7 @@ use super::confluence_template_tools::{run_create_tool, ConfluenceCreateToolPara
 use super::content_input::{name_blank_comment_file, require_content_input, resolve_content_input};
 use super::dry_run::{
     dry_run_deletes_yaml, dry_run_no_change_yaml, dry_run_outcome_yaml, dry_run_request_yaml,
+    dry_run_requests_yaml,
 };
 use super::error::tool_error;
 use super::local_path::resolve_local_path;
@@ -580,6 +581,10 @@ pub struct ConfluenceRestrictionSubjectParams {
     /// be set.
     #[serde(default)]
     pub group: Option<String>,
+    /// When true, make the reads the grant makes and return the requests it
+    /// would send, in order, without granting anything. Defaults to `false`.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 /// Parameters for the `confluence_restriction_revoke` tool.
@@ -2942,14 +2947,28 @@ pub async fn remove_watcher_result(
     to_yaml(&serde_json::json!({ "watching": false }))
 }
 
+/// What a restriction grant or revocation says besides `status: ok`.
+enum RestrictionNote {
+    /// Nothing.
+    None,
+    /// Nothing was sent, for this reason: adds `changed: false` and it as the
+    /// `message`.
+    Unchanged(String),
+    /// What the change did besides, as the `message`.
+    Besides(String),
+}
+
 /// The YAML a restriction grant or revocation returns: `{status: ok}`, with
-/// `group: {id, name}` when a group was looked up. `unchanged`, saying why
-/// nothing was sent, adds `changed: false` and that `message`.
-fn restriction_result(subject: &RestrictionSubject, unchanged: Option<String>) -> Result<String> {
+/// `group: {id, name}` when a group was looked up, and what `note` adds.
+fn restriction_result(subject: &RestrictionSubject, note: RestrictionNote) -> Result<String> {
     let mut result = serde_json::json!({ "status": "ok" });
-    if let Some(message) = unchanged {
-        result["changed"] = false.into();
-        result["message"] = message.into();
+    match note {
+        RestrictionNote::None => {}
+        RestrictionNote::Unchanged(message) => {
+            result["changed"] = false.into();
+            result["message"] = message.into();
+        }
+        RestrictionNote::Besides(message) => result["message"] = message.into(),
     }
     add_group(&mut result, subject);
     to_yaml(&result)
@@ -2962,19 +2981,58 @@ fn add_group(result: &mut serde_json::Value, subject: &RestrictionSubject) {
     }
 }
 
-/// Grants a user or group a content restriction and returns YAML `{status: ok}`
-/// (with the group it resolved, for a group).
+/// Grants a user or group a content restriction, with what keeps the caller's
+/// own access ([`ConfluenceApi::plan_restriction_grant`]), and returns YAML
+/// `{status: ok}` (with the group it resolved, for a group). A `message` says
+/// what the caller was granted too. For a user or group already named,
+/// nothing is sent and the result says `changed: false`.
+///
+/// A dry run makes the same reads, and says what would be granted by which
+/// requests, or that nothing would be.
 pub async fn grant_restriction_result(
     api: &ConfluenceApi,
     content_id: &str,
     operation: &str,
     account_id: Option<&str>,
     group: Option<&str>,
+    dry_run: bool,
 ) -> Result<String> {
-    let subject = api
-        .grant_content_restriction(content_id, operation, account_id, group)
+    let plan = api
+        .plan_restriction_grant(content_id, operation, account_id, group)
         .await?;
-    restriction_result(&subject, None)
+    let who = plan.subject().label();
+    if plan.is_in_place() {
+        let none = format!(
+            "{} already has the {operation} restriction for {who}",
+            capitalised(plan.content())
+        );
+        return if dry_run {
+            dry_run_no_change_yaml(format!("{none}; nothing would be granted."))
+        } else {
+            restriction_result(
+                plan.subject(),
+                RestrictionNote::Unchanged(format!("{none}; nothing was granted.")),
+            )
+        };
+    }
+    if dry_run {
+        let besides = plan
+            .foretold()
+            .map_or_else(String::new, |said| format!(": {said}"));
+        return dry_run_requests_yaml(
+            format!(
+                "The {operation} restriction on {} would be granted to {who}{besides}.",
+                plan.content()
+            ),
+            "PUT",
+            plan.urls().map(request_path).collect(),
+        );
+    }
+    api.apply_restriction_grant(&plan).await?;
+    let note = plan.granted_too().map_or(RestrictionNote::None, |said| {
+        RestrictionNote::Besides(format!("{}.", capitalised(&said)))
+    });
+    restriction_result(plan.subject(), note)
 }
 
 /// Revokes a user's or group's content restriction and returns YAML
@@ -3017,7 +3075,7 @@ pub async fn revoke_restriction_result(
         } else {
             restriction_result(
                 &restriction.subject,
-                Some(format!("{none}; nothing was revoked.")),
+                RestrictionNote::Unchanged(format!("{none}; nothing was revoked.")),
             )
         };
     }
@@ -3033,7 +3091,7 @@ pub async fn revoke_restriction_result(
         );
     }
     api.revoke_restriction(&restriction).await?;
-    restriction_result(&restriction.subject, None)
+    restriction_result(&restriction.subject, RestrictionNote::None)
 }
 
 /// Sets the general access of content.
@@ -3925,9 +3983,20 @@ impl JiraiyaServer {
                        post or folder. `operation` is `\"read\"` or `\"update\"`; supply exactly one of \
                        `account_id` or `group`. `group` is a group ID or name; a name is \
                        looked up, and must match exactly one group (find it with \
-                       `confluence_group_search`). Returns YAML `{status: ok}`, plus \
-                       `group: {id, name}` for a group. Mirrors \
-                       `jiraiya confluence restriction grant`.",
+                       `confluence_group_search`). Keeps the caller from being shut out: \
+                       where the operation has no user or group yet and another is named, \
+                       the caller is granted it first, and the first `read` restriction on \
+                       content not restricted for editing grants the caller `update` first, \
+                       since someone a view restriction names can edit only if an edit \
+                       restriction names them too. Reads the content's restrictions, the \
+                       caller and a user named other than the caller before granting. \
+                       Returns YAML `{status: ok}`, plus `group: {id, name}` for a group and \
+                       a `message` when the caller was granted something too; when already \
+                       named nothing is sent, and the result adds `changed: false` and a \
+                       `message`. Set `dry_run: true` to make the same reads and return \
+                       the `outcome` and the `requests` that would be sent, or \
+                       `changed: false`, without granting anything. Mirrors \
+                       `jiraiya confluence restriction grant` (and `--dry-run`).",
         annotations(
             title = "Grant Confluence page restriction",
             read_only_hint = false,
@@ -3949,12 +4018,13 @@ impl JiraiyaServer {
                 &params.operation,
                 params.account_id.as_deref(),
                 params.group.as_deref(),
+                params.dry_run,
             )
             .await
         })
         .await
-        .map_err(tool_error)?;
-        Ok(write_result(false, yaml))
+        .map_err(tool_error_or_cancelled)?;
+        Ok(write_result(params.dry_run, yaml))
     }
 
     /// Tool: revoke a user/group restriction for an operation.
@@ -16251,28 +16321,148 @@ mod tests {
         assert!(error.message.contains("404"), "{}", error.message);
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn confluence_restriction_grant_handler_success() {
-        let _lock = env_lock();
+    /// A site where the caller is `0000000000000000000acc01` and content
+    /// `12345` is a page with these view and edit users, which accepts every
+    /// grant.
+    async fn grant_site(view: &[&str], edit: &[&str]) -> wiremock::MockServer {
         let srv = wiremock::MockServer::start().await;
-        wiremock::Mock::given(wiremock::matchers::method("PUT"))
-            .and(wiremock::matchers::path(
-                "/wiki/rest/api/content/12345/restriction/byOperation/update/user",
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/rest/api/user/current"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"accountId": "0000000000000000000acc01", "displayName": "Me"}),
             ))
+            .mount(&srv)
+            .await;
+        let entry = |operation: &str, ids: &[&str]| {
+            let users: Vec<_> = ids
+                .iter()
+                .map(|id| serde_json::json!({"accountId": id}))
+                .collect();
+            serde_json::json!({
+                "operation": operation,
+                "restrictions": {"user": {"results": users}, "group": {"results": []}},
+                "content": {"type": "page"}
+            })
+        };
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/wiki/rest/api/content/12345/restriction",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"results": [entry("read", view), entry("update", edit)]}),
+            ))
+            .mount(&srv)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
             .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
             .mount(&srv)
             .await;
+        srv
+    }
+
+    fn grant_params(operation: &str, dry_run: bool) -> ConfluenceRestrictionSubjectParams {
+        ConfluenceRestrictionSubjectParams {
+            content_id: "12345".to_string(),
+            operation: operation.to_string(),
+            account_id: Some("0000000000000000000acc01".to_string()),
+            group: None,
+            dry_run,
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_restriction_grant_handler_success() {
+        let _lock = env_lock();
+        let srv = grant_site(&[], &[]).await;
         let _env = EnvGuard::set(&srv.uri());
         let result = make_server()
-            .confluence_restriction_grant(Parameters(ConfluenceRestrictionSubjectParams {
-                content_id: "12345".to_string(),
-                operation: "update".to_string(),
-                account_id: Some("0000000000000000000acc01".to_string()),
-                group: None,
-            }))
+            .confluence_restriction_grant(Parameters(grant_params("update", false)))
             .await
             .unwrap();
         assert!(!result.is_error.unwrap_or(false));
+        assert_eq!(text_content(&result), "---\nstatus: ok");
+        assert_eq!(crate::test_support::writes_sent(&srv).await.len(), 1);
+    }
+
+    /// rust-works/jiraiya#805: restricting viewing to the caller keeps the
+    /// caller editing, and the dry run says so.
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_restriction_grant_handler_keeps_the_caller_editing() {
+        let _lock = env_lock();
+        let srv = grant_site(&[], &[]).await;
+        let _env = EnvGuard::set(&srv.uri());
+        let at = "/wiki/rest/api/content/12345/restriction/byOperation";
+        let query = "user?accountId=0000000000000000000acc01";
+
+        let preview = make_server()
+            .confluence_restriction_grant(Parameters(grant_params("read", true)))
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_norway::from_str::<serde_json::Value>(&text_content(&preview)).unwrap(),
+            serde_json::json!({
+                "dry_run": true,
+                "outcome": "The read restriction on page 12345 would be granted to user \
+                            0000000000000000000acc01: you are granted update too, so that you can \
+                            still edit.",
+                "requests": [
+                    {"method": "PUT", "path": format!("{at}/update/{query}")},
+                    {"method": "PUT", "path": format!("{at}/read/{query}")},
+                ]
+            })
+        );
+        assert!(crate::test_support::writes_sent(&srv).await.is_empty());
+
+        let result = make_server()
+            .confluence_restriction_grant(Parameters(grant_params("read", false)))
+            .await
+            .unwrap();
+        assert_eq!(
+            text_content(&result),
+            "---\nmessage: You were granted update too.\nstatus: ok"
+        );
+        assert_eq!(crate::test_support::writes_sent(&srv).await.len(), 2);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_restriction_grant_handler_sends_nothing_already_there() {
+        let _lock = env_lock();
+        let srv = grant_site(&["0000000000000000000acc01"], &[]).await;
+        let _env = EnvGuard::set(&srv.uri());
+        for (dry_run, outcome) in [(true, "would be granted"), (false, "was granted")] {
+            let result = make_server()
+                .confluence_restriction_grant(Parameters(grant_params("read", dry_run)))
+                .await
+                .unwrap();
+            let said: serde_json::Value = serde_norway::from_str(&text_content(&result)).unwrap();
+            assert_eq!(said["changed"], false, "{said}");
+            let message = said[if dry_run { "outcome" } else { "message" }]
+                .as_str()
+                .unwrap();
+            assert_eq!(
+                message,
+                format!(
+                    "Page 12345 already has the read restriction for user \
+                     0000000000000000000acc01; nothing {outcome}."
+                )
+            );
+        }
+        assert!(crate::test_support::writes_sent(&srv).await.is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_cancelled_restriction_grant_sends_nothing() {
+        let _lock = env_lock();
+        let srv = grant_site(&[], &[]).await;
+        let _env = EnvGuard::set(&srv.uri());
+        let error = crate::atlassian::interrupt::scope(
+            crate::atlassian::interrupt::test_support::cancelled(),
+            make_server().confluence_restriction_grant(Parameters(grant_params("read", false))),
+        )
+        .await
+        .unwrap_err();
+        assert!(crate::mcp::cancel::is_cancelled_error(&error), "{error:?}");
+        assert!(crate::test_support::writes_sent(&srv).await.is_empty());
     }
 
     /// The text a tool returned.
@@ -16298,16 +16488,8 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn confluence_restriction_grant_handler_resolves_a_group_name() {
         let _lock = env_lock();
-        let srv = wiremock::MockServer::start().await;
+        let srv = grant_site(&[], &["0000000000000000000acc01"]).await;
         mount_devs_group(&srv).await;
-        wiremock::Mock::given(wiremock::matchers::method("PUT"))
-            .and(wiremock::matchers::path(
-                "/wiki/rest/api/content/12345/restriction/byOperation/update/byGroupId/g-1",
-            ))
-            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
-            .expect(1)
-            .mount(&srv)
-            .await;
         let _env = EnvGuard::set(&srv.uri());
         let result = make_server()
             .confluence_restriction_grant(Parameters(ConfluenceRestrictionSubjectParams {
@@ -16315,6 +16497,7 @@ mod tests {
                 operation: "update".to_string(),
                 account_id: None,
                 group: Some("devs".to_string()),
+                dry_run: false,
             }))
             .await
             .unwrap();
@@ -16323,6 +16506,8 @@ mod tests {
             text_content(&result),
             "---\ngroup:\n  id: g-1\n  name: devs\nstatus: ok"
         );
+        let writes: Vec<_> = crate::test_support::writes_sent(&srv).await;
+        assert_eq!(writes.len(), 1, "{writes:?}");
     }
 
     #[tokio::test(flavor = "current_thread")]

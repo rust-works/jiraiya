@@ -89,29 +89,36 @@ pub fn dry_run_delete_yaml(target: &str, path: String) -> Result<String> {
     )
 }
 
-/// A dry run of a call that can send several requests, in order: `dry_run:
-/// true`, the `outcome`, and the `requests`, a `DELETE` of each of `paths`.
+/// [`dry_run_requests_yaml`] of a `DELETE` of each of `paths`.
 pub fn dry_run_deletes_yaml(outcome: String, paths: Vec<String>) -> Result<String> {
+    dry_run_requests_yaml(outcome, "DELETE", paths)
+}
+
+/// A dry run of a call that can send several requests, in order: `dry_run:
+/// true`, the `outcome`, and the `requests`, `method` on each of `paths`.
+/// Their bodies are not shown.
+pub fn dry_run_requests_yaml(
+    outcome: String,
+    method: &'static str,
+    paths: Vec<String>,
+) -> Result<String> {
     #[derive(Serialize)]
-    struct Deletes {
+    struct Requests {
         dry_run: bool,
         outcome: String,
-        requests: Vec<Delete>,
+        requests: Vec<Request>,
     }
     #[derive(Serialize)]
-    struct Delete {
+    struct Request {
         method: &'static str,
         path: String,
     }
-    serde_norway::to_string(&Deletes {
+    serde_norway::to_string(&Requests {
         dry_run: true,
         outcome,
         requests: paths
             .into_iter()
-            .map(|path| Delete {
-                method: "DELETE",
-                path,
-            })
+            .map(|path| Request { method, path })
             .collect(),
     })
     .context("Failed to serialize dry-run preview as YAML")
