@@ -65,7 +65,9 @@ pub enum SpaceSubcommands {
     /// cannot be restored. The command reads the space first, asks for
     /// confirmation unless `--force` is given, rechecks the space after `y`,
     /// and waits for the Confluence long-running deletion task unless
-    /// `--no-wait` is given.
+    /// `--no-wait` is given. An all-digit `<SPACE>` is looked up as a space ID
+    /// first (falling back to a key only if no space has that ID), so run
+    /// `--dry-run` first before passing `--force` with an all-digit key.
     ///
     /// Confluence Cloud only.
     Delete(DeleteCommand),
@@ -447,6 +449,7 @@ pub struct CreateCommand {
 impl CreateCommand {
     /// Executes the create command.
     pub async fn execute(self) -> Result<()> {
+        NewSpace::validate_input(&self.key, &self.name)?;
         let (client, _instance_url) = create_client()?;
         let api = ConfluenceApi::new(client);
         let mut out = io::stdout();
@@ -1844,6 +1847,15 @@ mod tests {
         let guard = crate::atlassian::auth::test_util::EnvGuard::take();
         let home = guard.clear_credentials();
 
+        assert!(
+            CreateCommand::try_parse_from(["create", "--key", "BAD-KEY", "--name", "Ops"])
+                .unwrap()
+                .execute()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("Invalid space key")
+        );
         assert!(
             CreateCommand::try_parse_from(["create", "--key", "OPS", "--name", "Ops"])
                 .unwrap()

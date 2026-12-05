@@ -337,9 +337,12 @@ impl JiraiyaServer {
         &self,
         Parameters(params): Parameters<ConfluenceSpaceCreateParams>,
     ) -> Result<CallToolResult, McpError> {
-        let yaml = (async { run_space_create(&api()?, &params, &TaskCall::current()).await })
-            .await
-            .map_err(tool_error_or_cancelled)?;
+        let yaml = (async {
+            NewSpace::validate_input(&params.key, &params.name)?;
+            run_space_create(&api()?, &params, &TaskCall::current()).await
+        })
+        .await
+        .map_err(tool_error_or_cancelled)?;
         Ok(write_result(params.dry_run, yaml))
     }
 
@@ -524,8 +527,23 @@ mod tests {
             .await;
 
         let guard = EnvGuard::take();
-        let _home = guard.set_credentials(&server.uri());
+        let unauthed = guard.clear_credentials();
         let mcp = JiraiyaServer::new();
+        let bad_before_creds = mcp
+            .confluence_space_create(Parameters(ConfluenceSpaceCreateParams {
+                key: "BAD-KEY".to_string(),
+                name: "Operations".to_string(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert!(
+            bad_before_creds.message.contains("Invalid space key"),
+            "{bad_before_creds:?}"
+        );
+        drop(unauthed);
+
+        let _home = guard.set_credentials(&server.uri());
 
         let dry_public = mcp
             .confluence_space_create(Parameters(ConfluenceSpaceCreateParams {
@@ -570,16 +588,6 @@ mod tests {
             .await
             .unwrap();
         assert!(text(&created).contains("key: OPS"), "{}", text(&created));
-
-        let bad = mcp
-            .confluence_space_create(Parameters(ConfluenceSpaceCreateParams {
-                key: "BAD-KEY".to_string(),
-                name: "Operations".to_string(),
-                ..Default::default()
-            }))
-            .await
-            .unwrap_err();
-        assert!(bad.message.contains("Invalid space key"), "{bad:?}");
     }
 
     #[tokio::test(flavor = "current_thread")]

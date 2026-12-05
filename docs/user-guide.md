@@ -3222,8 +3222,10 @@ the requested values, nothing is sent unless `--allow-unchanged` is given.
 every page, blog post, folder, comment and attachment in it is lost and cannot
 be restored. It reads the space first, asks for confirmation unless `--force` is
 given, and reads the space again after `y`, refusing to delete if its name,
-type, status, description or homepage changed while the question waited.
-Confluence deletes spaces in a long-running task (`DELETE
+type, status, description or homepage changed while the question waited. An
+all-digit value is looked up as a space ID first (falling back to a key only if
+no space has that ID), so run `--dry-run` first before passing `--force` with an
+all-digit key. Confluence deletes spaces in a long-running task (`DELETE
 /wiki/rest/api/space/{spaceKey}`): the command waits up to ten minutes for it
 and checks that the space is gone, or prints the task ID with `--no-wait` for
 `confluence long-task status`.

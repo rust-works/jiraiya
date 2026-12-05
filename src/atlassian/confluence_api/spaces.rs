@@ -61,6 +61,14 @@ impl NewSpace {
     /// Endpoint path that creates the space.
     pub const PATH: &'static str = CREATE_SPACE_PATH;
 
+    /// Validates a new space's key and display name before any credentials are
+    /// read or HTTP requests are sent.
+    pub fn validate_input(key: &str, name: &str) -> Result<(String, String)> {
+        let key = check_space_key(key)?;
+        let name = check_space_name(name, "Nothing was created")?;
+        Ok((key, name))
+    }
+
     /// Builds the `POST /wiki/api/v2/spaces` JSON request body.
     #[must_use]
     pub fn body(&self) -> Value {
@@ -580,8 +588,7 @@ impl ConfluenceApi {
         private: bool,
     ) -> Result<NewSpace> {
         self.require_cloud("Creating a Confluence space", Gap::V1Form)?;
-        let key = check_space_key(key)?;
-        let name = check_space_name(name, "Nothing was created")?;
+        let (key, name) = NewSpace::validate_input(key, name)?;
         let existing = self
             .list_spaces(&[&key], None, None, None, 1)
             .await
