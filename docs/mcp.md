@@ -656,8 +656,9 @@ Each has a `title` (such as "Search Jira issues") and sets all four hints:
   `jira_link_parent` counts as a removal, since `remove: true` takes an
   issue out of its parent. That includes every
   [`confirm: true`](#confirm-true) tool, `confluence_restriction_grant` (a
-  restriction locks others out of the content), and every tool that can write a
-  local file, since `overwrite` replaces one. Creates, adds, uploads, and
+  restriction locks others out of the content), `confluence_access_grant`
+  (`read` takes editing from one listed with `update`), and every tool that can
+  write a local file, since `overwrite` replaces one. Creates, adds, uploads, and
   changes of where something sits or what state it is in (rank, sprint and
   board moves, page moves, publishing a draft, releasing, unreleasing,
   archiving or unarchiving a version, completing a task, resolving a comment)
