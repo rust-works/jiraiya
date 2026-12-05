@@ -57,12 +57,15 @@ pub struct ConfluenceCommand {
 pub enum ConfluenceSubcommands {
     /// Manages comments on a Confluence page or blog post.
     Comment(comment::CommentCommand),
-    /// Fetches a Confluence page and outputs it as JFM markdown, ADF JSON or, with `--rendered`, as it shows (mirrors the `confluence_read` MCP tool).
+    /// Fetches a Confluence page and outputs it as JFM markdown, ADF JSON, storage format or, with `--rendered`, as it shows (mirrors the `confluence_read` MCP tool).
     ///
     /// The output carries the `annotation-id` spans that anchor inline
     /// comments, and the `localId` attributes of task items and other stateful
     /// nodes. Preserve them verbatim when editing so a later `write` does not
     /// detach those comments.
+    ///
+    /// `--format storage` outputs the raw Confluence XHTML storage body
+    /// (read-only: no command writes it back).
     ///
     /// Any author/version metadata is returned as Atlassian account IDs — resolve
     /// them to display names with `jiraiya confluence user get`.
@@ -422,7 +425,7 @@ mod tests {
                 id: "12345".to_string(),
                 out_file: None,
                 output: None,
-                format: ContentFormat::Jfm,
+                format: read::ConfluenceReadFormat::Jfm,
                 version: None,
                 web: crate::cli::atlassian::web::WebArgs::default(),
                 rendered: false,
@@ -710,7 +713,7 @@ mod tests {
                 id: "1".to_string(),
                 out_file: None,
                 output: None,
-                format: ContentFormat::Jfm,
+                format: read::ConfluenceReadFormat::Jfm,
                 version: None,
                 web: crate::cli::atlassian::web::WebArgs::default(),
                 rendered: false,
