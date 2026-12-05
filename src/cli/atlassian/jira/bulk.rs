@@ -22,7 +22,7 @@ use crate::atlassian::jira_bulk::{
 };
 use crate::atlassian::jira_bulk_edit::{parse_field_edits, resolve_field_edits};
 use crate::atlassian::jira_marks::check_documents;
-use crate::atlassian::jira_named_ids::{refuse_bulk_archived, warn_of_bulk_kept_versions};
+use crate::atlassian::jira_named_ids::{check_bulk_ids, warn_of_bulk_kept_versions};
 use crate::cli::atlassian::format::{
     write_listing, write_scalar_jsonl, Cell, Column, JsonlSerialize, Listing, OutputFormat, Table,
 };
@@ -59,9 +59,16 @@ pub enum BulkSubcommands {
     ///
     /// Jira takes no archived version in Fix versions or Affects versions: an
     /// edit that sets or adds one is refused, in a dry run too, and so is one
-    /// that removes one by name. With `--edits`, an edit that sets or adds a
-    /// version in either field reads the first issue's project and its versions
-    /// to tell.
+    /// that removes one by name.
+    ///
+    /// With `--edits`, an edit that gives version IDs for either field, or
+    /// component IDs, reads the first issue's project and its versions or
+    /// components to check them, in a dry run too. It is refused for a version
+    /// ID that is none of the project's, for an archived version set or added,
+    /// and for component IDs of which none is the project's. A component ID that
+    /// is not the project's beside one that is only warns: Jira ignores it, or
+    /// refuses the edit if it is another project's. Of several entries for one
+    /// version field Jira applies the last, and only that one is checked.
     ///
     /// Jira keeps an archived version the issues hold when an edit sets, clears
     /// or removes either field. Such an edit reads the selected issues, in a dry
@@ -650,7 +657,7 @@ impl EditCommand {
                 self.actions.clone()
             };
             let keys = self.selection.resolve(client).await?;
-            refuse_bulk_archived(client, &keys, &edits, &actions).await?;
+            check_bulk_ids(client, &keys, &edits, &actions).await?;
             (keys, edits, actions)
         } else {
             let field_edits =
@@ -3230,6 +3237,49 @@ pub(crate) mod tests {
             let err = result.unwrap_err().to_string();
             assert!(
                 err.starts_with("Cannot add to field \"Fix versions\" (fixVersions)"),
+                "{err}"
+            );
+            assert!(out.is_empty(), "{out}");
+        }
+
+        let requests = server.received_requests().await.unwrap();
+        assert!(
+            requests
+                .iter()
+                .all(|r| r.url.path() != "/rest/api/3/bulk/issues/fields"),
+            "{requests:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_refuses_edits_that_give_a_version_the_project_lacks() {
+        // rust-works/jiraiya#775: Jira refuses the edit, which the dry run passed.
+        let server = MockServer::start().await;
+        crate::test_support::mount_bulk_archived_holder(&server).await;
+        crate::test_support::mount_bulk_project_versions(&server).await;
+        let client = mock_client(&server.uri());
+        let edits = serde_json::json!({"multipleVersionPickerFields": [
+            {"fieldId": "fixVersions", "bulkEditMultiSelectFieldOption": "REMOVE",
+                "versions": [{"versionId": "11"}, {"versionId": "99"}]}
+        ]})
+        .to_string();
+
+        for dry_run in [true, false] {
+            let write = BulkWriteArgs {
+                dry_run,
+                ..forced()
+            };
+            let mut cmd = set_field_cmd(&[], &[], write);
+            cmd.selection = selection(&["P-1"]);
+            cmd.edits = Some("-".to_string());
+
+            let (result, out) =
+                run_out(async |r, w| cmd.run_with_io(&client, Some(&edits), FAST, r, w).await)
+                    .await;
+
+            let err = result.unwrap_err().to_string();
+            assert!(
+                err.contains("project P has no version with the ID \"99\""),
                 "{err}"
             );
             assert!(out.is_empty(), "{out}");

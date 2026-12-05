@@ -1433,10 +1433,8 @@ jiraiya jira bulk create batch.yaml
     removes none (it refuses that edit, or, seen in a company-managed project,
     reports it done and keeps the version). There, setting or clearing either
     field also leaves the archived versions the issues hold. `jira version
-    unarchive` restores a version. With `--edits`, an edit that sets or adds a
-    version in either field reads the first issue's project and its versions to
-    tell, and is refused one that is archived; one that only removes goes to
-    Jira. If they cannot be read, it warns that the versions were not checked.
+    unarchive` restores a version. With `--edits`, only one that is set or added
+    is refused (see below); one that is removed goes to Jira.
   - A bulk edit that sets, clears or removes Fix versions or Affects versions,
     with these options or `--edits`, reads those fields of the selected issues
     (one request for every 100), in a dry run too, and warns of each archived
@@ -1447,13 +1445,14 @@ jiraiya jira bulk create batch.yaml
     rank, ...) is refused, as is one Jira says cannot be bulk edited on these
     issues, with its reason.
 - `jira bulk edit --edits FILE` takes Jira's `editedFieldsInput` object instead,
-  as JSON or YAML. `jira bulk fields` lists the field IDs and the multi-value
-  options (`ADD`, `REMOVE`, `REPLACE`, `REMOVE_ALL`); `-o yaml` adds the
-  options a field offers (`options`, with the IDs the edit sends). The fields to
-  change are taken from the file; `--action FIELD_ID` names them instead. An
-  edit of the `comment` field adds a comment to each issue, which is public in a
-  [Service Management
-  project](#comments-on-a-service-management-project). To add a label:
+  as JSON or YAML (the IDs it checks there are [below](#ids-in-raw-bulk-edits)).
+  `jira bulk fields` lists the field IDs and the multi-value options (`ADD`,
+  `REMOVE`, `REPLACE`, `REMOVE_ALL`); `-o yaml` adds the options a field offers
+  (`options`, with the IDs the edit sends). The fields to change are taken from
+  the file; `--action FIELD_ID` names them instead. An edit of the `comment`
+  field adds a comment to each issue, which is public in a
+  [Service Management project](#comments-on-a-service-management-project). To
+  add a label:
 
   ```yaml
   labelsFields:
@@ -1462,6 +1461,27 @@ jiraiya jira bulk create batch.yaml
       labels:
         - name: triaged
   ```
+
+  <a id="ids-in-raw-bulk-edits"></a>An edit that gives version IDs for Fix
+  versions or Affects versions, or component IDs, reads the first issue's project
+  and its versions or components, in a dry run too, and is refused what Jira
+  refused on Jira Cloud:
+
+  | Given in the edits                                    | Jira                             | jiraiya                  |
+  |-------------------------------------------------------|----------------------------------|--------------------------|
+  | A version ID that is none of the project's, or a name | Refuses the edit                 | Refuses it               |
+  | An archived version, set or added                     | Refuses the edit                 | Refuses it               |
+  | Component IDs, none of them the project's             | Refuses the edit                 | Refuses it               |
+  | A component ID of no component, beside a good one     | Applies the edit, and ignores it | Sends it, with a warning |
+  | Another project's component ID, beside a good one     | Refuses the edit                 | Sends it, with a warning |
+
+  A good ID beside an unknown version ID does not save the edit. Jira takes an
+  unknown component ID with `REMOVE_ALL`, so components are not checked there.
+  A version value that is neither a whole number nor has a letter in it (a
+  blank, `1.0`, or `-1`, which Jira reads as no version) is left to Jira. When
+  `multipleVersionPickerFields` names a field in more than one entry, Jira
+  applies the last, and only that one is checked. If the project or a list cannot
+  be read, the edit goes ahead with a warning that the IDs were not checked.
 
 - Move, transition and edit [ask first](#commands-that-ask-first), naming the
   issues; `--dry-run` prints the request instead of sending it. Jira emails a

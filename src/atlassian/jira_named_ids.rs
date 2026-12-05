@@ -26,7 +26,10 @@
 //! A bulk edit given by field name is refused an archived version in
 //! [`crate::atlassian::jira_bulk_edit`]; one written as Jira's
 //! `editedFieldsInput` is refused one it sets or adds here
-//! ([`refuse_bulk_archived`]).
+//! ([`check_bulk_ids`]), along with the component and version IDs Jira would
+//! not take. Jira reads those differently from the ones above (seen live): it
+//! refuses a version ID that is none of the project's wherever it is given, but
+//! drops a component ID that no component has, if another one given is good.
 //!
 //! The check only ever adds a refusal Jira would make: when the project, its
 //! list or the issue cannot be read, the value is sent as written, with a
@@ -479,26 +482,39 @@ struct BulkVersions<'a> {
     field: &'static str,
     /// `ADD`, `REMOVE`, `REPLACE` or `REMOVE_ALL`.
     operation: &'a str,
+    /// As written, but for a number, which is given as [`number_in`] reads it.
     ids: BTreeSet<String>,
 }
 
-/// The entries of `edits`, a bulk edit's `editedFieldsInput`, for the fields of
-/// [`ARCHIVE_BOUND`] that `actions` (its `selectedActions`) names.
+/// `id` without the `+` and the leading zeros Jira reads it without, when it is
+/// a whole number written in digits.
+fn number_in(id: &str) -> Option<&str> {
+    let digits = id.strip_prefix('+').unwrap_or(id);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let trimmed = digits.trim_start_matches('0');
+    Some(if trimmed.is_empty() { "0" } else { trimmed })
+}
+
+/// The entries of `edits`, a bulk edit's `editedFieldsInput`, that Jira applies
+/// to the fields of [`ARCHIVE_BOUND`] that `actions` (its `selectedActions`)
+/// names: of those for one field, only the last (seen live on Cloud).
 fn bulk_versions<'a>(
     edits: &'a serde_json::Value,
     actions: &'a [String],
 ) -> impl Iterator<Item = BulkVersions<'a>> {
-    edits
+    let entries = edits
         .get("multipleVersionPickerFields")
         .and_then(serde_json::Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    ARCHIVE_BOUND
         .into_iter()
-        .flatten()
-        .filter_map(move |entry| {
-            let field = entry.get("fieldId")?.as_str()?;
-            let field = ARCHIVE_BOUND.into_iter().find(|id| *id == field)?;
-            if !actions.iter().any(|action| action == field) {
-                return None;
-            }
+        .filter(|field| actions.iter().any(|action| action == field))
+        .filter_map(move |field| {
+            let entry = entries.iter().rev().find(|entry| {
+                entry.get("fieldId").and_then(serde_json::Value::as_str) == Some(field)
+            })?;
             // An ID is text here, but edits written by hand may give a number.
             let ids = entry
                 .get("versions")
@@ -510,6 +526,7 @@ fn bulk_versions<'a>(
                     serde_json::Value::Number(id) => Some(id.to_string()),
                     _ => None,
                 })
+                .map(|id| number_in(&id).map_or_else(|| id.clone(), str::to_string))
                 .collect();
             Some(BulkVersions {
                 field,
@@ -545,49 +562,74 @@ fn archive_bound_name(id: &str) -> &'static str {
     }
 }
 
-/// Refuses `edits` and `actions`, a bulk edit's `editedFieldsInput` and
-/// `selectedActions` as written by hand, when they set or add an archived
-/// version in Fix versions or Affects versions: Jira refuses the whole edit
-/// (seen live on Cloud). A removal is left to Jira, which in a company-managed
-/// project completes the task and keeps the version, so it is warned of instead
-/// ([`warn_of_bulk_kept_versions`]).
-///
-/// Only such an edit reads anything: the project of the first of `keys`, the
-/// issues edited (Jira bulk edits versions only on issues of one project), and
-/// its versions. When either cannot be read, the edit goes on with a warning.
-///
-/// # Errors
-///
-/// When the edit sets or adds an archived version of that project.
-pub(crate) async fn refuse_bulk_archived(
-    client: &AtlassianClient,
-    keys: &[String],
-    edits: &serde_json::Value,
-    actions: &[String],
+/// The component IDs that `edits`, a bulk edit's `editedFieldsInput`, adds,
+/// removes or sets, when `actions` (its `selectedActions`) names Components.
+/// `None` stands for a value that is not one of the spellings of a number Jira
+/// takes for an ID (seen live on Cloud). `REMOVE_ALL` gives none: Jira takes it
+/// with an ID that no component has.
+fn bulk_components(edits: &serde_json::Value, actions: &[String]) -> Vec<Option<String>> {
+    let Some(entry) = edits.get("multiselectComponents") else {
+        return Vec::new();
+    };
+    let text = |key: &str| entry.get(key).and_then(serde_json::Value::as_str);
+    if text("fieldId") != Some("components")
+        || !matches!(
+            text("bulkEditMultiSelectFieldOption"),
+            Some("ADD" | "REMOVE" | "REPLACE")
+        )
+        || !actions.iter().any(|action| action == "components")
+    {
+        return Vec::new();
+    }
+    entry
+        .get("components")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|component| match component.get("componentId")? {
+            serde_json::Value::String(id) => number_in(id.trim()).map(str::to_string),
+            serde_json::Value::Number(id) => id.as_u64().map(|id| id.to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Refuses a version ID that `given`, the entries of a bulk edit, name and that
+/// is none of `versions`, those of `project`: Jira refuses the whole edit,
+/// whatever the operation and however many good IDs stand beside it (seen live
+/// on Cloud). A number is looked for, and so is a value with a letter in it,
+/// which is a name written for an ID; any other spelling is left to Jira, which
+/// takes some (a blank beside a good ID, `-1` for none). Then refuses an
+/// archived version that is set or added.
+fn check_bulk_versions(
+    project: &str,
+    given: &[BulkVersions<'_>],
+    versions: &[JiraProjectVersion],
 ) -> Result<()> {
-    let given: Vec<BulkVersions<'_>> = bulk_versions(edits, actions)
-        .filter(|entry| matches!(entry.operation, "ADD" | "REPLACE") && !entry.ids.is_empty())
-        .collect();
-    let Some(first) = keys.first().filter(|_| !given.is_empty()) else {
-        return Ok(());
-    };
-    let versions = match versions_beside(client, first).await {
-        Ok(versions) => versions,
-        Err(err) => {
-            warnings::report(format!("archived versions not checked: {err:#}"));
-            return Ok(());
+    for entry in given {
+        let unknown = entry.ids.iter().find(|id| {
+            (number_in(id).is_some() || id.contains(|c: char| c.is_ascii_alphabetic()))
+                && !versions.iter().any(|v| v.id == **id)
+        });
+        if let Some(id) = unknown {
+            bail!(
+                "Cannot change field \"{}\" ({}) in a bulk edit: project {project} has no version \
+                 with the ID {id:?}, and Jira refuses a bulk edit that gives one. `jira version \
+                 list --project {project}` (MCP: `jira_version_list`) lists the project's \
+                 versions and their IDs",
+                archive_bound_name(entry.field),
+                entry.field
+            );
         }
-    };
-    for entry in &given {
-        let found = versions
+        let verb = match entry.operation {
+            "ADD" => "add to",
+            "REPLACE" => "set",
+            _ => continue,
+        };
+        let archived = versions
             .iter()
             .find(|v| v.archived && entry.ids.contains(&v.id));
-        if let Some(version) = found {
-            let verb = if entry.operation == "ADD" {
-                "add to"
-            } else {
-                "set"
-            };
+        if let Some(version) = archived {
             bail!(
                 "Cannot {verb} field \"{}\" ({}) in a bulk edit: the version {:?} (ID {id}) is \
                  archived, and Jira refuses an edit that sets or adds an archived version there. \
@@ -597,6 +639,110 @@ pub(crate) async fn refuse_bulk_archived(
                 version.name,
                 id = version.id
             );
+        }
+    }
+    Ok(())
+}
+
+/// Checks `given`, the component IDs of a bulk edit as [`bulk_components`]
+/// reads them, against `known`, those of `project`. When none given is one of
+/// them, Jira refuses the edit. When some are, it ignores an ID that no
+/// component has and refuses one of another project (both seen live on Cloud),
+/// which the project's list cannot tell apart, so that is only warned of.
+fn check_bulk_components(
+    project: &str,
+    given: &[Option<String>],
+    known: &BTreeSet<String>,
+) -> Result<()> {
+    let unknown: Vec<&str> = given
+        .iter()
+        .flatten()
+        .map(String::as_str)
+        .filter(|id| !known.contains(*id))
+        .collect();
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    let ids = unknown
+        .iter()
+        .copied()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>()
+        .join(", ");
+    let listing = format!(
+        "`jira component list --project {project}` (MCP: `jira_component_list`) lists the \
+         project's components and their IDs"
+    );
+    if unknown.len() == given.len() {
+        bail!(
+            "Cannot change field \"Components\" (components) in a bulk edit: project {project} \
+             has no component with the ID {ids}, and Jira refuses a bulk edit that gives none of \
+             the project's. {listing}"
+        );
+    }
+    warnings::report(format!(
+        "project {project} has no component with the ID {ids}: Jira ignores one that no \
+         component has, and refuses the edit for one of another project. {listing}"
+    ));
+    Ok(())
+}
+
+/// Refuses `edits` and `actions`, a bulk edit's `editedFieldsInput` and
+/// `selectedActions` as written by hand, when Jira would refuse the whole edit
+/// for what they give in Fix versions, Affects versions or Components: a
+/// version ID that is none of the project's ([`check_bulk_versions`]), an
+/// archived version set or added, or component IDs of which none is the
+/// project's ([`check_bulk_components`]). Removing an archived version is left
+/// to Jira, which in a company-managed project completes the task and keeps the
+/// version, so it is warned of instead ([`warn_of_bulk_kept_versions`]).
+///
+/// Only an edit that gives such an ID reads anything: the project of the first
+/// of `keys`, the issues edited (Jira bulk edits these fields only on issues of
+/// one project), and its versions or components. What cannot be read is warned
+/// of, and the edit goes on.
+///
+/// # Errors
+///
+/// When Jira would refuse the edit for one of those IDs.
+pub(crate) async fn check_bulk_ids(
+    client: &AtlassianClient,
+    keys: &[String],
+    edits: &serde_json::Value,
+    actions: &[String],
+) -> Result<()> {
+    let versions: Vec<BulkVersions<'_>> = bulk_versions(edits, actions)
+        .filter(|entry| !entry.ids.is_empty())
+        .collect();
+    let components = bulk_components(edits, actions);
+    let asked = !versions.is_empty() || components.iter().any(Option::is_some);
+    let Some(first) = keys.first().filter(|_| asked) else {
+        return Ok(());
+    };
+    let project = match issue_project(client, first).await {
+        Ok(project) => project,
+        Err(err) => {
+            warnings::report(format!(
+                "IDs not checked: the project of {first} was not read: {err:#}"
+            ));
+            return Ok(());
+        }
+    };
+    if !versions.is_empty() {
+        match versions_in(client, &project).await {
+            Ok(listed) => check_bulk_versions(&project, &versions, &listed)?,
+            Err(err) => warnings::report(format!("version IDs not checked: {err:#}")),
+        }
+    }
+    if components.iter().any(Option::is_some) {
+        match client.get_project_components(&project).await {
+            Ok(listed) => {
+                let known = listed.into_iter().map(|c| c.id).collect();
+                check_bulk_components(&project, &components, &known)?;
+            }
+            Err(err) => warnings::report(format!(
+                "component IDs not checked: the components of {project} were not read: {err:#}"
+            )),
         }
     }
     Ok(())
@@ -614,7 +760,6 @@ async fn kept_versions(
     keys: &[String],
     takes: &[(&'static str, Takes)],
 ) -> Result<Kept> {
-    // Edits written by hand can name a field twice; it is read once.
     let fields: BTreeSet<&'static str> = takes.iter().map(|(field, _)| *field).collect();
     let asked: Vec<String> = fields.iter().map(ToString::to_string).collect();
     let read = client.read_current_issues(keys, &asked).await?;
@@ -1376,18 +1521,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_field_named_twice_is_checked_for_each_of_its_entries() {
-        let server = MockServer::start().await;
-        mount_bulk_holders(&server, &["fixVersions"]).await;
+    async fn a_field_named_twice_is_warned_of_for_its_last_entry_alone() {
+        // rust-works/jiraiya#775: Jira applies only that one.
+        for (ids, warnings) in [(["11", "10"], 1), (["10", "11"], 0)] {
+            let server = MockServer::start().await;
+            mount_bulk_holders(&server, &["fixVersions"]).await;
 
-        let edits = bulk(&[
-            version_edit("fixVersions", "REMOVE", &["11"]),
-            version_edit("fixVersions", "REMOVE", &["10"]),
-        ]);
-        let warned = bulk_warnings(&server, edits, &["fixVersions"]).await;
+            let edits = bulk(&ids.map(|id| version_edit("fixVersions", "REMOVE", &[id])));
+            let warned = bulk_warnings(&server, edits, &["fixVersions"]).await;
 
-        assert_eq!(warned.len(), 1, "{warned:?}");
-        assert!(warned[0].contains("on 2 issues (P-1, P-2)"), "{warned:?}");
+            assert_eq!(warned.len(), warnings, "{warned:?}");
+            for warning in warned {
+                assert!(warning.contains("on 2 issues (P-1, P-2)"), "{warning}");
+            }
+        }
     }
 
     #[tokio::test]
@@ -1727,7 +1874,7 @@ mod tests {
         let client = client(server);
         let keys = strings(&["P-1", "P-2"]);
         let actions = strings(actions);
-        warnings::collect(refuse_bulk_archived(&client, &keys, &edits, &actions)).await
+        warnings::collect(check_bulk_ids(&client, &keys, &edits, &actions)).await
     }
 
     #[tokio::test]
@@ -1758,7 +1905,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn every_entry_of_a_hand_written_bulk_edit_is_checked() {
+    async fn each_field_of_a_hand_written_bulk_edit_is_checked() {
         let server = MockServer::start().await;
         mount_bulk_project(&server, 1).await;
 
@@ -1776,26 +1923,208 @@ mod tests {
 
     #[tokio::test]
     async fn a_hand_written_bulk_edit_of_other_versions_goes_ahead() {
+        for edit in [
+            version_edit("fixVersions", "REPLACE", &["11"]),
+            // Jira completes the removal of an archived one.
+            version_edit("fixVersions", "REMOVE", &["10", "11"]),
+            // Spellings of 11 that Jira takes for it.
+            version_edit("fixVersions", "ADD", &["011", "+11"]),
+            json!({"fieldId": "fixVersions", "bulkEditMultiSelectFieldOption": "ADD",
+                "versions": [{"versionId": 11}, {"versionId": null}, {}]}),
+            // Spellings of no number and no name, which are left to Jira.
+            version_edit(
+                "fixVersions",
+                "REPLACE",
+                &["11", "", " ", "-1", " 99", "99.0", "\u{ff11}\u{ff11}"],
+            ),
+        ] {
+            let server = MockServer::start().await;
+            mount_bulk_project(&server, 1).await;
+
+            let edits = bulk(std::slice::from_ref(&edit));
+            let (result, warned) = bulk_check(&server, edits, &["fixVersions"]).await;
+
+            result.unwrap_or_else(|err| panic!("{edit}: {err}"));
+            assert!(warned.is_empty(), "{warned:?}");
+        }
+    }
+
+    // ── IDs Jira would refuse (rust-works/jiraiya#775)
+
+    #[tokio::test]
+    async fn a_hand_written_bulk_edit_that_gives_an_unknown_version_is_refused() {
+        for (id, name) in [
+            ("fixVersions", "Fix versions"),
+            ("versions", "Affects versions"),
+        ] {
+            for option in ["ADD", "REMOVE", "REPLACE", "REMOVE_ALL"] {
+                // Alone, and beside a good one.
+                for ids in [&["99"][..], &["11", "99"]] {
+                    let server = MockServer::start().await;
+                    mount_bulk_project(&server, 1).await;
+
+                    let edits = bulk(&[version_edit(id, option, ids)]);
+                    let (result, warned) = bulk_check(&server, edits, &[id]).await;
+
+                    let err = result.unwrap_err().to_string();
+                    assert!(
+                        err.starts_with(&format!(
+                            "Cannot change field \"{name}\" ({id}) in a bulk edit: project P has \
+                             no version with the ID \"99\""
+                        )),
+                        "{err}"
+                    );
+                    assert!(err.contains("jira version list --project P"), "{err}");
+                    assert!(warned.is_empty(), "{warned:?}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_version_name_or_another_number_written_for_an_id_is_refused() {
+        for (written, shown) in [
+            (json!("1.0 final"), "1.0 final"),
+            (json!("v1"), "v1"),
+            (json!("099"), "99"),
+            (json!("+99"), "99"),
+            (json!(0), "0"),
+            (json!("99999999999999999999999"), "99999999999999999999999"),
+        ] {
+            let server = MockServer::start().await;
+            mount_bulk_project(&server, 1).await;
+
+            let edits = bulk(&[json!({"fieldId": "fixVersions",
+                "bulkEditMultiSelectFieldOption": "ADD", "versions": [{"versionId": written}]})]);
+            let (result, _) = bulk_check(&server, edits, &["fixVersions"]).await;
+
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains(&format!("with the ID {shown:?}")), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_archived_version_spelled_otherwise_is_refused() {
         let server = MockServer::start().await;
         mount_bulk_project(&server, 1).await;
 
-        // One the project lacks is left to Jira.
-        let edits = bulk(&[version_edit("fixVersions", "REPLACE", &["11", "99"])]);
-        let (result, warned) = bulk_check(&server, edits, &["fixVersions"]).await;
+        let edits = bulk(&[version_edit("fixVersions", "ADD", &["+010"])]);
+        let (result, _) = bulk_check(&server, edits, &["fixVersions"]).await;
+
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("(ID 10) is archived"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn only_the_last_entry_of_a_version_field_is_checked() {
+        // Jira applies no other.
+        for first in [
+            version_edit("fixVersions", "ADD", &["99"]),
+            version_edit("fixVersions", "REPLACE", &["10"]),
+        ] {
+            let last = version_edit("fixVersions", "ADD", &["11"]);
+
+            let server = MockServer::start().await;
+            mount_bulk_project(&server, 1).await;
+            let edits = bulk(&[first.clone(), last.clone()]);
+            let (result, _) = bulk_check(&server, edits, &["fixVersions"]).await;
+            result.unwrap();
+
+            let server = MockServer::start().await;
+            mount_bulk_project(&server, 1).await;
+            let (result, _) = bulk_check(&server, bulk(&[last, first]), &["fixVersions"]).await;
+            result.unwrap_err();
+        }
+    }
+
+    /// A bulk edit of Components, by `option`, with the IDs `ids`.
+    fn component_edit(option: &str, ids: serde_json::Value) -> serde_json::Value {
+        let components: Vec<_> = ids
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|id| json!({"componentId": id}))
+            .collect();
+        json!({"multiselectComponents": {"fieldId": "components",
+            "bulkEditMultiSelectFieldOption": option, "components": components}})
+    }
+
+    /// Mounts the reads of the project of `P-1` and of its component `20`.
+    async fn mount_bulk_components(server: &MockServer) {
+        mount(
+            server,
+            "/rest/api/3/issue/P-1",
+            ok(json!({"id": "1", "key": "P-1", "fields": {"project": {"key": "P"}}})),
+            1,
+        )
+        .await;
+        mount(
+            server,
+            "/rest/api/3/project/P/components",
+            ok(json!([{"id": "20", "name": "API"}])),
+            1,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_hand_written_bulk_edit_that_gives_only_unknown_components_is_refused() {
+        for option in ["ADD", "REMOVE", "REPLACE"] {
+            let server = MockServer::start().await;
+            mount_bulk_components(&server).await;
+
+            let edits = component_edit(option, json!([99, "098", 99]));
+            let (result, warned) = bulk_check(&server, edits, &["components"]).await;
+
+            let err = result.unwrap_err().to_string();
+            assert!(
+                err.starts_with(
+                    "Cannot change field \"Components\" (components) in a bulk edit: project P \
+                     has no component with the ID 98, 99,"
+                ),
+                "{err}"
+            );
+            assert!(err.contains("jira component list --project P"), "{err}");
+            assert!(warned.is_empty(), "{warned:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unknown_component_beside_another_value_is_only_warned_of() {
+        // Jira takes the edit when no component has the unknown ID, and it
+        // reads the other values here in ways of its own.
+        for other in [json!(20), json!(20.5), json!(-1), json!(null)] {
+            let server = MockServer::start().await;
+            mount_bulk_components(&server).await;
+
+            let edits = component_edit("REPLACE", json!([99, other]));
+            let (result, warned) = bulk_check(&server, edits, &["components"]).await;
+
+            result.unwrap();
+            assert_eq!(warned.len(), 1, "{warned:?}");
+            assert!(
+                warned[0].starts_with("project P has no component with the ID 99: Jira ignores"),
+                "{warned:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hand_written_bulk_edit_of_the_projects_components_goes_ahead() {
+        let server = MockServer::start().await;
+        mount_bulk_components(&server).await;
+
+        let edits = component_edit("ADD", json!([20, "020", " +20 "]));
+        let (result, warned) = bulk_check(&server, edits, &["components"]).await;
 
         result.unwrap();
         assert!(warned.is_empty(), "{warned:?}");
     }
 
     #[tokio::test]
-    async fn a_hand_written_bulk_edit_that_sets_and_adds_no_bound_version_reads_nothing() {
+    async fn a_hand_written_bulk_edit_that_gives_no_id_to_check_reads_nothing() {
         let server = MockServer::start().await;
         for (edits, actions) in [
-            // Jira completes a removal, and it is warned of elsewhere.
-            (
-                bulk(&[version_edit("fixVersions", "REMOVE", &["10"])]),
-                "fixVersions",
-            ),
             (
                 bulk(&[version_edit("fixVersions", "REMOVE_ALL", &[])]),
                 "fixVersions",
@@ -1806,19 +2135,30 @@ mod tests {
             ),
             // A multi-version picker custom field, and a version picker.
             (
-                bulk(&[version_edit("customfield_1", "ADD", &["10"])]),
+                bulk(&[version_edit("customfield_1", "ADD", &["99"])]),
                 "customfield_1",
             ),
             (
                 json!({"singleVersionPickerFields": [
-                    {"fieldId": "customfield_1", "version": {"versionId": "10"}}
+                    {"fieldId": "customfield_1", "version": {"versionId": "99"}}
                 ]}),
                 "customfield_1",
             ),
             // An entry `selectedActions` does not name.
             (
-                bulk(&[version_edit("fixVersions", "ADD", &["10"])]),
+                bulk(&[version_edit("fixVersions", "ADD", &["99"])]),
                 "labels",
+            ),
+            (component_edit("ADD", json!([99])), "labels"),
+            // Jira takes any component ID that none has here.
+            (component_edit("REMOVE_ALL", json!([99])), "components"),
+            (component_edit("ADD", json!([])), "components"),
+            (component_edit("ADD", json!([-1, "x"])), "components"),
+            (
+                json!({"multiselectComponents": {"fieldId": "customfield_1",
+                    "bulkEditMultiSelectFieldOption": "ADD",
+                    "components": [{"componentId": 99}]}}),
+                "components",
             ),
         ] {
             let (result, warned) = bulk_check(&server, edits, &[actions]).await;
@@ -1830,50 +2170,98 @@ mod tests {
         assert!(server.received_requests().await.unwrap().is_empty());
     }
 
+    /// A bulk edit that adds an archived version and an unknown component.
+    fn bad_version_and_component() -> serde_json::Value {
+        let mut edits = component_edit("ADD", json!([99]));
+        edits["multipleVersionPickerFields"] = json!([version_edit("fixVersions", "ADD", &["10"])]);
+        edits
+    }
+
     #[tokio::test]
-    async fn a_hand_written_bulk_edit_goes_ahead_with_a_warning_when_nothing_can_be_read() {
-        for (project, warning) in [
+    async fn a_hand_written_bulk_edit_goes_ahead_with_a_warning_when_the_project_cannot_be_read() {
+        let server = MockServer::start().await;
+        mount(
+            &server,
+            "/rest/api/3/issue/P-1",
+            ResponseTemplate::new(404),
+            1,
+        )
+        .await;
+
+        let actions = ["fixVersions", "components"];
+        let (result, warned) = bulk_check(&server, bad_version_and_component(), &actions).await;
+
+        result.unwrap();
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        assert!(
+            warned[0].starts_with("IDs not checked: the project of P-1 was not read"),
+            "{warned:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_list_that_cannot_be_read_does_not_stop_the_other_check() {
+        for (read, unread, refusal, warning) in [
             (
-                false,
-                "archived versions not checked: the project of P-1 was not read",
+                ("components", json!([{"id": "20", "name": "API"}])),
+                "versions",
+                "Cannot change field \"Components\"",
+                "version IDs not checked: the versions of P were not read",
             ),
             (
-                true,
-                "archived versions not checked: the versions of P were not read",
+                ("versions", versions()),
+                "components",
+                "Cannot add to field \"Fix versions\"",
+                "",
             ),
         ] {
             let server = MockServer::start().await;
-            if project {
-                mount(
-                    &server,
-                    "/rest/api/3/issue/P-1",
-                    ok(json!({"id": "1", "key": "P-1", "fields": {"project": {"key": "P"}}})),
-                    1,
-                )
-                .await;
-                mount(
-                    &server,
-                    "/rest/api/3/project/P/versions",
-                    ResponseTemplate::new(403),
-                    1,
-                )
-                .await;
-            } else {
-                mount(
-                    &server,
-                    "/rest/api/3/issue/P-1",
-                    ResponseTemplate::new(404),
-                    1,
-                )
-                .await;
-            }
+            mount(
+                &server,
+                "/rest/api/3/issue/P-1",
+                ok(json!({"id": "1", "key": "P-1", "fields": {"project": {"key": "P"}}})),
+                1,
+            )
+            .await;
+            let route = |list: &str| format!("/rest/api/3/project/P/{list}");
+            // The versions are checked first, and a refusal ends the check.
+            let reached = u64::from(unread == "versions");
+            mount(&server, &route(read.0), ok(read.1), 1).await;
+            mount(&server, &route(unread), ResponseTemplate::new(403), reached).await;
 
-            let edits = bulk(&[version_edit("fixVersions", "ADD", &["10"])]);
-            let (result, warned) = bulk_check(&server, edits, &["fixVersions"]).await;
+            let actions = ["fixVersions", "components"];
+            let (result, warned) = bulk_check(&server, bad_version_and_component(), &actions).await;
 
-            result.unwrap();
-            assert_eq!(warned.len(), 1, "{warned:?}");
-            assert!(warned[0].starts_with(warning), "{warned:?}");
+            let err = result.unwrap_err().to_string();
+            assert!(err.starts_with(refusal), "{err}");
+            assert_eq!(warned.len(), usize::from(!warning.is_empty()), "{warned:?}");
+            assert!(warned.iter().all(|w| w.starts_with(warning)), "{warned:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_hand_written_bulk_edit_goes_ahead_with_a_warning_when_neither_list_can_be_read() {
+        let server = MockServer::start().await;
+        mount(
+            &server,
+            "/rest/api/3/issue/P-1",
+            ok(json!({"id": "1", "key": "P-1", "fields": {"project": {"key": "P"}}})),
+            1,
+        )
+        .await;
+        for list in ["versions", "components"] {
+            let route = format!("/rest/api/3/project/P/{list}");
+            mount(&server, &route, ResponseTemplate::new(403), 1).await;
+        }
+
+        let actions = ["fixVersions", "components"];
+        let (result, warned) = bulk_check(&server, bad_version_and_component(), &actions).await;
+
+        result.unwrap();
+        assert_eq!(warned.len(), 2, "{warned:?}");
+        assert!(
+            warned[1].starts_with("component IDs not checked: the components of P were not read"),
+            "{warned:?}"
+        );
     }
 }
