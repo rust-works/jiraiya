@@ -233,36 +233,49 @@ pub(crate) fn internal_comment_body(text: &str) -> Value {
 fn internal_post_failed(key: &str, err: anyhow::Error) -> anyhow::Error {
     // With a refusal, nothing was added. Without an answer, or after a server
     // error, the internal comment may have been.
-    let refused = match err.downcast_ref::<AtlassianError>() {
-        Some(AtlassianError::ApiRequestFailed { status, .. }) => (400..500).contains(status),
+    let (refused, about_the_request) = match err.downcast_ref::<AtlassianError>() {
+        Some(AtlassianError::ApiRequestFailed { status, .. }) => (
+            (400..500).contains(status),
+            matches!(status, 400 | 403 | 404),
+        ),
         Some(
             AtlassianError::CredentialsRejected { .. } | AtlassianError::OAuthScopeMismatch(_),
-        ) => true,
-        _ => false,
+        ) => (true, false),
+        _ => (false, false),
     };
-    err.context(if refused {
-        format!(
-            "the internal comment was not added to {key}, and no public comment was posted in \
-             its place. The Service Management API takes one only on a customer request, from \
-             someone allowed to comment on it internally"
-        )
-    } else {
-        format!(
+    if !refused {
+        return err.context(format!(
             "Jira did not confirm the internal comment on {key}: check the issue before adding \
              it again. No public comment was posted in its place"
-        )
-    })
+        ));
+    }
+    // A rate limit or a rejected login says nothing of the issue.
+    let hint = if about_the_request {
+        ". The Service Management API takes one only on a customer request, from someone \
+         allowed to comment on it internally"
+    } else {
+        ""
+    };
+    err.context(format!(
+        "the internal comment was not added to {key}, and no public comment was posted in its \
+         place{hint}"
+    ))
 }
 
 /// The text of `adf` as the Service Management API takes a comment, a string:
 /// paragraphs separated by a blank line, with their line breaks, bare URLs and
 /// emoji short names.
 ///
+/// Jira may read the string as wiki markup, which is not verified, so the
+/// text may not hold what would then mention someone or open a macro (see
+/// [`wiki_constructs`]). Other wiki markup is sent as written.
+///
 /// # Errors
 ///
 /// When `adf` holds anything else (a list, a heading, bold text, a mention, a
-/// link with its own text, ...), which a string cannot be relied on to carry.
-/// The error names what it found.
+/// link with its own text, ...), which a string cannot be relied on to carry;
+/// when its text holds a wiki mention or macro; or when no text is left. The
+/// error names what it found.
 pub(crate) fn internal_comment_text(adf: &AdfDocument) -> Result<String> {
     let mut unsupported = BTreeSet::new();
     let paragraphs: Vec<String> = adf
@@ -273,12 +286,42 @@ pub(crate) fn internal_comment_text(adf: &AdfDocument) -> Result<String> {
     if !unsupported.is_empty() {
         bail!(
             "An internal comment is sent to the Service Management API as plain text, which \
-             cannot carry {}, so nothing was posted. Write it as plain paragraphs, escaping \
-             Markdown characters meant as text with a backslash",
+             cannot carry {}, so nothing was posted. Write it as plain paragraphs",
             unsupported.into_iter().collect::<Vec<_>>().join(", ")
         );
     }
-    Ok(paragraphs.join("\n\n"))
+    let text = paragraphs.join("\n\n");
+    let wiki = wiki_constructs(&text);
+    if !wiki.is_empty() {
+        bail!(
+            "An internal comment is sent to the Service Management API as a string, which Jira \
+             may read as wiki markup, so it cannot hold {}, and nothing was posted. Write it \
+             without them",
+            wiki.join(" or ")
+        );
+    }
+    if text.trim().is_empty() {
+        bail!("The internal comment holds no text, so nothing was posted");
+    }
+    Ok(text)
+}
+
+/// What `text` holds that Jira, reading it as wiki markup, would turn into
+/// something else than the text: a `[~` user mention, or a macro such as
+/// `{code}` or `{color:red}`.
+fn wiki_constructs(text: &str) -> Vec<&'static str> {
+    let mut found = Vec::new();
+    if text.contains("[~") {
+        found.push("a `[~` mention");
+    }
+    let opens_macro = |after: &str| {
+        let rest = after.trim_start_matches(|c: char| c.is_ascii_alphabetic());
+        rest.len() < after.len() && rest.starts_with(['}', ':'])
+    };
+    if text.split('{').skip(1).any(opens_macro) {
+        found.push("a `{...}` macro");
+    }
+    found
 }
 
 /// The text of the paragraph `node`; what it holds that is not plain text is
@@ -302,7 +345,13 @@ fn paragraph_text(node: &AdfNode, unsupported: &mut BTreeSet<String>) -> String 
             "text" => (inline.text.as_deref(), inline.text.as_deref()),
             "hardBreak" => (Some("\n"), None),
             "inlineCard" => (attr("url"), None),
-            "emoji" => (attr("text").or_else(|| attr("shortName")), None),
+            // An empty one would drop the emoji from the comment.
+            "emoji" => (
+                ["text", "shortName"]
+                    .into_iter()
+                    .find_map(|name| attr(name).filter(|value| !value.is_empty())),
+                None,
+            ),
             _ => (None, None),
         };
         match piece {
@@ -523,6 +572,34 @@ mod tests {
         assert!(format!("{err:#}").contains("was not added"), "{err:#}");
     }
 
+    /// A rate limit or a rejected login is not blamed on the issue.
+    #[test]
+    fn only_a_refusal_of_the_request_is_blamed_on_the_issue() {
+        for (status, blamed) in [
+            (400, true),
+            (403, true),
+            (404, true),
+            (401, false),
+            (429, false),
+        ] {
+            let err = internal_post_failed(
+                "SD-1",
+                AtlassianError::ApiRequestFailed {
+                    status,
+                    body: String::new(),
+                }
+                .into(),
+            );
+            let text = format!("{err:#}");
+            assert!(text.contains("was not added"), "{status}: {text}");
+            assert_eq!(
+                text.contains("customer request"),
+                blamed,
+                "{status}: {text}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn server_and_data_center_send_nothing() {
         let server = MockServer::start().await;
@@ -583,6 +660,60 @@ mod tests {
             assert!(err.contains(names), "{jfm}: {err}");
             assert!(err.contains("nothing was posted"), "{jfm}: {err}");
         }
+    }
+
+    /// The string may be read as wiki markup, where these would mention
+    /// someone or open a macro. A JFM backslash does not keep them: it is not
+    /// sent.
+    #[test]
+    fn a_wiki_mention_or_macro_is_refused() {
+        for (jfm, names) in [
+            ("ask [~accountid:abc] first", "a `[~` mention"),
+            ("\\[~someone]", "a `[~` mention"),
+            ("run {code} now", "a `{...}` macro"),
+            ("{color:red}stop", "a `{...}` macro"),
+        ] {
+            let err = text_of(jfm).unwrap_err().to_string();
+            assert!(err.contains(names), "{jfm}: {err}");
+            assert!(err.contains("nothing was posted"), "{jfm}: {err}");
+        }
+    }
+
+    #[test]
+    fn other_braces_and_brackets_are_sent_as_written() {
+        for text in ["a {} b", "{ \"key\": 1 }", "{1}", "{name", "[urgent] ~5"] {
+            assert_eq!(text_of(text).unwrap(), text);
+        }
+    }
+
+    /// An emoji with an empty `text` keeps its short name, and one with
+    /// neither is refused rather than dropped.
+    #[test]
+    fn an_emoji_is_never_dropped() {
+        let emoji = |short_name: &str| -> AdfDocument {
+            serde_json::from_value(json!({
+                "version": 1, "type": "doc", "content": [{"type": "paragraph", "content": [
+                    {"type": "emoji", "attrs": {"shortName": short_name, "text": ""}}
+                ]}]
+            }))
+            .unwrap()
+        };
+        assert_eq!(internal_comment_text(&emoji(":a:")).unwrap(), ":a:");
+        let err = internal_comment_text(&emoji("")).unwrap_err().to_string();
+        assert!(
+            err.contains("a emoji node") || err.contains("emoji node"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_comment_with_no_text_is_refused() {
+        let doc: AdfDocument = serde_json::from_value(json!({
+            "version": 1, "type": "doc", "content": [{"type": "paragraph"}]
+        }))
+        .unwrap();
+        let err = internal_comment_text(&doc).unwrap_err().to_string();
+        assert!(err.contains("holds no text"), "{err}");
     }
 
     #[test]
