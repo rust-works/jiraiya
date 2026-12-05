@@ -690,13 +690,13 @@ media from the document. `--unlink-media` (`unlink_media: true` over MCP)
 writes it anyway, with a warning. `confluence edit` has no such flag: quit,
 and write the kept document with `confluence write --unlink-media`.
 `confluence comment reanchor` refuses such a page too, as it writes its body
-back, and so does publishing a draft (`confluence publish`, `confluence blog
-publish` and their MCP tools), which sends the draft's body as read: write the
-draft with `--unlink-media` first (it stays a draft) to publish it without the
-media. `confluence set-owner` (`confluence_set_owner`) sends a page's body back
-too and refuses such a page, with no flag to send it anyway: restore the
-attachment, or remove the media from the page. A write that unlinks media of a
-published page leaves it reading the same, so it would still be refused.
+back. So do publishing a draft (`confluence publish`, `confluence blog publish`
+and their MCP tools), which sends the draft's body as read, and `confluence
+set-owner` (`confluence_set_owner`), which sends a page's body back. Neither a
+publish nor an owner change has a flag to send it anyway: restore the
+attachment, or write the draft or page with the media removed from the document,
+which keeps a draft a draft. Writing it with `--unlink-media` does not help: the
+draft or page still reads as unknown media, so it would still be refused.
 
 A create is checked too (`confluence create`, `confluence blog create` and their
 MCP tools, dry runs included), since Confluence stores such media in the new

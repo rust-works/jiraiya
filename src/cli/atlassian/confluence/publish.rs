@@ -192,40 +192,54 @@ mod tests {
     #[tokio::test]
     async fn a_draft_with_media_confluence_cannot_find_is_not_published() {
         // Issue rust-works/jiraiya#483: publishing sends the draft's body as
-        // read, which would unlink the image.
-        for (force, dry_run) in [(true, false), (false, true)] {
-            let server = MockServer::start().await;
-            let body = serde_json::json!({"version": 1, "type": "doc", "content": [
-                {"type": "mediaSingle", "attrs": {"layout": "center"}, "content": [
-                    {"type": "media", "attrs": {"type": "file", "id": "UNKNOWN_MEDIA_ID",
-                        "collection": "", "__fileMimeType": "image/png"}}]}]});
-            Mock::given(method("GET"))
-                .and(path("/wiki/api/v2/pages/12345"))
-                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                    "id": "12345", "title": "Plan", "status": "draft", "spaceId": "1",
-                    "version": {"number": 1},
-                    "body": {"atlas_doc_format": {"value": body.to_string()}}
-                })))
-                .mount(&server)
-                .await;
-            let api =
-                ConfluenceApi::new(AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap());
-            let (result, out) = run(&api, command(force, dry_run), b"y\n").await;
-            let err = result.unwrap_err().to_string();
-            assert!(
-                err.starts_with("Refusing to publish page 12345: its body holds an image whose"),
-                "{err}"
-            );
-            assert!(
-                err.ends_with(
-                    "Restore the attachment first, or remove it from the draft. To unlink it \
-                     anyway, write the draft with `--unlink-media` (`unlink_media: true` over \
-                     MCP) first, which keeps it a draft, then publish it"
-                ),
-                "{err}"
-            );
-            assert!(out.is_empty());
-            assert!(puts(&server).await.is_empty());
+        // read, which would unlink the image. Issue rust-works/jiraiya#798: a
+        // write with `--unlink-media` does not clear it, so is not advised.
+        for (content_type, endpoint) in [
+            (ConfluenceContentType::Page, "pages"),
+            (ConfluenceContentType::BlogPost, "blogposts"),
+        ] {
+            for (force, dry_run) in [(true, false), (false, true)] {
+                let server = MockServer::start().await;
+                let body = serde_json::json!({"version": 1, "type": "doc", "content": [
+                    {"type": "mediaSingle", "attrs": {"layout": "center"}, "content": [
+                        {"type": "media", "attrs": {"type": "file", "id": "UNKNOWN_MEDIA_ID",
+                            "collection": "", "__fileMimeType": "image/png"}}]}]});
+                Mock::given(method("GET"))
+                    .and(path(format!("/wiki/api/v2/{endpoint}/12345")))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "id": "12345", "title": "Plan", "status": "draft", "spaceId": "1",
+                        "version": {"number": 1},
+                        "body": {"atlas_doc_format": {"value": body.to_string()}}
+                    })))
+                    .mount(&server)
+                    .await;
+                let api = ConfluenceApi::new(
+                    AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap(),
+                );
+                let mut reader = Cursor::new(b"y\n".to_vec());
+                let mut out = Vec::<u8>::new();
+                let err = command(force, dry_run)
+                    .execute_with_io(content_type, &api, &mut reader, &mut out)
+                    .await
+                    .unwrap_err()
+                    .to_string();
+                let noun = content_type.noun();
+                assert!(
+                    err.starts_with(&format!(
+                        "Refusing to publish {noun} 12345: its body holds an image whose"
+                    )),
+                    "{err}"
+                );
+                assert!(
+                    err.ends_with(
+                        "so restoring the attachment would no longer bring it back. Restore the \
+                         attachment first, or remove it from the draft"
+                    ),
+                    "{err}"
+                );
+                assert!(out.is_empty());
+                assert!(puts(&server).await.is_empty());
+            }
         }
     }
 

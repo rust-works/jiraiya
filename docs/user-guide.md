@@ -2696,9 +2696,13 @@ publishing it could replace newer content (see
 [the Confluence editor's draft](specs/jfm.md#the-confluence-editors-draft)). A
 trashed or archived page is refused too, and so is a draft whose title another
 current or archived page of the space holds, as Confluence would refuse to
-publish it. After you agree, the draft is read again, and nothing is published
-if it was saved with another title or body since the question, or its title
-has been taken (see [version conflicts](specs/jfm.md#version-conflicts)).
+publish it, and so is a draft holding media whose attachment Confluence cannot
+find (`id=UNKNOWN_MEDIA_ID`): restore the attachment, or remove the media from
+the draft with `write` (writing it with `--unlink-media` does not clear it; see
+[media Confluence cannot find](specs/jfm.md#media-confluence-cannot-find)).
+After you agree, the draft is read again, and nothing is published if it was
+saved with another title or body since the question, or its title has been
+taken (see [version conflicts](specs/jfm.md#version-conflicts)).
 
 `restore` without `--version` restores a trashed page. It returns with its old
 title, body and version number, but not to its old place:
