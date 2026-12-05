@@ -1165,8 +1165,12 @@ operation with `public: false`, and only that way:
 - **The body is plain text**, since the operation takes a string rather than
   ADF: paragraphs, line breaks, bare URLs and `:emoji:` names. Headings, lists,
   bold text, code, mentions, links with their own text and anything else are
-  refused before anything is sent. Escape a character Markdown reads as
-  formatting with a backslash. How Jira formats the string is not verified.
+  refused before anything is sent.
+- **Jira may read that string as wiki markup**; this is not verified. A `[~`
+  mention and a macro such as `{code}` or `{color:red}` are refused. Other wiki
+  markup, such as `*bold*`, `-struck-`, `[text|address]` or `!image!`, is sent
+  as written and may be formatted. A backslash keeps a character as text for
+  jiraiya's Markdown, and is not sent to Jira.
 - It takes no visibility restriction, and is refused for an issue of a
   `software`, `business` or `product_discovery` project, which has no
   customers.
