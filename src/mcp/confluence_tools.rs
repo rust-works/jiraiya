@@ -3169,8 +3169,8 @@ pub async fn revoke_access_result(
         if dry_run {
             return dry_run_outcome_yaml(
                 format!(
-                    "{who}, listed with {}, would be removed from the specific access of \
-                     {content}.",
+                    "The entry of {who}, listed with {}, would be removed from the specific \
+                     access of {content}.",
                     read.operations.join(" and ")
                 ),
                 "DELETE",

@@ -3506,8 +3506,10 @@ nobody is listed.
 
 **Locking yourself out.** Confluence refuses a change that would remove your own
 edit access, and jiraiya has no option to override that. Being a space
-administrator does not count, but membership of a listed group does. So list
-yourself, or a group you are in, with `update` before restricting:
+administrator does not count, but membership of a listed group does. So before
+restricting, check with `access get` that you, or a group you are in, are listed
+with `update` (Confluence may already list the creator), and list yourself
+otherwise:
 
 ```bash
 jiraiya confluence access grant 12345678 --operation update --account-id YOUR_ACCOUNT_ID
