@@ -49,6 +49,10 @@ pub const DEFAULT_STALE_LIMIT: u32 = 25;
 /// The most stale content whose views a finder reads, unless said otherwise.
 pub const DEFAULT_SCAN_LIMIT: u32 = 500;
 
+/// The hits asked of the search beyond those to list, when every hit is
+/// listed, so that one without counts has another to take its place.
+const SPARE_HITS: u32 = 25;
+
 /// What Confluence says of an ID it has no counts for.
 const NO_CONTENT: &str = "No content found with id";
 
@@ -182,11 +186,12 @@ impl StaleQuery {
         format!("{} ORDER BY lastmodified asc", clauses.join(" AND "))
     }
 
-    /// How many stale hits to ask the search for: no more than are listed when
-    /// every hit is, and no more than are scanned. `0` is no bound.
+    /// How many stale hits to ask the search for: no more than are scanned,
+    /// and, when no view filter can drop one, no more than are listed and
+    /// [`SPARE_HITS`]. `0` is no bound.
     fn candidates(&self) -> u32 {
-        let listed = if self.max_views.is_none() {
-            self.limit
+        let listed = if self.max_views.is_none() && self.limit > 0 {
+            self.limit.saturating_add(SPARE_HITS)
         } else {
             0
         };
@@ -420,8 +425,8 @@ impl ConfluenceApi {
     /// first, each with its view counts.
     ///
     /// `GET /wiki/rest/api/search` picks them, then the analytics endpoints
-    /// are read for each, until `query.limit` are listed or the search's hits,
-    /// at most `query.scan_limit`, are used up.
+    /// are read for each, until `query.limit` are listed or the hits asked of
+    /// the search (at most `query.scan_limit`) are used up.
     pub async fn find_stale(&self, query: &StaleQuery) -> Result<StaleReport> {
         self.require_cloud("Finding stale Confluence content", Gap::CloudOnly)?;
         let cql = query.cql();
@@ -602,10 +607,11 @@ mod tests {
     #[test]
     fn the_search_asks_for_no_more_hits_than_can_be_used() {
         for (max_views, limit, scan_limit, expected) in [
-            (None, 25, 500, 25),
+            (None, 25, 500, 50),
             (None, 0, 500, 500),
             (None, 25, 10, 10),
-            (None, 25, 0, 25),
+            (None, 25, 0, 50),
+            (None, u32::MAX, 0, u32::MAX),
             (None, 0, 0, 0),
             // A filter may drop any hit, so only the scan bounds the search.
             (Some(0), 25, 500, 500),
@@ -843,6 +849,23 @@ mod tests {
         assert_eq!(listed(&report), ["3"]);
         assert_eq!(report.skipped, ["1", "2"]);
         assert_eq!(report.examined, 3);
+    }
+
+    #[tokio::test]
+    async fn a_hit_without_counts_is_replaced_up_to_the_limit() {
+        let (server, api) = api().await;
+        search(&server, &["1", "2", "3"], json!({})).await;
+        mount(&server, "1", "views", gone("1")).await;
+        viewed(&server, "2", 0).await;
+        viewed(&server, "3", 0).await;
+        let query = StaleQuery {
+            limit: 1,
+            ..StaleQuery::default()
+        };
+        let report = api.find_stale(&query).await.unwrap();
+        assert_eq!(listed(&report), ["2"]);
+        assert_eq!(report.skipped, ["1"]);
+        assert_eq!((report.examined, report.has_more), (2, true));
     }
 
     #[tokio::test]
