@@ -11,12 +11,17 @@
 //!
 //! Server and Data Center have no parse endpoint, and their search validates
 //! the query itself (`validateQuery`, on by default), so nothing is sent there.
+//!
+//! [`AtlassianClient::check_jql`] asks the same parser about a query on its
+//! own, for `jira jql check` and the `jira_jql_check` MCP tool
+//! (rust-works/jiraiya#452).
 
-use anyhow::{bail, Result};
-use serde::Deserialize;
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
 
 use crate::atlassian::auth::AuthMode;
 use crate::atlassian::client::AtlassianClient;
+use crate::atlassian::jira_deployment::ServerDcGap;
 
 /// The response of `POST /rest/api/3/jql/parse`: one entry per query sent.
 #[derive(Debug, Deserialize)]
@@ -25,14 +30,108 @@ struct ParsedJqlQueries {
     queries: Vec<ParsedJqlQuery>,
 }
 
-/// One parsed query. `errors` is absent when the query is valid.
+/// One parsed query. `errors` and `warnings` are absent when there are none.
 #[derive(Debug, Deserialize)]
 struct ParsedJqlQuery {
     #[serde(default)]
     errors: Vec<String>,
+    #[serde(default)]
+    warnings: Vec<String>,
+}
+
+/// How `POST /rest/api/3/jql/parse` validates a query.
+#[derive(Debug, Clone, Copy)]
+enum JqlValidation {
+    /// Reports every error, as the check before a search does.
+    Strict,
+    /// Also reports warnings, such as for a user that does not exist.
+    Warn,
+}
+
+impl JqlValidation {
+    /// The value of the `validation` parameter.
+    const fn param(self) -> &'static str {
+        match self {
+            Self::Strict => "strict",
+            Self::Warn => "warn",
+        }
+    }
+}
+
+/// What Jira's parser says of one JQL query.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct JqlCheck {
+    /// The query that was checked, as it was sent.
+    pub query: String,
+    /// Whether Jira reported no error, so that a search accepts the query.
+    pub valid: bool,
+    /// Jira's errors: syntax errors, and unknown fields, values or projects.
+    pub errors: Vec<String>,
+    /// Jira's warnings, which do not stop a search, other than any also
+    /// listed in `errors`.
+    pub warnings: Vec<String>,
 }
 
 impl AtlassianClient {
+    /// Asks Jira Cloud's parser what is wrong with `jql`: the errors a search
+    /// would refuse it for (`validation=strict`) and the warnings
+    /// `validation=warn` adds.
+    ///
+    /// Unlike [`Self::validate_jql`], a check that cannot be made is an error,
+    /// and an invalid query is reported rather than raised.
+    ///
+    /// # Errors
+    ///
+    /// For a blank query, under a personal access token (Server and Data
+    /// Center have no parse endpoint), or when either request fails or its
+    /// response does not describe the query.
+    pub async fn check_jql(&self, jql: &str) -> Result<JqlCheck> {
+        self.require_jira_cloud("Checking a JQL query", ServerDcGap::CloudOnly)?;
+        if jql.trim().is_empty() {
+            bail!("The JQL query is empty, so there is nothing to check");
+        }
+        let (strict, warn) = tokio::try_join!(
+            self.parsed_jql(jql, JqlValidation::Strict),
+            self.parsed_jql(jql, JqlValidation::Warn),
+        )?;
+        let errors = strict.errors;
+        let mut warnings = warn.warnings;
+        warnings.retain(|warning| !errors.contains(warning));
+        Ok(JqlCheck {
+            query: jql.to_string(),
+            valid: errors.is_empty(),
+            errors,
+            warnings,
+        })
+    }
+
+    /// What the parser says of the one query `jql`.
+    async fn parsed_jql(&self, jql: &str, validation: JqlValidation) -> Result<ParsedJqlQuery> {
+        self.parse_jql(jql, validation)
+            .await?
+            .queries
+            .into_iter()
+            .next()
+            .context("JIRA's JQL parse response does not describe the query")
+    }
+
+    /// `POST /rest/api/3/jql/parse?validation=…` for the one query `jql`.
+    async fn parse_jql(&self, jql: &str, validation: JqlValidation) -> Result<ParsedJqlQueries> {
+        let url = format!(
+            "{}/rest/api/3/jql/parse?validation={}",
+            self.instance_url(),
+            validation.param()
+        );
+        let response = self
+            .post_json(&url, &serde_json::json!({ "queries": [jql] }))
+            .await?;
+        Self::parse_json(
+            Self::ensure_success(response).await?,
+            "Failed to parse JIRA JQL parse response",
+        )
+        .await
+    }
+
     /// Fails with Jira's messages when Jira Cloud's JQL parser reports errors
     /// in `jql`: an unknown field, project or value, an issue or sprint that
     /// does not exist, or a syntax error.
@@ -66,19 +165,9 @@ impl AtlassianClient {
     /// The errors `POST /rest/api/3/jql/parse?validation=strict` reports for
     /// `jql`.
     async fn jql_errors(&self, jql: &str) -> Result<Vec<String>> {
-        let url = format!(
-            "{}/rest/api/3/jql/parse?validation=strict",
-            self.instance_url()
-        );
-        let response = self
-            .post_json(&url, &serde_json::json!({ "queries": [jql] }))
-            .await?;
-        let parsed: ParsedJqlQueries = Self::parse_json(
-            Self::ensure_success(response).await?,
-            "Failed to parse JIRA JQL parse response",
-        )
-        .await?;
-        Ok(parsed
+        Ok(self
+            .parse_jql(jql, JqlValidation::Strict)
+            .await?
             .queries
             .into_iter()
             .flat_map(|query| query.errors)
@@ -105,6 +194,22 @@ pub(crate) mod test_support {
             .expect(1)
             .mount(server)
             .await;
+    }
+
+    /// Answers the strict parse of any query with `errors`, and the warning
+    /// one with `warnings` too, each once.
+    pub(crate) async fn mount_jql_check(server: &MockServer, errors: &[&str], warnings: &[&str]) {
+        for (validation, warnings) in [("strict", &[][..]), ("warn", warnings)] {
+            Mock::given(method("POST"))
+                .and(path("/rest/api/3/jql/parse"))
+                .and(query_param("validation", validation))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "queries": [{ "query": "", "errors": errors, "warnings": warnings }]
+                })))
+                .expect(1)
+                .mount(server)
+                .await;
+        }
     }
 
     /// Fails the test if anything POSTs to `endpoint`: the query was
@@ -251,6 +356,99 @@ mod tests {
         pat.validate_jql("project = PROJ AND bogus = 1")
             .await
             .unwrap();
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_check_reports_the_strict_errors_and_the_warnings() {
+        let server = MockServer::start().await;
+        test_support::mount_jql_check(
+            &server,
+            &["No field bogus."],
+            &["No field bogus.", "No user nobody."],
+        )
+        .await;
+        let check = cloud(&server)
+            .check_jql("bogus = 1 AND assignee = nobody")
+            .await
+            .unwrap();
+        assert_eq!(
+            check,
+            JqlCheck {
+                query: "bogus = 1 AND assignee = nobody".to_string(),
+                valid: false,
+                errors: vec!["No field bogus.".to_string()],
+                warnings: vec!["No user nobody.".to_string()],
+            }
+        );
+        let requests = server.received_requests().await.unwrap();
+        for request in &requests {
+            assert_eq!(
+                request.body_json::<serde_json::Value>().unwrap(),
+                serde_json::json!({ "queries": ["bogus = 1 AND assignee = nobody"] })
+            );
+        }
+        assert_eq!(requests.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_query_with_only_warnings_is_valid() {
+        let server = MockServer::start().await;
+        test_support::mount_jql_check(&server, &[], &["No user nobody."]).await;
+        let check = cloud(&server).check_jql("assignee = nobody").await.unwrap();
+        assert!(check.valid);
+        assert!(check.errors.is_empty());
+        assert_eq!(check.warnings, ["No user nobody."]);
+    }
+
+    #[tokio::test]
+    async fn a_check_that_cannot_be_made_is_an_error() {
+        for (response, cause) in [
+            (
+                ResponseTemplate::new(500).set_body_string("down"),
+                "HTTP 500",
+            ),
+            (
+                ResponseTemplate::new(200).set_body_string("not json"),
+                "Failed to parse JIRA JQL parse response",
+            ),
+            (
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "queries": [] })),
+                "does not describe the query",
+            ),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/rest/api/3/jql/parse"))
+                .respond_with(response)
+                .mount(&server)
+                .await;
+            let err = cloud(&server)
+                .check_jql("project = PROJ")
+                .await
+                .unwrap_err();
+            assert!(format!("{err:#}").contains(cause), "{err:#}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_check_refuses_a_blank_query_and_server_dc_before_sending() {
+        let server = MockServer::start().await;
+        let err = cloud(&server).check_jql(" \n").await.unwrap_err();
+        assert!(err.to_string().contains("empty"), "{err}");
+        let pat = AtlassianClient::with_auth(
+            &server.uri(),
+            &crate::atlassian::auth::AtlassianAuth::Bearer {
+                token: "pat".into(),
+            },
+        )
+        .unwrap();
+        let err = pat.check_jql("project = PROJ").await.unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("Checking a JQL query is not supported on Jira Server/Data Center"),
+            "{err}"
+        );
         assert!(server.received_requests().await.unwrap().is_empty());
     }
 }

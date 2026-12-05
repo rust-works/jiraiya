@@ -83,6 +83,16 @@ pub const TOOLSETS: &[Toolset] = &[
         ],
     },
     Toolset {
+        name: "jira-jql",
+        description: "Check JQL queries and look up their fields, functions and values",
+        tools: &[
+            "jira_jql_check",
+            "jira_jql_fields",
+            "jira_jql_functions",
+            "jira_jql_suggest",
+        ],
+    },
+    Toolset {
         name: "jira-users",
         description: "Find Jira users and who can be assigned",
         tools: &["jira_user_search", "jira_user_get", "jira_user_assignable"],

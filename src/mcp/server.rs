@@ -56,6 +56,7 @@ impl JiraiyaServer {
             + Self::jira_clone_tool_router()
             + Self::jira_filter_tool_router()
             + Self::jira_filter_share_tool_router()
+            + Self::jira_jql_tool_router()
             + Self::confluence_tool_router()
             + Self::confluence_analytics_tool_router()
             + Self::confluence_blog_tool_router()
@@ -1198,6 +1199,10 @@ mod tests {
             "jira_project_create_meta",
             "jira_priority_list",
             "jira_resolution_list",
+            "jira_jql_check",
+            "jira_jql_fields",
+            "jira_jql_functions",
+            "jira_jql_suggest",
             "jira_sprint_list",
             "jira_sprint_issues",
             "jira_sprint_add",

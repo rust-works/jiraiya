@@ -68,6 +68,7 @@ pub mod jira_notify;
 pub mod jira_types;
 pub mod jira_write;
 pub mod jql_check;
+pub mod jql_reference;
 pub mod oauth;
 pub mod pasted_url;
 pub(crate) mod query_literal;

@@ -772,6 +772,47 @@ Center have no parse endpoint, so there the query is sent as before; their
 search validates it itself (`validateQuery`, on by default), and answers an
 unknown name with an error.
 
+### Writing JQL
+
+```bash
+jiraiya jira jql check 'project = PROJ AND assignee = nobody'   # errors and warnings, no search
+jiraiya jira jql fields --search status        # fields a query can name, and their operators
+jiraiya jira jql functions --search sprint     # functions it can call
+jiraiya jira jql suggest status                # values for a field
+jiraiya jira jql suggest labels back           # those matching "back"
+```
+
+`jql check` asks Jira's parser about a query without running it. It lists the
+errors that `jira search` would refuse the query for, and Jira's warnings, which
+a search does not report, such as one for a user that does not exist:
+
+```text
+SEVERITY  MESSAGE
+--------  -----------------------------------------------------------
+warning   The value 'nobody' does not exist for the field 'assignee'.
+```
+
+It exits non-zero when there is an error, and also when Jira cannot be asked.
+Warnings alone do not make it fail. A syntax error names its line and character.
+`-o json` or `-o yaml` gives `{query, valid, errors, warnings}`. A label that
+nothing carries is neither an error nor a warning. Jira Cloud only.
+
+`jql fields` lists each field as a query writes it (`FIELD`), the name Jira
+shows for it, its type, the operators it takes, whether `ORDER BY` can name it
+(`SORT`) and whether Jira says it has suggestions (`SUGGEST`). The names are
+those of JQL; [`jira field list`](#fields) gives the field IDs that writing an
+issue uses. `jql functions` lists the functions, and marks those that return a
+list, for `in` and `not in`. `--search` keeps the rows containing the text, in
+any case.
+
+`jql suggest FIELD [TEXT]` lists values for a field, written as a query takes
+them, quoted where they need to be. `FIELD` is a field as `jql fields` writes it
+(`status`, `cf[10016]`). For a field that holds people the value is an account ID,
+shown beside the person's name. Jira Cloud gives 15 values at most and does not
+say whether there are others, so narrow them with `TEXT`, which Jira usually
+matches against the start of a value. No suggestions also means a field Jira
+does not know, or one that offers none.
+
 ### Saved filters
 
 ```bash
@@ -2104,6 +2145,7 @@ These commands, and their MCP tools, work with a personal access token:
 | Users and watchers      | `user search/get/assignable`, `watcher list/add/remove` (by user name: see below)                                                                                                              |
 | Attachments             | `attachment list/upload/download/delete`                                                                                                                                                       |
 | Projects and fields     | `project list`, `project read`, `project issue-types`, `project statuses`, `project create-meta`, `field list`, `priority list` (`--project` needs Data Center 9 or later), `resolution list`  |
+| JQL                     | `jql fields`, `jql functions`, `jql suggest`                                                                                                                                                   |
 | Versions and components | every `version` and `component` command                                                                                                                                                        |
 | Boards and sprints      | every `board`, `sprint`, `backlog` and `rank` command (agile 1.0)                                                                                                                              |
 | Filters                 | `filter show/create/update/delete` without shares or editors, `filter list --favourite`, `filter favourite/unfavourite`, `filter share list/add/remove` (and `--edit`), `filter share default` |
@@ -2119,7 +2161,7 @@ These are refused until each gets its Server/Data Center form:
   `create`, `clone`, `comment list/add/edit`, `worklog list`, and a comment on
   `link create`, `transition execute`, `worklog add` or `worklog edit`.
 - **Cloud-only endpoints**: `read` with several keys (MCP `jira_read_many`),
-  `field options`, `filter list` and
+  `field options`, `jql check`, `filter list` and
   `filter list --mine` (Server and Data Center list only favourite filters:
   use `--favourite`), `move` and every `bulk` command (the bulk endpoints are
   Cloud-only, even when the issues are picked with `--jql`).

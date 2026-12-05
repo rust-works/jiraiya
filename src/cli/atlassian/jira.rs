@@ -16,6 +16,7 @@ pub(crate) mod dev;
 pub(crate) mod edit;
 pub(crate) mod field;
 pub(crate) mod filter;
+pub(crate) mod jql;
 pub(crate) mod label;
 pub(crate) mod link;
 pub(crate) mod move_issue;
@@ -114,6 +115,8 @@ pub enum JiraSubcommands {
     Edit(edit::EditCommand),
     /// Searches JIRA issues using JQL (mirrors the `jira_search` MCP tool).
     Search(search::SearchCommand),
+    /// Checks JQL queries and looks up their fields, functions and values.
+    Jql(jql::JqlCommand),
     /// Creates a new JIRA issue (mirrors the `jira_create` MCP tool).
     ///
     /// Metadata is resolved with this precedence: CLI flags first, then JFM
@@ -240,6 +243,7 @@ impl JiraCommand {
             JiraSubcommands::Patch(cmd) => cmd.execute().await,
             JiraSubcommands::Edit(cmd) => cmd.execute().await,
             JiraSubcommands::Search(cmd) => cmd.execute().await,
+            JiraSubcommands::Jql(cmd) => cmd.execute().await,
             JiraSubcommands::Create(cmd) => cmd.execute().await,
             JiraSubcommands::Clone(cmd) => cmd.execute().await, // patchcov: coverage ignore-line reason="process-bound: the command reads real credentials and opens a real network connection; run_clone_command is the tested seam"
             JiraSubcommands::Transition(cmd) => cmd.execute().await,
