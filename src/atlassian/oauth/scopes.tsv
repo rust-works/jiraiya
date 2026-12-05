@@ -128,6 +128,7 @@ jira-software	GET	/rest/software/1.0/sprint/{sprintId}/issue	read:issue-details:
 jira-service-management	POST	/rest/servicedeskapi/request/{issueIdOrKey}/comment	write:servicedesk-request	assumed: the classic scope Atlassian's Jira Service Management scope reference gives for adding request comments; the operation's own security entry was not read, and no OAuth login has tried it
 confluence-v1	GET	/wiki/rest/api/analytics/content/{contentId}/viewers	read:confluence-content.summary	assumed: the classic scope the operation's REST reference page recommends
 confluence-v1	GET	/wiki/rest/api/analytics/content/{contentId}/views	read:confluence-content.summary	assumed: the classic scope the operation's REST reference page recommends
+confluence-v1	POST	/wiki/rest/api/content/archive	write:confluence-content	spec
 confluence-v1	GET	/wiki/rest/api/content/search	search:confluence	spec
 confluence-v1	GET	/wiki/rest/api/content/{id}	read:confluence-content.all	assumed: not in the published spec, which leaves out the content reads and writes; taken from the content scopes of its other v1 operations
 confluence-v1	PUT	/wiki/rest/api/content/{id}	write:confluence-content	assumed: not in the published spec; as above
@@ -147,6 +148,10 @@ confluence-v1	DELETE	/wiki/rest/api/content/{id}/restriction/byOperation/{operat
 confluence-v1	GET	/wiki/rest/api/content/{id}/restriction/byOperation/{operationKey}/user	read:confluence-content.all	spec
 confluence-v1	PUT	/wiki/rest/api/content/{id}/restriction/byOperation/{operationKey}/user	write:confluence-content	spec
 confluence-v1	DELETE	/wiki/rest/api/content/{id}/restriction/byOperation/{operationKey}/user	write:confluence-content	spec
+confluence-v1	GET	/wiki/rest/api/content/{id}/state	read:confluence-content.summary	spec
+confluence-v1	PUT	/wiki/rest/api/content/{id}/state	write:confluence-content	spec
+confluence-v1	DELETE	/wiki/rest/api/content/{id}/state	write:confluence-content	spec
+confluence-v1	GET	/wiki/rest/api/content/{id}/state/available	write:confluence-content	spec
 confluence-v1	POST	/wiki/rest/api/content/{id}/version	write:confluence-content	spec
 confluence-v1	PUT	/wiki/rest/api/content/{pageId}/move/{position}/{targetId}	write:confluence-content	spec
 confluence-v1	GET	/wiki/rest/api/group/by-id	read:confluence-groups	spec

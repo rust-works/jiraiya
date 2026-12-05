@@ -1,5 +1,6 @@
 //! Confluence CLI subcommands.
 
+pub(crate) mod archive;
 pub(crate) mod attachment;
 pub(crate) mod blog;
 pub(crate) mod children;
@@ -25,6 +26,7 @@ pub(crate) mod restriction;
 pub(crate) mod search;
 pub(crate) mod space;
 pub(crate) mod stale;
+pub(crate) mod status;
 pub(crate) mod task;
 pub(crate) mod template;
 pub(crate) mod user;
@@ -198,8 +200,25 @@ pub enum ConfluenceSubcommands {
     /// hierarchy copy into the source's own space needs `--title-prefix` or
     /// `--title-replace`.
     Copy(copy::CopyCommand),
-    /// Shows Confluence long-running tasks, such as a page hierarchy copy.
+    /// Archives Confluence pages (mirrors the `confluence_archive` MCP tool).
+    ///
+    /// Only current pages are archived, as a Confluence long-running task,
+    /// which the command waits for unless `--no-wait` is given. Pages and
+    /// folders under an archived page that are not named are not archived:
+    /// they stay current and move up. The question and `--dry-run` list those
+    /// directly under it.
+    ///
+    /// jiraiya has no way to unarchive a page, as Atlassian publishes no API
+    /// for it: restore it in Confluence. Archiving needs Confluence Standard or
+    /// higher, and several pages in one command need Premium or Enterprise.
+    Archive(archive::ArchiveCommand),
+    /// Shows Confluence long-running tasks, such as a page hierarchy copy or an archive.
     LongTask(long_task::LongTaskCommand),
+    /// Reads and changes the status of Confluence pages and blog posts: the coloured label beside the title.
+    ///
+    /// Confluence's API calls it the content state. It is not whether content
+    /// is current, a draft or archived, which `status get` reports too.
+    Status(status::StatusCommand),
     /// Manages labels on Confluence pages and blog posts.
     ///
     /// Each subcommand takes either's ID, and says which it is. `--blog` says the
@@ -297,7 +316,9 @@ impl ConfluenceCommand {
             ConfluenceSubcommands::Restore(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Move(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Copy(cmd) => cmd.execute().await,
+            ConfluenceSubcommands::Archive(cmd) => cmd.execute().await,
             ConfluenceSubcommands::LongTask(cmd) => cmd.execute().await,
+            ConfluenceSubcommands::Status(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Folder(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Download(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Children(cmd) => cmd.execute().await,

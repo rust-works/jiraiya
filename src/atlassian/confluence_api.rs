@@ -142,7 +142,9 @@ use crate::atlassian::unconfirmed_create::Create;
 use crate::atlassian::warnings;
 
 mod analytics;
+mod archive;
 mod comment_kind;
+mod content_state;
 mod delete_target;
 mod rendered;
 mod restrictions;
@@ -152,6 +154,11 @@ mod templates;
 pub use analytics::{
     parse_views_date, ContentViewCounts, ContentViewsReport, StaleContent, StaleQuery, StaleReport,
     StaleType, DEFAULT_SCAN_LIMIT, DEFAULT_STALE_DAYS, DEFAULT_STALE_LIMIT,
+};
+pub use archive::{archive_ids, ArchivePlan, ArchiveSubject, ARCHIVE_PATH, CANNOT_UNARCHIVE};
+pub use content_state::{
+    AvailableState, ContentState, PageState, StateChange, StateRequest, StateSource, StateSpelling,
+    StateTarget, STATE_CLI, STATE_MCP,
 };
 pub use delete_target::{partition_labels, AttachmentDeleteTarget, CommentDeleteTarget, OnReplies};
 pub use templates::TemplatePage;
@@ -822,6 +829,38 @@ pub const BLOG_FLAG_MCP: ContentTypeHint = ContentTypeHint {
 pub const LABELS_CLI: ContentTypeHint = ContentTypeHint {
     folder: "jiraiya labels only pages and blog posts (`confluence folder get` shows a folder)",
     ..BLOG_FLAG_CLI
+};
+
+/// The hint of `confluence status`, which takes a page's ID without `--blog`
+/// and a blog post's with or without it: see
+/// [`ConfluenceApi::find_page_or_blog_post`].
+pub const STATUS_CLI: ContentTypeHint = ContentTypeHint {
+    folder: "jiraiya reads and changes the status of pages and blog posts only (`confluence \
+             folder get` shows a folder)",
+    ..BLOG_FLAG_CLI
+};
+
+/// The hint of the `confluence_status_*` tools: see [`STATUS_CLI`].
+pub const STATUS_MCP: ContentTypeHint = ContentTypeHint {
+    folder: "jiraiya reads and changes the status of pages and blog posts only \
+             (`confluence_folder_get` shows a folder)",
+    ..BLOG_FLAG_MCP
+};
+
+/// The hint of `confluence archive`, which takes pages only.
+pub const ARCHIVE_CLI: ContentTypeHint = ContentTypeHint {
+    blog_post: "only pages can be archived",
+    page: "only pages can be archived",
+    folder: "only pages can be archived (`confluence folder get` shows a folder)",
+    other: OTHER_CLI,
+};
+
+/// The hint of the `confluence_archive` tool: see [`ARCHIVE_CLI`].
+pub const ARCHIVE_MCP: ContentTypeHint = ContentTypeHint {
+    blog_post: "only pages can be archived",
+    page: "only pages can be archived",
+    folder: "only pages can be archived (`confluence_folder_get` shows a folder)",
+    other: OTHER_MCP,
 };
 
 /// The hint of the `confluence_label_*` tools: see [`LABELS_CLI`].
