@@ -221,8 +221,9 @@ impl WriteCommand {
             on_mismatch,
             on_stale,
         )?;
-        plan.warnings
-            .extend(draft_message_warning(api.version_message(), &current));
+        if let Some(warning) = draft_message_warning(api.version_message(), &current) {
+            plan.push_warning(warning);
+        }
         if self.skips_unchanged(&plan, content_type) {
             return Ok(());
         }
@@ -285,8 +286,9 @@ impl WriteCommand {
                     checks.on_mismatch,
                     checks.on_stale,
                 )?;
-                plan.warnings
-                    .extend(draft_message_warning(api.version_message(), &current));
+                if let Some(warning) = draft_message_warning(api.version_message(), &current) {
+                    plan.push_warning(warning);
+                }
                 if self.skips_unchanged(&plan, content_type) {
                     return Ok(());
                 }
@@ -339,7 +341,7 @@ impl WriteCommand {
         if !plan.unchanged || self.allow_unchanged || plan.message_asks_for_a_version(message) {
             return false;
         }
-        print_write_warnings(&plan.warnings);
+        print_write_warnings(&plan.skipped_warnings);
         let mut report = unchanged_message(content_type, &self.id, "pass --allow-unchanged");
         let unrecorded = unrecorded_message_note(message);
         if !unrecorded.is_empty() {

@@ -814,7 +814,7 @@ async fn apply_page_edit(
     lost.extend(new_warnings(edited, &shown.body, page_body_warnings));
     // With nothing to write, none of the checks of a write apply.
     if plan.unchanged || (untouched && plan.title.is_none()) {
-        print_write_warnings(&plan.warnings);
+        print_write_warnings(&plan.skipped_warnings);
         if !lost.is_empty() {
             bail!(
                 "Nothing was written: the edit changes neither the title nor the body of \
