@@ -602,6 +602,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_bulk_comment_with_no_customers_is_not_warned_of() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/bulkfetch"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"issues": [
+                {"id": "1", "key": "SD-1",
+                 "fields": {"project": {"projectTypeKey": "software"}}},
+            ]})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let edits = json!({"richTextFields": [{"fieldId": "comment"}]});
+        let (result, warned) = warnings::collect(check_bulk_comment(
+            &client(&server),
+            &["SD-1".to_string()],
+            &edits,
+            &[],
+            Caller::Cli,
+        ))
+        .await;
+        result.unwrap();
+        assert!(warned.is_empty(), "{warned:?}");
+    }
+
+    #[tokio::test]
     async fn a_bulk_edit_without_comments_reads_nothing() {
         let server = MockServer::start().await;
         let edits = json!({"labelsFields": [{"fieldId": "labels"}]});
