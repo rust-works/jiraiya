@@ -1213,6 +1213,33 @@ mod tests {
         clear_credentials_env();
     }
 
+    /// Exercises the `Access` dispatch arm in `ConfluenceCommand::execute`.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn confluence_command_execute_access_dispatch() {
+        let _lock = crate::atlassian::auth::test_util::AUTH_ENV_MUTEX
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        set_dead_credentials();
+
+        let cmd = ConfluenceCommand {
+            command: ConfluenceSubcommands::Access(access::AccessCommand {
+                command: access::AccessSubcommands::Get(access::GetCommand {
+                    id: "12345".to_string(),
+                    output: OutputFormat::Table,
+                }),
+            }),
+            instance: crate::cli::atlassian::InstanceArg::default(),
+        };
+        let err = cmd.execute().await.err().map(|e| e.to_string());
+
+        clear_credentials_env();
+        assert_eq!(
+            err.as_deref(),
+            Some("Failed to read the general access of content 12345")
+        );
+    }
+
     /// Exercises the `Group` dispatch arm in `ConfluenceCommand::execute`.
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
