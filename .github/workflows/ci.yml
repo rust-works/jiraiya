@@ -75,14 +75,14 @@ jobs:
   #   runs and skips its steps, so each leg reports its own context as
   #   `success`. A matrix job skipped by a job-level `if` would not report the
   #   per-leg names.
-  # - `Coverage` and `Windows Build`: skipped by their job-level `if`. A job
-  #   skipped by a conditional reports `skipped`, which GitHub counts as
-  #   passing for a required check (only a workflow skipped by `on:` filters
+  # - `Coverage`, `Windows Build` and `Windows Test`: skipped by their job-level
+  #   `if`. A job skipped by a conditional reports `skipped`, which GitHub counts
+  #   as passing for a required check (only a workflow skipped by `on:` filters
   #   leaves a required check pending, and this workflow has none).
   # - `Changelog`: its own workflow, with no path filter; always runs.
   # Clippy, Rustfmt and Docs are not required but skip per step like Test, so
   # they can be made required without changing the job. MCP Release Build,
-  # Windows Test, Security Audit and Dependency Policy skip as a whole. Secret Scanning
+  # Security Audit and Dependency Policy skip as a whole. Secret Scanning
   # always runs: Markdown is where a pasted token would land.
   test:
     name: Test
@@ -160,9 +160,10 @@ jobs:
       run: cargo clippy --all-features --all-targets -- -D warnings
 
   # The full test suite on Windows (rust-works/jiraiya#331). It is a separate
-  # job, not a step of `Windows Build`, so the required job does not wait for
-  # a debug build and the whole suite (its clippy only type-checks the test
-  # code); this one runs alongside it and is not a required check.
+  # job, not a step of `Windows Build`, so the release build and clippy report
+  # without waiting for a debug build and the whole suite (that clippy only
+  # type-checks the test code). The two run alongside each other, and both are
+  # required checks.
   windows-test:
     name: Windows Test
     needs: gate
