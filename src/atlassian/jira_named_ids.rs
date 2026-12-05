@@ -403,46 +403,54 @@ pub(crate) async fn saying_archived(
             return refused;
         }
     };
-    let archived: Vec<HeldVersion> = versions
-        .into_iter()
-        .filter(|v| v.archived)
-        .map(|v| HeldVersion {
-            id: v.id,
-            name: v.name,
-            archived: true,
-        })
-        .collect();
-    let mut wider = None;
+    // Offered under a marked ID, so that a version found by its name is told
+    // from an ID written out beside it, which was not what got refused.
+    const BY_NAME: &str = "archived:";
+    let mut wider = screen.clone();
     for field_id in ARCHIVE_BOUND {
-        wider = offering(wider.as_ref().unwrap_or(screen), field_id, &archived).or(wider);
+        if let Some(field) = wider.fields.get_mut(field_id) {
+            let unlisted: Vec<BulkFieldOption> = versions
+                .iter()
+                .filter(|v| v.archived && !field.allowed_options.iter().any(|o| o.id == v.id))
+                .map(|v| BulkFieldOption {
+                    id: format!("{BY_NAME}{}", v.id),
+                    name: v.name.clone(),
+                })
+                .collect();
+            field.allowed_options.extend(unlisted);
+        }
     }
     // With the archived versions offered the entry resolves only if they are
     // all it lacked.
-    let Some(resolved) = wider.and_then(|wider| resolve_custom_fields(&entry, &[], &wider).ok())
-    else {
+    let Ok(resolved) = resolve_custom_fields(&entry, &[], &wider) else {
         return refused;
     };
     let named = resolved.iter().find_map(|(field_id, value)| {
-        let field = screen.fields.get(field_id)?;
-        let ids = value
+        let id = value
             .as_array()?
             .iter()
-            .filter_map(|item| item.get("id")?.as_str());
-        let version = ids
-            .filter(|id| !field.allowed_options.iter().any(|o| o.id == *id))
-            .find_map(|id| archived.iter().find(|v| v.id == id))?;
-        Some((field_id, &field.name, version))
+            .find_map(|item| item.get("id")?.as_str()?.strip_prefix(BY_NAME))?;
+        let version = versions.iter().find(|v| v.id == id)?;
+        Some((field_id, &screen.fields.get(field_id)?.name, version))
     });
-    match named {
-        Some((field_id, name, version)) => refused.context(format!(
-            "Field '{name}' ({field_id}): the version {:?} (ID {id}) is archived, which is why \
-             the screen does not offer it. `jira version unarchive {id}` (MCP: \
-             `jira_version_unarchive`) restores it",
-            version.name,
-            id = version.id
-        )),
-        None => refused,
-    }
+    let Some((field_id, name, version)) = named else {
+        return refused;
+    };
+    let id = &version.id;
+    let restore = format!("`jira version unarchive {id}` (MCP: `jira_version_unarchive`)");
+    let remedy = if matches!(target, WriteTarget::Project(_)) {
+        format!(
+            "Give the field without it (on a clone, with `--set-field` or `--subtask-field`; \
+             MCP: `custom_fields` or `subtask_custom_fields`), or restore it with {restore}"
+        )
+    } else {
+        format!("{restore} restores it")
+    };
+    refused.context(format!(
+        "Field '{name}' ({field_id}): the version {:?} (ID {id}) is archived, which is why the \
+         screen does not offer it. {remedy}",
+        version.name
+    ))
 }
 
 /// The versions a bulk edit takes out of a field of [`ARCHIVE_BOUND`], were
@@ -1518,6 +1526,7 @@ mod tests {
 
             let err = format!("{:#}", resolved.unwrap_err());
             assert!(err.contains(offered), "{err}");
+            assert!(!err.contains("Give the field without it"), "{err}");
             assert_eq!(
                 err.starts_with(
                     "Field 'Affects versions' (versions): the version \"0.9\" (ID 10) is archived"
@@ -1611,10 +1620,29 @@ mod tests {
                 )),
                 "{after}"
             );
+            assert!(after.contains("Give the field without it"), "{after}");
             assert!(after.contains("jira version unarchive 10"), "{after}");
             assert!(after.ends_with(&before), "{after}");
             assert!(warned.is_empty(), "{warned:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_names_the_archived_version_given_by_name_not_an_id_beside_it() {
+        let server = MockServer::start().await;
+        let listed = ok(json!([
+            {"id": "9", "name": "0.8", "released": true, "archived": true},
+            {"id": "10", "name": "0.9", "released": true, "archived": true}
+        ]));
+        mount(&server, "/rest/api/3/project/P/versions", listed, 1).await;
+
+        // The ID 9 is taken as written; only the name is refused.
+        let (_, after, _) = explain(&server, "Fix versions: ['9', '0.9']").await;
+
+        assert!(
+            after.starts_with("Field 'Fix versions' (fixVersions): the version \"0.9\" (ID 10)"),
+            "{after}"
+        );
     }
 
     #[tokio::test]
