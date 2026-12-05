@@ -160,6 +160,17 @@ pub(crate) fn text_filter(text: Option<&str>) -> Option<&str> {
     text.filter(|t| !t.trim().is_empty())
 }
 
+/// `text` without case, so that one text can be looked for in another.
+/// Character by character, with the final sigma as any other: lowercasing a
+/// whole string picks the sigma by its place in the word, and a text and the
+/// part of another that it matches can end their words in different places.
+fn fold_case(text: &str) -> String {
+    text.chars()
+        .flat_map(char::to_lowercase)
+        .map(|c| if c == 'ς' { 'σ' } else { c })
+        .collect()
+}
+
 /// The login failure Jira reports in `X-Seraph-LoginReason` when it did not
 /// accept the credentials. The response then describes what an anonymous user
 /// would see.
@@ -19722,11 +19733,11 @@ impl AtlassianClient {
             "Failed to parse project list response",
         )
         .await?;
-        if let Some(query) = query.map(str::to_lowercase) {
+        if let Some(query) = query.map(fold_case) {
             entries.retain(|p| {
                 [&p.key, &p.name]
                     .iter()
-                    .any(|text| text.to_lowercase().contains(&query))
+                    .any(|text| fold_case(text).contains(&query))
             });
         }
         let total = u32::try_from(entries.len()).unwrap_or(u32::MAX);
@@ -20910,6 +20921,17 @@ mod server_dc_tests {
             assert_eq!(list.total as usize, expected.len(), "{query:?}");
             assert!(!list.has_more, "{query:?}");
         }
+    }
+
+    #[test]
+    fn fold_case_finds_a_part_of_a_word_whatever_its_sigma() {
+        // `to_lowercase` would end the shorter text with a final sigma that
+        // the longer one does not have.
+        let name = fold_case("ΟΔΟΣΗΜΑ ΟΔΟΣ");
+        for query in ["ΟΔΟΣ", "οδος", "οδοσ", "ΣΗΜΑ"] {
+            assert!(name.contains(&fold_case(query)), "{query}");
+        }
+        assert_eq!(fold_case("ABC-Ärger"), "abc-ärger");
     }
 
     #[tokio::test]
