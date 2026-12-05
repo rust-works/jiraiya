@@ -11,6 +11,7 @@
 //! edit clears it.
 
 use crate::atlassian::adf::{AdfDocument, AdfNode};
+use crate::atlassian::convert::adf_to_markdown;
 
 /// A comment body that was refused because it is blank.
 #[derive(Debug, thiserror::Error)]
@@ -47,6 +48,26 @@ fn is_blank_inline(node: &AdfNode) -> bool {
         "hardBreak" => true,
         _ => false,
     }
+}
+
+/// Renders a comment's raw ADF JSON body as trimmed JFM markdown.
+///
+/// Returns `Ok(None)` when there is no body (absent, JSON `null`, or an ADF
+/// document that renders to empty/whitespace). Returns `Err(reason)` when the
+/// ADF JSON cannot be parsed or converted, so callers can report it rather
+/// than mistaking an unrenderable comment for an empty one.
+pub fn render_comment_body_jfm(
+    body_adf: Option<&serde_json::Value>,
+) -> std::result::Result<Option<String>, String> {
+    let Some(adf_value) = body_adf.filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let md = serde_json::from_value::<AdfDocument>(adf_value.clone())
+        .map_err(anyhow::Error::from)
+        .and_then(|adf| adf_to_markdown(&adf))
+        .map_err(|err| err.to_string())?;
+    let trimmed = md.trim();
+    Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
 }
 
 #[cfg(test)]
@@ -114,5 +135,40 @@ mod tests {
                 "{content}"
             );
         }
+    }
+
+    #[test]
+    fn render_comment_body_jfm_handles_missing_and_empty_bodies() {
+        assert_eq!(render_comment_body_jfm(None), Ok(None));
+        assert_eq!(render_comment_body_jfm(Some(&Value::Null)), Ok(None));
+        assert_eq!(
+            render_comment_body_jfm(Some(&json!({"version": 1, "type": "doc", "content": []}))),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn render_comment_body_jfm_converts_valid_adf_to_trimmed_markdown() {
+        let adf = json!({
+            "version": 1,
+            "type": "doc",
+            "content": [{
+                "type": "paragraph",
+                "content": [
+                    {"type": "text", "text": "Hello "},
+                    {"type": "text", "text": "world", "marks": [{"type": "strong"}]}
+                ]
+            }]
+        });
+        assert_eq!(
+            render_comment_body_jfm(Some(&adf)),
+            Ok(Some("Hello **world**".to_string()))
+        );
+    }
+
+    #[test]
+    fn render_comment_body_jfm_reports_unparseable_adf() {
+        let err = render_comment_body_jfm(Some(&json!({"not": "adf"}))).unwrap_err();
+        assert!(!err.is_empty());
     }
 }

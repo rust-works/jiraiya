@@ -24,7 +24,7 @@ use crate::atlassian::adf_patch::SectionSelector;
 use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocument};
 use crate::atlassian::api::{AtlassianApi, ContentItem};
 use crate::atlassian::client::AtlassianClient;
-use crate::atlassian::comment_body::check_comment_body;
+use crate::atlassian::comment_body::{check_comment_body, render_comment_body_jfm};
 use crate::atlassian::confluence_api::{
     former_parent_note, inactive_entry_note, label_names, owner_unchanged_message,
     partition_labels, request_path, version_restore_path, AttachmentDeleteTarget, ConfluenceApi,
@@ -819,6 +819,10 @@ pub struct ConfluenceCommentListParams {
     /// Maximum number of comments to return (0 = unlimited).
     #[serde(default)]
     pub limit: Option<usize>,
+    /// Body format — `"jfm"` (default) renders each comment's `body` as JFM
+    /// markdown; `"adf"` returns the raw ADF JSON as `body_adf`.
+    #[serde(default)]
+    pub format: Option<String>,
 }
 
 /// Parameters for the `confluence_comment_add` tool.
@@ -901,6 +905,10 @@ pub struct ConfluenceCommentRepliesParams {
     /// Maximum number of replies to return (0 = unlimited).
     #[serde(default)]
     pub limit: Option<usize>,
+    /// Body format — `"jfm"` (default) renders each reply's `body` as JFM
+    /// markdown; `"adf"` returns the raw ADF JSON as `body_adf`.
+    #[serde(default)]
+    pub format: Option<String>,
 }
 
 /// Parameters for the `confluence_comment_reply` tool.
@@ -1979,16 +1987,99 @@ pub fn parse_comment_kind(raw: &str) -> Result<CommentKind> {
     }
 }
 
+/// A listed Confluence comment with its body rendered as JFM markdown instead
+/// of raw ADF. Returned by `confluence_comment_list` and
+/// `confluence_comment_replies` when `format` is `"jfm"` (the default).
+#[derive(Serialize)]
+struct ConfluenceCommentJfmView<'a> {
+    id: &'a str,
+    author: &'a str,
+    kind: CommentKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    body: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    body_unrendered: Option<String>,
+    created: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    updated: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    updated_by: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resolution_status: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inline_marker_ref: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inline_original_selection: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent_comment_id: Option<&'a str>,
+}
+
+/// Serializes Confluence comments as YAML in `format`: JFM markdown (`body`)
+/// by default, or raw ADF (`body_adf`) when `format` is [`ContentFormat::Adf`].
+///
+/// Under JFM, a comment whose body cannot be parsed or converted omits `body`,
+/// sets `body_unrendered`, and reports a warning through [`warnings::report`].
+fn comments_to_yaml(comments: &[ConfluenceComment], format: ContentFormat) -> Result<String> {
+    match format {
+        ContentFormat::Adf => to_yaml(&comments),
+        ContentFormat::Jfm => {
+            let views: Vec<ConfluenceCommentJfmView<'_>> = comments
+                .iter()
+                .map(|comment| {
+                    let (body, body_unrendered) =
+                        match render_comment_body_jfm(comment.body_adf.as_ref()) {
+                            Ok(body) => (body, None),
+                            Err(err) => {
+                                warnings::report(format!(
+                                    "comment {} has a body that could not be rendered as JFM \
+                                     ({err}); pass `format: \"adf\"` for the raw ADF",
+                                    comment.id
+                                ));
+                                (
+                                    None,
+                                    Some(format!(
+                                        "the comment body could not be rendered as JFM (pass \
+                                         `format: \"adf\"` for the raw ADF): {err}"
+                                    )),
+                                )
+                            }
+                        };
+                    ConfluenceCommentJfmView {
+                        id: &comment.id,
+                        author: &comment.author,
+                        kind: comment.kind,
+                        body,
+                        body_unrendered,
+                        created: &comment.created,
+                        version: comment.version,
+                        updated: comment.updated.as_deref(),
+                        updated_by: comment.updated_by.as_deref(),
+                        resolution_status: comment.resolution_status.as_deref(),
+                        inline_marker_ref: comment.inline_marker_ref.as_deref(),
+                        inline_original_selection: comment.inline_original_selection.as_deref(),
+                        parent_comment_id: comment.parent_comment_id.as_deref(),
+                    }
+                })
+                .collect();
+            to_yaml(&views)
+        }
+    }
+}
+
 /// Builds the YAML output for the `confluence_comment_list` tool.
 ///
 /// `limit` of 0 returns every comment; otherwise the list is truncated to
-/// the requested size (matching the CLI `--limit` semantics).
+/// the requested size (matching the CLI `--limit` semantics). `format`
+/// selects JFM `body` rendering (default) or raw `body_adf`.
 pub async fn list_comments_yaml(
     api: &ConfluenceApi,
     content_type: ConfluenceContentType,
     id: &str,
     kind: CommentKindSelector,
     limit: usize,
+    format: ContentFormat,
 ) -> Result<String> {
     let kind = match kind {
         CommentKindSelector::Footer => CommentKindFilter::Footer,
@@ -2003,14 +2094,18 @@ pub async fn list_comments_yaml(
             BLOG_FLAG_MCP,
         )
         .await?;
-    limited_comments_yaml(comments, limit)
+    limited_comments_yaml(comments, limit, format)
 }
 
 /// Renders at most `limit` comments (0 for all) as YAML, led by a comment line
 /// when some are left out.
-fn limited_comments_yaml(mut comments: Vec<ConfluenceComment>, limit: usize) -> Result<String> {
+fn limited_comments_yaml(
+    mut comments: Vec<ConfluenceComment>,
+    limit: usize,
+    format: ContentFormat,
+) -> Result<String> {
     let omitted = limit_comments(&mut comments, limit);
-    let yaml = to_yaml(&comments)?;
+    let yaml = comments_to_yaml(&comments, format)?;
     Ok(match omitted {
         Some(omitted) => format!("# {omitted}; pass `limit: 0` for all of them.\n{yaml}"),
         None => yaml,
@@ -2019,17 +2114,19 @@ fn limited_comments_yaml(mut comments: Vec<ConfluenceComment>, limit: usize) -> 
 
 /// Builds the YAML output for the `confluence_comment_replies` tool: the
 /// replies `max_depth` levels deep (0 for all), each naming its parent.
+/// `format` selects JFM `body` rendering (default) or raw `body_adf`.
 pub async fn list_comment_replies_yaml(
     api: &ConfluenceApi,
     comment_id: &str,
     kind: CommentKind,
     max_depth: u32,
     limit: usize,
+    format: ContentFormat,
 ) -> Result<String> {
     let (replies, more) = api
         .get_comment_reply_tree(comment_id, kind, max_depth, limit)
         .await?;
-    let yaml = to_yaml(&replies)?;
+    let yaml = comments_to_yaml(&replies, format)?;
     Ok(if more {
         format!(
             "# {}; pass `limit: 0` for all of them.\n{yaml}",
@@ -4467,7 +4564,11 @@ impl JiraiyaServer {
                        `kind` selects \"footer\", \"inline\", or \"all\" (default — \
                        both kinds merged and sorted by creation time). `limit` of 0 \
                        returns every comment; the default is 25, and a leading YAML \
-                       comment says when some are left out. Each comment has its \
+                       comment says when some are left out. Each comment's `body` is \
+                       rendered as JFM markdown by default (`format: \"jfm\"`), or the \
+                       raw ADF JSON as `body_adf` when `format: \"adf\"`; a body that \
+                       cannot be rendered as JFM omits `body`, sets `body_unrendered` \
+                       (why), and adds a warning. Each comment has its \
                        original `author` and `created` time, its `version`, \
                        `updated`/`updated_by` once edited, and Confluence's \
                        `resolution_status`. Inline comments include their \
@@ -4493,15 +4594,17 @@ impl JiraiyaServer {
         &self,
         Parameters(params): Parameters<ConfluenceCommentListParams>,
     ) -> Result<CallToolResult, McpError> {
+        let kind = CommentKindSelector::parse(params.kind.as_deref()).map_err(tool_error)?;
+        let format = parse_format(params.format.as_deref()).map_err(tool_error)?;
         let (client, _url) = create_client().map_err(tool_error)?;
         let api = ConfluenceApi::new(client);
-        let kind = CommentKindSelector::parse(params.kind.as_deref()).map_err(tool_error)?;
         let yaml = list_comments_yaml(
             &api,
             ConfluenceContentType::from_blog_flag(params.blog),
             &params.id,
             kind,
             params.limit.unwrap_or(25),
+            format,
         )
         .await
         .map_err(tool_error)?;
@@ -4819,7 +4922,11 @@ impl JiraiyaServer {
                        `max_depth` (0 = every level, the default; 1 = direct replies only) \
                        limits the walk, which costs a request per reply and stops at \
                        `limit`. Each reply's \
-                       `parent_comment_id` names the comment it answers. `limit` of 0 \
+                       `parent_comment_id` names the comment it answers, and its `body` is \
+                       rendered as JFM markdown by default (`format: \"jfm\"`), or the raw \
+                       ADF JSON as `body_adf` when `format: \"adf\"`; a body that cannot be \
+                       rendered as JFM omits `body`, sets `body_unrendered` (why), and adds \
+                       a warning. `limit` of 0 \
                        returns every reply. Mirrors `jiraiya confluence comment replies`.",
         annotations(
             title = "List Confluence comment replies",
@@ -4833,15 +4940,17 @@ impl JiraiyaServer {
         &self,
         Parameters(params): Parameters<ConfluenceCommentRepliesParams>,
     ) -> Result<CallToolResult, McpError> {
+        let kind = parse_comment_kind(&params.kind).map_err(tool_error)?;
+        let format = parse_format(params.format.as_deref()).map_err(tool_error)?;
         let (client, _url) = create_client().map_err(tool_error)?;
         let api = ConfluenceApi::new(client);
-        let kind = parse_comment_kind(&params.kind).map_err(tool_error)?;
         let yaml = list_comment_replies_yaml(
             &api,
             &params.comment_id,
             kind,
             params.max_depth.unwrap_or(0),
             params.limit.unwrap_or(25),
+            format,
         )
         .await
         .map_err(tool_error)?;
@@ -12453,11 +12562,13 @@ mod tests {
             "12345",
             CommentKindSelector::Footer,
             25,
+            ContentFormat::Jfm,
         )
         .await
         .unwrap();
         assert!(yaml.contains("id: c1"));
         assert!(yaml.contains("alice"));
+        assert!(!yaml.contains("body_adf"), "{yaml}");
     }
 
     #[tokio::test]
@@ -12484,6 +12595,7 @@ mod tests {
             "12345",
             CommentKindSelector::Footer,
             0,
+            ContentFormat::Jfm,
         )
         .await
         .unwrap();
@@ -12516,6 +12628,7 @@ mod tests {
             "12345",
             CommentKindSelector::Footer,
             1,
+            ContentFormat::Jfm,
         )
         .await
         .unwrap();
@@ -12540,6 +12653,7 @@ mod tests {
             "99",
             CommentKindSelector::Footer,
             25,
+            ContentFormat::Jfm,
         )
         .await
         .unwrap_err();
@@ -12571,6 +12685,7 @@ mod tests {
             "12345",
             CommentKindSelector::Inline,
             25,
+            ContentFormat::Jfm,
         )
         .await
         .unwrap();
@@ -12614,6 +12729,7 @@ mod tests {
             "12345",
             CommentKindSelector::All,
             25,
+            ContentFormat::Jfm,
         )
         .await
         .unwrap();
@@ -12629,8 +12745,92 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn list_comments_yaml_renders_jfm_by_default_and_adf_when_requested() {
+        let server = wiremock::MockServer::start().await;
+        let adf_str = serde_json::json!({
+            "version": 1,
+            "type": "doc",
+            "content": [{
+                "type": "paragraph",
+                "content": [
+                    {"type": "text", "text": "Check "},
+                    {"type": "text", "text": "this", "marks": [{"type": "strong"}]}
+                ]
+            }]
+        })
+        .to_string();
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/wiki/api/v2/pages/12345/inline-comments",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [{
+                        "id": "i1",
+                        "version": {"authorId": "bob", "createdAt": "2026-04-02T10:00:00Z", "number": 1},
+                        "resolutionStatus": "open",
+                        "body": {"atlas_doc_format": {"value": adf_str}},
+                        "properties": {
+                            "inlineMarkerRef": "mark-1",
+                            "inlineOriginalSelection": "rollout plan"
+                        }
+                    }]
+                })),
+            )
+            .mount(&server)
+            .await;
+
+        let api = phase2d_mock_api(&server);
+        let jfm_yaml = list_comments_yaml(
+            &api,
+            ConfluenceContentType::Page,
+            "12345",
+            CommentKindSelector::Inline,
+            25,
+            ContentFormat::Jfm,
+        )
+        .await
+        .unwrap();
+        let parsed: serde_norway::Value = serde_norway::from_str(&jfm_yaml).unwrap();
+        let item = &parsed.as_sequence().unwrap()[0];
+        assert_eq!(item["body"].as_str(), Some("Check **this**"), "{jfm_yaml}");
+        assert!(item.get("body_adf").is_none(), "{jfm_yaml}");
+        assert_eq!(
+            item["inline_original_selection"].as_str(),
+            Some("rollout plan"),
+            "{jfm_yaml}"
+        );
+        assert_eq!(
+            item["inline_marker_ref"].as_str(),
+            Some("mark-1"),
+            "{jfm_yaml}"
+        );
+
+        let adf_yaml = list_comments_yaml(
+            &api,
+            ConfluenceContentType::Page,
+            "12345",
+            CommentKindSelector::Inline,
+            25,
+            ContentFormat::Adf,
+        )
+        .await
+        .unwrap();
+        let parsed: serde_norway::Value = serde_norway::from_str(&adf_yaml).unwrap();
+        let item = &parsed.as_sequence().unwrap()[0];
+        assert!(item.get("body").is_none(), "{adf_yaml}");
+        assert_eq!(item["body_adf"]["type"].as_str(), Some("doc"), "{adf_yaml}");
+    }
+
+    #[tokio::test]
     async fn list_comment_replies_yaml_returns_yaml_sequence() {
         let server = wiremock::MockServer::start().await;
+        let adf_str = serde_json::json!({
+            "version": 1,
+            "type": "doc",
+            "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Agreed"}]}]
+        })
+        .to_string();
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path(
                 "/wiki/api/v2/inline-comments/parent1/children",
@@ -12638,25 +12838,46 @@ mod tests {
             .respond_with(
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
                     "results": [
-                        {"id": "r1", "version": {"authorId": "alice", "createdAt": "2026-04-01T10:00:00Z"}}
+                        {
+                            "id": "r1",
+                            "version": {"authorId": "alice", "createdAt": "2026-04-01T10:00:00Z"},
+                            "body": {"atlas_doc_format": {"value": adf_str}}
+                        }
                     ]
                 })),
             )
             .mount(&server)
             .await;
 
+        let api = phase2d_mock_api(&server);
         let yaml = list_comment_replies_yaml(
-            &phase2d_mock_api(&server),
+            &api,
             "parent1",
             CommentKind::Inline,
             0,
             25,
+            ContentFormat::Jfm,
         )
         .await
         .unwrap();
         assert!(yaml.contains("id: r1"));
         assert!(yaml.contains("kind: inline"));
         assert!(yaml.contains("parent_comment_id: parent1"), "{yaml}");
+        assert!(yaml.contains("body: Agreed"), "{yaml}");
+        assert!(!yaml.contains("body_adf"), "{yaml}");
+
+        let adf_yaml = list_comment_replies_yaml(
+            &api,
+            "parent1",
+            CommentKind::Inline,
+            0,
+            25,
+            ContentFormat::Adf,
+        )
+        .await
+        .unwrap();
+        assert!(adf_yaml.contains("body_adf:"), "{adf_yaml}");
+        assert!(!adf_yaml.contains("body: Agreed"), "{adf_yaml}");
     }
 
     #[tokio::test]
@@ -12681,10 +12902,16 @@ mod tests {
                 .await;
         }
 
-        let yaml =
-            list_comment_replies_yaml(&phase2d_mock_api(&server), "c1", CommentKind::Footer, 0, 0)
-                .await
-                .unwrap();
+        let yaml = list_comment_replies_yaml(
+            &phase2d_mock_api(&server),
+            "c1",
+            CommentKind::Footer,
+            0,
+            0,
+            ContentFormat::Jfm,
+        )
+        .await
+        .unwrap();
         let parsed: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
         let listed: Vec<(&str, &str)> = parsed
             .as_sequence()
@@ -12719,10 +12946,16 @@ mod tests {
                 .await;
         }
 
-        let yaml =
-            list_comment_replies_yaml(&phase2d_mock_api(&server), "c1", CommentKind::Footer, 0, 1)
-                .await
-                .unwrap();
+        let yaml = list_comment_replies_yaml(
+            &phase2d_mock_api(&server),
+            "c1",
+            CommentKind::Footer,
+            0,
+            1,
+            ContentFormat::Jfm,
+        )
+        .await
+        .unwrap();
         assert!(
             yaml.starts_with("# Showing the first 1 replies; pass `limit: 0` for all of them.\n"),
             "{yaml}"
@@ -12747,17 +12980,88 @@ mod tests {
             inline_original_selection: None,
             parent_comment_id: None,
         };
-        let all = limited_comments_yaml(vec![comment("1"), comment("2")], 0).unwrap();
+        let all =
+            limited_comments_yaml(vec![comment("1"), comment("2")], 0, ContentFormat::Jfm).unwrap();
         assert!(!all.contains('#'), "{all}");
         assert!(all.contains("resolution_status: open"), "{all}");
 
-        let some = limited_comments_yaml(vec![comment("1"), comment("2")], 1).unwrap();
+        let some =
+            limited_comments_yaml(vec![comment("1"), comment("2")], 1, ContentFormat::Jfm).unwrap();
         assert!(
             some.starts_with("# Showing 1 of 2 comments; pass `limit: 0` for all of them.\n"),
             "{some}"
         );
         let parsed: serde_norway::Value = serde_norway::from_str(&some).unwrap();
         assert_eq!(parsed.as_sequence().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn comments_to_yaml_marks_unrenderable_adf_and_warns() {
+        let bad = ConfluenceComment {
+            id: "c42".to_string(),
+            author: "a".to_string(),
+            kind: CommentKind::Footer,
+            body_adf: Some(
+                serde_json::json!({"version": 1, "type": "doc", "content": [{"content": []}]}),
+            ),
+            created: "2026-04-01T10:30:00.000Z".to_string(),
+            version: Some(1),
+            updated: None,
+            updated_by: None,
+            resolution_status: Some("open".to_string()),
+            inline_marker_ref: None,
+            inline_original_selection: None,
+            parent_comment_id: None,
+        };
+        let (yaml, warned) = crate::atlassian::warnings::collect_sync(|| {
+            comments_to_yaml(&[bad], ContentFormat::Jfm)
+        });
+        let yaml = yaml.unwrap();
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        assert!(warned[0].contains("comment c42"), "{warned:?}");
+        assert!(warned[0].contains("`format: \"adf\"`"), "{warned:?}");
+
+        let parsed: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
+        let item = &parsed.as_sequence().unwrap()[0];
+        assert!(item.get("body").is_none(), "{yaml}");
+        assert!(
+            item["body_unrendered"]
+                .as_str()
+                .unwrap()
+                .contains("format: \"adf\""),
+            "{yaml}"
+        );
+    }
+
+    #[tokio::test]
+    async fn confluence_comment_handlers_reject_invalid_format() {
+        let server = make_server();
+        let list_err = server
+            .confluence_comment_list(Parameters(ConfluenceCommentListParams {
+                id: "12345".to_string(),
+                blog: false,
+                kind: None,
+                limit: None,
+                format: Some("xml".to_string()),
+            }))
+            .await
+            .unwrap_err();
+        assert!(list_err.message.contains("Invalid format"), "{list_err:?}");
+
+        let replies_err = server
+            .confluence_comment_replies(Parameters(ConfluenceCommentRepliesParams {
+                comment_id: "c1".to_string(),
+                kind: "footer".to_string(),
+                max_depth: None,
+                limit: None,
+                format: Some("xml".to_string()),
+            }))
+            .await
+            .unwrap_err();
+        assert!(
+            replies_err.message.contains("Invalid format"),
+            "{replies_err:?}"
+        );
     }
 
     // ── add_comment_result ─────────────────────────────────────────
@@ -13248,7 +13552,7 @@ mod tests {
                 "not an inline comment, so nothing was posted",
             ),
             (
-                list_comment_replies_yaml(&api, "c9", inline, 0, 0).await,
+                list_comment_replies_yaml(&api, "c9", inline, 0, 0, ContentFormat::Jfm).await,
                 "not an inline comment, so nothing was listed",
             ),
             (
@@ -18794,9 +19098,16 @@ mod tests {
 
         let api = phase2d_mock_api(&server);
         let blog = ConfluenceContentType::BlogPost;
-        let yaml = list_comments_yaml(&api, blog, "777", CommentKindSelector::Footer, 0)
-            .await
-            .unwrap();
+        let yaml = list_comments_yaml(
+            &api,
+            blog,
+            "777",
+            CommentKindSelector::Footer,
+            0,
+            ContentFormat::Jfm,
+        )
+        .await
+        .unwrap();
         assert!(yaml.contains("f1"), "{yaml}");
         let yaml = add_comment_result(&api, blog, "777", "Hello", false)
             .await
@@ -19181,15 +19492,37 @@ mod tests {
                 let result = match tool {
                     "history" => fetch_history_yaml(&api, asked, "777", None, 20).await,
                     "comment_list_all" => {
-                        list_comments_yaml(&api, asked, "777", CommentKindSelector::All, 25).await
+                        list_comments_yaml(
+                            &api,
+                            asked,
+                            "777",
+                            CommentKindSelector::All,
+                            25,
+                            ContentFormat::Jfm,
+                        )
+                        .await
                     }
                     "comment_list_footer" => {
-                        list_comments_yaml(&api, asked, "777", CommentKindSelector::Footer, 25)
-                            .await
+                        list_comments_yaml(
+                            &api,
+                            asked,
+                            "777",
+                            CommentKindSelector::Footer,
+                            25,
+                            ContentFormat::Jfm,
+                        )
+                        .await
                     }
                     "comment_list_inline" => {
-                        list_comments_yaml(&api, asked, "777", CommentKindSelector::Inline, 25)
-                            .await
+                        list_comments_yaml(
+                            &api,
+                            asked,
+                            "777",
+                            CommentKindSelector::Inline,
+                            25,
+                            ContentFormat::Jfm,
+                        )
+                        .await
                     }
                     "comment_add" => {
                         add_comment_result(&api, asked, "777", "A comment", false).await
