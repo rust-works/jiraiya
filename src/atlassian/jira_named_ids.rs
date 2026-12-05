@@ -420,19 +420,20 @@ pub(crate) async fn saying_archived(
             field.allowed_options.extend(unlisted);
         }
     }
-    // With the archived versions offered the entry resolves only if they are
-    // all it lacked.
-    let Ok(resolved) = resolve_custom_fields(&entry, &[], &wider) else {
-        return refused;
-    };
-    let named = resolved.iter().find_map(|(field_id, value)| {
-        let id = value
-            .as_array()?
-            .iter()
-            .find_map(|item| item.get("id")?.as_str()?.strip_prefix(BY_NAME))?;
-        let version = versions.iter().find(|v| v.id == id)?;
-        Some((field_id, &screen.fields.get(field_id)?.name, version))
-    });
+    // With the archived versions offered the entry, one field, resolves only
+    // if they are all it lacked.
+    let named = resolve_custom_fields(&entry, &[], &wider)
+        .ok()
+        .and_then(|resolved| {
+            let (field_id, value) = resolved.into_iter().next()?;
+            let id = value
+                .as_array()?
+                .iter()
+                .find_map(|item| item.get("id")?.as_str()?.strip_prefix(BY_NAME))?;
+            let version = versions.iter().find(|v| v.id == id)?;
+            let name = &screen.fields.get(&field_id)?.name;
+            Some((field_id, name, version))
+        });
     let Some((field_id, name, version)) = named else {
         return refused;
     };
