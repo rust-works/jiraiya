@@ -697,4 +697,33 @@ mod tests {
         assert!(out.contains("Removed the status"), "{out}");
         assert_eq!(reported.len(), 1, "{reported:?}");
     }
+
+    #[tokio::test]
+    async fn each_subcommand_runs_with_the_configured_credentials() {
+        use crate::cli::atlassian::confluence::ConfluenceCommand;
+        use crate::test_support::atlassian_env::AtlassianEnvGuard;
+
+        let server = site(in_progress_state()).await;
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        for args in [
+            &["get", "123"][..],
+            &["list", "123"],
+            &[
+                "set",
+                "123",
+                "Parked",
+                "--dry-run",
+                "--overwrite-editor-draft",
+            ],
+            &["clear", "123", "--dry-run", "--overwrite-editor-draft"],
+        ] {
+            ConfluenceCommand::try_parse_from(["confluence", "status"].iter().chain(args).copied())
+                .unwrap()
+                .execute()
+                .await
+                .unwrap();
+        }
+        let sent = sent_requests(&server).await;
+        assert!(sent.iter().all(|r| r.starts_with("GET ")), "{sent:?}");
+    }
 }

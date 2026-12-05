@@ -340,4 +340,44 @@ mod tests {
             "{error}"
         );
     }
+
+    #[tokio::test]
+    async fn a_started_archive_that_cannot_be_said_fails() {
+        use crate::test_support::failing_io::FailingWriter;
+
+        for args in [
+            &["archive", "1", "--force", "--no-wait"][..],
+            &["archive", "1", "--force"],
+        ] {
+            let server = site(1, finished(true)).await;
+            let api = ConfluenceApi::new(
+                AtlassianClient::new(&server.uri(), "u@t.com", "token").unwrap(),
+            );
+            let command = ArchiveCommand::try_parse_from(args).unwrap();
+            let mut input = Cursor::new(Vec::new());
+            let error = command
+                .run_with_io(&api, FAST, &mut input, &mut FailingWriter)
+                .await
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("simulated write failure"),
+                "{error:#}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_command_runs_with_the_configured_credentials() {
+        use crate::cli::atlassian::confluence::ConfluenceCommand;
+        use crate::test_support::atlassian_env::AtlassianEnvGuard;
+
+        let server = site(1, finished(true)).await;
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        ConfluenceCommand::try_parse_from(["confluence", "archive", "1", "--dry-run"])
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(posts(&server).await, 0);
+    }
 }
