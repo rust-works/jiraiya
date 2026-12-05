@@ -122,7 +122,7 @@ pub enum AtlassianError {
         "{} {page_id} is {status}, so nothing was written: only current and draft {content_type}s \
          can be written. {}, then read it again and reapply your change",
         content_type.capitalized(),
-        restore_advice(*content_type, page_id)
+        restore_advice(*content_type, page_id, status)
     )]
     PageNotWritable {
         /// Whether it is a page or a blog post.
@@ -309,9 +309,16 @@ pub(crate) fn summarize_body(body: &str) -> Cow<'_, str> {
 }
 
 /// How to restore a trashed or archived page or blog post before writing
-/// to it again: a page with `confluence restore`, a blog post with
-/// `confluence blog restore`.
-fn restore_advice(content_type: ConfluenceContentType, id: &str) -> String {
+/// to it again: a trashed page with `confluence restore`, a trashed blog post
+/// with `confluence blog restore`, and archived content in Confluence, as
+/// Atlassian publishes no API that unarchives it.
+fn restore_advice(content_type: ConfluenceContentType, id: &str, status: &str) -> String {
+    if status == "archived" {
+        return format!(
+            "Restore the {} in Confluence (jiraiya cannot unarchive it)",
+            content_type.noun()
+        );
+    }
     match content_type {
         ConfluenceContentType::Page => {
             format!(
@@ -550,6 +557,29 @@ mod tests {
              MCP: `confluence_blog_restore`, restores a trashed blog post), then read it again \
              and reapply your change"
         );
+    }
+
+    #[test]
+    fn an_archived_item_is_restored_in_confluence() {
+        for (content_type, noun) in [
+            (ConfluenceContentType::Page, "page"),
+            (ConfluenceContentType::BlogPost, "blog post"),
+        ] {
+            let message = AtlassianError::PageNotWritable {
+                content_type,
+                page_id: "777".to_string(),
+                status: "archived".to_string(),
+            }
+            .to_string();
+            assert!(
+                message.ends_with(&format!(
+                    "Restore the {noun} in Confluence (jiraiya cannot unarchive it), then read it \
+                     again and reapply your change"
+                )),
+                "{message}"
+            );
+            assert!(!message.contains("confluence restore"), "{message}");
+        }
     }
 
     #[test]
