@@ -21,6 +21,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::atlassian::adf::{AdfDocument, AdfNode};
+use crate::atlassian::adf_validated::{markdown_to_validated_adf, ValidatedAdfDocument};
 use crate::atlassian::convert::adf_to_markdown;
 
 /// The `extensionType` of the ADF node that stands for a template variable.
@@ -116,6 +117,82 @@ impl TemplateBody {
             Self::Adf => "atlas_doc_format",
             Self::Storage => "storage",
         }
+    }
+}
+
+/// A template body ready to send to Confluence (`POST` or `PUT`
+/// `/wiki/rest/api/template`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TemplateBodyInput {
+    /// The representation Confluence will receive (`atlas_doc_format` or
+    /// `storage`).
+    pub representation: TemplateBody,
+    /// The body value: a validated ADF JSON string or Confluence storage
+    /// XHTML.
+    pub value: String,
+}
+
+impl TemplateBodyInput {
+    /// Parses a template body from `raw` in `format`.
+    ///
+    /// JFM is body-only markdown (no frontmatter, symmetric with
+    /// [`render_template`]), converted to validated ADF. ADF is parsed and
+    /// validated against the ADF schema. Storage format is kept as given.
+    ///
+    /// # Errors
+    ///
+    /// Fails when JFM cannot be converted to valid ADF, or when ADF input is
+    /// not valid ADF JSON.
+    pub fn parse(format: TemplateFormat, raw: &str) -> Result<Self> {
+        match format {
+            TemplateFormat::Jfm => {
+                let adf = markdown_to_validated_adf(raw)
+                    .context("Failed to convert the template's JFM body to ADF")?;
+                let value =
+                    serde_json::to_string(&*adf).context("Failed to serialize the template ADF")?;
+                Ok(Self {
+                    representation: TemplateBody::Adf,
+                    value,
+                })
+            }
+            TemplateFormat::Adf => {
+                let doc = AdfDocument::from_json_str(raw)
+                    .context("Failed to parse the template's ADF body")?;
+                let adf = ValidatedAdfDocument::try_new(doc)
+                    .context("The template's body is not valid ADF")?;
+                let value =
+                    serde_json::to_string(&*adf).context("Failed to serialize the template ADF")?;
+                Ok(Self {
+                    representation: TemplateBody::Adf,
+                    value,
+                })
+            }
+            TemplateFormat::Storage => Ok(Self {
+                representation: TemplateBody::Storage,
+                value: raw.to_string(),
+            }),
+        }
+    }
+
+    /// Wraps raw Confluence storage XHTML directly, used when preserving an
+    /// existing template's body during a metadata-only update.
+    pub(crate) fn storage(value: String) -> Self {
+        Self {
+            representation: TemplateBody::Storage,
+            value,
+        }
+    }
+
+    /// Serializes this body as the `ContentTemplateBodyCreate` JSON object
+    /// expected by `POST`/`PUT /wiki/rest/api/template`.
+    pub(crate) fn to_json(&self) -> serde_json::Value {
+        let key = self.representation.as_str();
+        serde_json::json!({
+            key: {
+                "value": self.value,
+                "representation": key,
+            }
+        })
     }
 }
 
@@ -693,6 +770,59 @@ mod tests {
                 .unwrap_err()
                 .to_string(),
             "The template has no variable named a, b: the template has no variables"
+        );
+    }
+
+    #[test]
+    fn template_body_input_parses_each_format() {
+        let jfm = TemplateBodyInput::parse(TemplateFormat::Jfm, "## Agenda\n\nNotes\n").unwrap();
+        assert_eq!(jfm.representation, TemplateBody::Adf);
+        let parsed: serde_json::Value = serde_json::from_str(&jfm.value).unwrap();
+        assert_eq!(parsed["type"], "doc");
+        assert_eq!(
+            jfm.to_json()["atlas_doc_format"]["representation"],
+            "atlas_doc_format"
+        );
+
+        let raw_adf = json!({"version": 1, "type": "doc", "content": [
+            {"type": "paragraph", "content": [{"type": "text", "text": "Hi"}]}
+        ]})
+        .to_string();
+        let adf = TemplateBodyInput::parse(TemplateFormat::Adf, &raw_adf).unwrap();
+        assert_eq!(adf.representation, TemplateBody::Adf);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&adf.value).unwrap(),
+            serde_json::from_str::<serde_json::Value>(&raw_adf).unwrap()
+        );
+
+        let storage = TemplateBodyInput::parse(TemplateFormat::Storage, "<p>Hi</p>").unwrap();
+        assert_eq!(storage.representation, TemplateBody::Storage);
+        assert_eq!(storage.value, "<p>Hi</p>");
+        assert_eq!(
+            storage.to_json(),
+            json!({"storage": {"value": "<p>Hi</p>", "representation": "storage"}})
+        );
+    }
+
+    #[test]
+    fn template_body_input_refuses_invalid_adf() {
+        assert_eq!(
+            TemplateBodyInput::parse(TemplateFormat::Adf, "not json")
+                .unwrap_err()
+                .to_string(),
+            "Failed to parse the template's ADF body"
+        );
+        let invalid = json!({"version": 1, "type": "doc", "content": [
+            {"type": "panel", "attrs": {"panelType": "info"}, "content": [
+                {"type": "expand", "content": [{"type": "paragraph"}]}
+            ]}
+        ]})
+        .to_string();
+        assert_eq!(
+            TemplateBodyInput::parse(TemplateFormat::Adf, &invalid)
+                .unwrap_err()
+                .to_string(),
+            "The template's body is not valid ADF"
         );
     }
 }

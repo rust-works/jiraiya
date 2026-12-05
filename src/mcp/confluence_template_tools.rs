@@ -1,8 +1,10 @@
 //! MCP tool handlers for Confluence page templates.
 //!
-//! `confluence_template_list` and `confluence_template_read` mirror
-//! `jiraiya confluence template list` and `read`. A page is created from a
-//! template by `confluence_create` with `template_id`.
+//! `confluence_template_list`, `confluence_template_read`,
+//! `confluence_template_create`, `confluence_template_update` and
+//! `confluence_template_delete` mirror `jiraiya confluence template
+//! list|read|create|update|delete`. A page is created from a template by
+//! `confluence_create` with `template_id`.
 
 use std::collections::BTreeMap;
 
@@ -11,11 +13,16 @@ use rmcp::{
     handler::server::wrapper::Parameters, model::CallToolResult, schemars, tool, tool_router,
     ErrorData as McpError,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-use crate::atlassian::confluence_api::ConfluenceApi;
+use crate::atlassian::confluence_api::{
+    ConfluenceApi, NewTemplate, TemplateUpdateInput, TemplateUpdatePlan,
+    TEMPLATE_DELETE_CONSEQUENCES,
+};
 use crate::atlassian::confluence_media::{check_unknown_media, BodyWrite};
-use crate::atlassian::confluence_template::{variable_values, TemplateFormat, TemplateKind};
+use crate::atlassian::confluence_template::{
+    variable_values, TemplateBodyInput, TemplateFormat, TemplateKind,
+};
 use crate::atlassian::confluence_types::{
     check_page_title, ConfluenceContentType, NewContentOptions, PageStatus,
 };
@@ -23,13 +30,16 @@ use crate::atlassian::warnings;
 use crate::cli::atlassian::helpers::create_client;
 use crate::data::yaml::to_yaml;
 
+use super::cancel::{tool_error_or_cancelled, TaskCall};
 use super::confluence_tools::{
     confluence_create_dry_run_preview, create_content_with, on_unknown_media,
     ConfluenceCreateParams,
 };
+use super::content_input::{require_content_input, resolve_content_input};
+use super::dry_run::dry_run_outcome_yaml;
 use super::error::tool_error;
 use super::server::JiraiyaServer;
-use super::truncate::{build_truncated_result, whole_document_result};
+use super::truncate::{build_truncated_result, whole_document_result, write_result};
 use super::warnings_yaml::prepend_warnings_key;
 
 /// Parameters for the `confluence_create` tool: those of a page create, and
@@ -251,6 +261,108 @@ async fn list_templates_yaml(params: &ConfluenceTemplateListParams) -> Result<St
     to_yaml(&page)
 }
 
+/// Parameters for the `confluence_template_create` tool.
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+pub struct ConfluenceTemplateCreateParams {
+    /// Display name for the new template.
+    pub name: String,
+    /// Space key (e.g. `ENG`) for a space template. Omit to create a global
+    /// template (requires Confluence Administrator permission).
+    #[serde(default)]
+    pub space_key: Option<String>,
+    /// Optional plain-text description for the template.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Optional global labels to attach to the template.
+    #[serde(default)]
+    pub labels: Option<Vec<String>>,
+    /// Template body supplied inline. Mutually exclusive with `content_path`;
+    /// exactly one is required.
+    #[serde(default)]
+    pub content: Option<String>,
+    /// Filesystem path to a file containing the template body. Mutually
+    /// exclusive with `content`; exactly one is required.
+    #[serde(default)]
+    pub content_path: Option<String>,
+    /// Input format for `content` / `content_path`: `"jfm"` (default:
+    /// body-only markdown with no frontmatter), `"adf"` (ADF JSON) or
+    /// `"storage"` (Confluence storage format).
+    #[serde(default)]
+    pub format: Option<String>,
+    /// Validate the inputs and return the `POST` request that would be sent
+    /// (`outcome`, method, path, body) without creating the template. Defaults
+    /// to `false`.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Parameters for the `confluence_template_update` tool.
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+pub struct ConfluenceTemplateUpdateParams {
+    /// Template ID, as `confluence_template_list` returns it.
+    pub id: String,
+    /// Updated display name. Omit to keep the current name.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Updated plain-text description; pass `""` to clear it, or omit to keep
+    /// the current description.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Replacement global labels (replaces existing labels). Mutually
+    /// exclusive with `clear_labels`; omit both to keep the current labels.
+    #[serde(default)]
+    pub labels: Option<Vec<String>>,
+    /// Remove all labels from the template. Mutually exclusive with `labels`.
+    /// Defaults to `false`.
+    #[serde(default)]
+    pub clear_labels: bool,
+    /// Replacement body supplied inline. Mutually exclusive with
+    /// `content_path`; omit both to preserve the current storage body.
+    #[serde(default)]
+    pub content: Option<String>,
+    /// Filesystem path to a file containing the replacement body. Mutually
+    /// exclusive with `content`; omit both to preserve the current storage
+    /// body.
+    #[serde(default)]
+    pub content_path: Option<String>,
+    /// Input format for `content` / `content_path`: `"jfm"` (default), `"adf"`
+    /// or `"storage"`. Only valid when `content` or `content_path` is given.
+    #[serde(default)]
+    pub format: Option<String>,
+    /// Read the template and return the merged `PUT` request that would be
+    /// sent (`outcome`, method, path, body) without updating it. Defaults to
+    /// `false`.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Parameters for the `confluence_template_delete` tool.
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+pub struct ConfluenceTemplateDeleteParams {
+    /// Template ID to permanently delete, as `confluence_template_list`
+    /// returns it.
+    pub id: String,
+    /// Must be `true` to authorise permanently deleting the template. Not
+    /// needed with `dry_run`. Defaults to `false`.
+    #[serde(default)]
+    pub confirm: bool,
+    /// Read the template and return the `DELETE` request that would be sent
+    /// (`outcome`, method, path) without deleting anything (and without
+    /// requiring `confirm`). Defaults to `false`.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Result returned by `confluence_template_delete`.
+#[derive(Serialize)]
+struct TemplateDeleteResult {
+    deleted: bool,
+    id: String,
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    space_key: Option<String>,
+}
+
 /// Reads a template's body for the `confluence_template_read` tool.
 async fn read_template_text(params: &ConfluenceTemplateReadParams) -> Result<String> {
     let format = params
@@ -261,6 +373,164 @@ async fn read_template_text(params: &ConfluenceTemplateReadParams) -> Result<Str
     ConfluenceApi::new(client)
         .read_template(&params.id, format)
         .await
+}
+
+/// Parses and validates `confluence_template_create` inputs.
+fn build_template_create(params: &ConfluenceTemplateCreateParams) -> Result<NewTemplate> {
+    let format = params
+        .format
+        .as_deref()
+        .map_or(Ok(TemplateFormat::Jfm), TemplateFormat::parse)?;
+    let raw = require_content_input(
+        params.content.as_deref(),
+        params.content_path.as_deref(),
+        "content",
+    )?;
+    let body = TemplateBodyInput::parse(format, &raw)?;
+    let labels = params.labels.as_deref().unwrap_or(&[]);
+    NewTemplate::new(
+        &params.name,
+        params.space_key.as_deref(),
+        params.description.as_deref(),
+        labels,
+        body,
+    )
+}
+
+/// Runs `confluence_template_create`.
+async fn run_template_create(
+    params: &ConfluenceTemplateCreateParams,
+    call: &TaskCall,
+) -> Result<String> {
+    let new = build_template_create(params)?;
+    if params.dry_run {
+        let scope = match new.space_key.as_deref() {
+            Some(space) => format!("in space {space}"),
+            None => "as a global template".to_string(),
+        };
+        return dry_run_outcome_yaml(
+            format!("Would create template {:?} {scope}.", new.name),
+            "POST",
+            NewTemplate::PATH.to_string(),
+            Some(new.body()),
+        );
+    }
+    let (client, _url) = create_client()?;
+    let api = ConfluenceApi::new(client);
+    call.check_not_cancelled()?;
+    let created = api.create_template(&new).await?;
+    call.record(format!(
+        "Created template {} ({:?})",
+        created.id, created.name
+    ));
+    to_yaml(&created)
+}
+
+/// Parses and validates `confluence_template_update` inputs.
+fn build_template_update(params: &ConfluenceTemplateUpdateParams) -> Result<TemplateUpdateInput> {
+    if params.clear_labels && params.labels.is_some() {
+        anyhow::bail!("Provide either `labels` or `clear_labels: true`, not both");
+    }
+    let raw_body = resolve_content_input(
+        params.content.as_deref(),
+        params.content_path.as_deref(),
+        "content",
+    )?;
+    if raw_body.is_none() && params.format.is_some() {
+        anyhow::bail!("`format` only applies when `content` or `content_path` is provided");
+    }
+    let body = match raw_body {
+        Some(raw) => {
+            let format = params
+                .format
+                .as_deref()
+                .map_or(Ok(TemplateFormat::Jfm), TemplateFormat::parse)?;
+            Some(TemplateBodyInput::parse(format, &raw)?)
+        }
+        None => None,
+    };
+    let labels = if params.clear_labels {
+        Some(Vec::new())
+    } else {
+        params.labels.clone()
+    };
+    let input = TemplateUpdateInput {
+        name: params.name.clone(),
+        description: params.description.clone(),
+        labels,
+        body,
+    };
+    input.validate()?;
+    Ok(input)
+}
+
+/// Runs `confluence_template_update`.
+async fn run_template_update(
+    params: &ConfluenceTemplateUpdateParams,
+    call: &TaskCall,
+) -> Result<String> {
+    let input = build_template_update(params)?;
+    let (client, _url) = create_client()?;
+    let api = ConfluenceApi::new(client);
+    let plan = api.plan_template_update(&params.id, &input).await?;
+    if params.dry_run {
+        return dry_run_outcome_yaml(
+            format!("Would update {}.", plan.named()),
+            "PUT",
+            TemplateUpdatePlan::PATH.to_string(),
+            Some(plan.body()),
+        );
+    }
+    call.check_not_cancelled()?;
+    let updated = api.send_template_update(&plan).await?;
+    call.record(format!(
+        "Updated template {} ({:?})",
+        updated.id, updated.name
+    ));
+    to_yaml(&updated)
+}
+
+/// Fails unless `confluence_template_delete` was confirmed or is a dry run.
+fn check_template_delete_confirmed(params: &ConfluenceTemplateDeleteParams) -> Result<()> {
+    if !params.confirm && !params.dry_run {
+        anyhow::bail!(
+            "confluence_template_delete permanently deletes a template: pass `confirm: true` to \
+             proceed. {TEMPLATE_DELETE_CONSEQUENCES} `dry_run: true` previews what would be \
+             deleted."
+        );
+    }
+    Ok(())
+}
+
+/// Runs `confluence_template_delete`.
+async fn run_template_delete(
+    params: &ConfluenceTemplateDeleteParams,
+    call: &TaskCall,
+) -> Result<String> {
+    check_template_delete_confirmed(params)?;
+    let (client, _url) = create_client()?;
+    let api = ConfluenceApi::new(client);
+    let plan = api.plan_template_delete(&params.id).await?;
+    if params.dry_run {
+        return dry_run_outcome_yaml(
+            format!(
+                "Would permanently delete {}. {TEMPLATE_DELETE_CONSEQUENCES}",
+                plan.named()
+            ),
+            "DELETE",
+            plan.path()?,
+            None,
+        );
+    }
+    call.check_not_cancelled()?;
+    api.send_template_delete(&plan).await?;
+    call.record(format!("Deleted {} permanently", plan.named()));
+    to_yaml(&TemplateDeleteResult {
+        deleted: true,
+        id: plan.template.id,
+        name: plan.template.name,
+        space_key: plan.template.space_key,
+    })
 }
 
 #[allow(missing_docs)] // #[tool_router] generates a pub `confluence_template_tool_router` fn.
@@ -323,6 +593,95 @@ impl JiraiyaServer {
     ) -> Result<CallToolResult, McpError> {
         let text = read_template_text(&params).await.map_err(tool_error)?;
         Ok(whole_document_result(text))
+    }
+
+    /// Tool: create a Confluence content template.
+    #[tool(
+        description = "Create a Confluence content template (`POST /wiki/rest/api/template`). \
+                       Supply the body via `content` (inline) OR `content_path` (a filesystem \
+                       path the server reads) — not both. `format` defaults to `\"jfm\"` \
+                       (body-only markdown with no frontmatter, matching \
+                       `confluence_template_read`); pass `\"adf\"` for ADF JSON or `\"storage\"` \
+                       for Confluence storage XHTML. Omit `space_key` to create a global template \
+                       (requires Confluence Administrator permission) or pass `space_key` for a \
+                       space template (requires space Admin permission). Set `dry_run: true` to \
+                       validate and return the request that would be sent without creating the \
+                       template. Returns YAML `{id, name, description, template_type, space_key, \
+                       labels}`. Confluence Cloud only. Mirrors `jiraiya confluence template \
+                       create` (and `--dry-run`).",
+        annotations(
+            title = "Create Confluence template",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    pub async fn confluence_template_create(
+        &self,
+        Parameters(params): Parameters<ConfluenceTemplateCreateParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let yaml = run_template_create(&params, &TaskCall::current())
+            .await
+            .map_err(tool_error_or_cancelled)?;
+        Ok(write_result(params.dry_run, yaml))
+    }
+
+    /// Tool: update a Confluence content template.
+    #[tool(
+        description = "Update a Confluence content template (`PUT /wiki/rest/api/template`). \
+                       Reads the template first so any field omitted (`name`, `description`, \
+                       `labels`, `content`/`content_path`) keeps its current value; when no body \
+                       is supplied, the existing storage body is preserved verbatim. Pass \
+                       `description: \"\"` to clear the description, `labels` to replace all \
+                       labels, or `clear_labels: true` to remove them. Refuses blueprint \
+                       templates before sending. Set `dry_run: true` to return the merged \
+                       request without updating. Returns YAML `{id, name, description, \
+                       template_type, space_key, labels}`. Confluence Cloud only. Mirrors \
+                       `jiraiya confluence template update` (and `--dry-run`).",
+        annotations(
+            title = "Update Confluence template",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    pub async fn confluence_template_update(
+        &self,
+        Parameters(params): Parameters<ConfluenceTemplateUpdateParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let yaml = run_template_update(&params, &TaskCall::current())
+            .await
+            .map_err(tool_error_or_cancelled)?;
+        Ok(write_result(params.dry_run, yaml))
+    }
+
+    /// Tool: permanently delete a Confluence content template.
+    #[tool(
+        description = "Permanently delete a Confluence content template (`DELETE \
+                       /wiki/rest/api/template/{id}`). Templates do not go to the trash and \
+                       cannot be restored. Reads the template first and refuses blueprint \
+                       templates. Requires `confirm: true` to delete; set `dry_run: true` to \
+                       preview the `DELETE` request without deleting or passing `confirm`. \
+                       Returns YAML `{deleted, id, name, space_key}`. Confluence Cloud only. \
+                       Mirrors `jiraiya confluence template delete` (and `--dry-run`).",
+        annotations(
+            title = "Delete Confluence template",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    pub async fn confluence_template_delete(
+        &self,
+        Parameters(params): Parameters<ConfluenceTemplateDeleteParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let yaml = run_template_delete(&params, &TaskCall::current())
+            .await
+            .map_err(tool_error_or_cancelled)?;
+        Ok(write_result(params.dry_run, yaml))
     }
 }
 
@@ -864,5 +1223,222 @@ mod tests {
                 live_doc: true,
             }
         );
+    }
+
+    // ── confluence_template_create / update / delete ───────────────
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn template_create_tool_supports_dry_run_and_create() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/wiki/rest/api/template"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "templateId": "99",
+                "name": "Notes",
+                "description": "Weekly",
+                "templateType": "page",
+                "space": {"key": "ENG"},
+                "labels": [{"prefix": "global", "name": "meeting"}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let guard = EnvGuard::take();
+        let _home = guard.set_credentials(&server.uri());
+        let srv = JiraiyaServer::new();
+
+        let dry = srv
+            .confluence_template_create(Parameters(ConfluenceTemplateCreateParams {
+                name: "Notes".to_string(),
+                space_key: Some("ENG".to_string()),
+                description: Some("Weekly".to_string()),
+                labels: Some(vec!["meeting".to_string()]),
+                content: Some("## Agenda\n".to_string()),
+                dry_run: true,
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        let dry_text = text(&dry);
+        assert!(dry_text.contains("dry_run: true"), "{dry_text}");
+        assert!(
+            dry_text.contains("path: /wiki/rest/api/template"),
+            "{dry_text}"
+        );
+        let global_dry = srv
+            .confluence_template_create(Parameters(ConfluenceTemplateCreateParams {
+                name: "Global".to_string(),
+                content: Some("<p>Hi</p>".to_string()),
+                format: Some("storage".to_string()),
+                dry_run: true,
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        assert!(
+            text(&global_dry).contains("as a global template"),
+            "{}",
+            text(&global_dry)
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+
+        let created = srv
+            .confluence_template_create(Parameters(ConfluenceTemplateCreateParams {
+                name: "Notes".to_string(),
+                space_key: Some("ENG".to_string()),
+                description: Some("Weekly".to_string()),
+                labels: Some(vec!["meeting".to_string()]),
+                content: Some("## Agenda\n".to_string()),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        let out = text(&created);
+        assert!(out.contains("id: \"99\""), "{out}");
+        assert!(out.contains("space_key: ENG"), "{out}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn template_update_tool_supports_dry_run_and_update() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/rest/api/template/77"))
+            .and(query_param("expand", "body.storage"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "templateId": "77",
+                "name": "Old",
+                "description": "Desc",
+                "templateType": "page",
+                "space": {"key": "ENG"},
+                "labels": [{"prefix": "global", "name": "old"}],
+                "body": {"storage": {"value": "<p>Keep</p>"}}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/wiki/rest/api/template"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "templateId": "77",
+                "name": "New",
+                "description": "",
+                "templateType": "page",
+                "space": {"key": "ENG"},
+                "labels": []
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let guard = EnvGuard::take();
+        let _home = guard.set_credentials(&server.uri());
+        let srv = JiraiyaServer::new();
+
+        // Validation errors before HTTP
+        let err = srv
+            .confluence_template_update(Parameters(ConfluenceTemplateUpdateParams {
+                id: "77".to_string(),
+                labels: Some(vec!["a".to_string()]),
+                clear_labels: true,
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("not both"), "{err:?}");
+
+        let err = srv
+            .confluence_template_update(Parameters(ConfluenceTemplateUpdateParams {
+                id: "77".to_string(),
+                name: Some("New".to_string()),
+                format: Some("adf".to_string()),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("`format` only applies"), "{err:?}");
+
+        let dry = srv
+            .confluence_template_update(Parameters(ConfluenceTemplateUpdateParams {
+                id: "77".to_string(),
+                name: Some("New".to_string()),
+                description: Some(String::new()),
+                clear_labels: true,
+                dry_run: true,
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        assert!(text(&dry).contains("method: PUT"));
+
+        let updated = srv
+            .confluence_template_update(Parameters(ConfluenceTemplateUpdateParams {
+                id: "77".to_string(),
+                name: Some("New".to_string()),
+                description: Some(String::new()),
+                clear_labels: true,
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        assert!(text(&updated).contains("name: New"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn template_delete_tool_requires_confirm_and_supports_dry_run() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/rest/api/template/77"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "templateId": "77",
+                "name": "Notes",
+                "templateType": "page",
+                "space": {"key": "ENG"}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/wiki/rest/api/template/77"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let guard = EnvGuard::take();
+        let _home = guard.set_credentials(&server.uri());
+        let srv = JiraiyaServer::new();
+
+        let err = srv
+            .confluence_template_delete(Parameters(ConfluenceTemplateDeleteParams {
+                id: "77".to_string(),
+                confirm: false,
+                dry_run: false,
+            }))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("pass `confirm: true`"), "{err:?}");
+        assert!(server.received_requests().await.unwrap().is_empty());
+
+        let dry = srv
+            .confluence_template_delete(Parameters(ConfluenceTemplateDeleteParams {
+                id: "77".to_string(),
+                confirm: false,
+                dry_run: true,
+            }))
+            .await
+            .unwrap();
+        assert!(text(&dry).contains("method: DELETE"));
+        assert!(text(&dry).contains("/wiki/rest/api/template/77"));
+
+        let deleted = srv
+            .confluence_template_delete(Parameters(ConfluenceTemplateDeleteParams {
+                id: "77".to_string(),
+                confirm: true,
+                dry_run: false,
+            }))
+            .await
+            .unwrap();
+        let out = text(&deleted);
+        assert!(out.contains("deleted: true"), "{out}");
+        assert!(out.contains("id: \"77\""), "{out}");
     }
 }

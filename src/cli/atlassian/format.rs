@@ -38,7 +38,7 @@ pub use crate::cli::format::{
 
 use crate::atlassian::confluence_api::{ContentViewsReport, StaleReport};
 use crate::atlassian::confluence_task::{ConfluenceTask, TaskPage};
-use crate::atlassian::confluence_template::ConfluenceTemplatePage;
+use crate::atlassian::confluence_template::{ConfluenceTemplate, ConfluenceTemplatePage};
 use crate::atlassian::confluence_types::{
     BlogPostSummaryPage, ConfluenceAttachmentPage, ConfluenceFolder, ConfluenceSpaceDetails,
     ConfluenceSpacePage, PageSummaryPage, SavedSpace,
@@ -775,6 +775,12 @@ impl JsonlSerialize for ConfluenceAttachmentPage {
 impl JsonlSerialize for ConfluenceSpacePage {
     fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
         write_items_jsonl(self.results.iter(), out)
+    }
+}
+
+impl JsonlSerialize for ConfluenceTemplate {
+    fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
+        write_scalar_jsonl(self, out)
     }
 }
 
@@ -1791,6 +1797,9 @@ mod tests {
         let out = jsonl_string(&page);
         assert_eq!(out.lines().count(), 2);
         assert!(out.starts_with("{\"id\":\"1\""), "{out}");
+        let single = jsonl_string(&template("9"));
+        assert_eq!(single.lines().count(), 1);
+        assert!(single.starts_with("{\"id\":\"9\""), "{single}");
     }
 
     #[test]

@@ -574,7 +574,7 @@ mod tests {
     /// Arguments with a name in [`NAMES`] that hold no issue, page, blog
     /// post, space, board, sprint, filter or project: command path and
     /// argument.
-    const NOT_URL: [(&str, &str); 9] = [
+    const NOT_URL: [(&str, &str); 11] = [
         // A filename filter.
         ("jiraiya jira attachment download", "filter"),
         // A comment ID.
@@ -585,8 +585,10 @@ mod tests {
         ("jiraiya confluence task get", "id"),
         ("jiraiya confluence task complete", "id"),
         ("jiraiya confluence task reopen", "id"),
-        // A template ID.
+        // Template IDs.
         ("jiraiya confluence template read", "id"),
+        ("jiraiya confluence template update", "id"),
+        ("jiraiya confluence template delete", "id"),
         // A request-log record ID.
         ("jiraiya log", "id"),
         // An embedded resource's name.

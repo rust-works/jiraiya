@@ -24,7 +24,7 @@ use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_links::{check_body, LinkWrite};
 use crate::atlassian::confluence_template::{
     fill_variables, render_template, ConfluenceTemplate, ConfluenceTemplatePage, TemplateBody,
-    TemplateEntry, TemplateFormat, TemplateKind,
+    TemplateBodyInput, TemplateEntry, TemplateFormat, TemplateKind,
 };
 use crate::atlassian::confluence_types::{
     ConfluenceContentType, ConfluenceListing, NewContentOptions, PageStatus,
@@ -32,6 +32,277 @@ use crate::atlassian::confluence_types::{
 use crate::atlassian::interrupt;
 use crate::atlassian::request_url::{path_segment, query_value};
 use crate::atlassian::warnings;
+
+/// Explains why deleting a template is permanent, shared by CLI prompts,
+/// dry-run previews and MCP errors.
+pub const TEMPLATE_DELETE_CONSEQUENCES: &str =
+    "Templates do not go to the trash and cannot be restored.";
+
+/// A validated request to create a Confluence content template
+/// (`POST /wiki/rest/api/template`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewTemplate {
+    /// Display name of the new template.
+    pub name: String,
+    /// Optional description of the template.
+    pub description: Option<String>,
+    /// Space key for a space template, or `None` for a global template.
+    pub space_key: Option<String>,
+    /// Validated global labels to attach to the template.
+    pub labels: Vec<String>,
+    /// Validated body (`atlas_doc_format` or `storage`).
+    pub body: TemplateBodyInput,
+}
+
+impl NewTemplate {
+    /// API path for creating a content template.
+    pub const PATH: &'static str = "/wiki/rest/api/template";
+
+    /// Validates the inputs for creating a Confluence content template.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `name` is empty, `space_key` is blank, or any label cannot be
+    /// added to Confluence.
+    pub fn new(
+        name: &str,
+        space_key: Option<&str>,
+        description: Option<&str>,
+        labels: &[String],
+        body: TemplateBodyInput,
+    ) -> Result<Self> {
+        let name = name.trim();
+        if name.is_empty() {
+            anyhow::bail!("Template name must not be empty");
+        }
+        let space_key = match space_key {
+            Some(key) => {
+                let trimmed = key.trim();
+                if trimmed.is_empty() {
+                    anyhow::bail!("Space key must not be empty");
+                }
+                Some(trimmed.to_string())
+            }
+            None => None,
+        };
+        let labels = validate_template_labels(labels)?;
+        Ok(Self {
+            name: name.to_string(),
+            description: description.map(str::to_string),
+            space_key,
+            labels,
+            body,
+        })
+    }
+
+    /// Serializes the `ContentTemplateCreate` JSON body.
+    pub fn body(&self) -> serde_json::Value {
+        let mut payload = serde_json::json!({
+            "name": self.name,
+            "templateType": "page",
+            "body": self.body.to_json(),
+        });
+        if let Some(description) = &self.description {
+            payload["description"] = serde_json::json!(description);
+        }
+        if !self.labels.is_empty() {
+            payload["labels"] = serde_json::json!(serialize_template_labels(&self.labels));
+        }
+        if let Some(space_key) = &self.space_key {
+            payload["space"] = serde_json::json!({"key": space_key});
+        }
+        payload
+    }
+}
+
+/// Caller-supplied overrides for updating a Confluence content template.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct TemplateUpdateInput {
+    /// New template name. `None` keeps the current name.
+    pub name: Option<String>,
+    /// New template description (`Some("")` clears it). `None` keeps the
+    /// current description.
+    pub description: Option<String>,
+    /// Replacement global labels (`Some(vec![])` clears labels). `None` keeps
+    /// the current labels.
+    pub labels: Option<Vec<String>>,
+    /// New template body. `None` keeps the current body (in storage format).
+    pub body: Option<TemplateBodyInput>,
+}
+
+impl TemplateUpdateInput {
+    /// Validates the update inputs before any HTTP call is made.
+    ///
+    /// # Errors
+    ///
+    /// Fails when no field is set, when `name` is empty, or when any label
+    /// cannot be added to Confluence.
+    pub fn validate(&self) -> Result<()> {
+        if self.name.is_none()
+            && self.description.is_none()
+            && self.labels.is_none()
+            && self.body.is_none()
+        {
+            anyhow::bail!(
+                "Provide at least one field to update: name, description, labels or body"
+            );
+        }
+        if let Some(name) = &self.name {
+            if name.trim().is_empty() {
+                anyhow::bail!("Template name must not be empty");
+            }
+        }
+        if let Some(labels) = &self.labels {
+            validate_template_labels(labels)?;
+        }
+        Ok(())
+    }
+}
+
+/// A merged, validated plan to update an existing Confluence content template
+/// (`PUT /wiki/rest/api/template`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TemplateUpdatePlan {
+    /// The template as currently stored in Confluence.
+    pub current: ConfluenceTemplate,
+    /// Merged template name.
+    pub name: String,
+    /// Merged template description.
+    pub description: String,
+    /// Template type (`"page"`).
+    pub template_type: String,
+    /// Preserved space key (`None` for a global template).
+    pub space_key: Option<String>,
+    /// Merged labels (global as `"name"`, non-global as `"prefix:name"`).
+    pub labels: Vec<String>,
+    /// Merged body (`atlas_doc_format` or `storage`).
+    pub body: TemplateBodyInput,
+}
+
+impl TemplateUpdatePlan {
+    /// API path for updating a content template.
+    pub const PATH: &'static str = "/wiki/rest/api/template";
+
+    /// Serializes the `ContentTemplateUpdate` JSON body.
+    pub fn body(&self) -> serde_json::Value {
+        let mut payload = serde_json::json!({
+            "templateId": self.current.id,
+            "name": self.name,
+            "templateType": self.template_type,
+            "description": self.description,
+            "labels": serialize_template_labels(&self.labels),
+            "body": self.body.to_json(),
+        });
+        if let Some(space_key) = &self.space_key {
+            payload["space"] = serde_json::json!({"key": space_key});
+        }
+        payload
+    }
+
+    /// Human-readable description of the template being updated.
+    pub fn named(&self) -> String {
+        format_template_target(&self.current)
+    }
+}
+
+/// A validated plan to permanently delete a Confluence content template
+/// (`DELETE /wiki/rest/api/template/{contentTemplateId}`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TemplateDeletePlan {
+    /// The template that will be deleted.
+    pub template: ConfluenceTemplate,
+}
+
+impl TemplateDeletePlan {
+    /// Human-readable description of the template being deleted.
+    pub fn named(&self) -> String {
+        format_template_target(&self.template)
+    }
+
+    /// API path for deleting this template.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the template ID cannot be encoded as a single path segment.
+    pub fn path(&self) -> Result<String> {
+        Ok(format!(
+            "/wiki/rest/api/template/{}",
+            path_segment("template ID", &self.template.id)?
+        ))
+    }
+
+    /// Verifies that the template did not change or disappear while a
+    /// confirmation prompt was waiting.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the re-read failed or the template's name or space changed.
+    pub fn recheck(&self, again: Result<Self>) -> Result<()> {
+        let again = again.with_context(|| {
+            format!(
+                "{} could not be re-read after confirmation; refusing to delete",
+                self.named()
+            )
+        })?;
+        if again.template.name != self.template.name
+            || again.template.space_key != self.template.space_key
+        {
+            anyhow::bail!(
+                "Template {} changed while waiting for confirmation (now {}); refusing to delete",
+                self.template.id,
+                again.named()
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Formats a template for prompts, dry runs and status messages.
+fn format_template_target(template: &ConfluenceTemplate) -> String {
+    match template.space_key.as_deref() {
+        Some(space) => format!(
+            "template {} ({:?}, space {space})",
+            template.id, template.name
+        ),
+        None => format!("global template {} ({:?})", template.id, template.name),
+    }
+}
+
+/// Validates user-supplied global template labels.
+fn validate_template_labels(labels: &[String]) -> Result<Vec<String>> {
+    if labels.is_empty() {
+        return Ok(Vec::new());
+    }
+    let names = label_names(labels)?;
+    check_labels_can_be_added(&names)?;
+    Ok(names)
+}
+
+/// Serializes listed template labels (`"name"` or `"prefix:name"`) into the
+/// JSON array expected by `POST`/`PUT /wiki/rest/api/template`.
+fn serialize_template_labels(labels: &[String]) -> Vec<serde_json::Value> {
+    labels
+        .iter()
+        .map(|label| match label.split_once(':') {
+            Some((prefix, name)) => serde_json::json!({"prefix": prefix, "name": name}),
+            None => serde_json::json!({"prefix": "global", "name": label}),
+        })
+        .collect()
+}
+
+/// Refuses blueprint templates on write operations (`PUT`/`DELETE`), which
+/// Confluence REST API v1 does not allow.
+fn refuse_blueprint(template: &ConfluenceTemplate, verb: &str) -> Result<()> {
+    if template.template_type.eq_ignore_ascii_case("blueprint") {
+        anyhow::bail!(
+            "Cannot {verb} blueprint template {} ({:?}): Confluence only allows modifying \
+             content templates",
+            template.id,
+            template.name
+        );
+    }
+    Ok(())
+}
 
 /// A page about to be created from a template: the template, and its body
 /// with its variables filled. Made by [`ConfluenceApi::template_page`].
@@ -180,6 +451,188 @@ impl ConfluenceApi {
     pub async fn read_template(&self, id: &str, format: TemplateFormat) -> Result<String> {
         let (_, body) = self.get_template(id, format.representation()).await?;
         render_template(format, &body)
+    }
+
+    /// Reads template `id`'s metadata without expanding its body.
+    ///
+    /// `GET /wiki/rest/api/template/{id}`.
+    async fn get_template_metadata(&self, id: &str) -> Result<ConfluenceTemplate> {
+        let url = self
+            .client
+            .confluence_rest_url(&format!("template/{}", path_segment("template ID", id)?));
+        let response = self
+            .client
+            .get_json(&url)
+            .await
+            .context("Failed to fetch the Confluence template")?;
+        let response = AtlassianClient::ensure_success(response)
+            .await
+            .with_context(|| format!("Failed to read Confluence template {id}"))?;
+        let entry: TemplateEntry =
+            AtlassianClient::parse_json(response, "Failed to parse the Confluence template")
+                .await?;
+        Ok(entry.into())
+    }
+
+    /// Creates a new Confluence content template (`POST /wiki/rest/api/template`).
+    ///
+    /// # Errors
+    ///
+    /// Refused under a personal access token (Server/DC), or fails if
+    /// Confluence rejects the request.
+    pub async fn create_template(&self, new: &NewTemplate) -> Result<ConfluenceTemplate> {
+        let gap = match new.body.representation {
+            TemplateBody::Adf => Gap::RichText,
+            TemplateBody::Storage => Gap::ResponseShape,
+        };
+        self.require_cloud("Creating a Confluence template", gap)?;
+        let url = self.client.confluence_rest_url("template");
+        let response = self
+            .client
+            .post_json(&url, &new.body())
+            .await
+            .context("Failed to send the create Confluence template request")?;
+        let response = AtlassianClient::ensure_success(response)
+            .await
+            .with_context(|| format!("Failed to create Confluence template {:?}", new.name))?;
+        let entry: TemplateEntry = AtlassianClient::parse_json(
+            response,
+            "Failed to parse the created Confluence template",
+        )
+        .await?;
+        Ok(entry.into())
+    }
+
+    /// Reads template `id` and merges `input` onto it, producing a
+    /// [`TemplateUpdatePlan`] ready for dry-run inspection or
+    /// [`Self::send_template_update`].
+    ///
+    /// When `input.body` is `None`, the current template's body is read in
+    /// `storage` format so macros and template variables are preserved
+    /// verbatim.
+    ///
+    /// # Errors
+    ///
+    /// Refused under a personal access token (Server/DC), when `input` is
+    /// invalid, when `id` is a blueprint template, or when reading the template
+    /// fails.
+    pub async fn plan_template_update(
+        &self,
+        id: &str,
+        input: &TemplateUpdateInput,
+    ) -> Result<TemplateUpdatePlan> {
+        let gap = match input.body.as_ref().map(|b| b.representation) {
+            Some(TemplateBody::Adf) => Gap::RichText,
+            Some(TemplateBody::Storage) | None => Gap::ResponseShape,
+        };
+        self.require_cloud("Updating a Confluence template", gap)?;
+        input.validate()?;
+        let (current, body) = if let Some(new_body) = &input.body {
+            (self.get_template_metadata(id).await?, new_body.clone())
+        } else {
+            let (template, storage) = self.get_template(id, TemplateBody::Storage).await?;
+            (template, TemplateBodyInput::storage(storage))
+        };
+        refuse_blueprint(&current, "update")?;
+        let name = input
+            .name
+            .as_deref()
+            .map_or_else(|| current.name.clone(), |n| n.trim().to_string());
+        let description = input
+            .description
+            .clone()
+            .unwrap_or_else(|| current.description.clone());
+        let labels = match &input.labels {
+            Some(labels) => validate_template_labels(labels)?,
+            None => current.labels.clone(),
+        };
+        let template_type = if current.template_type.is_empty() {
+            "page".to_string()
+        } else {
+            current.template_type.clone()
+        };
+        let space_key = current.space_key.clone();
+        Ok(TemplateUpdatePlan {
+            current,
+            name,
+            description,
+            template_type,
+            space_key,
+            labels,
+            body,
+        })
+    }
+
+    /// Sends a [`TemplateUpdatePlan`] via `PUT /wiki/rest/api/template`.
+    ///
+    /// # Errors
+    ///
+    /// Refused under a personal access token (Server/DC), or fails if
+    /// Confluence rejects the update.
+    pub async fn send_template_update(
+        &self,
+        plan: &TemplateUpdatePlan,
+    ) -> Result<ConfluenceTemplate> {
+        let gap = match plan.body.representation {
+            TemplateBody::Adf => Gap::RichText,
+            TemplateBody::Storage => Gap::ResponseShape,
+        };
+        self.require_cloud("Updating a Confluence template", gap)?;
+        let url = self.client.confluence_rest_url("template");
+        let response = self
+            .client
+            .put_json(&url, &plan.body())
+            .await
+            .context("Failed to send the update Confluence template request")?;
+        let response = AtlassianClient::ensure_success(response)
+            .await
+            .with_context(|| format!("Failed to update Confluence template {}", plan.current.id))?;
+        let entry: TemplateEntry = AtlassianClient::parse_json(
+            response,
+            "Failed to parse the updated Confluence template",
+        )
+        .await?;
+        Ok(entry.into())
+    }
+
+    /// Reads template `id` and prepares a [`TemplateDeletePlan`], refusing
+    /// blueprint templates before anything is deleted.
+    ///
+    /// # Errors
+    ///
+    /// Refused under a personal access token (Server/DC), when `id` is invalid
+    /// or not found, or when `id` is a blueprint template.
+    pub async fn plan_template_delete(&self, id: &str) -> Result<TemplateDeletePlan> {
+        self.require_cloud("Deleting a Confluence template", Gap::ResponseShape)?;
+        let template = self.get_template_metadata(id).await?;
+        refuse_blueprint(&template, "delete")?;
+        Ok(TemplateDeletePlan { template })
+    }
+
+    /// Permanently deletes the template in `plan` via
+    /// `DELETE /wiki/rest/api/template/{contentTemplateId}`.
+    ///
+    /// # Errors
+    ///
+    /// Refused under a personal access token (Server/DC), or fails if
+    /// Confluence rejects the deletion.
+    pub async fn send_template_delete(&self, plan: &TemplateDeletePlan) -> Result<()> {
+        self.require_cloud("Deleting a Confluence template", Gap::ResponseShape)?;
+        let url = self.client.confluence_rest_url(&format!(
+            "template/{}",
+            path_segment("template ID", &plan.template.id)?
+        ));
+        let response = self
+            .client
+            .delete(&url)
+            .await
+            .context("Failed to send the delete Confluence template request")?;
+        AtlassianClient::ensure_success(response)
+            .await
+            .with_context(|| {
+                format!("Failed to delete Confluence template {}", plan.template.id)
+            })?;
+        Ok(())
     }
 
     /// Reads template `id` and fills its variables with `values`, ready for
@@ -862,5 +1315,298 @@ mod tests {
             err.to_string(),
             "Created page 54321 from template 77, but failed to add the template's labels to it"
         );
+    }
+
+    #[tokio::test]
+    async fn create_template_posts_space_and_global_templates() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/wiki/rest/api/template"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(entry("99", Some("ENG"))))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let body = TemplateBodyInput::parse(TemplateFormat::Jfm, "## Agenda\n\nNotes\n").unwrap();
+        let new = NewTemplate::new(
+            " Meeting notes ",
+            Some(" ENG "),
+            Some("Weekly sync"),
+            &["meeting".to_string()],
+            body,
+        )
+        .unwrap();
+        let created = cloud(&server).create_template(&new).await.unwrap();
+        assert_eq!(created.id, "99");
+        assert_eq!(created.space_key.as_deref(), Some("ENG"));
+
+        let received = server.received_requests().await.unwrap();
+        let sent: Value = received[0].body_json().unwrap();
+        assert_eq!(sent["name"], "Meeting notes");
+        assert_eq!(sent["templateType"], "page");
+        assert_eq!(sent["description"], "Weekly sync");
+        assert_eq!(sent["space"], json!({"key": "ENG"}));
+        assert_eq!(
+            sent["labels"],
+            json!([{"prefix": "global", "name": "meeting"}])
+        );
+        assert_eq!(
+            sent["body"]["atlas_doc_format"]["representation"],
+            "atlas_doc_format"
+        );
+
+        // Global template with storage format and no description or labels.
+        let global_body = TemplateBodyInput::parse(TemplateFormat::Storage, "<p>Hi</p>").unwrap();
+        let global = NewTemplate::new("Global", None, None, &[], global_body).unwrap();
+        let payload = global.body();
+        assert!(payload.get("space").is_none());
+        assert!(payload.get("description").is_none());
+        assert!(payload.get("labels").is_none());
+        assert_eq!(
+            payload["body"],
+            json!({"storage": {"value": "<p>Hi</p>", "representation": "storage"}})
+        );
+    }
+
+    #[test]
+    fn new_template_refuses_bad_input() {
+        let body = TemplateBodyInput::parse(TemplateFormat::Storage, "<p>x</p>").unwrap();
+        assert_eq!(
+            NewTemplate::new("  ", None, None, &[], body.clone())
+                .unwrap_err()
+                .to_string(),
+            "Template name must not be empty"
+        );
+        assert_eq!(
+            NewTemplate::new("Ok", Some("  "), None, &[], body.clone())
+                .unwrap_err()
+                .to_string(),
+            "Space key must not be empty"
+        );
+        assert!(NewTemplate::new("Ok", None, None, &["two words".to_string()], body).is_err());
+    }
+
+    #[tokio::test]
+    async fn update_template_metadata_only_preserves_storage_body_and_labels() {
+        let server = MockServer::start().await;
+        let mut existing = entry("77", Some("ENG"));
+        existing["labels"] = json!([
+            {"prefix": "global", "name": "meeting"},
+            {"prefix": "my", "name": "todo"}
+        ]);
+        existing["body"] =
+            json!({"storage": {"value": "<p>Keep me</p>", "representation": "storage"}});
+        Mock::given(method("GET"))
+            .and(path("/wiki/rest/api/template/77"))
+            .and(query_param("expand", "body.storage"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(existing))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/wiki/rest/api/template"))
+            .respond_with(ResponseTemplate::new(200).set_body_json({
+                let mut updated = entry("77", Some("ENG"));
+                updated["name"] = json!("Renamed");
+                updated
+            }))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let api = cloud(&server);
+        let input = TemplateUpdateInput {
+            name: Some(" Renamed ".to_string()),
+            ..Default::default()
+        };
+        let plan = api.plan_template_update("77", &input).await.unwrap();
+        assert_eq!(plan.named(), "template 77 (\"Template 77\", space ENG)");
+        let updated = api.send_template_update(&plan).await.unwrap();
+        assert_eq!(updated.name, "Renamed");
+
+        let received = server.received_requests().await.unwrap();
+        let put = received
+            .iter()
+            .find(|r| r.method.as_str() == "PUT")
+            .unwrap();
+        let sent: Value = put.body_json().unwrap();
+        assert_eq!(sent["templateId"], "77");
+        assert_eq!(sent["name"], "Renamed");
+        assert_eq!(sent["description"], "About it");
+        assert_eq!(sent["templateType"], "page");
+        assert_eq!(sent["space"], json!({"key": "ENG"}));
+        assert_eq!(
+            sent["labels"],
+            json!([
+                {"prefix": "global", "name": "meeting"},
+                {"prefix": "my", "name": "todo"}
+            ])
+        );
+        assert_eq!(
+            sent["body"],
+            json!({"storage": {"value": "<p>Keep me</p>", "representation": "storage"}})
+        );
+    }
+
+    #[tokio::test]
+    async fn update_template_body_and_clear_fields() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/rest/api/template/77"))
+            .and(query_param_is_missing("expand"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(entry("77", None)))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let body = TemplateBodyInput::parse(TemplateFormat::Jfm, "Updated body\n").unwrap();
+        let input = TemplateUpdateInput {
+            name: None,
+            description: Some(String::new()),
+            labels: Some(vec![]),
+            body: Some(body),
+        };
+        let plan = cloud(&server)
+            .plan_template_update("77", &input)
+            .await
+            .unwrap();
+        assert_eq!(plan.named(), "global template 77 (\"Template 77\")");
+        let payload = plan.body();
+        assert_eq!(payload["templateId"], "77");
+        assert_eq!(payload["name"], "Template 77");
+        assert_eq!(payload["description"], "");
+        assert_eq!(payload["labels"], json!([]));
+        assert!(payload.get("space").is_none());
+        assert_eq!(
+            payload["body"]["atlas_doc_format"]["representation"],
+            "atlas_doc_format"
+        );
+    }
+
+    #[tokio::test]
+    async fn update_and_delete_refuse_blueprints_and_bad_input() {
+        let server = MockServer::start().await;
+        let mut bp = entry("bp-1", None);
+        bp["templateType"] = json!("blueprint");
+        bp["body"] = json!({"storage": {"value": "<p>bp</p>"}});
+        Mock::given(method("GET"))
+            .and(path("/wiki/rest/api/template/bp-1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(bp))
+            .mount(&server)
+            .await;
+
+        let api = cloud(&server);
+        assert_eq!(
+            TemplateUpdateInput::default()
+                .validate()
+                .unwrap_err()
+                .to_string(),
+            "Provide at least one field to update: name, description, labels or body"
+        );
+        assert_eq!(
+            TemplateUpdateInput {
+                name: Some("  ".to_string()),
+                ..Default::default()
+            }
+            .validate()
+            .unwrap_err()
+            .to_string(),
+            "Template name must not be empty"
+        );
+
+        let err = api
+            .plan_template_update(
+                "bp-1",
+                &TemplateUpdateInput {
+                    name: Some("New".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("Cannot update blueprint template bp-1"),
+            "{err}"
+        );
+
+        let err = api.plan_template_delete("bp-1").await.unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("Cannot delete blueprint template bp-1"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_template_plans_rechecks_and_sends_delete() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/rest/api/template/77"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(entry("77", Some("ENG"))))
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/wiki/rest/api/template/77"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let api = cloud(&server);
+        let plan = api.plan_template_delete("77").await.unwrap();
+        assert_eq!(plan.path().unwrap(), "/wiki/rest/api/template/77");
+        assert_eq!(plan.named(), "template 77 (\"Template 77\", space ENG)");
+
+        // Recheck succeeds when unchanged, fails when changed or missing.
+        plan.recheck(Ok(plan.clone())).unwrap();
+        let mut changed = plan.clone();
+        changed.template.name = "Other".to_string();
+        assert!(plan
+            .recheck(Ok(changed))
+            .unwrap_err()
+            .to_string()
+            .contains("changed while waiting for confirmation"));
+        assert!(plan
+            .recheck(Err(anyhow::anyhow!("404")))
+            .unwrap_err()
+            .to_string()
+            .contains("could not be re-read after confirmation"));
+
+        api.send_template_delete(&plan).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn template_write_calls_are_refused_under_a_personal_access_token() {
+        let server = MockServer::start().await;
+        let api = pat(&server);
+        let refused =
+            |err: anyhow::Error| *err.downcast_ref::<ConfluenceServerDcUnsupported>().unwrap();
+
+        let adf_body = TemplateBodyInput::parse(TemplateFormat::Jfm, "Hi\n").unwrap();
+        let new = NewTemplate::new("T", None, None, &[], adf_body).unwrap();
+        let err = api.create_template(&new).await.unwrap_err();
+        assert_eq!(refused(err).what, "Creating a Confluence template");
+        assert_eq!(
+            refused(api.create_template(&new).await.unwrap_err()).gap,
+            Gap::RichText
+        );
+
+        let err = api
+            .plan_template_update(
+                "77",
+                &TemplateUpdateInput {
+                    name: Some("New".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(refused(err).what, "Updating a Confluence template");
+        assert_eq!(
+            refused(api.plan_template_delete("77").await.unwrap_err()).what,
+            "Deleting a Confluence template"
+        );
+        assert!(requests(&server).await.is_empty());
     }
 }

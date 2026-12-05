@@ -185,7 +185,10 @@ pub use spaces::{
     NewSpace, SpaceDeletePlan, SpaceUpdateInput, SpaceUpdatePlan, CREATE_SPACE_PATH,
     MAX_SPACE_KEY_LENGTH, MAX_SPACE_NAME_LENGTH, SPACE_DELETE_CONSEQUENCES,
 };
-pub use templates::TemplatePage;
+pub use templates::{
+    NewTemplate, TemplateDeletePlan, TemplatePage, TemplateUpdateInput, TemplateUpdatePlan,
+    TEMPLATE_DELETE_CONSEQUENCES,
+};
 
 /// Page size for the ancestors endpoint.
 const ANCESTOR_LIMIT: usize = 250;

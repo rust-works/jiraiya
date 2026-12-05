@@ -51,7 +51,11 @@ const CONTENT_ID_TOOLS: [&str; 15] = [
 
 /// Confluence tools whose `id` names something other than a page, folder or
 /// blog post.
-const NOT_CONTENT_ID_TOOLS: [&str; 1] = ["confluence_template_read"];
+const NOT_CONTENT_ID_TOOLS: [&str; 3] = [
+    "confluence_template_read",
+    "confluence_template_update",
+    "confluence_template_delete",
+];
 
 /// The keys held by a field of the objects in a list parameter: the tool, the
 /// parameter, the field and what it holds.
@@ -310,6 +314,8 @@ mod tests {
             ("confluence_blog_read", "id", Some(RefKind::BlogPost)),
             ("confluence_label_add", "id", Some(RefKind::Content)),
             ("confluence_template_read", "id", None),
+            ("confluence_template_update", "id", None),
+            ("confluence_template_delete", "id", None),
             ("confluence_views", "ids", Some(RefKind::Content)),
             ("confluence_stale_pages", "under", Some(RefKind::Page)),
             ("confluence_create", "space_key", Some(RefKind::Space)),
@@ -372,9 +378,11 @@ mod tests {
 
     /// Parameters named in [`NAMES`] that hold no issue, page, blog post,
     /// space, board, sprint, filter or project.
-    const NOT_URL: [(&str, &str); 3] = [
+    const NOT_URL: [(&str, &str); 5] = [
         ("confluence_space_create", "key"),
         ("confluence_template_read", "id"),
+        ("confluence_template_update", "id"),
+        ("confluence_template_delete", "id"),
         // A filename filter.
         ("jira_attachment_download", "filter"),
     ];
