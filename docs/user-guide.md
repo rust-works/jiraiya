@@ -2698,7 +2698,8 @@ trashed or archived page is refused too, and so is a draft whose title another
 current or archived page of the space holds, as Confluence would refuse to
 publish it, and so is a draft holding media whose attachment Confluence cannot
 find (`id=UNKNOWN_MEDIA_ID`): restore the attachment, or remove the media from
-the draft with `write` (writing it with `--unlink-media` does not clear it; see
+the draft with `write` (writing it with `--unlink-media` does not clear it, and
+can lose the reference; see
 [media Confluence cannot find](specs/jfm.md#media-confluence-cannot-find)).
 After you agree, the draft is read again, and nothing is published if it was
 saved with another title or body since the question, or its title has been

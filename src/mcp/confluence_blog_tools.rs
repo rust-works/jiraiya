@@ -648,7 +648,7 @@ impl JiraiyaServer {
                        Confluence cannot find (`id=UNKNOWN_MEDIA_ID`) is refused, as publishing \
                        would unlink them: restore the attachment, or remove the media from the \
                        draft with `confluence_blog_write` (writing it with `unlink_media: true` \
-                       does not clear it). Set \
+                       does not clear it, and can lose the reference). Set \
                        `dry_run: true` to read the blog post, check its title and return the \
                        request that would be sent (method, path, body) without publishing. \
                        Mirrors `jiraiya confluence blog publish --force` (and `--dry-run`).",
