@@ -106,11 +106,13 @@ pub fn kind_of(tool: &str, param: &str) -> Option<RefKind> {
         "space" | "space_key" => Some(RefKind::Space),
         "blog_post_id" => Some(RefKind::BlogPost),
         "content_id" => Some(RefKind::Content),
+        "ids" if tool == "confluence_views" => Some(RefKind::Content),
         "id" if NOT_CONTENT_ID_TOOLS.contains(&tool) => None,
         "id" if tool.starts_with("confluence_blog_") => Some(RefKind::BlogPost),
         "id" if CONTENT_ID_TOOLS.contains(&tool) => Some(RefKind::Content),
-        // Any other tool's `id` is a page or folder.
-        "id" | "page_id" | "parent_id" | "target_id" => Some(RefKind::Page),
+        // Any other tool's `id` is a page or folder, and so is what
+        // `confluence_stale_pages` looks `under`.
+        "id" | "page_id" | "parent_id" | "target_id" | "under" => Some(RefKind::Page),
         _ => None,
     }
 }
@@ -294,6 +296,8 @@ mod tests {
             ("confluence_blog_read", "id", Some(RefKind::BlogPost)),
             ("confluence_label_add", "id", Some(RefKind::Content)),
             ("confluence_template_read", "id", None),
+            ("confluence_views", "ids", Some(RefKind::Content)),
+            ("confluence_stale_pages", "under", Some(RefKind::Page)),
             ("confluence_create", "space_key", Some(RefKind::Space)),
             ("confluence_space_list", "keys", Some(RefKind::Space)),
             ("confluence_copy", "parent_id", Some(RefKind::Page)),
@@ -319,7 +323,7 @@ mod tests {
     /// Parameter names that hold a key or ID on some tool. Each one a Jira or
     /// Confluence tool has must take a URL ([`kind_of`]) unless [`NOT_URL`]
     /// lists it.
-    const NAMES: [&str; 23] = [
+    const NAMES: [&str; 25] = [
         "project",
         "projects",
         "filter",
@@ -343,6 +347,8 @@ mod tests {
         "sprint_id",
         "space",
         "space_key",
+        "ids",
+        "under",
     ];
 
     /// Parameters named in [`NAMES`] that hold no issue, page, blog post,

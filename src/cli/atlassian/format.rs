@@ -36,6 +36,7 @@ pub use crate::cli::format::{
     write_items_jsonl, write_scalar_jsonl, Columnar, JsonlSerialize, OutputFormat,
 };
 
+use crate::atlassian::confluence_api::{ContentViewsReport, StaleReport};
 use crate::atlassian::confluence_task::{ConfluenceTask, TaskPage};
 use crate::atlassian::confluence_template::ConfluenceTemplatePage;
 use crate::atlassian::confluence_types::{
@@ -696,6 +697,18 @@ impl JsonlSerialize for JiraWorklogList {
 }
 
 impl JsonlSerialize for ConfluenceSearchResults {
+    fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
+        write_items_jsonl(self.results.iter(), out)
+    }
+}
+
+impl JsonlSerialize for ContentViewsReport {
+    fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
+        write_items_jsonl(self.results.iter(), out)
+    }
+}
+
+impl JsonlSerialize for StaleReport {
     fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
         write_items_jsonl(self.results.iter(), out)
     }

@@ -339,6 +339,7 @@ Every tool is in at least one toolset.
 | `confluence-tasks`        | 3     | Inline tasks                                                                                   |
 | `confluence-watchers`     | 3     | Page and space watching                                                                        |
 | `confluence-restrictions` | 3     | Page view and edit restrictions                                                                |
+| `confluence-analytics`    | 2     | Page view counts, and finding stale pages                                                      |
 | `confluence-templates`    | 2     | Page templates                                                                                 |
 | `atlassian`               | 2     | Offline JFM and ADF conversion, and the credential status                                      |
 | `log`                     | 1     | Search the local request log                                                                   |
@@ -457,7 +458,7 @@ of `account_id` in their output. `jira_notify` calls v2 too, but refuses
 `users`, which it names by account ID. The user guide lists
 [what works on Jira Server and Data Center](user-guide.md#jira-server-and-data-center).
 
-### Confluence (66 tools)
+### Confluence (68 tools)
 
 | Family       | Tools                                                                                                                                                                                                                                                                                                                                                              |
 |--------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -476,6 +477,7 @@ of `account_id` in their output. `jira_notify` calls v2 too, but refuses
 | Watchers     | `confluence_watcher_add`, `confluence_watcher_remove`, `confluence_watcher_status` (a page, a space or a label)                                                                                                                                                                                                                                                    |
 | Restrictions | `confluence_restriction_get`, `confluence_restriction_grant`, `confluence_restriction_revoke`                                                                                                                                                                                                                                                                      |
 | Templates    | `confluence_template_list` (global, a space's, or blueprints), `confluence_template_read` (JFM, ADF or storage format); `confluence_create` with `template_id` creates a page from one                                                                                                                                                                             |
+| Analytics    | `confluence_views` (views and distinct viewers of pages and blog posts, as counts), `confluence_stale_pages` (pages unchanged in `days` days, with views; `max_views` filters); both only read                                                                                                                                                                     |
 
 `confluence_history`, `confluence_compare`, `confluence_comment_list`,
 `confluence_comment_add`, `confluence_comment_add_inline`,

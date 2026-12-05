@@ -247,7 +247,8 @@ jiraiya confluence comment add-inline 12345678 note.md --anchor-text "rollout pl
 
 Other `confluence` subcommands: `edit`, `delete`, `publish`, `restore`, `move`,
 `copy`, `label`, `attachment`, `children`, `history`, `user`, `group`, `space`,
-`watcher`, `restriction` and `template` (with `create --template`).
+`watcher`, `restriction`, `template` (with `create --template`), `views` and
+`stale` (page analytics).
 
 `confluence download` backs a file up under `.backups/` before replacing it
 (`--on-conflict skip` or `overwrite` change that), and `--resume` fetches only

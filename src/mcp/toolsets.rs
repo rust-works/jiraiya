@@ -353,6 +353,11 @@ pub const TOOLSETS: &[Toolset] = &[
         ],
     },
     Toolset {
+        name: "confluence-analytics",
+        description: "Page view counts, and finding stale pages",
+        tools: &["confluence_views", "confluence_stale_pages"],
+    },
+    Toolset {
         name: "confluence-templates",
         description: "Page templates",
         tools: &["confluence_template_list", "confluence_template_read"],
