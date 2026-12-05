@@ -988,6 +988,16 @@ It is returned as a tool error (`isError: true`), like a missing or mistyped
 argument. Keys inside a map-valued parameter, such as `fields` or `set_fields`,
 are not checked, and a `_meta` key inside the arguments is ignored.
 
+### Storage-format reads
+
+`confluence_read` and `confluence_blog_read` (and their `*_to_file` siblings)
+take `format: "storage"` to return the raw Confluence XHTML storage body
+(`?body-format=storage`, with optional `version`). The output is **read-only**:
+no write or create tool accepts storage format. `format: "storage"` cannot be
+combined with `rendered` or `section`. An inline answer over the
+[response size cap](#response-size-cap) is cut short; the `*_to_file` sibling
+writes it all.
+
 ### Rendered reads
 
 `confluence_read` and `confluence_blog_read` take `rendered: true` to return a
@@ -1029,8 +1039,8 @@ the like) are refused, since its output carries the protocol.
 siblings take `section` (with `level` and `occurrence`) to return only the
 section under a heading: the one a [`*_patch` tool](#section-edits-_patch-tools)
 names with the same parameters. A client that wants to change one section need
-not read the whole body. `section` cannot be combined with `rendered` or
-`format: "adf"`, nor with `fields` or `all_fields` on `jira_read`; `version`
+not read the whole body. `section` cannot be combined with `rendered`, `format: "adf"` or
+`format: "storage"`, nor with `fields` or `all_fields` on `jira_read`; `version`
 works with it. The answer is returned whole.
 
 The result is a JFM document marked as one section
@@ -2005,8 +2015,10 @@ reads.
 `jira_read`, `jira_read_many`, `confluence_read`, `confluence_blog_read`,
 `confluence_template_read` and `atlassian_convert` return a document whole,
 since one cut short and written back would delete the rest of the issue or page.
-A rendered read (`rendered: true`, see [Rendered reads](#rendered-reads)) is
-never written back, so it is capped like the other tools. To keep a large
+A rendered read (`rendered: true`, see [Rendered reads](#rendered-reads)) or
+storage-format read (`format: "storage"`, see
+[Storage-format reads](#storage-format-reads)) is never written back, so it is
+capped like the other tools. To keep a large
 document out of the assistant's context, use `jira_read_to_file`,
 `confluence_read_to_file` or `confluence_blog_read_to_file` (with
 `overwrite: true` to refresh a file written earlier), and ask searches and

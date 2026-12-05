@@ -99,8 +99,9 @@ use super::warnings_yaml::prepend_warnings_key;
 pub struct ConfluenceReadParams {
     /// Confluence page ID (e.g., "12345678").
     pub id: String,
-    /// Output format: `"jfm"` (default, AI-friendly markdown) or `"adf"`
-    /// (raw ADF JSON).
+    /// Output format: `"jfm"` (default, AI-friendly markdown), `"adf"`
+    /// (raw ADF JSON), or `"storage"` (Confluence XHTML storage format,
+    /// read-only: no tool writes it back).
     #[serde(default)]
     pub format: Option<String>,
     /// Read a specific historical version instead of the current head (e.g.
@@ -1606,6 +1607,8 @@ pub(super) enum ReadAs {
     Section(SectionSelector),
     /// It as it shows, with its macros expanded: read-only.
     Rendered,
+    /// Confluence XHTML storage format: read-only.
+    Storage,
 }
 
 impl From<ContentFormat> for ReadAs {
@@ -1618,7 +1621,14 @@ impl From<ContentFormat> for ReadAs {
 /// other.
 pub(super) fn parse_read_as(format: Option<&str>, rendered: Option<bool>) -> Result<ReadAs> {
     if rendered != Some(true) {
-        return parse_format(format).map(ReadAs::Source);
+        return match format.map(str::to_ascii_lowercase).as_deref() {
+            None | Some("jfm") => Ok(ReadAs::Source(ContentFormat::Jfm)),
+            Some("adf") => Ok(ReadAs::Source(ContentFormat::Adf)),
+            Some("storage") => Ok(ReadAs::Storage),
+            Some(other) => {
+                anyhow::bail!("Invalid format \"{other}\": must be \"jfm\", \"adf\" or \"storage\"")
+            }
+        };
     }
     if format.is_some() {
         anyhow::bail!("`rendered` cannot be combined with `format`: it is always markdown");
@@ -1627,7 +1637,7 @@ pub(super) fn parse_read_as(format: Option<&str>, rendered: Option<bool>) -> Res
 }
 
 /// What a read tool returns for its `format`, `rendered` and `section`
-/// params: `section` excludes `rendered` and the ADF format.
+/// params: `section` excludes `rendered`, `format: "adf"` and `format: "storage"`.
 pub(super) fn read_as_of(
     format: Option<&str>,
     rendered: Option<bool>,
@@ -1641,6 +1651,9 @@ pub(super) fn read_as_of(
         ReadAs::Rendered => anyhow::bail!(
             "`section` cannot be combined with `rendered`: it returns the source of a section"
         ),
+        ReadAs::Storage => anyhow::bail!(
+            "`section` cannot be combined with `format: \"storage\"`: it returns the JFM source of a section"
+        ),
         ReadAs::Source(ContentFormat::Adf) => anyhow::bail!(SECTION_NOT_ADF),
         ReadAs::Source(ContentFormat::Jfm) | ReadAs::Section(_) => Ok(ReadAs::Section(selector)),
     }
@@ -1648,12 +1661,12 @@ pub(super) fn read_as_of(
 
 /// The answer of an inline read. A source document goes back whole, since a
 /// write of part of it would delete the rest, as does a section, since an edit
-/// of it would delete the rest of the section. A rendered view is never written
-/// back, so it takes the usual response cap.
+/// of it would delete the rest of the section. A rendered view or storage body
+/// is never written back, so it takes the usual response cap.
 pub(super) fn read_result(read_as: &ReadAs, text: String) -> CallToolResult {
     match read_as {
         ReadAs::Source(_) | ReadAs::Section(_) => whole_document_result(text),
-        ReadAs::Rendered => build_truncated_result(text),
+        ReadAs::Rendered | ReadAs::Storage => build_truncated_result(text),
     }
 }
 
@@ -3313,6 +3326,8 @@ impl JiraiyaServer {
                        stateful nodes — preserve them verbatim when editing so a later `confluence_write` \
                        does not detach those comments. Pass format=\"adf\" for the raw ADF JSON \
                        (the on-the-wire document model) only when you need exact node structure. \
+                       Pass format=\"storage\" for the raw Confluence XHTML storage format \
+                       (read-only: no tool writes it back, cut off at the response size limit). \
                        Pass `rendered: true` to see what the page shows, with macros (include, \
                        excerpt-include, table of contents, Jira issues and others) expanded by \
                        Confluence into readable markdown: a read-only document that no write \
@@ -5861,6 +5876,13 @@ pub(super) async fn read_content(
                 .hint_content_type(content, content_type, id, hint)
                 .await?;
             (content.to_document(&instance_url)?, "rendered")
+        }
+        ReadAs::Storage => {
+            let storage = api.get_storage_content(content_type, id, version).await;
+            let storage = api
+                .hint_content_type(storage, content_type, id, hint)
+                .await?;
+            (storage, "storage")
         }
     };
     match output_file {
@@ -19521,9 +19543,142 @@ mod tests {
             ));
         }
         assert!(parse_read_as(Some("xml"), None).is_err());
-        for format in ["jfm", "adf"] {
+        for format in ["jfm", "adf", "storage"] {
             let error = parse_read_as(Some(format), Some(true)).unwrap_err();
             assert!(error.to_string().contains("cannot be combined"), "{error}");
+        }
+        for raw in ["storage", "STORAGE"] {
+            assert!(matches!(
+                parse_read_as(Some(raw), None).unwrap(),
+                ReadAs::Storage
+            ));
+        }
+        let section = SectionReadParams {
+            section: Some("Intro".to_string()),
+            level: None,
+            occurrence: None,
+        };
+        let error = read_as_of(Some("storage"), None, &section).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("cannot be combined with `format: \"storage\"`"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_read_storage_returns_raw_xhtml_and_is_capped() {
+        use crate::test_support::HomeGuard;
+        let home = HomeGuard::new();
+        let storage_xml = format!("<p>{}</p>", "x".repeat(200));
+        let srv = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+            .and(wiremock::matchers::query_param("body-format", "storage"))
+            .and(wiremock::matchers::query_param("version", "2"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "12345",
+                    "title": "Storage Page",
+                    "status": "current",
+                    "spaceId": "98",
+                    "version": {"number": 2},
+                    "body": {"storage": {"representation": "storage", "value": storage_xml}}
+                })),
+            )
+            .mount(&srv)
+            .await;
+        let _env = EnvGuard::set(&srv.uri());
+        let params = || -> ConfluenceReadParams {
+            serde_json::from_value(
+                serde_json::json!({"id": "12345", "format": "storage", "version": 2}),
+            )
+            .unwrap()
+        };
+        let out_path = home.path().join("page.xml");
+
+        let inline = make_server()
+            .confluence_read(Parameters(params()))
+            .await
+            .unwrap();
+        let summary = make_server()
+            .confluence_read_to_file(Parameters(ConfluenceReadToFileParams {
+                read: params(),
+                output_file: out_path.to_str().unwrap().to_string(),
+                overwrite: None,
+            }))
+            .await
+            .unwrap();
+
+        assert_eq!(inline.content.len(), 1);
+        let text = &inline.content[0].as_text().unwrap().text;
+        assert_eq!(text, &storage_xml);
+        let summary = &summary.content[0].as_text().unwrap().text;
+        assert!(summary.contains("format: storage"), "{summary}");
+        assert_eq!(&std::fs::read_to_string(&out_path).unwrap(), text);
+
+        // Under a cap, inline storage output is truncated; file output is whole.
+        std::fs::create_dir_all(home.path().join(".jiraiya")).unwrap();
+        std::fs::write(
+            home.path().join(".jiraiya/settings.json"),
+            r#"{"mcp": {"max_response_bytes": 100}}"#,
+        )
+        .unwrap();
+        let capped = make_server()
+            .confluence_read(Parameters(params()))
+            .await
+            .unwrap();
+        make_server()
+            .confluence_read_to_file(Parameters(ConfluenceReadToFileParams {
+                read: params(),
+                output_file: out_path.to_str().unwrap().to_string(),
+                overwrite: Some(true),
+            }))
+            .await
+            .unwrap();
+
+        assert_eq!(capped.content.len(), 2);
+        let body = &capped.content[0].as_text().unwrap().text;
+        assert!(body.ends_with("[output truncated]"), "{body}");
+        assert!(capped.content[1]
+            .as_text()
+            .unwrap()
+            .text
+            .contains(r#""truncated":true"#));
+        assert_eq!(&std::fs::read_to_string(&out_path).unwrap(), &storage_xml);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_storage_read_names_the_other_types_tool() {
+        use crate::test_support::{
+            assert_other_type_probed, mount_read_as_the_other_type, other_type_hint,
+        };
+        let _lock = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        for asked in [ConfluenceContentType::Page, ConfluenceContentType::BlogPost] {
+            for to_file in [false, true] {
+                let server = wiremock::MockServer::start().await;
+                mount_read_as_the_other_type(&server, "777", asked).await;
+                let _env = EnvGuard::set(&server.uri());
+                let output =
+                    OutputFile::prepare(dir.path().join("out.xml").to_str().unwrap(), false)
+                        .unwrap();
+
+                let error = read_content(
+                    asked,
+                    "777",
+                    ReadAs::Storage,
+                    to_file.then_some(&output),
+                    None,
+                )
+                .await
+                .unwrap_err();
+
+                let hint = if to_file { READ_TO_FILE_MCP } else { READ_MCP };
+                assert_eq!(error.to_string(), other_type_hint("777", asked, hint));
+                assert_other_type_probed(&server, "777", asked).await;
+            }
         }
     }
 

@@ -765,11 +765,20 @@ pub(crate) struct ConfluenceBody {
     /// The body as Confluence renders it for export, when asked for.
     #[serde(default)]
     pub(crate) export_view: Option<ConfluenceExportView>,
+    /// The body in Confluence XHTML storage format, when asked for.
+    #[serde(default)]
+    pub(crate) storage: Option<ConfluenceStorageBody>,
 }
 
 /// A body rendered to HTML.
 #[derive(Deserialize)]
 pub(crate) struct ConfluenceExportView {
+    pub(crate) value: String,
+}
+
+/// A body in Confluence XHTML storage format.
+#[derive(Deserialize)]
+pub(crate) struct ConfluenceStorageBody {
     pub(crate) value: String,
 }
 
