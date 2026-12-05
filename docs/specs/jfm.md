@@ -1084,9 +1084,10 @@ and some component and version
 [IDs that are not the project's](../user-guide.md#ids-in-raw-bulk-edits), once
 the first issue's project and its versions or components are read, and the
 issues for a removal; if they cannot be, it is sent as written, with a
-warning. It is also refused a
-[removal from a single version picker](../user-guide.md#removals-from-a-single-version-picker),
-which Jira reads as setting the field. A bulk edit that sets, clears
+warning. On a single version picker it is also refused a `REMOVE`, and a
+`REMOVE_ALL` that lists a version, which Jira does
+[not carry out as a removal](../user-guide.md#removals-from-a-single-version-picker).
+A bulk edit that sets, clears
 or removes either field warns of the archived versions the issues
 [keep](../user-guide.md#moving-issues-and-bulk-changes).
 

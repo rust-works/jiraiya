@@ -1493,9 +1493,10 @@ jiraiya jira bulk create batch.yaml
   In Fix versions and Affects versions a good ID beside an unknown version ID
   does not save the edit, and a `singleVersionPickerFields` entry of either adds
   the version. A custom field's type is read, from the field list, only when it
-  is given an ID that is none of the project's, or a
-  [removal](#removals-from-a-single-version-picker); Jira takes such an ID for
-  some fields that are no version picker, so nothing else is judged. The
+  is given an ID that is none of the project's, or a `REMOVE` or a `REMOVE_ALL`
+  that lists an ID (see [below](#removals-from-a-single-version-picker)); Jira
+  takes such an ID for some fields that are no version picker, so nothing else
+  is judged. The
   `multipleVersionPickerFields` rows were seen on a picker of one version; a
   picker of several is treated alike but has not been tried. An archived version
   that is removed is judged by the same read of the selected issues that warns
@@ -1522,6 +1523,10 @@ jiraiya jira bulk create batch.yaml
   | `REMOVE_ALL` that lists a version, held or not       | Sets the field to it     | Refuses it |
   | `REMOVE` that lists nothing                          | Tries to empty the field | Refuses it |
   | `REMOVE_ALL` that lists nothing (`versions: []`)     | Tries to empty the field | Sends it   |
+
+  Under `REMOVE_ALL` any `versionId` that is not blank counts as a listed
+  version, however spelled: Jira read one written in the digits of another
+  script as the ID.
 
   `singleVersionPickerFields` sets the field. `REMOVE_ALL` with an empty
   `versions` list is how to empty it: the one picker tried is required, and
