@@ -6,6 +6,8 @@
 //! Server and Data Center serve both under `/rest/api/2`, with the same
 //! parameters and responses.
 
+use std::borrow::Cow;
+
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -156,6 +158,29 @@ struct SuggestionEntry {
     display_name: String,
 }
 
+/// A field as the suggestions endpoint takes it: without the quotes a query
+/// writes round a name, and the backslashes that escape characters inside
+/// them. Jira has no suggestions for a name sent quoted.
+fn unquoted(field: &str) -> Cow<'_, str> {
+    let Some(inner) = ['"', '\''].into_iter().find_map(|quote| {
+        field
+            .strip_prefix(quote)
+            .and_then(|rest| rest.strip_suffix(quote))
+    }) else {
+        return Cow::Borrowed(field);
+    };
+    let mut name = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        name.push(if c == '\\' {
+            chars.next().unwrap_or(c)
+        } else {
+            c
+        });
+    }
+    Cow::Owned(name)
+}
+
 /// Whether `flag` is set, as a string or a boolean.
 fn is_set(flag: &Value) -> bool {
     flag.as_bool() == Some(true) || flag.as_str() == Some("true")
@@ -249,8 +274,9 @@ impl AtlassianClient {
         })
     }
 
-    /// The values Jira suggests for `field`, as a query writes it, narrowed
-    /// to those matching `text` (as Jira matches it) unless that is blank:
+    /// The values Jira suggests for `field`, as a query writes it (quoted or
+    /// not), narrowed to those matching `text`, trimmed (as Jira matches
+    /// it), unless that is blank:
     /// `GET /rest/api/{3,2}/jql/autocompletedata/suggestions`.
     ///
     /// Jira gives only the first few (15 on Jira Cloud) and does not say
@@ -270,16 +296,16 @@ impl AtlassianClient {
         field: &str,
         text: Option<&str>,
     ) -> Result<Vec<JqlSuggestion>> {
-        let field = field.trim();
-        if field.is_empty() {
+        let field = unquoted(field.trim());
+        if field.trim().is_empty() {
             bail!("The field to suggest values for is empty");
         }
         let mut url = format!(
             "{}?fieldName={}",
             self.jira_api_url("jql/autocompletedata/suggestions"),
-            query_value(field)
+            query_value(&field)
         );
-        if let Some(text) = text.filter(|text| !text.trim().is_empty()) {
+        if let Some(text) = text.map(str::trim).filter(|text| !text.is_empty()) {
             url.push_str(&format!("&fieldValue={}", query_value(text)));
         }
         let response: SuggestionsResponse = Self::parse_json(
@@ -487,7 +513,7 @@ mod tests {
         )
         .await;
         let suggestions = cloud(&server)
-            .get_jql_suggestions(" cf[10001] ", Some("R&"))
+            .get_jql_suggestions(" cf[10001] ", Some(" R& "))
             .await
             .unwrap();
         assert_eq!(
@@ -526,12 +552,46 @@ mod tests {
     #[tokio::test]
     async fn a_blank_field_is_refused_before_sending() {
         let server = MockServer::start().await;
-        let err = cloud(&server)
-            .get_jql_suggestions(" ", None)
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("empty"), "{err}");
+        for field in [" ", "\"\"", "' '"] {
+            let err = cloud(&server)
+                .get_jql_suggestions(field, None)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("empty"), "{field}: {err}");
+        }
         assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_quoted_field_is_sent_by_its_name() {
+        let server = MockServer::start().await;
+        mount_suggestions(&server, serde_json::json!([])).await;
+        cloud(&server)
+            .get_jql_suggestions(" \"Story Points\" ", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            sent_query(&server).await,
+            [("fieldName".to_string(), "Story Points".to_string())]
+        );
+    }
+
+    #[test]
+    fn only_a_pair_of_quotes_is_taken_off_a_field() {
+        for (written, name) in [
+            ("status", "status"),
+            ("cf[10001]", "cf[10001]"),
+            ("\"Epic Status\"", "Epic Status"),
+            ("'Epic Status'", "Epic Status"),
+            (r#""a \"b\" c\\d""#, r#"a "b" c\d"#),
+            (r#""ends in\""#, "ends in\\"),
+            ("\"open", "\"open"),
+            ("'mixed\"", "'mixed\""),
+            ("\"", "\""),
+            (r#""Name"[Number]"#, r#""Name"[Number]"#),
+        ] {
+            assert_eq!(unquoted(written), name, "{written}");
+        }
     }
 
     #[tokio::test]
