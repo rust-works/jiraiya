@@ -2235,18 +2235,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_blank_message_is_refused_before_any_client_is_built() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let file_path = temp_dir.path().join("page.md");
-        fs::write(&file_path, DOCUMENT).unwrap();
-        let mut cmd = command(&file_path);
-        cmd.message = Some(" ".to_string());
-        let err = cmd
-            .dispatch(ConfluenceContentType::Page, || {
-                panic!("no client is needed")
-            })
-            .await
-            .unwrap_err();
+    async fn a_blank_message_is_refused_and_nothing_is_sent() {
+        let (result, sent) = write(DOCUMENT, |cmd| cmd.message = Some(" ".to_string())).await;
+        let err = result.unwrap_err();
         assert!(err.to_string().contains("is blank"), "{err}");
+        assert!(sent.is_empty(), "{sent:?}");
     }
 }
