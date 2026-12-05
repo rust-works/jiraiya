@@ -136,6 +136,8 @@ Commands:
   restriction  Manages read/update restrictions on Confluence pages
   task         Lists, completes and reopens Confluence tasks (action items)
   template     Lists and reads Confluence page templates; `create --template` creates a page from one
+  views        Shows how often Confluence pages and blog posts were viewed (mirrors the `confluence_views` MCP tool)
+  stale        Finds Confluence pages nobody has changed in a long time, with their views (mirrors the `confluence_stale_pages` MCP tool)
   help         Print this message or the help of the given subcommand(s)
 
 Options:
@@ -1425,6 +1427,27 @@ Options:
 
 ================================================================================
 
+jiraiya confluence stale - Finds Confluence pages nobody has changed in a long time, with their views (mirrors the `confluence_stale_pages` MCP tool)
+
+Finds Confluence pages nobody has changed in a long time, with their views (mirrors the `confluence_stale_pages` MCP tool)
+
+Usage: stale [OPTIONS]
+
+Options:
+      --days <DAYS>        Pages not changed in this many days are stale [default: 180]
+      --space <SPACE>      Only the space with this key. Also takes a URL in the space
+      --under <ID>         Only what is below this page or folder ID, at any depth. Also takes its URL
+      --type <TYPE>        Content types to look through, comma-separated. Default: `page` [possible values: page, blogpost]
+      --max-views <N>      Only pages viewed at most this many times
+      --views-from <DATE>  Count views from the start of this date (`YYYY-MM-DD`, UTC) instead of every view Confluence holds
+      --limit <LIMIT>      Maximum number of pages to list, 0 for no bound [default: 25]
+      --scan-limit <N>     Maximum number of stale pages whose views are read, oldest first, 0 for no bound. Each costs one request, and each page listed with views one more [default: 500]
+  -o, --output <OUTPUT>    Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help               Print help (see more with '--help')
+
+
+================================================================================
+
 jiraiya confluence task - Lists, completes and reopens Confluence tasks (action items)
 
 Lists, completes and reopens Confluence tasks (action items)
@@ -1625,6 +1648,23 @@ Usage: search [OPTIONS] --query <QUERY>
 Options:
       --query <QUERY>    Search text (matches display names; for email use `jira user search`)
       --limit <LIMIT>    Maximum number of results, 0 for unlimited (default: 25) [default: 25]
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya confluence views - Shows how often Confluence pages and blog posts were viewed (mirrors the `confluence_views` MCP tool)
+
+Shows how often Confluence pages and blog posts were viewed (mirrors the `confluence_views` MCP tool)
+
+Usage: views [OPTIONS] <ID>...
+
+Arguments:
+  <ID>...  Page or blog post IDs. Each also takes its URL
+
+Options:
+      --from <DATE>      Count views from the start of this date (`YYYY-MM-DD`, UTC) instead of every view Confluence holds
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')
 

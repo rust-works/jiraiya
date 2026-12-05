@@ -141,12 +141,17 @@ use crate::atlassian::request_url::{
 use crate::atlassian::unconfirmed_create::Create;
 use crate::atlassian::warnings;
 
+mod analytics;
 mod comment_kind;
 mod delete_target;
 mod rendered;
 mod server_dc;
 mod templates;
 
+pub use analytics::{
+    parse_views_date, ContentViewCounts, ContentViewsReport, StaleContent, StaleQuery, StaleReport,
+    StaleType, DEFAULT_SCAN_LIMIT, DEFAULT_STALE_DAYS, DEFAULT_STALE_LIMIT,
+};
 pub use delete_target::{partition_labels, AttachmentDeleteTarget, CommentDeleteTarget, OnReplies};
 pub use templates::TemplatePage;
 

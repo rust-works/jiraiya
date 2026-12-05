@@ -2815,6 +2815,55 @@ page's parent page or folder, or the page a comment or attachment is on), and
 the whole result's `total_size`, Confluence's count of every match. `total`
 stays the number of results returned.
 
+### Page views and stale pages
+
+```bash
+jiraiya confluence views 12345678                              # views and distinct viewers
+jiraiya confluence views 12345678 87654321 --from 2026-01-01   # counted from a date
+jiraiya confluence stale --space ENG                           # unchanged for 180 days
+jiraiya confluence stale --space ENG --days 365 --max-views 5 --views-from 2026-01-01
+jiraiya confluence stale --under 12345678 --type page -o csv --limit 0
+```
+
+`views` shows, for each page or blog post ID (or URL), how often it was viewed
+and by how many distinct people. These are counts: nobody is named. `--from
+YYYY-MM-DD` counts from the start of that date, UTC, instead of every view
+Confluence holds. A folder is answered with counts too, and so was a page just
+moved to the trash. An ID with no counts (a draft's, no content's at all, or one
+you cannot view) fails the command. Confluence keeps these counts itself, and
+they need not follow a view at once; reading a page through the API added none
+on the site it was tried on.
+
+`stale` finds pages nobody has changed in `--days` days (180 by default), the
+oldest change first, each with its views and viewers. Confluence's search picks
+them (`lastmodified < now("-180d")`), and the result gives that query as `cql`.
+
+| Flag           | Meaning                                                                    |
+|----------------|----------------------------------------------------------------------------|
+| `--days`       | Days without a change after which a page is stale; default 180             |
+| `--space`      | Only the space with this key                                               |
+| `--under`      | Only what is below this page or folder, at any depth                       |
+| `--type`       | `page` (default), `blogpost` or both; a blog post is never `--under`       |
+| `--max-views`  | Only pages viewed at most this many times (`0`: never viewed)              |
+| `--views-from` | Count views from the start of this date (`YYYY-MM-DD`, UTC)                |
+| `--limit`      | Most pages to list; default 25, `0` for no bound                           |
+| `--scan-limit` | Most stale pages whose views are read; default 500, `0` for no bound       |
+
+Reading views costs one request for each stale page looked at, and one more for
+each page listed that has views, a few at a time. So a filter that few pages
+pass stops after `--scan-limit` of them. When stale pages were left unread, the
+output says so (`has_more`, with `examined` and `stale_total` in `-o json` or
+`yaml`), and a narrower `--space` or `--under`, or a longer `--days`, is cheaper
+than raising the bound. A page the search returns that has no counts, such as
+one gone since Confluence indexed it, is left out and named (`skipped`).
+Confluence's search follows changes with a delay, so a page changed or created a
+moment ago may not show as it now is.
+
+Both commands only read, and both are for Confluence Cloud. Page analytics
+needs a paid Confluence plan: the Free plan has none (jiraiya has been tried on
+Standard only). With an [OAuth login](oauth.md) they need no scope beyond the
+default set.
+
 ### Children and spaces
 
 ```bash
@@ -3444,8 +3493,8 @@ These are refused until each gets its Server/Data Center form:
   `blog` command that reads or writes a body, and
   `comment list/replies/add/add-inline/edit/reply/audit/reanchor`.
 - **Discarding a draft**: `delete --draft` and `blog delete --draft`.
-- **Cloud-only endpoints**: `move`, `copy`, `restore --version`, every
-  `folder` and `task` command, `comment resolve/reopen`,
+- **Cloud-only endpoints**: `move`, `copy`, `restore --version`, `views`,
+  `stale`, every `folder` and `task` command, `comment resolve/reopen`,
   `restriction get/grant/revoke`, `group search`, `user search`, and
   `watcher` on a label.
 - **A different request or response**: `search` and `long-task status`.

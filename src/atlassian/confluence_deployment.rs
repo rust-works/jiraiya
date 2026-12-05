@@ -136,7 +136,7 @@ mod tests {
     use crate::atlassian::adf_validated::{markdown_to_validated_adf, ValidatedAdfDocument};
     use crate::atlassian::api::{AtlassianApi, ContentItem, ContentMetadata};
     use crate::atlassian::auth::AtlassianAuth;
-    use crate::atlassian::confluence_api::{ConfluenceApi, ContentRemoval, OnReplies};
+    use crate::atlassian::confluence_api::{ConfluenceApi, ContentRemoval, OnReplies, StaleQuery};
     use crate::atlassian::confluence_task::{TaskFilter, TaskQuery, TaskStatus};
     use crate::atlassian::confluence_types::{
         CommentKind, ConfluenceAttachment, ConfluenceContentType, ConfluenceUpdateBody,
@@ -601,6 +601,15 @@ mod tests {
             V1Form
         );
         refused!(s, |c| c.discard_draft("12345"), V1Form);
+    }
+
+    #[tokio::test]
+    async fn page_analytics_calls_are_refused() {
+        let s = MockServer::start().await;
+        let ids = ["12345".to_string()];
+        let query = StaleQuery::default();
+        refused!(s, |c| c.content_views(&ids, None), CloudOnly);
+        refused!(s, |c| c.find_stale(&query), CloudOnly);
     }
 
     #[tokio::test]

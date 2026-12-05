@@ -425,8 +425,11 @@ them, and the `dev-status` endpoints of Jira are not described at all (listed
 with `read:jira-work`, though [they refuse an OAuth
 token](#what-oauth-cannot-do)). Nor are the endpoints of slides: their
 `ancestors` and `direct-children` listings are given the scopes of the same
-listings of other containers, and the read of a slide has no row. When jiraiya
-still calls the content endpoints, and why, is in [Endpoints Atlassian does not
+listings of other containers, and the read of a slide has no row. The two rows
+of page analytics (`confluence views` and `stale`) have the classic scope the
+REST reference page of each operation recommends, read on 2026-12-05; no OAuth
+login has tried them. When jiraiya still calls the content endpoints, and why,
+is in [Endpoints Atlassian does not
 publish](user-guide.md#endpoints-atlassian-does-not-publish). Nothing compares the
 table with the published descriptions automatically.
 

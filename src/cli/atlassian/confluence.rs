@@ -24,9 +24,11 @@ pub(crate) mod restore;
 pub(crate) mod restriction;
 pub(crate) mod search;
 pub(crate) mod space;
+pub(crate) mod stale;
 pub(crate) mod task;
 pub(crate) mod template;
 pub(crate) mod user;
+pub(crate) mod views;
 pub(crate) mod watcher;
 pub(crate) mod write;
 
@@ -249,6 +251,30 @@ pub enum ConfluenceSubcommands {
     Task(task::TaskCommand),
     /// Lists and reads Confluence page templates; `create --template` creates a page from one.
     Template(template::TemplateCommand),
+    /// Shows how often Confluence pages and blog posts were viewed (mirrors the `confluence_views` MCP tool).
+    ///
+    /// Each ID gets its total views and its number of distinct viewers, as
+    /// counts: nobody is named. `--from` counts from the start of a date
+    /// instead. A folder gets counts too. An ID with no counts, such as a
+    /// draft's or one you cannot view, fails the command.
+    ///
+    /// Confluence Cloud only. Page analytics needs a paid Confluence plan.
+    Views(views::ViewsCommand),
+    /// Finds Confluence pages nobody has changed in a long time, with their views (mirrors the `confluence_stale_pages` MCP tool).
+    ///
+    /// Lists what has not been changed in `--days` days (default 180), the
+    /// oldest change first, with each one's views and distinct viewers.
+    /// `--max-views` keeps only what was viewed at most that often, counted
+    /// from `--views-from` when given. `--space` and `--under` narrow the
+    /// search, and `--type page,blogpost` takes blog posts too.
+    ///
+    /// The views are read one page at a time, a few at once, for at most
+    /// `--scan-limit` stale pages (default 500), and listing stops at
+    /// `--limit` (default 25). The output says when pages were left
+    /// unexamined. Nothing on the site is changed.
+    ///
+    /// Confluence Cloud only. Page analytics needs a paid Confluence plan.
+    Stale(stale::StaleCommand),
 }
 
 impl ConfluenceCommand {
@@ -285,6 +311,8 @@ impl ConfluenceCommand {
             ConfluenceSubcommands::Restriction(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Task(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Template(cmd) => cmd.execute().await,
+            ConfluenceSubcommands::Views(cmd) => cmd.execute().await,
+            ConfluenceSubcommands::Stale(cmd) => cmd.execute().await,
         }
     }
 }
