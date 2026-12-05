@@ -46,6 +46,7 @@ use crate::atlassian::confluence_types::{
 use crate::atlassian::confluence_types::{
     ConfluenceAccess, ConfluenceGroupSearchResults, ConfluenceRestrictions,
     ConfluenceSearchResults, ConfluenceUserGetResults, ConfluenceUserSearchResults,
+    ConfluenceWatcherList,
 };
 use crate::atlassian::jira_types::{
     AgileBoardConfig, AgileBoardList, AgileEpicList, AgileIssueResults, AgileSprint,
@@ -735,6 +736,12 @@ impl JsonlSerialize for ConfluenceAccess {
 impl JsonlSerialize for ConfluenceRestrictions {
     fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
         write_scalar_jsonl(self, out)
+    }
+}
+
+impl JsonlSerialize for ConfluenceWatcherList {
+    fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
+        write_items_jsonl(self.watchers.iter(), out)
     }
 }
 

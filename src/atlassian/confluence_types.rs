@@ -1507,6 +1507,13 @@ impl<'a> WatchTarget<'a> {
         }
     }
 
+    /// The page or space whose watchers are listed, as
+    /// [`Self::from_parts`] with no label: Confluence lists no watchers of one.
+    pub fn listed(content_id: Option<&'a str>, space_key: Option<&'a str>) -> Result<Self> {
+        Self::from_parts(content_id, space_key, None)
+            .map_err(|_| anyhow::anyhow!("Give exactly one of a page ID or a space key"))
+    }
+
     /// The segment of `/wiki/rest/api/user/watch/{segment}/...` for this kind
     /// of target, and what its value is called in an error.
     pub(crate) fn endpoint(self) -> (&'static str, &'static str, &'a str) {
@@ -1535,6 +1542,67 @@ pub struct ConfluenceWatchStatus {
     /// Whether the user is watching the content.
     #[serde(default)]
     pub watching: bool,
+}
+
+/// What to read besides what is asked about, and what of the watchers to
+/// keep. The default reads only that and keeps no email address.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WatcherListOptions {
+    /// For a page, also read the watchers of its space.
+    pub include_space: bool,
+    /// Keep each watcher's email address, where Confluence gives it.
+    pub include_email: bool,
+}
+
+/// What a watch in a [`ConfluenceWatcherList`] is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WatchedThrough {
+    /// The page or blog post itself.
+    Page,
+    /// A whole space.
+    Space,
+}
+
+impl WatchedThrough {
+    /// The name the output gives it.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Page => "page",
+            Self::Space => "space",
+        }
+    }
+}
+
+/// A user watching a page, blog post or space.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ConfluenceWatcher {
+    /// Account ID, which `watcher status`, `add` and `remove` take.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    /// Display name, or the public name when there is none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    /// Account type, e.g. `atlassian` or `app`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_type: Option<String>,
+    /// Email address. Absent unless it was asked for and Confluence gives it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    /// What the user watches: the page, or the space.
+    pub watches: WatchedThrough,
+}
+
+/// The watchers of a page or a space, as `watcher list` reports them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ConfluenceWatcherList {
+    /// The watchers, in the order Confluence returned them: a page's own
+    /// first, then its space's when they were asked for. A user who watches
+    /// both is listed once for each.
+    pub watchers: Vec<ConfluenceWatcher>,
+    /// The number of entries in `watchers`.
+    pub total: u32,
 }
 
 // ── Labels ─────────────────────────────────────────────────────────
@@ -2840,6 +2908,24 @@ mod tests {
         ] {
             let err = WatchTarget::from_parts(content, space, label).unwrap_err();
             assert!(err.to_string().contains("exactly one"), "{err}");
+        }
+    }
+
+    #[test]
+    fn watch_target_listed_takes_a_page_or_a_space() {
+        assert_eq!(
+            WatchTarget::listed(Some("12345"), Some(" ")).unwrap(),
+            WatchTarget::Content("12345")
+        );
+        assert_eq!(
+            WatchTarget::listed(None, Some("ENG")).unwrap(),
+            WatchTarget::Space("ENG")
+        );
+        for (content, space) in [(None, None), (Some("12345"), Some("ENG"))] {
+            assert_eq!(
+                WatchTarget::listed(content, space).unwrap_err().to_string(),
+                "Give exactly one of a page ID or a space key"
+            );
         }
     }
 

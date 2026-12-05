@@ -337,7 +337,7 @@ Every tool is in at least one toolset.
 | `confluence-spaces`       | 3     | Spaces and their pages                                                                                                 |
 | `confluence-users`        | 3     | Find Confluence users and groups                                                                                       |
 | `confluence-tasks`        | 3     | Inline tasks                                                                                                           |
-| `confluence-watchers`     | 3     | Page and space watching                                                                                                |
+| `confluence-watchers`     | 4     | Page and space watching                                                                                                |
 | `confluence-restrictions` | 7     | Page restrictions, general access and specific access                                                                  |
 | `confluence-bulk`         | 7     | One change to every page a CQL query matches                                                                           |
 | `confluence-analytics`    | 2     | Page view counts, and finding stale pages                                                                              |
@@ -467,7 +467,7 @@ of `account_id` in their output. `jira_notify` calls v2 too, but refuses
 `users`, which it names by account ID. The user guide lists
 [what works on Jira Server and Data Center](user-guide.md#jira-server-and-data-center).
 
-### Confluence (85 tools)
+### Confluence (86 tools)
 
 | Family       | Tools                                                                                                                                                                                                                                                                                                                                                              |
 |--------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -484,7 +484,7 @@ of `account_id` in their output. `jira_notify` calls v2 too, but refuses
 | Users        | `confluence_user_search`, `confluence_user_get`                                                                                                                                                                                                                                                                                                                    |
 | Groups       | `confluence_group_search` (names and IDs; restriction tools take either)                                                                                                                                                                                                                                                                                           |
 | Tasks        | `confluence_task_list`, `confluence_task_get`, `confluence_task_update` (complete or reopen)                                                                                                                                                                                                                                                                       |
-| Watchers     | `confluence_watcher_add`, `confluence_watcher_remove`, `confluence_watcher_status` (a page, a space or a label)                                                                                                                                                                                                                                                    |
+| Watchers     | `confluence_watcher_list` (a page or a space), `confluence_watcher_add`, `confluence_watcher_remove`, `confluence_watcher_status` (a page, a space or a label)                                                                                                                                                                                                     |
 | Restrictions | `confluence_restriction_get`, `confluence_restriction_grant`, `confluence_restriction_revoke`                                                                                                                                                                                                                                                                      |
 | Access       | `confluence_access_get`, `confluence_access_set`, `confluence_access_grant`, `confluence_access_revoke` (general access and specific access)                                                                                                                                                                                                                       |
 | Templates    | `confluence_template_list` (global, a space's, or blueprints), `confluence_template_read` (JFM, ADF or storage format); `confluence_create` with `template_id` creates a page from one                                                                                                                                                                             |
@@ -620,8 +620,10 @@ edits: check it there before publishing from it (see
 With a Server or Data Center personal access token, the label tools, the
 children, space list/get/pages and history tools, `confluence_blog_list`,
 `confluence_delete` and `confluence_blog_delete` (not `draft: true`),
-`confluence_comment_delete`, the attachment tools, and the watcher tools (on a
-page or space, for yourself) call the v1 REST API (`/rest/api`). Every other
+`confluence_comment_delete`, the attachment tools, and
+`confluence_watcher_status`, `confluence_watcher_add` and
+`confluence_watcher_remove` (on a page or space, for yourself) call the v1 REST
+API (`/rest/api`). Every other
 Confluence tool fails with `... is not supported on Confluence Server/Data
 Center yet` before sending anything, and so does a `dry_run` preview that reads
 the site. The user guide lists

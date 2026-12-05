@@ -3356,6 +3356,10 @@ jiraiya confluence label remove 12345678 --labels draft
 jiraiya confluence label list 23456789                     # a blog post's, too
 jiraiya confluence label list 23456789 --blog              # a blog post, and no page
 
+jiraiya confluence watcher list 12345678                   # who watches the page
+jiraiya confluence watcher list 12345678 --include-space   # and who watches its space
+jiraiya confluence watcher list --space ENG -o yaml
+
 jiraiya confluence watcher status 12345678                 # you, or --account-id ID
 jiraiya confluence watcher add 12345678
 jiraiya confluence watcher remove 12345678 --account-id ACCOUNT_ID
@@ -3466,6 +3470,36 @@ inherited:
     name: developers
 ```
 
+`watcher status`, `add` and `remove` take a page ID, `--space KEY` or `--label
+NAME`, one of the three. Confluence watches a space by its key, not its ID, and
+refuses a watch on a label no content has yet.
+
+`watcher list` takes a page's or blog post's ID, or `--space KEY`, and lists
+every watcher, one per row. A page's listing holds the watches of the page
+itself. Confluence also notifies the watchers of the page's space, which
+`--include-space` adds, with `WATCHES` saying which each row is: a user who
+watches both has a row for each. There is no listing for a label's watchers,
+since Confluence has none; `watcher status --label` answers for one user.
+
+Email addresses are left out unless `--include-email` asks for them, and
+Confluence gives some users' only to some callers. With `-o yaml` or `-o json`
+the result holds `watchers` (`account_id`, `display_name`, `account_type`,
+`watches`, which is `page` or `space`, and `email` with `--include-email`) and
+`total`, the number of entries:
+
+```yaml
+watchers:
+  - account_id: ACCOUNT_ID
+    display_name: Ada Lovelace
+    account_type: atlassian
+    watches: page
+total: 1
+```
+
+With an [OAuth login](oauth.md#scopes-the-default-set-leaves-out), `--space`
+needs two scopes that `jiraiya login` does not ask for unless `--scope` names
+them. `watcher list` is not supported on Server and Data Center.
+
 #### General access and specific access
 
 `confluence access` works with the two settings of Confluence's Share dialog,
@@ -3528,11 +3562,6 @@ Changing another's content needs edit permission or space administration, and
 restrictions need Confluence Standard or higher. With an OAuth login, a
 whiteboard or database needs scopes [the default set leaves
 out](oauth.md#scopes-the-default-set-leaves-out).
-
-The `watcher` commands take a page ID, `--space KEY` or `--label NAME`, one of
-the three. Confluence watches a space by its key, not its ID. There is no command that lists all of a page's watchers; `watcher
-status` answers for one user. Confluence refuses a watch on a label no content
-has yet.
 
 ### Bulk changes by CQL
 
@@ -3929,7 +3958,8 @@ These are refused until each gets its Server/Data Center form:
   `restriction get/grant/revoke`, `access get/set/grant/revoke`,
   `group search`, `user search`, and
   `watcher` on a label.
-- **A different request or response**: `search` and `long-task status`.
+- **A different request or response**: `search`, `long-task status` and
+  `watcher list`.
 - **Account IDs**: `user get`, `set-owner`, and `watcher` with `--account-id`.
 
 ## Offline conversion

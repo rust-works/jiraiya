@@ -344,6 +344,7 @@ pub const TOOLSETS: &[Toolset] = &[
         name: "confluence-watchers",
         description: "Page and space watching",
         tools: &[
+            "confluence_watcher_list",
             "confluence_watcher_status",
             "confluence_watcher_add",
             "confluence_watcher_remove",

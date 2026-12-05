@@ -257,7 +257,7 @@ the new login, or others of the same grant, along with it.
 ## Scopes
 
 `jiraiya login` asks for the union of the scopes the Jira and Confluence
-operations jiraiya makes need, but for [six it leaves
+operations jiraiya makes need, but for [ten it leaves
 out](#scopes-the-default-set-leaves-out), plus `offline_access`, 42 in all. One
 table, `src/atlassian/oauth/scopes.tsv`, lists each operation by API, method and
 path with the scopes Atlassian's OpenAPI description of that API gives it. The default set,
@@ -312,7 +312,8 @@ for by default: `manage:confluence-configuration`,
 `read:task:confluence`, `write:task:confluence`. Not asked for by default:
 `read:whiteboard:confluence`, `read:database:confluence`,
 `read:embed:confluence`, `write:whiteboard:confluence`,
-`write:database:confluence`.
+`write:database:confluence`, `read:watcher:confluence`, `read:user:confluence`
+(the last two for a REST v1 operation).
 
 ### Jira Service Management: internal comments
 
@@ -361,7 +362,7 @@ jiraiya login --scope "read:jira-work write:jira-work read:jira-user offline_acc
 
 ### Scopes the default set leaves out
 
-An app needs under **Permissions** every scope a login asks for, so these eight
+An app needs under **Permissions** every scope a login asks for, so these ten
 are asked for only when `--scope` names them, and an app set up with the default
 set need not have them:
 
@@ -393,6 +394,13 @@ set need not have them:
   the default set, which lacks it, [downloaded from a real
   site](#what-oauth-cannot-do), so it is not asked for. If a download is refused
   naming it, add it.
+- `read:watcher:confluence` and `read:user:confluence`, used only to list the
+  watchers of a space, `confluence watcher list --space` (MCP:
+  `confluence_watcher_list` with `space`): `GET
+  /wiki/rest/api/space/{spaceKey}/watch`, for which Atlassian's reference names
+  no classic scope. Listing a page's watchers, `--include-space` too, uses
+  `read:confluence-content.summary`, which the default set has. No OAuth login
+  has tried either.
 - `write:servicedesk-request`, used only by `jira comment add --internal`. It
   also needs the Jira Service Management API added to the app: see [Jira Service
   Management: internal comments](#jira-service-management-internal-comments).

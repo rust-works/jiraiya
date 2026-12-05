@@ -141,6 +141,8 @@ confluence-v1	POST	/wiki/rest/api/content/{id}/copy	write:confluence-content	spe
 confluence-v1	POST	/wiki/rest/api/content/{id}/label	write:confluence-content	spec
 confluence-v1	DELETE	/wiki/rest/api/content/{id}/label	write:confluence-content	spec
 confluence-v1	POST	/wiki/rest/api/content/{id}/pagehierarchy/copy	write:confluence-content	spec
+confluence-v1	GET	/wiki/rest/api/content/{id}/notification/child-created	read:confluence-content.summary	assumed: the classic scope the operation's REST reference page recommends
+confluence-v1	GET	/wiki/rest/api/content/{id}/notification/created	read:confluence-content.summary	assumed: the classic scope the operation's REST reference page recommends
 confluence-v1	GET	/wiki/rest/api/content/{id}/restriction	read:confluence-content.all	spec
 confluence-v1	GET	/wiki/rest/api/content/{id}/restriction/byOperation/{operationKey}/byGroupId/{groupId}	read:confluence-content.all	spec
 confluence-v1	PUT	/wiki/rest/api/content/{id}/restriction/byOperation/{operationKey}/byGroupId/{groupId}	write:confluence-content	spec
@@ -160,6 +162,7 @@ confluence-v1	GET	/wiki/rest/api/longtask/{id}	read:confluence-space.summary	spe
 confluence-v1	GET	/wiki/rest/api/search	search:confluence	spec
 confluence-v1	GET	/wiki/rest/api/search/user	read:content-details:confluence	spec
 confluence-v1	GET	/wiki/rest/api/settings/systemInfo	manage:confluence-configuration	spec
+confluence-v1	GET	/wiki/rest/api/space/{spaceKey}/watch	read:watcher:confluence read:user:confluence	assumed: the granular scopes the operation's REST reference page gives, which names no classic one
 confluence-v1	GET	/wiki/rest/api/template/blueprint	read:confluence-content.summary	spec
 confluence-v1	GET	/wiki/rest/api/template/page	read:confluence-content.summary	spec
 confluence-v1	GET	/wiki/rest/api/template/{contentTemplateId}	read:confluence-content.summary	spec

@@ -53,13 +53,19 @@ pub(crate) const OFFLINE_ACCESS: &str = "offline_access";
 /// - `readonly:content.attachment:confluence`: the published scope of the REST
 ///   download link of a Confluence attachment, which a login with the default
 ///   set followed on a real site without it.
+/// - `read:watcher:confluence` and `read:user:confluence`: the only scopes the
+///   listing of a space's watchers is documented with (`confluence watcher
+///   list --space`); a page's listing, with `--include-space`, needs neither
+///   (rust-works/jiraiya#768).
 /// - `write:servicedesk-request`: the Jira Service Management scope of an
 ///   internal comment. An app must have that API added to it as well
 ///   (rust-works/jiraiya#757).
-const NOT_REQUESTED_BY_DEFAULT: [&str; 8] = [
+const NOT_REQUESTED_BY_DEFAULT: [&str; 10] = [
     "manage:confluence-configuration",
     "read:database:confluence",
     "read:embed:confluence",
+    "read:user:confluence",
+    "read:watcher:confluence",
     "read:whiteboard:confluence",
     "readonly:content.attachment:confluence",
     "write:database:confluence",
@@ -698,6 +704,26 @@ mod tests {
             }
         }
         assert!(scopes_of("GET", "/wiki/api/v2/slides/1").is_empty());
+    }
+
+    /// rust-works/jiraiya#768: listing a space's watchers by key has granular
+    /// scopes only, which a default login does not ask for; a page's listing
+    /// needs none beyond the default set.
+    #[test]
+    fn the_space_watcher_scopes_are_not_asked_for_by_default() {
+        let space = "/wiki/rest/api/space/ENG/watch";
+        assert_eq!(
+            scopes_of("GET", space),
+            ["read:watcher:confluence", "read:user:confluence"]
+        );
+        let hint = scope_mismatch_hint("GET", space, &[]);
+        assert!(hint.contains("only when `--scope` names it"), "{hint}");
+        for listing in ["child-created", "created"] {
+            let path = format!("/wiki/rest/api/content/1/notification/{listing}");
+            let needed = scopes_of("GET", &path);
+            assert!(!needed.is_empty(), "{path}");
+            assert!(missing(needed, &default_scopes()).is_empty(), "{path}");
+        }
     }
 
     /// The published scope of an attachment's download link, which the default

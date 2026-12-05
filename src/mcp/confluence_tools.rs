@@ -42,7 +42,7 @@ use crate::atlassian::confluence_types::{
     ConfluenceContentType, ConfluenceLongTask, ConfluenceSpacePage, ContentParent, CopiedPage,
     CopyDestination, CopyItem, CopyOptions, CrossSpaceMove, GeneralAccess, MovePosition,
     NewContentOptions, NewFolder, PageStatus, PageSummaryPage, RestrictionReadOptions,
-    SearchExcerpt, TitleOptions, WatchTarget, PAGE_CONTENT_TYPE,
+    SearchExcerpt, TitleOptions, WatchTarget, WatcherListOptions, PAGE_CONTENT_TYPE,
 };
 use crate::atlassian::confluence_write::{
     check_target, describes_other_target, name_refused_target, no_new_version_message,
@@ -494,6 +494,25 @@ pub struct ConfluenceLongTaskStatusParams {
     /// The long-running task ID, as `confluence_copy` with `recursive` or
     /// `confluence_archive` returned it.
     pub task_id: String,
+}
+
+/// Parameters for the `confluence_watcher_list` tool.
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+pub struct ConfluenceWatcherListParams {
+    /// Confluence page or blog post (content) ID. Give this or `space`.
+    #[serde(default)]
+    pub content_id: Option<String>,
+    /// Key of a space (e.g. `ENG`), instead of a page.
+    #[serde(default)]
+    pub space: Option<String>,
+    /// When true, also list the watchers of the page's space. For
+    /// `content_id` only. Defaults to `false`.
+    #[serde(default)]
+    pub include_space: bool,
+    /// When true, include each watcher's email address, where Confluence
+    /// gives it. Defaults to `false`.
+    #[serde(default)]
+    pub include_email: bool,
 }
 
 /// Parameters for the `confluence_watcher_{status,add}` tools.
@@ -2904,6 +2923,19 @@ pub async fn delete_attachment_result(
     to_yaml(&result)
 }
 
+/// Lists who watches a page or a space and returns YAML `{watchers, total}`.
+pub async fn list_watchers_yaml(
+    api: &ConfluenceApi,
+    params: &ConfluenceWatcherListParams,
+) -> Result<String> {
+    let target = WatchTarget::listed(params.content_id.as_deref(), params.space.as_deref())?;
+    let options = WatcherListOptions {
+        include_space: params.include_space,
+        include_email: params.include_email,
+    };
+    to_yaml(&api.list_watchers(target, options).await?)
+}
+
 /// Removes a watcher from a page, space or label and returns YAML
 /// `{watching: false}`.
 ///
@@ -3765,6 +3797,38 @@ impl JiraiyaServer {
             let (client, _url) = create_client()?;
             let api = ConfluenceApi::new(client);
             to_yaml(&api.get_long_task(&params.task_id).await?)
+        })
+        .await
+        .map_err(tool_error)?;
+        Ok(build_truncated_result(yaml))
+    }
+
+    /// Tool: list who watches a Confluence page or space.
+    #[tool(
+        description = "List who watches a Confluence page or blog post (`content_id`) or a space \
+                       (`space`, a key); give exactly one. A page's listing holds the watches of \
+                       the page itself; `include_space: true` adds the watchers of its space, whom \
+                       Confluence also notifies. Returns YAML with `watchers` (`account_id`, \
+                       `display_name`, `account_type`, and `watches`: `page` or `space`; a user \
+                       who watches both is listed once for each) and `total`, the number of \
+                       entries. Email addresses are left out unless `include_email: true`. \
+                       Confluence lists no watchers of a label. Not supported on Server and Data \
+                       Center. Mirrors `jiraiya confluence watcher list`.",
+        annotations(
+            title = "List Confluence watchers",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    pub async fn confluence_watcher_list(
+        &self,
+        Parameters(params): Parameters<ConfluenceWatcherListParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let yaml = (async {
+            let (client, _url) = create_client()?;
+            list_watchers_yaml(&ConfluenceApi::new(client), &params).await
         })
         .await
         .map_err(tool_error)?;
@@ -15897,6 +15961,61 @@ mod tests {
                 wiremock::ResponseTemplate::new(200)
                     .set_body_json(serde_json::json!({"watching": true})),
             )
+    }
+
+    /// rust-works/jiraiya#768: the tool lists a page's watchers and its
+    /// space's, and keeps email addresses only when asked.
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_watcher_list_handler_lists_watchers() {
+        let _lock = env_lock();
+        let srv = wiremock::MockServer::start().await;
+        for listing in ["child-created", "created"] {
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(format!(
+                    "/wiki/rest/api/content/12345/notification/{listing}"
+                )))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({
+                        "results": [{"watcher": {
+                            "accountId": "acc-1",
+                            "displayName": "Ada",
+                            "email": "ada@example.com"
+                        }}]
+                    }),
+                ))
+                .mount(&srv)
+                .await;
+        }
+        let _env = EnvGuard::set(&srv.uri());
+        let server = make_server();
+        let list = |params| server.confluence_watcher_list(Parameters(params));
+
+        let result = list(ConfluenceWatcherListParams {
+            content_id: Some("12345".to_string()),
+            include_space: true,
+            ..ConfluenceWatcherListParams::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            result_text(&result),
+            "---\nwatchers:\n  - account_id: acc-1\n    display_name: Ada\n    watches: page\n  \
+             - account_id: acc-1\n    display_name: Ada\n    watches: space\ntotal: 2"
+        );
+
+        let result = list(ConfluenceWatcherListParams {
+            content_id: Some("12345".to_string()),
+            include_email: true,
+            ..ConfluenceWatcherListParams::default()
+        })
+        .await
+        .unwrap();
+        assert!(result_text(&result).contains("email: ada@example.com"));
+
+        let err = list(ConfluenceWatcherListParams::default())
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("exactly one"), "{err:?}");
     }
 
     #[tokio::test(flavor = "current_thread")]
