@@ -31,7 +31,7 @@ use crate::atlassian::confluence_types::{
     ConfluenceContentType, ConfluenceRestrictions, ConfluenceSearchResult, CrossSpaceMove,
     MovePosition, RestrictionReadOptions, SearchExcerpt, WatchTarget,
 };
-use crate::atlassian::interrupt::{self, NOT_SENT};
+use crate::atlassian::interrupt::{self, Cancelled, NOTHING_SUBMITTED, NOT_SENT};
 use crate::atlassian::request_url::path_segment;
 
 /// The most content one bulk run takes. A query matching more is refused.
@@ -145,6 +145,20 @@ impl BulkChange {
         match self {
             Self::AddLabels(_) => "label add",
             Self::RemoveLabels(_) => "label remove",
+            Self::Move { .. } => "move",
+            Self::Delete => "delete",
+            Self::Restrict { .. } => "restrict",
+            Self::Watch => "watch",
+            Self::Unwatch => "unwatch",
+        }
+    }
+
+    /// The change as a refusal words it: `add labels`, `move`, ...
+    #[must_use]
+    pub const fn verb(&self) -> &'static str {
+        match self {
+            Self::AddLabels(_) => "add labels",
+            Self::RemoveLabels(_) => "remove labels",
             Self::Move { .. } => "move",
             Self::Delete => "delete",
             Self::Restrict { .. } => "restrict",
@@ -316,6 +330,29 @@ fn granted_too(keep_editing: bool, caller_first: bool) -> Option<String> {
         (false, false) => return None,
     };
     Some(said.to_string())
+}
+
+/// The context of a grant that failed after others to the caller were made on
+/// the same content.
+#[derive(Debug)]
+struct HalfGranted(String);
+
+impl std::fmt::Display for HalfGranted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// The outcome of a match a cancel left alone.
+fn not_sent() -> (BulkOutcome, Option<String>) {
+    (BulkOutcome::NotTried, Some(NOT_SENT.to_string()))
+}
+
+/// Whether `error` is a cancel that came before anything was sent.
+fn unsubmitted(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<Cancelled>()
+        .is_some_and(|cancelled| cancelled.0 == NOTHING_SUBMITTED)
 }
 
 /// What happened, or in a dry run would happen, to one match.
@@ -637,7 +674,7 @@ fn matches_of(change: &BulkChange, hits: Vec<ConfluenceSearchResult>) -> Result<
         bail!(
             "Refusing to {}: the query also matches content it does not take ({}). It takes \
              {takes} only: add `{narrow}` to the query. Nothing was changed.",
-            change.name(),
+            change.verb(),
             some_of(&refused)
         );
     }
@@ -720,6 +757,7 @@ impl ConfluenceApi {
                     subject,
                     caller: self.current_account_id().await?,
                 };
+                self.ensure_user_exists(&named).await?;
                 if operation == "read" {
                     notes.push(
                         "Confluence passes a view restriction down to everything under a page."
@@ -735,6 +773,14 @@ impl ConfluenceApi {
                 let steps = self.plan_bulk_restrict(&matches, &named).await?;
                 restriction = Some(named);
                 steps
+            }
+            BulkChange::AddLabels(names) => {
+                self.plan_bulk_labels(&matches, names, true, wording)
+                    .await?
+            }
+            BulkChange::RemoveLabels(names) => {
+                self.plan_bulk_labels(&matches, names, false, wording)
+                    .await?
             }
             change => {
                 if *change == BulkChange::Delete {
@@ -755,6 +801,56 @@ impl ConfluenceApi {
             steps,
             restriction,
             notes,
+        })
+    }
+
+    /// Plans adding the labels `names` to each match, or with `adding` false
+    /// removing them, reading each one's labels.
+    async fn plan_bulk_labels(
+        &self,
+        matches: &[Match],
+        names: &[String],
+        adding: bool,
+        wording: BulkWording,
+    ) -> Result<Vec<Step>> {
+        let reads: Vec<_> = matches
+            .iter()
+            .map(|found| self.plan_labels(found, names, adding, wording))
+            .collect();
+        stream::iter(reads)
+            .buffered(CONCURRENT_READS)
+            .try_collect()
+            .await
+    }
+
+    /// Plans a label change of one match.
+    async fn plan_labels(
+        &self,
+        found: &Match,
+        names: &[String],
+        adding: bool,
+        wording: BulkWording,
+    ) -> Result<Step> {
+        let (_, labels) = self
+            .find_labels(found.content_type, &found.id, wording.labels, None)
+            .await
+            .with_context(|| {
+                format!(
+                    "Failed to read the labels of {}; nothing was changed",
+                    found.id
+                )
+            })?;
+        let on: Vec<String> = labels.into_iter().map(|label| label.name).collect();
+        let (present, absent) = partition_labels(names.to_vec(), &on);
+        let (changing, verb, why) = if adding {
+            (absent, "adds", "already has them")
+        } else {
+            (present, "removes", "has none of them")
+        };
+        Ok(if changing.is_empty() {
+            Step::Unchanged(why.to_string())
+        } else {
+            Step::Change(Some(format!("{verb} {}", changing.join(", "))))
         })
     }
 
@@ -849,16 +945,30 @@ impl ConfluenceApi {
             let space = content
                 .space_key()
                 .with_context(|| format!("The target {target}; nothing was moved"))?;
-            let elsewhere: Vec<String> = matches
-                .iter()
-                .zip(&steps)
-                .filter(|(found, step)| {
-                    matches!(step, Step::Change(_))
-                        && !found.space_key.is_empty()
-                        && found.space_key != space
-                })
-                .map(|(found, _)| format!("{} in {}", found.id, found.space_key))
-                .collect();
+            let mut elsewhere = Vec::new();
+            for (found, step) in matches.iter().zip(&steps) {
+                if !matches!(step, Step::Change(_)) {
+                    continue;
+                }
+                // The search may name no space: it is read then, so that no
+                // run starts that would be refused part way.
+                let theirs = if found.space_key.is_empty() {
+                    self.read_content_space(&found.id)
+                        .await
+                        .and_then(|content| content.space_key())
+                        .with_context(|| {
+                            format!(
+                                "Failed to read the space of {}; nothing was moved",
+                                found.id
+                            )
+                        })?
+                } else {
+                    found.space_key.clone()
+                };
+                if theirs != space {
+                    elsewhere.push(format!("{} in {theirs}", found.id));
+                }
+            }
             if !elsewhere.is_empty() {
                 bail!(
                     "Refusing to move into space {space}, the target's, from another ({}): that \
@@ -886,6 +996,27 @@ impl ConfluenceApi {
             .buffered(CONCURRENT_READS)
             .try_collect()
             .await
+    }
+
+    /// Fails unless the user a restriction names, when not the caller, can be
+    /// looked up: the caller is granted before the user is, so an account ID
+    /// that names nobody would leave every match restricted to the caller.
+    async fn ensure_user_exists(&self, restriction: &Restriction) -> Result<()> {
+        let RestrictionSubject::User(id) = &restriction.subject else {
+            return Ok(());
+        };
+        if *id == restriction.caller {
+            return Ok(());
+        }
+        let user = self
+            .client
+            .get_confluence_user(id)
+            .await
+            .context("Failed to look up the user; nothing was changed")?;
+        if let Some(why) = user.error {
+            bail!("The user {id} cannot be looked up ({why}), so nothing was changed");
+        }
+        Ok(())
     }
 
     /// Plans a restriction of content `id`.
@@ -923,17 +1054,35 @@ impl ConfluenceApi {
         plan.expect_count(expected)?;
         let mut outcomes: Vec<Option<(BulkOutcome, Option<String>)>> =
             vec![None; plan.matches.len()];
+        // The match whose grants could not be finished, once there is one.
+        let mut half_granted: Option<&str> = None;
         for (at, step) in plan.steps.iter().enumerate() {
             let outcome = match step {
                 // Filled in once what it goes with is.
                 Step::With(_) => continue,
                 Step::Unchanged(why) => (BulkOutcome::Unchanged, Some(why.clone())),
-                Step::Change(_) if interrupt::requested() => {
-                    (BulkOutcome::NotTried, Some(NOT_SENT.to_string()))
-                }
-                Step::Change(_) => match self.apply_to(plan, &plan.matches[at], wording).await {
-                    Ok((outcome, detail)) => (outcome, detail),
-                    Err(error) => (BulkOutcome::Failed, Some(format!("{error:#}"))),
+                Step::Change(_) if interrupt::requested() => not_sent(),
+                Step::Change(_) => match half_granted {
+                    Some(id) => (
+                        BulkOutcome::NotTried,
+                        Some(format!(
+                            "the run stopped, since the grants on {id} could not be finished"
+                        )),
+                    ),
+                    None => match self.apply_to(plan, &plan.matches[at], wording).await {
+                        Ok(outcome) => outcome,
+                        // Cancelled between a match's read and its change.
+                        Err(error) if unsubmitted(&error) => not_sent(),
+                        Err(error) => {
+                            // What failed this grant is likely to fail the
+                            // next, and each would be left restricted to the
+                            // caller.
+                            if error.downcast_ref::<HalfGranted>().is_some() {
+                                half_granted = Some(&plan.matches[at].id);
+                            }
+                            (BulkOutcome::Failed, Some(format!("{error:#}")))
+                        }
+                    },
                 },
             };
             outcomes[at] = Some(outcome);
@@ -985,7 +1134,7 @@ impl ConfluenceApi {
                     .add_labels_to(found.content_type, id, names, wording.labels)
                     .await?;
                 if sent.added.is_empty() {
-                    return Ok((BulkOutcome::Unchanged, Some("already had them".to_string())));
+                    return Ok((BulkOutcome::Unchanged, Some("already has them".to_string())));
                 }
                 changed(Some(format!("added {}", sent.added.join(", "))))
             }
@@ -996,6 +1145,9 @@ impl ConfluenceApi {
                 let (present, _) = partition_labels(names.clone(), &on);
                 if present.is_empty() {
                     return Ok((BulkOutcome::Unchanged, Some("has none of them".to_string())));
+                }
+                if interrupt::requested() {
+                    return Ok(not_sent());
                 }
                 let removed = self.remove_labels_from(content_type, id, &present).await?;
                 changed(Some(format!("removed {}", removed.join(", "))))
@@ -1015,7 +1167,8 @@ impl ConfluenceApi {
                 let left = moved
                     .previous_space_key
                     .map(|space| format!("left space {space}"));
-                changed(moved.warning.or(left))
+                let said: Vec<String> = left.into_iter().chain(moved.warning).collect();
+                changed((!said.is_empty()).then(|| said.join("; ")))
             }
             BulkChange::Delete => {
                 self.delete_content(found.content_type, id, false).await?;
@@ -1056,6 +1209,9 @@ impl ConfluenceApi {
         else {
             return Ok((BulkOutcome::Unchanged, Some("already named".to_string())));
         };
+        if interrupt::requested() {
+            return Ok(not_sent());
+        }
         let grants = restriction.grants(keep_editing, caller_first);
         let resolved = grants
             .iter()
@@ -1079,16 +1235,16 @@ impl ConfluenceApi {
                 // the content.
                 interrupt::run_to_end(self.grant_restriction(grant))
                     .await
-                    .with_context(|| {
+                    .map_err(|error| {
                         let (noun, stays) = if made.len() == 1 {
                             ("restriction", "it stays")
                         } else {
                             ("restrictions", "they stay")
                         };
-                        format!(
+                        error.context(HalfGranted(format!(
                             "You were granted the {} {noun} first, and {stays}",
                             made.join(" and ")
-                        )
+                        )))
                     })?;
             }
             made.push(operation);
@@ -1226,8 +1382,15 @@ pub(crate) mod test_site {
         .await;
     }
 
-    /// The caller ([`ME`]) and a group `devs` with ID `g1`.
+    /// The caller ([`ME`]), the user [`OTHER`] and a group `devs` with ID
+    /// `g1`.
     pub(crate) async fn mount_people(server: &MockServer) {
+        mount_get(
+            server,
+            "/wiki/rest/api/user",
+            json!({"accountId": OTHER, "displayName": "Other"}),
+        )
+        .await;
         mount_get(
             server,
             "/wiki/rest/api/user/current",
@@ -1300,6 +1463,19 @@ mod tests {
             account_id: account_id.map(String::from),
             group: group.map(String::from),
         }
+    }
+
+    fn label_list(names: &[&str]) -> serde_json::Value {
+        let results: Vec<_> = names
+            .iter()
+            .map(|name| json!({"id": "9", "name": name, "prefix": "global"}))
+            .collect();
+        json!({"results": results})
+    }
+
+    async fn mount_labels(server: &MockServer, id: &str, names: &[&str]) {
+        let at = format!("/wiki/api/v2/pages/{id}/labels");
+        mount_get(server, &at, label_list(names)).await;
     }
 
     fn labels(names: &[&str]) -> Vec<String> {
@@ -1557,46 +1733,141 @@ mod tests {
     async fn labels_are_added_and_those_already_there_said() {
         let server = MockServer::start().await;
         mount_pages(&server, &["1", "2"]).await;
-        mount_get(
-            &server,
-            "/wiki/api/v2/pages/1/labels",
-            json!({"results": []}),
-        )
-        .await;
-        mount_get(
-            &server,
-            "/wiki/api/v2/pages/2/labels",
-            json!({"results": [{"id": "9", "name": "draft", "prefix": "global"}]}),
-        )
-        .await;
+        mount_labels(&server, "1", &[]).await;
+        mount_labels(&server, "2", &["draft"]).await;
         mount(&server, "POST", "/wiki/rest/api/content/1/label", 200).await;
-        mount(&server, "POST", "/wiki/rest/api/content/2/label", 200).await;
-        let report = apply(&server, BulkChange::AddLabels(labels(&["draft"]))).await;
+        let change = BulkChange::AddLabels(labels(&["draft"]));
+        let preview = plan(&server, change.clone()).await.unwrap().preview();
+        assert_eq!(
+            outcomes(&preview),
+            [
+                ("1", BulkOutcome::WouldChange, Some("adds draft")),
+                ("2", BulkOutcome::Unchanged, Some("already has them")),
+            ]
+        );
+        let report = apply(&server, change).await;
         assert_eq!(
             outcomes(&report),
             [
                 ("1", BulkOutcome::Changed, Some("added draft")),
-                ("2", BulkOutcome::Unchanged, Some("already had them")),
+                ("2", BulkOutcome::Unchanged, Some("already has them")),
             ]
         );
+        assert_eq!(
+            writes(&server).await,
+            ["POST /wiki/rest/api/content/1/label"]
+        );
+    }
+
+    /// What a match has can change between the plan and the change, which
+    /// reads it again.
+    #[tokio::test]
+    async fn labels_changed_since_the_plan_are_left() {
+        for adding in [true, false] {
+            let server = MockServer::start().await;
+            mount_pages(&server, &["1"]).await;
+            let (first, then): (&[&str], &[&str]) = if adding {
+                (&[], &["draft"])
+            } else {
+                (&["draft"], &[])
+            };
+            Mock::given(method("GET"))
+                .and(path("/wiki/api/v2/pages/1/labels"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(label_list(first)))
+                .up_to_n_times(1)
+                .with_priority(1)
+                .mount(&server)
+                .await;
+            mount_labels(&server, "1", then).await;
+            mount(&server, "POST", "/wiki/rest/api/content/1/label", 200).await;
+            let change = if adding {
+                BulkChange::AddLabels(labels(&["draft"]))
+            } else {
+                BulkChange::RemoveLabels(labels(&["draft"]))
+            };
+            let report = apply(&server, change).await;
+            assert_eq!(report.ids.unchanged, ["1"], "{report:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_label_change_names_itself_when_it_refuses_other_content() {
+        for (change, said) in [
+            (
+                BulkChange::AddLabels(labels(&["a"])),
+                "Refusing to add labels: the query",
+            ),
+            (
+                BulkChange::RemoveLabels(labels(&["a"])),
+                "Refusing to remove labels: the query",
+            ),
+        ] {
+            let server = MockServer::start().await;
+            mount_search(&server, vec![hit("2", "comment", "OPS")]).await;
+            let error = plan(&server, change).await.unwrap_err().to_string();
+            assert!(error.starts_with(said), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn labels_that_cannot_be_read_change_nothing() {
+        let server = MockServer::start().await;
+        mount_pages(&server, &["1"]).await;
+        mount(&server, "GET", "/wiki/api/v2/pages/1/labels", 500).await;
+        let error = plan(&server, BulkChange::AddLabels(labels(&["draft"])))
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").starts_with("Failed to read the labels of 1; nothing was changed"),
+            "{error:#}"
+        );
+    }
+
+    /// A cancel that arrives while a match is read before its change leaves
+    /// it, and the rest, not tried.
+    #[tokio::test]
+    async fn a_cancel_between_a_read_and_its_change_sends_nothing() {
+        let changes = [
+            BulkChange::AddLabels(labels(&["new"])),
+            BulkChange::RemoveLabels(labels(&["old"])),
+        ];
+        for change in changes {
+            let server = MockServer::start().await;
+            mount_pages(&server, &["1", "2"]).await;
+            mount_labels(&server, "2", &["old"]).await;
+            let token = tokio_util::sync::CancellationToken::new();
+            // Planned without a cancel; the read before the change cancels.
+            Mock::given(method("GET"))
+                .and(path("/wiki/api/v2/pages/1/labels"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(label_list(&["old"])))
+                .up_to_n_times(1)
+                .with_priority(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/wiki/api/v2/pages/1/labels"))
+                .respond_with(CancelOnRequest {
+                    token: token.clone(),
+                    response: ResponseTemplate::new(200).set_body_json(label_list(&["old"])),
+                })
+                .mount(&server)
+                .await;
+            let api = api(&server);
+            let plan = api.plan_bulk(CQL, change, BULK_CLI).await.unwrap();
+            let report = interrupt::scope(token, api.apply_bulk(&plan, 2, BULK_CLI))
+                .await
+                .unwrap();
+            assert_eq!(report.ids.not_tried, ["1", "2"], "{report:?}");
+            assert!(writes(&server).await.is_empty());
+        }
     }
 
     #[tokio::test]
     async fn only_the_labels_each_has_are_removed() {
         let server = MockServer::start().await;
         mount_pages(&server, &["1", "2"]).await;
-        mount_get(
-            &server,
-            "/wiki/api/v2/pages/1/labels",
-            json!({"results": [{"id": "9", "name": "old", "prefix": "global"}]}),
-        )
-        .await;
-        mount_get(
-            &server,
-            "/wiki/api/v2/pages/2/labels",
-            json!({"results": []}),
-        )
-        .await;
+        mount_labels(&server, "1", &["old"]).await;
+        mount_labels(&server, "2", &[]).await;
         mount(&server, "DELETE", "/wiki/rest/api/content/1/label", 204).await;
         let report = apply(&server, BulkChange::RemoveLabels(labels(&["old", "gone"]))).await;
         assert_eq!(
@@ -1785,6 +2056,64 @@ mod tests {
         assert_eq!(report.ids.changed, ["1"]);
     }
 
+    /// A match the search names no space for is read, so that the run is
+    /// refused before anything moves, not part way.
+    #[tokio::test]
+    async fn a_space_the_search_leaves_out_is_read_before_anything_moves() {
+        let server = MockServer::start().await;
+        mount_search(&server, vec![hit("1", "page", "OPS"), hit("2", "page", "")]).await;
+        mount_content(&server, "9", "page", "OPS").await;
+        for id in ["9", "1", "2"] {
+            mount_above(&server, "pages", id, &[]).await;
+        }
+        let error = format!("{:#}", plan(&server, move_to("9")).await.unwrap_err());
+        assert!(
+            error.starts_with("Failed to read the space of 2; nothing was moved"),
+            "{error}"
+        );
+        mount_content(&server, "2", "page", "ENG").await;
+        let error = plan(&server, move_to("9")).await.unwrap_err().to_string();
+        assert!(error.contains("from another (2 in ENG)"), "{error}");
+        assert!(writes(&server).await.is_empty());
+    }
+
+    /// What a move says of the space left is kept beside a warning.
+    #[tokio::test]
+    async fn a_move_that_cannot_be_read_back_still_names_the_space_left() {
+        let server = MockServer::start().await;
+        mount_search(&server, vec![hit("1", "page", "ENG")]).await;
+        mount_content(&server, "9", "page", "OPS").await;
+        mount_above(&server, "pages", "9", &[]).await;
+        mount_above(&server, "pages", "1", &[]).await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/rest/api/content/1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "1", "type": "page", "status": "current", "space": {"key": "ENG"}
+            })))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        mount_content(&server, "1", "page", "OPS").await;
+        mount(
+            &server,
+            "PUT",
+            "/wiki/rest/api/content/1/move/append/9",
+            200,
+        )
+        .await;
+        let change = BulkChange::Move {
+            target: "9".to_string(),
+            allow_cross_space: true,
+        };
+        let report = apply(&server, change).await;
+        let detail = report.results[0].detail.clone().unwrap();
+        assert!(
+            detail.starts_with("left space ENG; Page 1 was moved, but"),
+            "{detail}"
+        );
+    }
+
     #[tokio::test]
     async fn a_move_whose_reads_fail_moves_nothing() {
         let server = MockServer::start().await;
@@ -1964,45 +2293,136 @@ mod tests {
         assert!(writes(&server).await.is_empty());
     }
 
+    /// A grant that fails with nothing granted to the caller leaves the run
+    /// going on.
     #[tokio::test]
-    async fn a_failed_grant_says_what_stays() {
+    async fn a_grant_that_leaves_nothing_behind_does_not_stop_the_run() {
         let server = MockServer::start().await;
-        mount_pages(&server, &["1", "2", "3", "4"]).await;
+        mount_pages(&server, &["1", "2"]).await;
         mount_people(&server).await;
-        for id in ["1", "2", "3"] {
-            mount_restrictions(&server, id, (&[], &[]), (&[], &[])).await;
-        }
-        mount_restrictions(&server, "4", (&[ME], &[]), (&[], &[])).await;
+        mount_restrictions(&server, "1", (&[], &[]), (&[], &[])).await;
+        mount_restrictions(&server, "2", (&[ME], &[]), (&[], &[])).await;
         let at = |id: &str, tail: &str| {
             format!("/wiki/rest/api/content/{id}/restriction/byOperation/{tail}")
         };
-        // The group's grant fails; the caller's second; the caller's first;
-        // and the one grant asked for.
-        mount(&server, "PUT", &at("1", "update/user"), 200).await;
-        mount(&server, "PUT", &at("1", "read/user"), 200).await;
-        mount(&server, "PUT", &at("1", "read/byGroupId/g1"), 400).await;
-        mount(&server, "PUT", &at("2", "update/user"), 200).await;
-        mount(&server, "PUT", &at("2", "read/user"), 400).await;
-        mount(&server, "PUT", &at("3", "update/user"), 403).await;
-        mount(&server, "PUT", &at("4", "read/byGroupId/g1"), 403).await;
+        mount(&server, "PUT", &at("1", "update/user"), 403).await;
+        mount(&server, "PUT", &at("2", "read/byGroupId/g1"), 403).await;
         let report = apply(&server, restrict("read", None, Some("devs"))).await;
-        assert_eq!(report.ids.failed, ["1", "2", "3", "4"]);
+        assert_eq!(report.ids.failed, ["1", "2"]);
         let detail = |at: usize| report.results[at].detail.clone().unwrap();
-        for (at, said) in [
-            (
-                0,
-                "granted the update and read restrictions first, and they stay",
+        assert!(
+            detail(0).starts_with(
+                "Could not grant you the update restriction first, so nothing else was sent"
             ),
-            (1, "granted the update restriction first, and it stays"),
+            "{}",
+            detail(0)
+        );
+        assert!(
+            detail(1).starts_with("Could not grant the read restriction"),
+            "{}",
+            detail(1)
+        );
+        assert_eq!(writes(&server).await.len(), 2);
+    }
+
+    /// A grant that fails after the caller's stops the run: the next would
+    /// likely fail too, leaving more content restricted to the caller alone.
+    #[tokio::test]
+    async fn a_grant_that_fails_after_the_callers_stops_the_run() {
+        for (failing, said, sent) in [
             (
+                "read/byGroupId/g1",
+                "You were granted the update and read restrictions first, and they stay",
+                3,
+            ),
+            (
+                "read/user",
+                "You were granted the update restriction first, and it stays",
                 2,
-                "Could not grant you the update restriction first, so nothing else was sent",
             ),
-            (3, "Could not grant the read restriction"),
         ] {
-            assert!(detail(at).contains(said), "{}", detail(at));
+            let server = MockServer::start().await;
+            mount_pages(&server, &["1", "2", "3"]).await;
+            mount_people(&server).await;
+            for id in ["1", "2"] {
+                mount_restrictions(&server, id, (&[], &[]), (&[], &[])).await;
+            }
+            mount_restrictions(&server, "3", (&[ME], &["g1"]), (&[], &[])).await;
+            let at =
+                |tail: &str| format!("/wiki/rest/api/content/1/restriction/byOperation/{tail}");
+            mount(&server, "PUT", &at(failing), 400).await;
+            for tail in ["update/user", "read/user", "read/byGroupId/g1"] {
+                if tail != failing {
+                    mount(&server, "PUT", &at(tail), 200).await;
+                }
+            }
+            let report = apply(&server, restrict("read", None, Some("devs"))).await;
+            assert_eq!(report.ids.failed, ["1"]);
+            assert_eq!(report.ids.not_tried, ["2"]);
+            // What needs nothing is still said to need nothing.
+            assert_eq!(report.ids.unchanged, ["3"]);
+            let detail = |at: usize| report.results[at].detail.clone().unwrap();
+            assert!(detail(0).starts_with(said), "{}", detail(0));
+            assert_eq!(
+                detail(1),
+                "the run stopped, since the grants on 1 could not be finished"
+            );
+            assert_eq!(writes(&server).await.len(), sent);
         }
-        assert_eq!(writes(&server).await.len(), 7);
+    }
+
+    /// The caller is granted before the user named, so one who cannot be
+    /// looked up is refused before anything is granted.
+    #[tokio::test]
+    async fn a_user_who_cannot_be_looked_up_is_granted_nothing() {
+        for (status, said) in [
+            (404, "cannot be looked up (HTTP 404"),
+            (401, "Failed to look up the user; nothing was changed"),
+        ] {
+            let server = MockServer::start().await;
+            mount_pages(&server, &["1"]).await;
+            mount(&server, "GET", "/wiki/rest/api/user", status).await;
+            mount_people(&server).await;
+            let error = plan(&server, restrict("read", Some(OTHER), None))
+                .await
+                .unwrap_err();
+            assert!(format!("{error:#}").contains(said), "{error:#}");
+            assert!(writes(&server).await.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancel_while_restrictions_are_read_again_grants_nothing() {
+        let server = MockServer::start().await;
+        mount_pages(&server, &["1"]).await;
+        mount_people(&server).await;
+        let token = tokio_util::sync::CancellationToken::new();
+        let unrestricted = ResponseTemplate::new(200).set_body_json(json!({"results": []}));
+        Mock::given(method("GET"))
+            .and(path("/wiki/rest/api/content/1/restriction"))
+            .respond_with(unrestricted.clone())
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/rest/api/content/1/restriction"))
+            .respond_with(CancelOnRequest {
+                token: token.clone(),
+                response: unrestricted,
+            })
+            .mount(&server)
+            .await;
+        let api = api(&server);
+        let plan = api
+            .plan_bulk(CQL, restrict("read", None, Some("devs")), BULK_CLI)
+            .await
+            .unwrap();
+        let report = interrupt::scope(token, api.apply_bulk(&plan, 1, BULK_CLI))
+            .await
+            .unwrap();
+        assert_eq!(report.ids.not_tried, ["1"], "{report:?}");
+        assert!(writes(&server).await.is_empty());
     }
 
     #[tokio::test]

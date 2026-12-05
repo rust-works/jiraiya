@@ -164,7 +164,7 @@ impl BulkCall {
         dry_run: bool,
         confirm: Option<bool>,
     ) -> Result<Self> {
-        let what = format!("{} in bulk", change.name());
+        let what = format!("{} in bulk", change.verb());
         require_confirm(&what, confirm, dry_run)?;
         if !dry_run && expected_count.is_none() {
             bail!(
@@ -452,7 +452,8 @@ impl JiraiyaServer {
                        granted it first, so as not to be shut out; and since whoever a view \
                        restriction names can edit only if an edit restriction names them too, \
                        the first `read` restriction on content not restricted for editing \
-                       grants the caller `update` as well. First call with `dry_run: true`, \
+                       grants the caller `update` as well. A grant that fails after one to the \
+                       caller stops the run. First call with `dry_run: true`, \
                        which lists every match, says where that happens, and returns \
                        `matched`; the change then needs `confirm: true` and `expected_count` \
                        set to it. Returns the YAML `confluence_bulk_label_add` does. \
@@ -707,6 +708,7 @@ mod tests {
     async fn the_tools_guard_and_then_run() {
         let site = MockServer::start().await;
         mount_pages(&site, &["1"]).await;
+        mount_get(&site, "/wiki/api/v2/pages/1/labels", json!({"results": []})).await;
         let env = crate::atlassian::auth::test_util::EnvGuard::take();
         let _home = env.set_credentials(&site.uri());
         let server = JiraiyaServer::new();

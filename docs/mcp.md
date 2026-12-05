@@ -1408,7 +1408,7 @@ where that call would fail before writing. These read from the site:
 | `confluence_status_set`         | the page or blog post and its status; the statuses available on it; the editor's draft                                                                                                                            |
 | `confluence_status_clear`       | the page or blog post and its status; the editor's draft                                                                                                                                                          |
 | `confluence_archive`            | each page, and the pages and folders directly under it                                                                                                                                                            |
-| the `confluence_bulk_*` tools   | the query; for a move, the target and the ancestors of it and of each match; for a restriction, the group when one is given, your account and each match's restrictions                                           |
+| the `confluence_bulk_*` tools   | the query; for labels, each match's; for a move, the target and the ancestors of it and of each match; for a restriction, the group or user, your account and each match's restrictions                           |
 
 `jira_edit`, and a `jira_write` document, also read the versions the issue holds
 when they set Fix versions or Affects versions
@@ -1775,7 +1775,9 @@ results:
 ```
 
 A match that fails does not stop the rest, and the call still succeeds: check
-`failure` and `ids.failed`. `ids` groups the IDs by outcome (`would_change` in a
+`failure` and `ids.failed`. The exception is a restriction grant that fails
+after one to the caller was made on the same match, which stops the run
+(`ids.not_tried`). `ids` groups the IDs by outcome (`would_change` in a
 dry run, then `changed`, `unchanged`, `failed` and `not_tried`), and `notes`
 says what else a change does, such as what happens to the children of a deleted
 page.
