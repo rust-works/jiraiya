@@ -344,8 +344,10 @@ during the restore was seen to take up the restored title instead.
 
 #### Changes Refused for the Editor's Draft
 
-These changes, which write a new body over a published page or blog post, read
-its draft (`get-draft=true`) first:
+These changes, which publish a new version of a published page or blog post,
+read its draft (`get-draft=true`) first. All but a change of status write a new
+body; what a change of status does to a draft with unpublished edits has not
+been observed, so it is held to the same check:
 
 | CLI                                                       | MCP                                                 |
 |-----------------------------------------------------------|-----------------------------------------------------|
@@ -354,6 +356,7 @@ its draft (`get-draft=true`) first:
 | `confluence patch`, `blog patch`                          | `confluence_patch`, `confluence_blog_patch`         |
 | `confluence comment reanchor`                             | `confluence_comment_reanchor`                       |
 | `confluence restore --version`, `blog restore --version`  | `confluence_restore`, `confluence_blog_restore`     |
+| `confluence status set`, `status clear`                   | `confluence_status_set`, `confluence_status_clear`  |
 
 When the draft's title or body differs from the published one, it may hold
 unpublished changes, and the change is refused, dry run included, naming what
@@ -397,7 +400,8 @@ content published meanwhile refuses the change (see
 [version conflicts](#version-conflicts)), and the
 [inline comments](#inline-comments) are checked again. `--force` asks nothing,
 so the draft is read once. `comment reanchor` and `edit` check the draft after
-their last question.
+their last question. `status clear` reads the status and the draft before its
+question and again after a `y`; `status set` asks nothing.
 Confluence offers no update conditional on the draft, so an edit saved between
 the last read and the update is still not seen.
 

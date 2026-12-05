@@ -1,5 +1,5 @@
 //! CLI commands for Confluence long-running tasks, such as a page hierarchy
-//! copy.
+//! copy or an archive.
 
 use std::io::{self, Write};
 
@@ -25,7 +25,7 @@ pub struct LongTaskCommand {
 /// Long-task subcommands.
 #[derive(Subcommand)]
 pub enum LongTaskSubcommands {
-    /// Shows the progress or result of a long-running task, such as a page hierarchy copy (mirrors the `confluence_long_task_status` MCP tool).
+    /// Shows the progress or result of a long-running task, such as a page hierarchy copy or an archive (mirrors the `confluence_long_task_status` MCP tool).
     Status(StatusCommand),
 }
 
@@ -41,7 +41,8 @@ impl LongTaskCommand {
 /// Shows the progress or result of a Confluence long-running task.
 #[derive(Parser)]
 pub struct StatusCommand {
-    /// The task ID, as `confluence copy --recursive --no-wait` printed it.
+    /// The task ID, as `confluence copy --recursive --no-wait` or `confluence
+    /// archive --no-wait` printed it.
     pub task_id: String,
 
     /// Output format.

@@ -276,6 +276,14 @@ impl StateTarget {
     }
 }
 
+/// Whether two listed statuses are the same one: of one ID, or, listed without
+/// IDs, of one name and colour.
+fn same_entry(a: &ContentState, b: &ContentState) -> bool {
+    a.id == b.id
+        && (a.id.is_some()
+            || (same_name(&a.name, &b.name) && a.color.eq_ignore_ascii_case(&b.color)))
+}
+
 /// Whether two status names differ at most in case.
 fn same_name(a: &str, b: &str) -> bool {
     a.to_lowercase() == b.to_lowercase()
@@ -650,9 +658,10 @@ impl ConfluenceApi {
         let mut matches: Vec<&ContentState> = Vec::new();
         for state in available.iter().map(|available| &available.state) {
             let colored = color.is_none_or(|color| state.color.eq_ignore_ascii_case(color));
+            // The same status listed twice is one match.
             if same_name(&state.name, name)
                 && colored
-                && !matches.iter().any(|seen| seen.id == state.id)
+                && !matches.iter().any(|seen| same_entry(seen, state))
             {
                 matches.push(state);
             }
@@ -1138,6 +1147,43 @@ mod tests {
         assert_eq!(
             change.target.unwrap().body(),
             json!({"name": "Odd", "color": "#111111"})
+        );
+    }
+
+    #[tokio::test]
+    async fn statuses_listed_without_ids_are_told_apart_by_colour() {
+        let server = MockServer::start().await;
+        mount_state_page(&server, "pages", "123", "current").await;
+        mount_content_state(&server, "123", Value::Null).await;
+        Mock::given(method("GET"))
+            .and(path(format!("{STATE_PATH}/available")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "spaceContentStates": [
+                    {"name": "Odd", "color": "#111111"},
+                    {"name": "Odd", "color": "#222222"}
+                ],
+                // The first one again.
+                "customContentStates": [{"name": "odd", "color": "#111111"}]
+            })))
+            .mount(&server)
+            .await;
+        let error = plan(&server, Some(named("Odd", None)))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with(
+                "Several statuses named \"Odd\" are available on page 123: \"Odd\" (#111111), \
+                 \"Odd\" (#222222). "
+            ),
+            "{error}"
+        );
+        let chosen = plan(&server, Some(named("Odd", Some("#222222"))))
+            .await
+            .unwrap();
+        assert_eq!(
+            chosen.target.unwrap().body(),
+            json!({"name": "Odd", "color": "#222222"})
         );
     }
 

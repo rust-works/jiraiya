@@ -452,7 +452,7 @@ impl JiraiyaServer {
         annotations(
             title = "Set Confluence page status",
             read_only_hint = false,
-            destructive_hint = false,
+            destructive_hint = true,
             idempotent_hint = true,
             open_world_hint = true
         )

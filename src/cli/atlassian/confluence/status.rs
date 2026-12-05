@@ -366,7 +366,7 @@ impl ClearCommand {
         let outcome = guard_destructive_with_io(
             &GuardOptions {
                 prompt: &format!("{} [y/N] ", change.question()),
-                dry_run_message: &change.would(),
+                dry_run_message: &terminal::line(&change.would()),
                 force: self.force,
                 dry_run: self.dry_run,
             },
@@ -613,6 +613,23 @@ mod tests {
             .filter(|r| *r == &format!("GET {STATE_PATH}?status=current"))
             .count();
         assert_eq!(reads, 2, "--force reads the status once");
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_keeps_a_title_on_its_line() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/123"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "123", "title": "Plan\nRemoved.", "status": "current", "spaceId": "1",
+                "body": {"atlas_doc_format": {"value": paragraph_body("Published.").to_string()}}
+            })))
+            .mount(&server)
+            .await;
+        mount_content_state(&server, "123", in_progress_state()).await;
+        let out = output(&server, &["clear", "123", "--dry-run"]).await;
+        assert!(out.ends_with("from page 123 (Plan Removed.).\n"), "{out}");
+        assert_eq!(out.lines().count(), 1, "{out}");
     }
 
     #[tokio::test]

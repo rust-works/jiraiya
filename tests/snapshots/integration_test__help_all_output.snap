@@ -1129,7 +1129,7 @@ Shows Confluence long-running tasks, such as a page hierarchy copy or an archive
 Usage: long-task <COMMAND>
 
 Commands:
-  status  Shows the progress or result of a long-running task, such as a page hierarchy copy (mirrors the `confluence_long_task_status` MCP tool)
+  status  Shows the progress or result of a long-running task, such as a page hierarchy copy or an archive (mirrors the `confluence_long_task_status` MCP tool)
   help    Print this message or the help of the given subcommand(s)
 
 Options:
@@ -1138,14 +1138,14 @@ Options:
 
 ================================================================================
 
-jiraiya confluence long-task status - Shows the progress or result of a long-running task, such as a page hierarchy copy (mirrors the `confluence_long_task_status` MCP tool)
+jiraiya confluence long-task status - Shows the progress or result of a long-running task, such as a page hierarchy copy or an archive (mirrors the `confluence_long_task_status` MCP tool)
 
-Shows the progress or result of a long-running task, such as a page hierarchy copy (mirrors the `confluence_long_task_status` MCP tool)
+Shows the progress or result of a long-running task, such as a page hierarchy copy or an archive (mirrors the `confluence_long_task_status` MCP tool)
 
 Usage: status [OPTIONS] <TASK_ID>
 
 Arguments:
-  <TASK_ID>  The task ID, as `confluence copy --recursive --no-wait` printed it
+  <TASK_ID>  The task ID, as `confluence copy --recursive --no-wait` or `confluence archive --no-wait` printed it
 
 Options:
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
