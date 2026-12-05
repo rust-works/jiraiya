@@ -285,6 +285,13 @@ pub struct PageWritePlan {
 }
 
 impl PageWritePlan {
+    /// Whether the version `message` asks for the write even when it changes
+    /// nothing: the message needs a version to go in, which a draft's write
+    /// never makes.
+    pub fn message_asks_for_a_version(&self, message: Option<&str>) -> bool {
+        message.is_some() && self.status != PageStatus::Draft
+    }
+
     /// The version number the update will carry, when the page has one.
     pub fn next_version(&self) -> Option<u32> {
         self.base_version

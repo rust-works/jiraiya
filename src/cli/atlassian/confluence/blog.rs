@@ -419,8 +419,9 @@ pub struct WriteBlogCommand {
     #[arg(long)]
     pub unlink_media: bool,
     /// Sends the write even when the document has the blog post's own title
-    /// and body. Without it such a write is skipped. Confluence may accept the
-    /// sent write without making a new version, and the command then says so.
+    /// and body. Without it such a write is skipped, unless `--message` is
+    /// given. Confluence may accept the sent write without making a new
+    /// version, and the command then says so.
     #[arg(long)]
     pub allow_unchanged: bool,
 
@@ -432,7 +433,8 @@ pub struct WriteBlogCommand {
 
     /// A message to store with the new version, which `confluence history
     /// --blog` shows. A write with a message is sent even when the document
-    /// has the blog post's own title and body. A draft keeps no message.
+    /// has the blog post's own title and body, except to a draft, which keeps
+    /// no message.
     #[arg(long, value_name = "TEXT")]
     pub message: Option<String>,
 

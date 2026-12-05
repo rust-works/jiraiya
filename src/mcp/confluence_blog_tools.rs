@@ -211,9 +211,10 @@ pub struct ConfluenceBlogWriteParams {
     #[serde(default)]
     pub unlink_media: bool,
     /// Sends the write even when the content has the blog post's own title and
-    /// body. Without it such a write is skipped, and the result says so.
-    /// Confluence may accept the sent write without making a new version, and
-    /// the result then says that. Defaults to `false`.
+    /// body. Without it such a write is skipped, and the result says so,
+    /// unless `version_message` is given. Confluence may accept the sent write
+    /// without making a new version, and the result then says that. Defaults
+    /// to `false`.
     #[serde(default)]
     pub allow_unchanged: bool,
     /// Writes even though the blog post's draft in the Confluence editor
@@ -223,9 +224,10 @@ pub struct ConfluenceBlogWriteParams {
     #[serde(default)]
     pub overwrite_editor_draft: bool,
     /// A message to store with the new version, which `confluence_history`
-    /// with `blog: true` shows. A write with one is sent even when the content
-    /// has the blog post's own title and body. Cannot be blank. A draft keeps
-    /// no message.
+    /// with `blog: true`
+    /// shows. A write with one is sent even when the content has the blog post's
+    /// own title and body, except to a draft, which keeps no message. Cannot
+    /// be blank.
     #[serde(default)]
     pub version_message: Option<String>,
     /// When true, validate, read the blog post to check the content against
@@ -556,7 +558,8 @@ impl JiraiyaServer {
                        version). A draft is updated as a draft. Content with the blog post's own \
                        title and body is not written (`allow_unchanged: true` sends it anyway). \
                        `version_message` is stored with the new version; a write with one is \
-                       sent even when nothing else changes. \
+                       sent even when nothing else changes, except to a draft, which keeps no \
+                       message. \
                        When Confluence accepts a write but makes no new version, the result says \
                        which version the blog post is still at. Set `dry_run: true` to validate, \
                        read the blog post and return the request that would be sent. Mirrors \

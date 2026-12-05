@@ -580,9 +580,9 @@ Options:
       --ignore-version          Overwrites the blog post even when it has changed since the version the document was read at
       --detach-comments         Writes a body that drops the highlight of open inline comments, detaching them from the text. Without it such a write is refused
       --unlink-media            Writes a body holding media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which Confluence stores as `UNKNOWN_ATTACHMENT`, unlinking them. Without it such a write is refused
-      --allow-unchanged         Sends the write even when the document has the blog post's own title and body. Without it such a write is skipped. Confluence may accept the sent write without making a new version, and the command then says so
+      --allow-unchanged         Sends the write even when the document has the blog post's own title and body. Without it such a write is skipped, unless `--message` is given. Confluence may accept the sent write without making a new version, and the command then says so
       --overwrite-editor-draft  Writes even though the blog post's draft in the Confluence editor differs from it, discarding unpublished changes it may hold. Without it such a write is refused
-      --message <TEXT>          A message to store with the new version, which `confluence history --blog` shows. A write with a message is sent even when the document has the blog post's own title and body. A draft keeps no message
+      --message <TEXT>          A message to store with the new version, which `confluence history --blog` shows. A write with a message is sent even when the document has the blog post's own title and body, except to a draft, which keeps no message
       --force                   Skips the confirmation prompt
       --dry-run                 Shows what would change without writing. Reads the blog post to compare it with the document
   -h, --help                    Print help (see more with '--help')
@@ -2183,9 +2183,9 @@ Options:
       --ignore-version          Overwrites the page even when it has changed since the document was read: it is at another version or, for a live doc, no longer has the content of the document's `digest`
       --detach-comments         Writes a body that drops the highlight of open inline comments, detaching them from the text. Without it such a write is refused
       --unlink-media            Writes a body holding media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which Confluence stores as `UNKNOWN_ATTACHMENT`, unlinking them. Without it such a write is refused
-      --allow-unchanged         Sends the write even when the document has the page's own title and body. Without it such a write is skipped. Confluence may accept the sent write without making a new version, and the command then says so
+      --allow-unchanged         Sends the write even when the document has the page's own title and body. Without it such a write is skipped, unless `--message` is given. Confluence may accept the sent write without making a new version, and the command then says so
       --overwrite-editor-draft  Writes even though the page's draft in the Confluence editor differs from the page, discarding unpublished changes it may hold. Without it such a write is refused
-      --message <TEXT>          A message to store with the new version, which `confluence history` shows. A write with a message is sent even when the document has the page's own title and body. A draft keeps no message
+      --message <TEXT>          A message to store with the new version, which `confluence history` shows. A write with a message is sent even when the document has the page's own title and body, except to a draft, which keeps no message
       --force                   Skips the confirmation prompt
       --dry-run                 Shows what would change without writing. Reads the page to compare it with the document
   -h, --help                    Print help (see more with '--help')
