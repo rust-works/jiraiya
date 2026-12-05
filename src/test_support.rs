@@ -2450,6 +2450,14 @@ pub(crate) mod oauth_site {
         /// `lifetime` seconds to live. One with less than a minute left is
         /// refreshed before a request is sent.
         pub(crate) async fn start(lifetime: i64) -> (Self, AtlassianClient) {
+            Self::start_granted(lifetime, &[]).await
+        }
+
+        /// [`Self::start`], with a login recorded as granted `scopes`.
+        pub(crate) async fn start_granted(
+            lifetime: i64,
+            scopes: &[&str],
+        ) -> (Self, AtlassianClient) {
             let server = MockServer::start().await;
             let dir = tempfile::tempdir().unwrap();
             // Another origin than the gateway, under the same address.
@@ -2473,7 +2481,7 @@ pub(crate) mod oauth_site {
                 refresh_token: Some(Secret::new("r1")),
                 expires_at: Some(now_unix() + lifetime),
                 cloud_id: CLOUD.to_string(),
-                scopes: Vec::new(),
+                scopes: scopes.iter().map(ToString::to_string).collect(),
                 home: TokenHome {
                     settings_path: Some(settings),
                     profile: None,

@@ -4775,8 +4775,9 @@ impl ConfluenceApi {
     /// # Errors
     ///
     /// [`AtlassianError::OAuthScopeMismatch`], naming the scopes, when the ID
-    /// is of a type whose read was refused, or may be because the v1 read does
-    /// not say. Any other failure of a read.
+    /// is of a type whose read was refused, or may be because the v1 read is
+    /// not answered or does not say. Any other failure of a read, the v1 read
+    /// included.
     pub async fn find_container(
         &self,
         content_id: &str,
@@ -4861,7 +4862,14 @@ impl ConfluenceApi {
         if unread.is_empty() {
             return Ok(());
         }
-        let content = self.read_v1_content(content_id).await.ok();
+        let content = match self.read_v1_content(content_id).await {
+            Ok(content) => Some(content),
+            // Not found, or not to be read: it does not say.
+            Err(error) if is_refusal(&error) => None,
+            Err(error) => {
+                return Err(error.context(format!("Failed to tell what content {content_id} is")))
+            }
+        };
         if let Some((content, content_type)) = content
             .as_ref()
             .and_then(|content| Some((content, content.content_type.as_deref()?)))
@@ -4885,29 +4893,44 @@ impl ConfluenceApi {
         // is, leaves nothing to add.
         let mut types = Vec::new();
         let mut scopes = Vec::new();
-        for unread in &unread {
+        let mut refused_with_its_scopes = None;
+        for (at, unread) in unread.iter().enumerate() {
             let path = format!("/wiki/api/v2/{}/{{id}}", unread.collection);
             let needed = oauth_scopes::scopes_of("GET", &path);
-            if let Some(what) = OtherContent::from_type(unread.content_type) {
-                if !needed.is_empty() {
-                    types.push(what.described().to_string());
-                    scopes.extend(needed.iter().map(|scope| format!("`{scope}`")));
-                }
+            let Some(what) =
+                OtherContent::from_type(unread.content_type).filter(|_| !needed.is_empty())
+            else {
+                continue;
+            };
+            let missing = oauth_scopes::missing(needed, self.client.oauth_granted());
+            if missing.is_empty() {
+                refused_with_its_scopes.get_or_insert((at, what));
+            } else {
+                types.push(what.described().to_string());
+                scopes.extend(missing.iter().map(|scope| format!("`{scope}`")));
             }
         }
-        if scopes.is_empty() {
-            return Ok(());
+        if !scopes.is_empty() {
+            return Err(AtlassianError::OAuthScopeMismatch(format!(
+                "No page {content_id} was found, and whether it is {} could not be told: \
+                 Atlassian refused this OAuth login those reads, which need {}. Add the scopes \
+                 to the app under Permissions in the Atlassian developer console, then run \
+                 `jiraiya login --scope` naming them with every other scope wanted (see \
+                 docs/oauth.md). The read of the page said: {not_a_page:#}",
+                sentence_list(&types, "or"),
+                sentence_list(&scopes, "and"),
+            ))
+            .into());
         }
-        Err(AtlassianError::OAuthScopeMismatch(format!(
-            "No page or folder {content_id} was found, and whether it is {} could not be told: \
-             Atlassian refused this OAuth login those reads, which need {}. Add the scopes to the \
-             app under Permissions in the Atlassian developer console, then run \
-             `jiraiya login --scope` naming them with every other scope wanted (see \
-             docs/oauth.md). The read of the page said: {not_a_page:#}",
-            sentence_list(&types, "or"),
-            sentence_list(&scopes, "and"),
-        ))
-        .into())
+        // A login that has the scope is not told to add it: the refusal says
+        // what is left to try.
+        match refused_with_its_scopes {
+            Some((at, what)) => Err(unread.swap_remove(at).refusal.context(format!(
+                "Whether {content_id} is {} could not be told",
+                what.described()
+            ))),
+            None => Ok(()),
+        }
     }
 
     /// Lists the top of a space's content tree: the pages with no parent, and
@@ -24684,8 +24707,8 @@ mod oauth_container_tests {
         assert!(is_scope_mismatch(&error), "{error:#}");
         let text = format!("{error:#}");
         for part in [
-            "No page or folder 123 was found, and whether it is a whiteboard, a database or an \
-             embed could not be told",
+            "No page 123 was found, and whether it is a whiteboard, a database or an embed \
+             could not be told",
             "`read:whiteboard:confluence`, `read:database:confluence` and \
              `read:embed:confluence`",
             "`jiraiya login --scope`",
@@ -24761,6 +24784,59 @@ mod oauth_container_tests {
         let text = format!("{:#}", find(&api).await.unwrap_err());
         assert!(text.contains("123 is a slide"), "{text}");
         assert!(text.contains("does not know which scope"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_v1_read_that_fails_is_reported_not_taken_for_a_missing_scope() {
+        let (site, api) = site().await;
+        refuse(&site, &DEFAULT_LOGIN).await;
+        get(
+            &site,
+            "/wiki/rest/api/content/123",
+            ResponseTemplate::new(500).set_body_string("v1 is down"),
+        )
+        .await;
+
+        let error = find(&api).await.unwrap_err();
+
+        assert!(!is_scope_mismatch(&error), "{error:#}");
+        let text = format!("{error:#}");
+        for part in ["Failed to tell what content 123 is", "v1 is down"] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_scopes_the_login_lacks_are_asked_for() {
+        let (site, client) = OAuthSite::start_granted(3600, &["read:whiteboard:confluence"]).await;
+        let api = ConfluenceApi::new(client);
+        refuse(&site, &["whiteboards", "databases"]).await;
+
+        let text = format!("{:#}", find(&api).await.unwrap_err());
+
+        assert!(
+            text.contains("whether it is a database could not be told"),
+            "{text}"
+        );
+        assert!(!text.contains("read:whiteboard:confluence"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_read_refused_despite_its_scope_does_not_ask_for_it_again() {
+        let (site, client) = OAuthSite::start_granted(3600, &["read:whiteboard:confluence"]).await;
+        let api = ConfluenceApi::new(client);
+        refuse(&site, &["whiteboards"]).await;
+
+        let error = find(&api).await.unwrap_err();
+
+        assert!(is_scope_mismatch(&error), "{error:#}");
+        let text = format!("{error:#}");
+        for part in [
+            "Whether 123 is a whiteboard could not be told",
+            "adding scopes is unlikely to help",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
     }
 
     #[tokio::test]
