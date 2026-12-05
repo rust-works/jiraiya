@@ -1402,8 +1402,9 @@ that would go too. See [ADR-0027](adrs/adr-0027.md) for the CLI counterpart
 
 In a Jira Service Management project an ordinary comment is public: the
 request's customers can see it. Before `jira_comment` (add), `jira_transition`
-with a `comment` and a `jira_bulk_edit` of the `comment` field send anything,
-jiraiya reads the project type of the issue (of every selected issue). On a
+or `jira_link_create` with a `comment`, and a `jira_bulk_edit` of the `comment`
+field send anything, jiraiya reads the project type of the issue (of every
+selected issue; of both linked issues). On a
 service project the result carries a [warning](#warnings) that customers can
 see the comment; a project type jiraiya does not recognise is warned of too;
 and when the type cannot be read, nothing is sent. A `visibility` restriction
@@ -1417,6 +1418,15 @@ operation with `public: false`, takes plain text only and no `visibility`, and
 `--internal` in the [user
 guide](user-guide.md#comments-on-a-service-management-project). **None of this
 has been tried on a Service Management project.**
+
+### A comment with a new link (`jira_link_create`)
+
+`comment` (JFM) adds a comment with the link, in the same request, and
+`dry_run: true` shows it. Jira adds it to the `inward` issue (Atlassian's
+description says the outward one) and returns no comment ID. Calling the tool
+again adds the comment again, even though no second link is made, and a comment
+Jira refuses with `400` may still leave the link: check with `jira_link_list`.
+The rules are those of [`link create --comment`](user-guide.md#links).
 
 ### Bulk create (`jira_bulk_create`)
 

@@ -870,6 +870,58 @@ mod tests {
         );
     }
 
+    /// The link itself can be asked for again, but its comment would be added
+    /// again (rust-works/jiraiya#766).
+    #[tokio::test]
+    async fn a_lost_link_with_a_comment_says_how_to_list_the_comments() {
+        let server = MockServer::start().await;
+        drop_post(&server, "/rest/api/3/issueLink").await;
+        assert_unconfirmed(
+            client(&server)
+                .create_issue_link_with_comment("Blocks", "PROJ-1", "PROJ-2", &body())
+                .await,
+            "The comment may have been added to PROJ-1, with the link",
+            "with `jira comment list PROJ-1` (MCP: `jira_comment` with `action: list`)",
+        );
+    }
+
+    #[tokio::test]
+    async fn a_link_with_a_comment_answered_with_a_server_error_may_have_added_it() {
+        for status in GATEWAY_AND_SERVER_ERRORS {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(status))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let error = client(&server)
+                .create_issue_link_with_comment("Blocks", "PROJ-1", "PROJ-2", &body())
+                .await
+                .unwrap_err();
+            assert!(is_unconfirmed(&error), "{status}: {error:#}");
+            assert!(
+                error.to_string().starts_with(&format!(
+                    "The comment may have been added to PROJ-1, with the link{}",
+                    answered(status)
+                )),
+                "{status}: {error}"
+            );
+        }
+    }
+
+    /// Asking again for a link alone makes no second one, so its failure is
+    /// reported as it was.
+    #[tokio::test]
+    async fn a_lost_link_without_a_comment_is_reported_as_it_was() {
+        let server = MockServer::start().await;
+        drop_post(&server, "/rest/api/3/issueLink").await;
+        let error = client(&server)
+            .create_issue_link("Blocks", "PROJ-1", "PROJ-2")
+            .await
+            .unwrap_err();
+        assert!(!is_unconfirmed(&error), "{error:#}");
+    }
+
     /// An internal comment has its own words for a request Jira did not
     /// confirm (rust-works/jiraiya#757), which name the same check.
     #[tokio::test]

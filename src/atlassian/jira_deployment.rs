@@ -841,6 +841,11 @@ mod tests {
         refused!(s, |c| c.get_comments("PROJ-1", 1), gap);
         refused!(s, |c| c.get_newest_comments("PROJ-1", 1), gap);
         refused!(s, |c| c.add_comment("PROJ-1", &body, None), gap);
+        refused!(
+            s,
+            |c| c.create_issue_link_with_comment("Blocks", "PROJ-1", "PROJ-2", &body),
+            gap
+        );
         refused!(s, |c| c.update_comment("PROJ-1", "10", &body, None), gap);
         refused!(s, |c| c.get_worklogs("PROJ-1", 1), gap);
         refused!(
@@ -1115,7 +1120,7 @@ mod tests {
                     "issueLink/40",
                 ),
                 (
-                    link_create_yaml(&client, "Blocks", "PROJ-1", "PROJ-2", true)
+                    link_create_yaml(&client, "Blocks", "PROJ-1", "PROJ-2", None, true)
                         .await
                         .unwrap(),
                     "issueLink",
