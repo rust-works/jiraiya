@@ -111,7 +111,9 @@ impl Create {
     /// `error`, made of an answer of `status` that is no success, saying
     /// that the create may have happened when that status does not show that
     /// it did not ([`leaves_open`]). Any other error is returned as it is,
-    /// and so is one of rejected credentials, whatever its status.
+    /// and so is an [`AtlassianError::CredentialsRejected`], whatever its
+    /// status. Creates that build their own error from the body do not all
+    /// look for rejected credentials first, and then go by the status alone.
     pub(crate) fn answered(&self, status: u16, error: anyhow::Error) -> anyhow::Error {
         let rejected = matches!(
             error.downcast_ref::<AtlassianError>(),
@@ -596,8 +598,9 @@ mod tests {
         }
     }
 
+    /// As Jira reports them, on a create answered in either way.
     #[tokio::test]
-    async fn rejected_credentials_are_a_refusal_whatever_the_status() {
+    async fn rejected_jira_credentials_are_a_refusal_whatever_the_status() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .respond_with(
