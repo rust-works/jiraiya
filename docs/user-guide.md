@@ -3359,9 +3359,10 @@ jiraiya confluence comment resolve 555                     # inline comments
 jiraiya confluence comment reopen 555
 ```
 
-- `list` shows each comment's ID, kind and resolution status. `edit`, `delete`,
-  `replies` and `reply` need the `--kind`, and refuse a comment of the other
-  kind, saying which it is, before changing anything.
+- `list` shows each comment's ID, kind, resolution status, and for inline comments
+  their anchored text (`Anchor: "..."` in table output, `ANCHOR` column in CSV and
+  plain output). `edit`, `delete`, `replies` and `reply` need the `--kind`, and
+  refuse a comment of the other kind, saying which it is, before changing anything.
 - `add`, `add-inline` and `reply` print the new comment's ID. If Confluence's
   response does not name it, the comment was still made: the command succeeds
   and says so, so do not retry it.

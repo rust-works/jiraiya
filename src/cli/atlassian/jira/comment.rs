@@ -6,8 +6,7 @@ use clap::{Parser, Subcommand};
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocument};
 use crate::atlassian::client::AtlassianClient;
-use crate::atlassian::comment_body::check_comment_body;
-use crate::atlassian::convert::adf_to_markdown;
+use crate::atlassian::comment_body::{check_comment_body, render_comment_body_jfm};
 use crate::atlassian::jira_marks::check_marks;
 use crate::atlassian::jira_types::{JiraComment, JiraVisibility, JiraVisibilityChange};
 use crate::atlassian::request_url::path_segment;
@@ -454,23 +453,10 @@ fn render_comments(comments: &[JiraComment]) -> String {
 
 /// Formats a comment body for display.
 fn format_comment_body(body_adf: &Option<serde_json::Value>) -> String {
-    let Some(adf_value) = body_adf else {
-        return "[empty]".to_string();
-    };
-
-    let Ok(adf) = serde_json::from_value::<AdfDocument>(adf_value.clone()) else {
-        return "[ADF content]".to_string();
-    };
-
-    let Ok(md) = adf_to_markdown(&adf) else {
-        return "[ADF content]".to_string();
-    };
-
-    let trimmed = md.trim();
-    if trimmed.is_empty() {
-        "[empty]".to_string()
-    } else {
-        trimmed.to_string()
+    match render_comment_body_jfm(body_adf.as_ref()) {
+        Ok(Some(md)) => md,
+        Ok(None) => "[empty]".to_string(),
+        Err(_) => "[ADF content]".to_string(),
     }
 }
 
