@@ -29,7 +29,7 @@ use crate::atlassian::jira_create_check::NewIssue;
 use crate::atlassian::jira_hierarchy::check_parent_input;
 use crate::atlassian::jira_label::check_labels;
 use crate::atlassian::jira_marks::check_marks;
-use crate::atlassian::jira_named_ids::{check_unlisted_ids, WriteTarget};
+use crate::atlassian::jira_named_ids::{check_unlisted_ids, saying_archived, WriteTarget};
 use crate::atlassian::jira_types::{
     AssignableScope, CreateScreen, EditMeta, JiraCreatedIssue, JiraField,
 };
@@ -577,9 +577,15 @@ pub async fn resolve_create_custom_fields(
         return Ok(CreateFields::default());
     }
     let screen = read_create_screen(client, project, issue_type).await?;
-    let fields = resolve_custom_fields(custom_scalars, custom_sections, &screen.meta)
-        .map_err(on_create_screen)?;
-    check_unlisted_ids(client, WriteTarget::Project(project), &screen.meta, &fields).await?;
+    let target = WriteTarget::Project(project);
+    let fields = match resolve_custom_fields(custom_scalars, custom_sections, &screen.meta) {
+        Ok(fields) => fields,
+        Err(err) => {
+            let err = saying_archived(client, target, custom_scalars, &screen.meta, err).await;
+            return Err(on_create_screen(err));
+        }
+    };
+    check_unlisted_ids(client, target, &screen.meta, &fields).await?;
     Ok(CreateFields {
         fields,
         warnings: Vec::new(),
@@ -667,8 +673,15 @@ pub async fn plan_create_fields(
         None
     };
     let explicit = match &screen {
-        Some(screen) => resolve_custom_fields(&create.set_fields, &[], &screen.meta)
-            .map_err(on_create_screen)?,
+        Some(screen) => match resolve_custom_fields(&create.set_fields, &[], &screen.meta) {
+            Ok(explicit) => explicit,
+            Err(err) => {
+                let target = WriteTarget::Project(&create.project);
+                let set = &create.set_fields;
+                let err = saying_archived(client, target, set, &screen.meta, err).await;
+                return Err(on_create_screen(err));
+            }
+        },
         None => BTreeMap::new(),
     };
     // Issue #200: one of the two would be silently lost.
@@ -931,7 +944,11 @@ async fn plan_document_custom_fields(
                 plan.warnings.push(user_without_account_id_warning(name));
                 continue;
             }
-            Err(err) => return Err(on_create_screen(err)),
+            Err(err) => {
+                let target = WriteTarget::Project(&create.project);
+                let err = saying_archived(client, target, &one, screen, err).await;
+                return Err(on_create_screen(err));
+            }
         };
         for (id, payload) in resolved {
             plan.add(create, name, id, payload)?;
@@ -3634,5 +3651,41 @@ mod tests {
                 .contains("the version \"0.9\" (ID 10) is archived"),
             "{err:#}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_create_says_that_a_version_it_names_is_archived() {
+        // rust-works/jiraiya#760: the create screen leaves it out, so it was
+        // refused only as none of the field's options.
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_create_screen(
+            &server,
+            "PROJ",
+            "Task",
+            crate::test_support::named_lists_screen(),
+        )
+        .await;
+        crate::test_support::mount_project_values(&server).await;
+        let client = client(&server);
+        let said = "Field 'Fix versions' (fixVersions): the version \"0.9\" (ID 10) is archived";
+
+        let scalars = BTreeMap::from([("Fix versions".to_string(), "0.9".into())]);
+        let by_flag = resolve_create_custom_fields(&client, "PROJ", "Task", &scalars, &[])
+            .await
+            .unwrap_err();
+
+        let mut create = resolve("").unwrap();
+        create.set_fields = scalars;
+        let explicit = plan_create_fields(&client, &create).await.unwrap_err();
+
+        // As a clone into another project gives the names alone.
+        let create = resolve("custom_fields:\n  Fix versions:\n  - '0.9'\n").unwrap();
+        let document = plan_create_fields(&client, &create).await.unwrap_err();
+
+        for err in [by_flag, explicit, document] {
+            let err = format!("{err:#}");
+            assert!(err.starts_with(said), "{err}");
+            assert!(err.contains("is not one of its options"), "{err}");
+        }
     }
 }

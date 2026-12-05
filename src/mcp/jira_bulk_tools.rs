@@ -42,7 +42,7 @@ use crate::atlassian::jira_bulk_edit::{field_edits_from_maps, resolve_field_edit
 use crate::atlassian::jira_bulk_move::{resolve_move_mappings, status_pair};
 use crate::atlassian::jira_marks::check_documents;
 use crate::atlassian::jira_move_subtasks::{plan_move_subtasks, MoveDestination, SubtaskChoices};
-use crate::atlassian::jira_named_ids::warn_of_bulk_kept_versions;
+use crate::atlassian::jira_named_ids::{refuse_bulk_archived, warn_of_bulk_kept_versions};
 use crate::cli::atlassian::helpers::create_client;
 
 /// How a write waits for its task, and the tool call it belongs to.
@@ -607,6 +607,7 @@ pub(crate) async fn bulk_edit_yaml(
                 };
                 let keys =
                     resolve_issue_selection(client, &params.keys, params.jql.as_deref()).await?;
+                refuse_bulk_archived(client, &keys, edits, &actions).await?;
                 (keys, edits.clone(), actions)
             }
             (None, false) => {
@@ -967,8 +968,10 @@ impl JiraiyaServer {
                        and `set_fields` replaces them (an empty value clears a list, number, date \
                        or user field); add and remove work on labels, components and versions; \
                        priorities, issue types, select options, components and versions are \
-                       named or given by ID; rich text is JFM. Jira keeps an archived version in \
-                       Fix versions or Affects versions that an edit sets, clears or removes: \
+                       named or given by ID; rich text is JFM. An edit that sets or adds an \
+                       archived version in Fix versions or Affects versions is refused, in a \
+                       dry run too, as Jira refuses it. Jira keeps an archived version the \
+                       issues hold there when an edit sets, clears or removes either field: \
                        such an edit reads the issues, in a dry run too, and warns of each. \
                        Or pass the API's `editedFieldsInput` object as `edits` (with \
                        optional `actions`, the field IDs to change). `jira_bulk_fields` lists \
@@ -2976,5 +2979,39 @@ mod tests {
                 "{warned:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn edit_refuses_edits_that_add_an_archived_version() {
+        // rust-works/jiraiya#760: in the dry run and the real run.
+        let server = MockServer::start().await;
+        crate::test_support::mount_bulk_archived_holder(&server).await;
+        crate::test_support::mount_bulk_project_versions(&server).await;
+        let client = mock_client(&server.uri());
+
+        for dry_run in [true, false] {
+            let mut params = field_edit_params(&[], &[]);
+            params.edits = Some(serde_json::json!({"multipleVersionPickerFields": [
+                {"fieldId": "fixVersions", "bulkEditMultiSelectFieldOption": "REPLACE",
+                    "versions": [{"versionId": "10"}]}
+            ]}));
+            params.dry_run = dry_run;
+
+            let result = Box::pin(bulk_edit_yaml(&client, &params, Wait::default())).await;
+
+            let err = result.unwrap_err().to_string();
+            assert!(
+                err.starts_with("Cannot set field \"Fix versions\" (fixVersions)"),
+                "{err}"
+            );
+        }
+
+        let requests = server.received_requests().await.unwrap();
+        assert!(
+            requests
+                .iter()
+                .all(|r| r.url.path() != "/rest/api/3/bulk/issues/fields"),
+            "{requests:?}"
+        );
     }
 }

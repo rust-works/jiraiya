@@ -1357,7 +1357,10 @@ jiraiya jira bulk create batch.yaml
     removes none (it refuses that edit, or, seen in a company-managed project,
     reports it done and keeps the version). There, setting or clearing either
     field also leaves the archived versions the issues hold. `jira version
-    unarchive` restores a version.
+    unarchive` restores a version. With `--edits`, an edit that sets or adds a
+    version in either field reads the first issue's project and its versions to
+    tell, and is refused one that is archived; one that only removes goes to
+    Jira. If they cannot be read, it warns that the versions were not checked.
   - A bulk edit that sets, clears or removes Fix versions or Affects versions,
     with these options or `--edits`, reads those fields of the selected issues
     (one request for every 100), in a dry run too, and warns of each archived

@@ -20,7 +20,13 @@
 //!
 //! A screen that leaves out the archived version an issue holds cannot name it
 //! either, so a value an edit screen refuses is looked up among those too
-//! ([`resolve_naming_held`]).
+//! ([`resolve_naming_held`]). Naming any other archived version stays refused,
+//! and the refusal says that it is archived ([`saying_archived`]).
+//!
+//! A bulk edit given by field name is refused an archived version in
+//! [`crate::atlassian::jira_bulk_edit`]; one written as Jira's
+//! `editedFieldsInput` is refused one it sets or adds here
+//! ([`refuse_bulk_archived`]).
 //!
 //! The check only ever adds a refusal Jira would make: when the project, its
 //! list or the issue cannot be read, the value is sent as written, with a
@@ -28,7 +34,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
 use crate::atlassian::auth::AuthMode;
@@ -288,11 +294,20 @@ pub(crate) fn offering_held(
     offering(screen, field_id, &held)
 }
 
+/// Whether `name`, an entry's key, names a field of [`ARCHIVE_BOUND`] on
+/// `screen`.
+fn names_archive_bound(screen: &EditMeta, name: &str) -> bool {
+    matching_ids(screen, name)
+        .iter()
+        .any(|id| ARCHIVE_BOUND.contains(id))
+}
+
 /// Resolves `scalars` against `screen`, the edit screen of the issue `key`, as
 /// [`resolve_custom_fields`] does. When a value is refused and `scalars` set
 /// Fix versions or Affects versions, the issue is read, and the values are
 /// resolved again with the archived versions it holds there offered too, so
-/// that an edit can name one it keeps.
+/// that an edit can name one it keeps. A refusal that stands says when it is of
+/// an archived version ([`saying_archived`]).
 ///
 /// # Errors
 ///
@@ -307,12 +322,7 @@ pub(crate) async fn resolve_naming_held(
         Ok(resolved) => return Ok(resolved),
         Err(err) => err,
     };
-    let sets_one = scalars.keys().any(|name| {
-        matching_ids(screen, name)
-            .iter()
-            .any(|id| ARCHIVE_BOUND.contains(id))
-    });
-    if !sets_one {
+    if !scalars.keys().any(|name| names_archive_bound(screen, name)) {
         return Err(refused);
     }
     let held = match held_versions(client, key).await {
@@ -328,9 +338,110 @@ pub(crate) async fn resolve_naming_held(
     for (field_id, held) in &held {
         wider = offering(wider.as_ref().unwrap_or(screen), field_id, held).or(wider);
     }
-    match wider {
-        Some(wider) => resolve_custom_fields(scalars, &[], &wider),
-        None => Err(refused),
+    let (screen, refused) = match &wider {
+        Some(wider) => match resolve_custom_fields(scalars, &[], wider) {
+            Ok(resolved) => return Ok(resolved),
+            Err(err) => (wider, err),
+        },
+        None => (screen, refused),
+    };
+    let target = WriteTarget::Issue(key);
+    Err(saying_archived(client, target, scalars, screen, refused).await)
+}
+
+/// The versions of the project of the issue `key`, archived ones included.
+async fn versions_beside(client: &AtlassianClient, key: &str) -> Result<Vec<JiraProjectVersion>> {
+    let project = issue_project(client, key)
+        .await
+        .with_context(|| format!("the project of {key} was not read"))?;
+    versions_in(client, &project).await
+}
+
+/// The versions of `project`, archived ones included.
+async fn versions_in(client: &AtlassianClient, project: &str) -> Result<Vec<JiraProjectVersion>> {
+    let list = client
+        .get_project_versions(project, None, None)
+        .await
+        .with_context(|| format!("the versions of {project} were not read"))?;
+    Ok(list.versions)
+}
+
+/// `refused`, the refusal [`resolve_custom_fields`] gave `scalars` against
+/// `screen`, saying so first when what it refused is an archived version named
+/// for Fix versions or Affects versions, which the screens leave out. The
+/// project of `target` is read only for a refusal of one of those two fields.
+/// It stays a refusal either way.
+pub(crate) async fn saying_archived(
+    client: &AtlassianClient,
+    target: WriteTarget<'_>,
+    scalars: &BTreeMap<String, serde_norway::Value>,
+    screen: &EditMeta,
+    refused: anyhow::Error,
+) -> anyhow::Error {
+    // The entry of either field that was refused with these very words.
+    let said = format!("{refused:#}");
+    let entry = scalars
+        .iter()
+        .filter(|(name, _)| names_archive_bound(screen, name))
+        .map(|(name, value)| BTreeMap::from([(name.clone(), value.clone())]))
+        .find(|one| {
+            resolve_custom_fields(one, &[], screen).is_err_and(|err| format!("{err:#}") == said)
+        });
+    let Some(entry) = entry else {
+        return refused;
+    };
+    let versions = match target {
+        WriteTarget::Project(project) => versions_in(client, project).await,
+        WriteTarget::Issue(key) | WriteTarget::Transition(key) => {
+            versions_beside(client, key).await
+        }
+    };
+    let versions = match versions {
+        Ok(versions) => versions,
+        Err(err) => {
+            warnings::report(format!("archived versions not looked up: {err:#}"));
+            return refused;
+        }
+    };
+    let archived: Vec<HeldVersion> = versions
+        .into_iter()
+        .filter(|v| v.archived)
+        .map(|v| HeldVersion {
+            id: v.id,
+            name: v.name,
+            archived: true,
+        })
+        .collect();
+    let mut wider = None;
+    for field_id in ARCHIVE_BOUND {
+        wider = offering(wider.as_ref().unwrap_or(screen), field_id, &archived).or(wider);
+    }
+    // With the archived versions offered the entry resolves only if they are
+    // all it lacked.
+    let Some(resolved) = wider.and_then(|wider| resolve_custom_fields(&entry, &[], &wider).ok())
+    else {
+        return refused;
+    };
+    let named = resolved.iter().find_map(|(field_id, value)| {
+        let field = screen.fields.get(field_id)?;
+        let ids = value
+            .as_array()?
+            .iter()
+            .filter_map(|item| item.get("id")?.as_str());
+        let version = ids
+            .filter(|id| !field.allowed_options.iter().any(|o| o.id == *id))
+            .find_map(|id| archived.iter().find(|v| v.id == id))?;
+        Some((field_id, &field.name, version))
+    });
+    match named {
+        Some((field_id, name, version)) => refused.context(format!(
+            "Field '{name}' ({field_id}): the version {:?} (ID {id}) is archived, which is why \
+             the screen does not offer it. `jira version unarchive {id}` (MCP: \
+             `jira_version_unarchive`) restores it",
+            version.name,
+            id = version.id
+        )),
+        None => refused,
     }
 }
 
@@ -353,26 +464,34 @@ impl Takes {
     }
 }
 
-/// What `edits`, a bulk edit's `editedFieldsInput`, takes out of the fields of
-/// [`ARCHIVE_BOUND`] that `actions` (its `selectedActions`) names. An addition
-/// takes nothing out.
-fn bulk_takes(edits: &serde_json::Value, actions: &[String]) -> Vec<(&'static str, Takes)> {
-    let Some(entries) = edits
+/// An entry of a bulk edit's `multipleVersionPickerFields` for a field of
+/// [`ARCHIVE_BOUND`].
+struct BulkVersions<'a> {
+    field: &'static str,
+    /// `ADD`, `REMOVE`, `REPLACE` or `REMOVE_ALL`.
+    operation: &'a str,
+    ids: BTreeSet<String>,
+}
+
+/// The entries of `edits`, a bulk edit's `editedFieldsInput`, for the fields of
+/// [`ARCHIVE_BOUND`] that `actions` (its `selectedActions`) names.
+fn bulk_versions<'a>(
+    edits: &'a serde_json::Value,
+    actions: &'a [String],
+) -> impl Iterator<Item = BulkVersions<'a>> {
+    edits
         .get("multipleVersionPickerFields")
         .and_then(serde_json::Value::as_array)
-    else {
-        return Vec::new();
-    };
-    entries
-        .iter()
-        .filter_map(|entry| {
+        .into_iter()
+        .flatten()
+        .filter_map(move |entry| {
             let field = entry.get("fieldId")?.as_str()?;
             let field = ARCHIVE_BOUND.into_iter().find(|id| *id == field)?;
             if !actions.iter().any(|action| action == field) {
                 return None;
             }
             // An ID is text here, but edits written by hand may give a number.
-            let ids: BTreeSet<String> = entry
+            let ids = entry
                 .get("versions")
                 .and_then(serde_json::Value::as_array)
                 .into_iter()
@@ -383,15 +502,95 @@ fn bulk_takes(edits: &serde_json::Value, actions: &[String]) -> Vec<(&'static st
                     _ => None,
                 })
                 .collect();
-            let takes = match entry.get("bulkEditMultiSelectFieldOption")?.as_str()? {
-                "REPLACE" => Takes::AllBut(ids),
+            Some(BulkVersions {
+                field,
+                operation: entry.get("bulkEditMultiSelectFieldOption")?.as_str()?,
+                ids,
+            })
+        })
+}
+
+/// What `edits`, a bulk edit's `editedFieldsInput`, takes out of the fields of
+/// [`ARCHIVE_BOUND`] that `actions` (its `selectedActions`) names. An addition
+/// takes nothing out.
+fn bulk_takes(edits: &serde_json::Value, actions: &[String]) -> Vec<(&'static str, Takes)> {
+    bulk_versions(edits, actions)
+        .filter_map(|entry| {
+            let takes = match entry.operation {
+                "REPLACE" => Takes::AllBut(entry.ids),
                 "REMOVE_ALL" => Takes::AllBut(BTreeSet::new()),
-                "REMOVE" => Takes::These(ids),
+                "REMOVE" => Takes::These(entry.ids),
                 _ => return None,
             };
-            Some((field, takes))
+            Some((entry.field, takes))
         })
         .collect()
+}
+
+/// What Jira calls the field of [`ARCHIVE_BOUND`] with the ID `id`.
+fn archive_bound_name(id: &str) -> &'static str {
+    if id == "versions" {
+        "Affects versions"
+    } else {
+        "Fix versions"
+    }
+}
+
+/// Refuses `edits` and `actions`, a bulk edit's `editedFieldsInput` and
+/// `selectedActions` as written by hand, when they set or add an archived
+/// version in Fix versions or Affects versions: Jira refuses the whole edit
+/// (seen live on Cloud). A removal is left to Jira, which in a company-managed
+/// project completes the task and keeps the version, so it is warned of instead
+/// ([`warn_of_bulk_kept_versions`]).
+///
+/// Only such an edit reads anything: the project of the first of `keys`, the
+/// issues edited (Jira bulk edits versions only on issues of one project), and
+/// its versions. When either cannot be read, the edit goes on with a warning.
+///
+/// # Errors
+///
+/// When the edit sets or adds an archived version of that project.
+pub(crate) async fn refuse_bulk_archived(
+    client: &AtlassianClient,
+    keys: &[String],
+    edits: &serde_json::Value,
+    actions: &[String],
+) -> Result<()> {
+    let given: Vec<BulkVersions<'_>> = bulk_versions(edits, actions)
+        .filter(|entry| matches!(entry.operation, "ADD" | "REPLACE") && !entry.ids.is_empty())
+        .collect();
+    let Some(first) = keys.first().filter(|_| !given.is_empty()) else {
+        return Ok(());
+    };
+    let versions = match versions_beside(client, first).await {
+        Ok(versions) => versions,
+        Err(err) => {
+            warnings::report(format!("archived versions not checked: {err:#}"));
+            return Ok(());
+        }
+    };
+    for entry in &given {
+        let found = versions
+            .iter()
+            .find(|v| v.archived && entry.ids.contains(&v.id));
+        if let Some(version) = found {
+            let verb = if entry.operation == "ADD" {
+                "add to"
+            } else {
+                "set"
+            };
+            bail!(
+                "Cannot {verb} field \"{}\" ({}) in a bulk edit: the version {:?} (ID {id}) is \
+                 archived, and Jira refuses an edit that sets or adds an archived version there. \
+                 `jira version unarchive {id}` (MCP: `jira_version_unarchive`) restores it",
+                archive_bound_name(entry.field),
+                entry.field,
+                version.name,
+                id = version.id
+            );
+        }
+    }
+    Ok(())
 }
 
 /// An archived version, by the field it is held in and its ID, with its name
@@ -462,11 +661,7 @@ pub(crate) async fn warn_of_bulk_kept_versions(
         }
     };
     for ((field, id), (name, issues)) in kept {
-        let field = if field == "versions" {
-            "Affects versions"
-        } else {
-            "Fix versions"
-        };
+        let field = archive_bound_name(field);
         warnings::report(format!(
             "{field} keeps the archived version {name:?} (ID {id}) on {} ({}): Jira does not \
              remove it, though a company-managed project reports such a bulk edit as complete. To \
@@ -1301,25 +1496,35 @@ mod tests {
 
     #[tokio::test]
     async fn a_name_the_issue_does_not_hold_there_stays_refused() {
-        for (yaml, offered) in [
+        for (yaml, offered, archived) in [
             // Held in Fix versions only, so not offered for Affects versions.
             (
                 "Affects versions: ['0.9']",
                 "\"0.9\" is not one of its options: \"name 11\" (id: 11)",
+                true,
             ),
             // The refusal lists what can be named now.
             (
                 "Fix versions: [Gone]",
                 "\"Gone\" is not one of its options: \"name 11\" (id: 11), \"0.9\" (id: 10)",
+                false,
             ),
         ] {
             let server = MockServer::start().await;
-            mount_holder(&server, 0).await;
+            // The project and its versions, to tell whether it is archived.
+            mount_holder(&server, 1).await;
 
             let (resolved, _) = name(&server, yaml).await;
 
             let err = format!("{:#}", resolved.unwrap_err());
             assert!(err.contains(offered), "{err}");
+            assert_eq!(
+                err.starts_with(
+                    "Field 'Affects versions' (versions): the version \"0.9\" (ID 10) is archived"
+                ),
+                archived,
+                "{err}"
+            );
         }
     }
 
@@ -1364,5 +1569,282 @@ mod tests {
         assert!(offering_held(&screen(), "customfield_1", &values).is_none());
         assert!(offering_held(&screen(), "fixVersions", &[json!("text")]).is_none());
         assert!(offering_held(&EditMeta::default(), "fixVersions", &values).is_none());
+    }
+
+    // ── saying a refused name is archived (rust-works/jiraiya#760)
+
+    /// Refuses `yaml` on the screen of a new issue of `P` and explains it.
+    /// Returns the refusal as it was, as it comes out, and the warnings.
+    async fn explain(server: &MockServer, yaml: &str) -> (String, String, Vec<String>) {
+        let scalars = scalars(yaml);
+        let refused = resolve_custom_fields(&scalars, &[], &screen()).unwrap_err();
+        let before = format!("{refused:#}");
+        let client = client(server);
+        let target = WriteTarget::Project("P");
+        let (err, warned) = warnings::collect(saying_archived(
+            &client,
+            target,
+            &scalars,
+            &screen(),
+            refused,
+        ))
+        .await;
+        (before, format!("{err:#}"), warned)
+    }
+
+    #[tokio::test]
+    async fn a_refusal_of_an_archived_name_says_it_is_archived() {
+        for (id, field) in [
+            ("fixVersions", "Fix versions"),
+            ("versions", "Affects versions"),
+        ] {
+            let server = MockServer::start().await;
+            mount(&server, "/rest/api/3/project/P/versions", ok(versions()), 1).await;
+
+            let (before, after, warned) =
+                explain(&server, &format!("{field}: [name 11, '0.9']")).await;
+
+            assert!(
+                after.starts_with(&format!(
+                    "Field '{field}' ({id}): the version \"0.9\" (ID 10) is archived, which is \
+                     why the screen does not offer it"
+                )),
+                "{after}"
+            );
+            assert!(after.contains("jira version unarchive 10"), "{after}");
+            assert!(after.ends_with(&before), "{after}");
+            assert!(warned.is_empty(), "{warned:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_that_archiving_does_not_explain_is_left_as_it_was() {
+        for (yaml, reads) in [
+            // No archived version of that name.
+            ("Fix versions: [Gone]", 1),
+            // One is, but not all that was refused.
+            ("Fix versions: ['0.9', Gone]", 1),
+            // Another field was refused, whatever Fix versions holds.
+            ("Components: [Gone]", 0),
+            ("Components: [Gone]\nFix versions: ['0.9']", 0),
+            // A version picker takes archived versions where its screen lists them.
+            ("Target: Gone", 0),
+        ] {
+            let server = MockServer::start().await;
+            mount(
+                &server,
+                "/rest/api/3/project/P/versions",
+                ok(versions()),
+                reads,
+            )
+            .await;
+
+            let (before, after, warned) = explain(&server, yaml).await;
+
+            assert_eq!(after, before, "{yaml}");
+            assert!(warned.is_empty(), "{warned:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_stands_when_the_versions_cannot_be_read() {
+        let server = MockServer::start().await;
+        mount(
+            &server,
+            "/rest/api/3/project/P/versions",
+            ResponseTemplate::new(403),
+            1,
+        )
+        .await;
+
+        let (before, after, warned) = explain(&server, "Fix versions: ['0.9']").await;
+
+        assert_eq!(after, before);
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        assert!(
+            warned[0]
+                .starts_with("archived versions not looked up: the versions of P were not read"),
+            "{warned:?}"
+        );
+    }
+
+    // ── a bulk edit written by hand (rust-works/jiraiya#760)
+
+    /// Mounts the reads of the project of `P-1` and of its versions.
+    async fn mount_bulk_project(server: &MockServer, reads: u64) {
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/P-1"))
+            .and(query_param("fields", "project"))
+            .respond_with(ok(
+                json!({"id": "1", "key": "P-1", "fields": {"project": {"key": "P"}}}),
+            ))
+            .expect(reads)
+            .mount(server)
+            .await;
+        mount(
+            server,
+            "/rest/api/3/project/P/versions",
+            ok(versions()),
+            reads,
+        )
+        .await;
+    }
+
+    async fn bulk_check(
+        server: &MockServer,
+        edits: serde_json::Value,
+        actions: &[&str],
+    ) -> (Result<()>, Vec<String>) {
+        let client = client(server);
+        let keys = strings(&["P-1", "P-2"]);
+        let actions = strings(actions);
+        warnings::collect(refuse_bulk_archived(&client, &keys, &edits, &actions)).await
+    }
+
+    #[tokio::test]
+    async fn a_hand_written_bulk_edit_that_sets_or_adds_an_archived_version_is_refused() {
+        for (id, name) in [
+            ("fixVersions", "Fix versions"),
+            ("versions", "Affects versions"),
+        ] {
+            for (option, verb) in [("ADD", "add to"), ("REPLACE", "set")] {
+                let server = MockServer::start().await;
+                mount_bulk_project(&server, 1).await;
+
+                let edits = bulk(&[version_edit(id, option, &["11", "10"])]);
+                let (result, warned) = bulk_check(&server, edits, &[id]).await;
+
+                let err = result.unwrap_err().to_string();
+                assert!(
+                    err.starts_with(&format!(
+                        "Cannot {verb} field \"{name}\" ({id}) in a bulk edit: the version \
+                         \"0.9\" (ID 10) is archived"
+                    )),
+                    "{err}"
+                );
+                assert!(err.contains("jira version unarchive 10"), "{err}");
+                assert!(warned.is_empty(), "{warned:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn every_entry_of_a_hand_written_bulk_edit_is_checked() {
+        let server = MockServer::start().await;
+        mount_bulk_project(&server, 1).await;
+
+        // An ID written as a number, in the second entry.
+        let edits = bulk(&[
+            version_edit("fixVersions", "ADD", &["11"]),
+            json!({"fieldId": "versions", "bulkEditMultiSelectFieldOption": "REPLACE",
+                "versions": [{"versionId": 10}]}),
+        ]);
+        let (result, _) = bulk_check(&server, edits, &["fixVersions", "versions"]).await;
+
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("\"Affects versions\""), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_hand_written_bulk_edit_of_other_versions_goes_ahead() {
+        let server = MockServer::start().await;
+        mount_bulk_project(&server, 1).await;
+
+        // One the project lacks is left to Jira.
+        let edits = bulk(&[version_edit("fixVersions", "REPLACE", &["11", "99"])]);
+        let (result, warned) = bulk_check(&server, edits, &["fixVersions"]).await;
+
+        result.unwrap();
+        assert!(warned.is_empty(), "{warned:?}");
+    }
+
+    #[tokio::test]
+    async fn a_hand_written_bulk_edit_that_sets_and_adds_no_bound_version_reads_nothing() {
+        let server = MockServer::start().await;
+        for (edits, actions) in [
+            // Jira completes a removal, and it is warned of elsewhere.
+            (
+                bulk(&[version_edit("fixVersions", "REMOVE", &["10"])]),
+                "fixVersions",
+            ),
+            (
+                bulk(&[version_edit("fixVersions", "REMOVE_ALL", &[])]),
+                "fixVersions",
+            ),
+            (
+                bulk(&[version_edit("fixVersions", "REPLACE", &[])]),
+                "fixVersions",
+            ),
+            // A multi-version picker custom field, and a version picker.
+            (
+                bulk(&[version_edit("customfield_1", "ADD", &["10"])]),
+                "customfield_1",
+            ),
+            (
+                json!({"singleVersionPickerFields": [
+                    {"fieldId": "customfield_1", "version": {"versionId": "10"}}
+                ]}),
+                "customfield_1",
+            ),
+            // An entry `selectedActions` does not name.
+            (
+                bulk(&[version_edit("fixVersions", "ADD", &["10"])]),
+                "labels",
+            ),
+        ] {
+            let (result, warned) = bulk_check(&server, edits, &[actions]).await;
+
+            result.unwrap();
+            assert!(warned.is_empty(), "{warned:?}");
+        }
+
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_hand_written_bulk_edit_goes_ahead_with_a_warning_when_nothing_can_be_read() {
+        for (project, warning) in [
+            (
+                false,
+                "archived versions not checked: the project of P-1 was not read",
+            ),
+            (
+                true,
+                "archived versions not checked: the versions of P were not read",
+            ),
+        ] {
+            let server = MockServer::start().await;
+            if project {
+                mount(
+                    &server,
+                    "/rest/api/3/issue/P-1",
+                    ok(json!({"id": "1", "key": "P-1", "fields": {"project": {"key": "P"}}})),
+                    1,
+                )
+                .await;
+                mount(
+                    &server,
+                    "/rest/api/3/project/P/versions",
+                    ResponseTemplate::new(403),
+                    1,
+                )
+                .await;
+            } else {
+                mount(
+                    &server,
+                    "/rest/api/3/issue/P-1",
+                    ResponseTemplate::new(404),
+                    1,
+                )
+                .await;
+            }
+
+            let edits = bulk(&[version_edit("fixVersions", "ADD", &["10"])]);
+            let (result, warned) = bulk_check(&server, edits, &["fixVersions"]).await;
+
+            result.unwrap();
+            assert_eq!(warned.len(), 1, "{warned:?}");
+            assert!(warned[0].starts_with(warning), "{warned:?}");
+        }
     }
 }

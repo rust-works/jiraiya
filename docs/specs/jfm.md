@@ -1034,7 +1034,9 @@ jiraiya jira write PROJ-123 --no-content --set-field "Fix versions=1.0,2.0"
 
 The list replaces the field's values; `[]`, `null` or an empty value empties it.
 A name the screen does not list is refused before anything is sent, unless an
-edit names an [archived version](#archived-versions) the issue holds there. A
+edit names an [archived version](#archived-versions) the issue holds there. For Fix
+versions and Affects versions, the refusal of an archived version's name says
+that it is archived. A
 name two of them share is refused too, as is an empty element. When the screen
 lists none at all, only IDs are taken. An ID the screen does not list is checked
 against all the project's components or versions, as a
@@ -1056,7 +1058,9 @@ edit can name one the issue already holds in the field: when the screen refuses 
 value there, the issue is read and the archived versions it holds are looked up
 by name too. Otherwise one is given by its ID, which a read gives beside the name
 (a name made of digits is read as an ID, so give that one as a `{name: ...}`
-mapping). What can be done with it, as seen on Jira Cloud:
+mapping). Naming any other archived version there, on a create, a clone or an
+edit, is refused, and the project's versions are read so that the refusal can say
+it is archived. What can be done with an archived version, as seen on Jira Cloud:
 
 | Write                                       | Jira                              | jiraiya, in a dry run too     |
 |---------------------------------------------|-----------------------------------|-------------------------------|
@@ -1073,7 +1077,10 @@ does, the issue is read whenever it sets either field; if it cannot be read, the
 list is sent as written, with a warning. What Jira does with an archived version
 on a transition screen or in a multi-version picker has not been seen: it is
 sent as written, as are the raw `fields` of MCP `jira_write`. A bulk edit
-refuses an archived version named for either field, even to remove it, and one
+refuses an archived version named for either field, even to remove it. One
+written as Jira's `editedFieldsInput` (`--edits`, MCP `edits`) is refused an
+archived version it sets or adds, once the first issue's project and its versions
+are read; if they cannot be, it is sent as written, with a warning. A bulk edit
 that sets, clears or removes either field warns of the archived versions the
 issues [keep](../user-guide.md#moving-issues-and-bulk-changes).
 
