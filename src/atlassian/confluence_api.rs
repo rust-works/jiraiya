@@ -144,6 +144,7 @@ use crate::atlassian::warnings;
 mod comment_kind;
 mod delete_target;
 mod rendered;
+mod restrictions;
 mod server_dc;
 mod templates;
 
@@ -3546,26 +3547,6 @@ impl ConfluenceApi {
         let response = self.client.delete(&url).await?;
         AtlassianClient::ensure_success(response).await?;
         Ok(())
-    }
-
-    /// Reads the read/update restrictions on a Confluence page.
-    ///
-    /// `GET /wiki/rest/api/content/{id}/restriction`. Returns the raw response
-    /// JSON (the restriction model is deeply nested — user/group arrays per
-    /// operation — so it is surfaced verbatim rather than reshaped).
-    pub async fn get_content_restrictions(&self, content_id: &str) -> Result<serde_json::Value> {
-        self.require_cloud("Reading Confluence page restrictions", Gap::CloudOnly)?;
-        let url = format!("{}/restriction", self.content_url(content_id)?);
-        let response = self
-            .client
-            .get_json(&url)
-            .await
-            .context("Failed to fetch Confluence content restrictions")?;
-        AtlassianClient::parse_json(
-            AtlassianClient::ensure_success(response).await?,
-            "Failed to parse Confluence content restrictions",
-        )
-        .await
     }
 
     /// `{content}/restriction/byOperation/{operation}`, after checking the
@@ -14349,28 +14330,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_content_restrictions_returns_raw_json() {
-        let server = wiremock::MockServer::start().await;
-        wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path(
-                "/wiki/rest/api/content/12345/restriction",
-            ))
-            .respond_with(
-                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                    "results": [{"operation": "read"}]
-                })),
-            )
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
-        let api = ConfluenceApi::new(client);
-        let value = api.get_content_restrictions("12345").await.unwrap();
-        assert_eq!(value["results"][0]["operation"], "read");
-    }
-
-    #[tokio::test]
     async fn grant_content_restriction_user_puts_by_operation() {
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("PUT"))
@@ -14783,33 +14742,6 @@ mod tests {
             sent(&server).await,
             ["GET /wiki/rest/api/group/picker?query=&limit=26"]
         );
-    }
-
-    /// The restriction listing carries each group's ID next to its name, and
-    /// `get_content_restrictions` passes it through.
-    #[tokio::test]
-    async fn get_content_restrictions_keeps_group_ids() {
-        let server = wiremock::MockServer::start().await;
-        wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .respond_with(
-                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                    "results": [{
-                        "operation": "update",
-                        "restrictions": {"group": {"results": [
-                            {"type": "group", "name": "devs", "id": GROUP_ID}
-                        ]}}
-                    }]
-                })),
-            )
-            .mount(&server)
-            .await;
-        let value = api_for(&server)
-            .get_content_restrictions("12345")
-            .await
-            .unwrap();
-        let group = &value["results"][0]["restrictions"]["group"]["results"][0];
-        assert_eq!(group["name"], "devs");
-        assert_eq!(group["id"], GROUP_ID);
     }
 
     #[tokio::test]

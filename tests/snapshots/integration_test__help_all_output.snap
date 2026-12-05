@@ -1267,7 +1267,7 @@ Manages read/update restrictions on Confluence pages
 Usage: restriction <COMMAND>
 
 Commands:
-  get     Shows the current restrictions on a page (mirrors the `confluence_restriction_get` MCP tool)
+  get     Shows who may view and edit a restricted page (mirrors the `confluence_restriction_get` MCP tool)
   grant   Grants a user or group a restriction for an operation (mirrors the `confluence_restriction_grant` MCP tool)
   revoke  Revokes a user's or group's restriction for an operation (mirrors the `confluence_restriction_revoke` MCP tool)
   help    Print this message or the help of the given subcommand(s)
@@ -1278,17 +1278,20 @@ Options:
 
 ================================================================================
 
-jiraiya confluence restriction get - Shows the current restrictions on a page (mirrors the `confluence_restriction_get` MCP tool)
+jiraiya confluence restriction get - Shows who may view and edit a restricted page (mirrors the `confluence_restriction_get` MCP tool)
 
-Shows the current restrictions on a page (mirrors the `confluence_restriction_get` MCP tool)
+Shows who may view and edit a restricted page (mirrors the `confluence_restriction_get` MCP tool)
 
-Usage: get <ID>
+Usage: get [OPTIONS] <ID>
 
 Arguments:
   <ID>  Confluence page (content) ID. Also takes the page's or blog post's URL
 
 Options:
-  -h, --help  Print help
+      --inherited        Also lists the view restrictions inherited from ancestors. Reads the ancestors, and the restrictions of each
+      --include-email    Includes each user's email address, where Confluence gives it
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help             Print help (see more with '--help')
 
 
 ================================================================================

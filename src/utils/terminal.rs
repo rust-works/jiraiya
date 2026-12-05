@@ -672,11 +672,6 @@ mod tests {
             "\"{yaml}\"",
             "YAML data",
         ),
-        (
-            "cli/atlassian/confluence/restriction.rs",
-            "\"{yaml}\"",
-            "YAML data",
-        ),
         ("cli/atlassian/jira/comment.rs", "\"{yaml}\"", "YAML data"),
         ("cli/atlassian/jira/clone.rs", "\"{yaml}\"", "YAML data"),
         ("cli/atlassian/jira/clone.rs", "\"{out}\"", "YAML data"),

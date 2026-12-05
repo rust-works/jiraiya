@@ -1094,6 +1094,9 @@ mod tests {
             command: ConfluenceSubcommands::Restriction(restriction::RestrictionCommand {
                 command: restriction::RestrictionSubcommands::Get(restriction::GetCommand {
                     id: "12345".to_string(),
+                    inherited: false,
+                    include_email: false,
+                    output: crate::cli::atlassian::format::OutputFormat::Table,
                 }),
             }),
             instance: crate::cli::atlassian::InstanceArg::default(),

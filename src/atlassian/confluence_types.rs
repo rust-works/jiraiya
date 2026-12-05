@@ -175,6 +175,84 @@ pub struct ConfluenceGroup {
     pub name: String,
 }
 
+/// What to read besides a content's own restrictions, and what of the users
+/// to keep. The default reads the content's own and keeps no email address.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RestrictionReadOptions {
+    /// Also read the view restrictions inherited from the content's ancestors.
+    pub inherited: bool,
+    /// Keep each user's email address, where Confluence gives it.
+    pub include_email: bool,
+}
+
+/// The view and edit restrictions of a page or other content, as
+/// `restriction get` reports them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ConfluenceRestrictions {
+    /// Content ID.
+    pub id: String,
+    /// `page`, `blogpost`, `folder`, ..., when Confluence says.
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+    /// Title, when Confluence says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// The content's own restrictions, one entry per operation Confluence
+    /// reports (`read`, `update`). An operation with no users and no groups is
+    /// not restricted here.
+    pub restrictions: Vec<ConfluenceOperationRestriction>,
+    /// The view restrictions of the ancestors that have one, from the top of
+    /// the space down. Absent unless they were asked for, and empty when no
+    /// ancestor has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inherited: Option<Vec<ConfluenceInheritedRestriction>>,
+}
+
+/// Who an operation is restricted to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ConfluenceOperationRestriction {
+    /// The operation: `read` (view) or `update` (edit).
+    pub operation: String,
+    /// The users named.
+    pub users: Vec<ConfluenceRestrictionUser>,
+    /// The groups named.
+    pub groups: Vec<ConfluenceGroup>,
+}
+
+/// The view restriction of one ancestor, which everything under it inherits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ConfluenceInheritedRestriction {
+    /// The ancestor's content ID.
+    pub id: String,
+    /// `page`, `folder`, ...
+    #[serde(rename = "type")]
+    pub content_type: String,
+    /// The ancestor's title, when Confluence says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// The users who may view it.
+    pub users: Vec<ConfluenceRestrictionUser>,
+    /// The groups who may view it.
+    pub groups: Vec<ConfluenceGroup>,
+}
+
+/// A user a restriction names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ConfluenceRestrictionUser {
+    /// Account ID, which `restriction grant` and `revoke` take.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    /// Display name, or the public name when there is none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    /// Account type, e.g. `atlassian` or `app`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_type: Option<String>,
+    /// Email address. Absent unless it was asked for and Confluence gives it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+}
+
 /// The groups `GET /wiki/rest/api/group/picker` matched.
 #[derive(Debug, Clone, Serialize)]
 pub struct ConfluenceGroupSearchResults {

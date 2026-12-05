@@ -3111,6 +3111,7 @@ jiraiya confluence watcher add --space ENG                 # every new or change
 jiraiya confluence watcher status --label release-notes    # content with a label
 
 jiraiya confluence restriction get 12345678
+jiraiya confluence restriction get 12345678 --inherited    # and what its ancestors pass down
 jiraiya confluence restriction grant 12345678 --operation update --account-id ACCOUNT_ID
 jiraiya confluence restriction grant 12345678 --operation read --group developers
 jiraiya confluence restriction revoke 12345678 --operation read --group developers
@@ -3142,8 +3143,56 @@ restriction only by its ID, so `--group` takes the group's ID or its name, and
 jiraiya looks a name up first: it must match one group's whole name (an exact
 match wins over one that differs only in case). A value shaped like a group ID
 (a UUID) is looked up as an ID, then as a name. [`group search`](#groups) lists
-names and IDs, and `restriction get` shows each group's `id` next to its
-`name`.
+names and IDs, and `restriction get` shows each group's ID next to its name.
+
+`restriction get` lists the users and groups a page's restrictions name, one per
+row, all of them however long the list. `read` restricts viewing and `update`
+editing; an operation with no user or group is not restricted on the page
+itself. It takes a blog post's or a folder's ID too. Email addresses are left
+out unless `--include-email` asks for them, and Confluence gives some users'
+only to some callers.
+
+Confluence passes view restrictions down to everything under a page or folder,
+and edit restrictions to nothing
+([Atlassian's article](https://support.atlassian.com/confluence-cloud/docs/add-or-remove-page-restrictions/)).
+`--inherited` also lists each ancestor that has a view restriction, from the top
+of the space down, in the `FROM ID`, `FROM TYPE` and `FROM TITLE` columns. To
+view the content, a user must be named, directly or through a group, by every
+view restriction listed: the content's own and each ancestor's. They are listed
+apart for that reason, and are not added together. It takes a read of the
+ancestors and one of each ancestor's restrictions, and fails, naming the
+ancestor, if one cannot be read. A blog post has no ancestors. Neither form
+shows space permissions, or says who is in a group.
+
+With `-o yaml` or `-o json` the result holds `id`, `type`, `title` and
+`restrictions`, one entry per `operation` with its `users` (`account_id`,
+`display_name`, `account_type`, and `email` with `--include-email`) and
+`groups` (`id`, `name`). `--inherited` adds `inherited`, a list of ancestors
+(`id`, `type`, `title`, `users`, `groups`), empty when none restricts viewing:
+
+```yaml
+id: '23456789'
+type: page
+title: Q3 plan
+restrictions:
+- operation: read
+  users: []
+  groups: []
+- operation: update
+  users:
+  - account_id: ACCOUNT_ID
+    display_name: Ada Lovelace
+    account_type: atlassian
+  groups: []
+inherited:
+- id: '12345678'
+  type: folder
+  title: Planning
+  users: []
+  groups:
+  - id: GROUP_ID
+    name: developers
+```
 
 The `watcher` commands take a page ID, `--space KEY` or `--label NAME`, one of
 the three. Confluence watches a space by its key, not its ID. There is no command that lists all of a page's watchers; `watcher

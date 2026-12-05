@@ -1148,6 +1148,12 @@ These behave as the CLI does:
   `not_present` (an empty list is left out), and succeeds, sending nothing, when
   none of them is there. It tries every label that is there; if any cannot be
   removed, the error says which were removed and which were not.
+- `confluence_restriction_get` returns `id`, `type`, `title` and
+  `restrictions` (per `operation`, the `users` and `groups` named), not
+  Confluence's response, and leaves out email addresses unless
+  `include_email: true`. `inherited: true` adds `inherited`, the view
+  restrictions of each ancestor that has one, as `confluence restriction get
+  --inherited` does.
 - `confluence_restriction_revoke` reads whether the restriction is in place
   first. When it is not, nothing is sent, and the result adds `changed: false`
   and a `message` to `status: ok`. A user is not looked up, so an account ID

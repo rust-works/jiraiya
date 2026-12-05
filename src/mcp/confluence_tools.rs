@@ -40,7 +40,8 @@ use crate::atlassian::confluence_types::{
     check_page_title, ChildPage, CommentKind, ConfluenceAttachmentPage, ConfluenceComment,
     ConfluenceContentType, ConfluenceLongTask, ConfluenceSpacePage, ContentParent, CopiedPage,
     CopyDestination, CopyItem, CopyOptions, CrossSpaceMove, MovePosition, NewFolder, PageStatus,
-    PageSummaryPage, SearchExcerpt, TitleOptions, WatchTarget, PAGE_CONTENT_TYPE,
+    PageSummaryPage, RestrictionReadOptions, SearchExcerpt, TitleOptions, WatchTarget,
+    PAGE_CONTENT_TYPE,
 };
 use crate::atlassian::confluence_write::{
     check_target, describes_other_target, name_refused_target, no_new_version_message,
@@ -523,6 +524,15 @@ pub struct ConfluenceSpaceGetParams {
 pub struct ConfluenceRestrictionGetParams {
     /// Confluence page (content) ID.
     pub content_id: String,
+    /// When true, also return as `inherited` the view restrictions of the
+    /// ancestors that have one. Reads the ancestors, and the restrictions of
+    /// each. Defaults to `false`.
+    #[serde(default)]
+    pub inherited: bool,
+    /// When true, include each user's email address, where Confluence gives
+    /// it. Defaults to `false`.
+    #[serde(default)]
+    pub include_email: bool,
 }
 
 /// Parameters for the `confluence_restriction_grant` tool.
@@ -3563,9 +3573,17 @@ impl JiraiyaServer {
 
     /// Tool: show a Confluence page's restrictions.
     #[tool(
-        description = "Show the read/update restrictions on a Confluence page. Returns the raw \
-                       restriction JSON as YAML (the model is deeply nested — user/group arrays \
-                       per operation; each group has its `id` and `name`). Mirrors \
+        description = "Show who may view and edit a restricted Confluence page, blog post or \
+                       folder. Returns YAML with `id`, `type`, `title` and `restrictions`: per \
+                       `operation` (`read` restricts viewing, `update` editing) the `users` \
+                       (`account_id`, `display_name`, `account_type`) and `groups` (`id`, \
+                       `name`) named; with none it is not restricted on the content itself. \
+                       With `inherited: true`, `inherited` lists each ancestor that has a view \
+                       restriction, from the top of the space down (`id`, `type`, `title`, \
+                       `users`, `groups`): view restrictions pass down to everything under a \
+                       page or folder, edit restrictions do not, and a user must be named by \
+                       each one listed to view the content. Space permissions are not shown. \
+                       Email addresses are left out unless `include_email: true`. Mirrors \
                        `jiraiya confluence restriction get`.",
         annotations(
             title = "Show Confluence page restrictions",
@@ -3582,8 +3600,14 @@ impl JiraiyaServer {
         let yaml = (async {
             let (client, _url) = create_client()?;
             let api = ConfluenceApi::new(client);
-            let value = api.get_content_restrictions(&params.content_id).await?;
-            to_yaml(&value)
+            let options = RestrictionReadOptions {
+                inherited: params.inherited,
+                include_email: params.include_email,
+            };
+            let restrictions = api
+                .get_content_restrictions(&params.content_id, options)
+                .await?;
+            to_yaml(&restrictions)
         })
         .await
         .map_err(tool_error)?;
@@ -15548,28 +15572,123 @@ mod tests {
         assert!(error.message.contains("404"), "{}", error.message);
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn confluence_restriction_get_handler_success() {
-        let _lock = env_lock();
-        let srv = wiremock::MockServer::start().await;
+    /// One page restricted for viewing to one user, under a folder that
+    /// restricts viewing to a group.
+    async fn mount_restricted_tree(srv: &wiremock::MockServer) {
+        let list = |results: serde_json::Value| serde_json::json!({"results": results});
+        for (id, content_type, users, groups) in [
+            (
+                "12345",
+                "page",
+                serde_json::json!([{
+                    "accountId": "acc-1",
+                    "displayName": "Ada",
+                    "email": "ada@example.com"
+                }]),
+                serde_json::json!([]),
+            ),
+            (
+                "9",
+                "folder",
+                serde_json::json!([]),
+                serde_json::json!([{"id": "g-1", "name": "devs"}]),
+            ),
+        ] {
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(format!(
+                    "/wiki/rest/api/content/{id}/restriction"
+                )))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(list(
+                    serde_json::json!([{
+                        "operation": "read",
+                        "restrictions": {"user": list(users), "group": list(groups)},
+                        "content": {"type": content_type, "title": format!("Title {id}")}
+                    }]),
+                )))
+                .mount(srv)
+                .await;
+        }
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path(
-                "/wiki/rest/api/content/12345/restriction",
+                "/wiki/api/v2/pages/12345/ancestors",
             ))
             .respond_with(
                 wiremock::ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({"results": [{"operation": "read"}]})),
+                    .set_body_json(list(serde_json::json!([{"id": "9", "type": "folder"}]))),
             )
-            .mount(&srv)
+            .mount(srv)
             .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_restriction_get_handler_returns_no_email() {
+        let _lock = env_lock();
+        let srv = wiremock::MockServer::start().await;
+        mount_restricted_tree(&srv).await;
+        let _env = EnvGuard::set(&srv.uri());
+        let result = make_server()
+            .confluence_restriction_get(Parameters(
+                serde_json::from_value(serde_json::json!({"content_id": "12345"})).unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert!(!result.is_error.unwrap_or(false));
+        let text = result_text(&result);
+        assert!(text.contains("account_id: acc-1"), "{text}");
+        assert!(text.contains("display_name: Ada"), "{text}");
+        assert!(!text.contains("ada@example.com"), "{text}");
+        assert!(!text.contains("inherited"), "{text}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_restriction_get_handler_returns_inherited_and_email_when_asked() {
+        let _lock = env_lock();
+        let srv = wiremock::MockServer::start().await;
+        mount_restricted_tree(&srv).await;
         let _env = EnvGuard::set(&srv.uri());
         let result = make_server()
             .confluence_restriction_get(Parameters(ConfluenceRestrictionGetParams {
                 content_id: "12345".to_string(),
+                inherited: true,
+                include_email: true,
             }))
             .await
             .unwrap();
-        assert!(!result.is_error.unwrap_or(false));
+        let value: serde_json::Value = serde_norway::from_str(&result_text(&result)).unwrap();
+        assert_eq!(
+            value["restrictions"][0]["users"][0]["email"],
+            "ada@example.com"
+        );
+        assert_eq!(
+            value["inherited"],
+            serde_json::json!([{
+                "id": "9",
+                "type": "folder",
+                "title": "Title 9",
+                "users": [],
+                "groups": [{"id": "g-1", "name": "devs"}]
+            }])
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_restriction_get_handler_maps_errors() {
+        let _lock = env_lock();
+        let srv = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(wiremock::ResponseTemplate::new(404).set_body_string("Not Found"))
+            .mount(&srv)
+            .await;
+        let _env = EnvGuard::set(&srv.uri());
+        let error = make_server()
+            .confluence_restriction_get(Parameters(ConfluenceRestrictionGetParams {
+                content_id: "12345".to_string(),
+                inherited: false,
+                include_email: false,
+            }))
+            .await
+            .unwrap_err();
+        assert!(error.message.contains("404"), "{}", error.message);
     }
 
     #[tokio::test(flavor = "current_thread")]

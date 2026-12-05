@@ -2,10 +2,15 @@
 
 use std::io::{self, BufRead, Write};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::atlassian::confluence_api::{ConfluenceApi, ResolvedRestriction};
+use crate::atlassian::confluence_types::{
+    ConfluenceContentType, ConfluenceGroup, ConfluenceInheritedRestriction,
+    ConfluenceRestrictionUser, ConfluenceRestrictions, RestrictionReadOptions,
+};
+use crate::cli::atlassian::format::{write_listing, Cell, Column, Listing, OutputFormat, Table};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
@@ -22,7 +27,11 @@ pub struct RestrictionCommand {
 /// Restriction subcommands.
 #[derive(Subcommand)]
 pub enum RestrictionSubcommands {
-    /// Shows the current restrictions on a page (mirrors the `confluence_restriction_get` MCP tool).
+    /// Shows who may view and edit a restricted page (mirrors the `confluence_restriction_get` MCP tool).
+    ///
+    /// Lists the users and groups its restrictions name: `read` restricts viewing and `update` editing, and an operation with no user or group is not restricted on the page itself. Takes a blog post or a folder, too. Email addresses are left out unless `--include-email`.
+    ///
+    /// Confluence passes view restrictions, not edit restrictions, down to everything under a page or folder. `--inherited` also lists each ancestor that has a view restriction, from the top of the space down. To view the content, a user must be named, directly or through a group, by each view restriction listed. Space permissions apply as well, and are not shown.
     Get(GetCommand),
     /// Grants a user or group a restriction for an operation (mirrors the `confluence_restriction_grant` MCP tool).
     Grant(SubjectCommand),
@@ -67,18 +76,139 @@ pub struct GetCommand {
     /// Confluence page (content) ID. Also takes the page's or blog post's URL.
     #[arg(value_parser = pasted_url::content_id)]
     pub id: String,
+
+    /// Also lists the view restrictions inherited from ancestors. Reads the
+    /// ancestors, and the restrictions of each.
+    #[arg(long)]
+    pub inherited: bool,
+
+    /// Includes each user's email address, where Confluence gives it.
+    #[arg(long)]
+    pub include_email: bool,
+
+    /// Output format.
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table)]
+    pub output: OutputFormat,
 }
 
 impl GetCommand {
     async fn execute(self) -> Result<()> {
         let (client, _instance_url) = create_client()?;
         let api = ConfluenceApi::new(client);
-        let value = api.get_content_restrictions(&self.id).await?;
-        let yaml =
-            terminal::stdout_yaml(&value).context("Failed to serialize restrictions as YAML")?;
-        print!("{yaml}");
-        Ok(())
+        self.run(&api, &mut io::stdout()).await
     }
+
+    /// Reads the restrictions with the given API and writes them to `out`.
+    async fn run(&self, api: &ConfluenceApi, out: &mut (dyn Write + Send)) -> Result<()> {
+        let options = RestrictionReadOptions {
+            inherited: self.inherited,
+            include_email: self.include_email,
+        };
+        let result = api.get_content_restrictions(&self.id, options).await?;
+        write_listing(&result, &self.output, out, || restrictions_listing(&result))
+    }
+}
+
+/// Restrictions as a listing of one user or group per row: the content's own,
+/// then those it inherits, each naming the ancestor it comes from.
+fn restrictions_listing(result: &ConfluenceRestrictions) -> Listing {
+    let mut table = Table::new([
+        Column::new("OPERATION"),
+        Column::new("TYPE"),
+        Column::new("NAME"),
+        Column::new("ID"),
+        Column::new("EMAIL").when_filled(),
+        Column::new("FROM ID").when_filled(),
+        Column::new("FROM TYPE").when_filled(),
+        Column::new("FROM TITLE").when_filled(),
+    ]);
+    let mut rows = 0;
+    for own in &result.restrictions {
+        rows += push_subjects(&mut table, &own.operation, &own.users, &own.groups, None);
+    }
+    let mut inherited_rows = 0;
+    for from in result.inherited.iter().flatten() {
+        inherited_rows += push_subjects(&mut table, "read", &from.users, &from.groups, Some(from));
+    }
+    rows += inherited_rows;
+
+    // Only content of the page tree has ancestors to inherit from.
+    let in_tree = result.is_in_page_tree();
+    let noun = match result.content_type.as_deref() {
+        Some(content_type) if content_type == ConfluenceContentType::BlogPost.as_str() => {
+            ConfluenceContentType::BlogPost.noun()
+        }
+        Some(content_type) => content_type,
+        None => "content",
+    };
+    let content = terminal::line(&format!("{noun} {}", result.id));
+    if rows == 0 {
+        let empty = match &result.inherited {
+            _ if !in_tree => format!("No restrictions on {content}."),
+            Some(_) => format!("No restrictions on {content}, and none inherited."),
+            None => format!(
+                "No restrictions on {content} itself. View restrictions of its ancestors are not \
+                 shown: add --inherited."
+            ),
+        };
+        return Listing::new(table).empty_text(empty);
+    }
+    let hint = match &result.inherited {
+        _ if !in_tree => None,
+        None => Some("View restrictions of ancestors are not shown: add --inherited."),
+        Some(_) if inherited_rows == 0 => Some("No view restriction is inherited."),
+        Some(_) => None,
+    };
+    // The hint is for a reader of the table, so `csv` and `plain` do not
+    // repeat it on stderr.
+    match hint {
+        Some(hint) => {
+            let text = format!("{}\n{hint}\n", table.text());
+            Listing::new(table).text(text)
+        }
+        None => Listing::new(table),
+    }
+}
+
+/// Adds a row for each user and group an `operation` is restricted to, on the
+/// content itself or on the ancestor `from`, and returns how many.
+fn push_subjects(
+    table: &mut Table,
+    operation: &str,
+    users: &[ConfluenceRestrictionUser],
+    groups: &[ConfluenceGroup],
+    from: Option<&ConfluenceInheritedRestriction>,
+) -> usize {
+    let from_cells = || {
+        [
+            Cell::optional(from.map(|from| &from.id)),
+            Cell::optional(from.map(|from| &from.content_type)),
+            Cell::optional(from.and_then(|from| from.title.as_ref())),
+        ]
+    };
+    for user in users {
+        let mut row = vec![
+            Cell::new(operation),
+            Cell::new("user"),
+            Cell::optional(user.display_name.as_ref()),
+            Cell::optional(user.account_id.as_ref()),
+            Cell::optional(user.email.as_ref()),
+        ];
+        row.extend(from_cells());
+        table.push(row);
+    }
+    for group in groups {
+        let mut row = vec![
+            Cell::new(operation),
+            Cell::new("group"),
+            Cell::new(&group.name),
+            Cell::new(&group.id),
+            Cell::optional(None::<&str>),
+        ];
+        row.extend(from_cells());
+        table.push(row);
+    }
+    users.len() + groups.len()
 }
 
 /// The page, operation and user or group of a grant or revocation.
@@ -261,16 +391,6 @@ mod tests {
     }
 
     #[test]
-    fn restriction_command_get_variant() {
-        let cmd = RestrictionCommand {
-            command: RestrictionSubcommands::Get(GetCommand {
-                id: "12345".to_string(),
-            }),
-        };
-        assert!(matches!(cmd.command, RestrictionSubcommands::Get(_)));
-    }
-
-    #[test]
     fn restriction_command_grant_variant() {
         let cmd = RestrictionCommand {
             command: RestrictionSubcommands::Grant(SubjectCommand {
@@ -289,25 +409,251 @@ mod tests {
         assert_eq!(RestrictionOperation::Update.as_str(), "update");
     }
 
+    fn get(inherited: bool, include_email: bool, output: OutputFormat) -> GetCommand {
+        GetCommand {
+            id: "12345".to_string(),
+            inherited,
+            include_email,
+            output,
+        }
+    }
+
+    /// One content's restrictions: these view and edit users, and edit groups.
+    fn restrictions_body(
+        content_type: &str,
+        title: &str,
+        view: serde_json::Value,
+        edit: serde_json::Value,
+        edit_groups: serde_json::Value,
+    ) -> serde_json::Value {
+        let content = serde_json::json!({"type": content_type, "title": title});
+        let entry = |operation: &str, users: &serde_json::Value, groups: &serde_json::Value| {
+            serde_json::json!({
+                "operation": operation,
+                "restrictions": {"user": {"results": users}, "group": {"results": groups}},
+                "content": content
+            })
+        };
+        serde_json::json!({"results": [
+            entry("read", &view, &serde_json::json!([])),
+            entry("update", &edit, &edit_groups)
+        ]})
+    }
+
+    fn ada() -> serde_json::Value {
+        serde_json::json!({
+            "accountId": "acc-1",
+            "accountType": "atlassian",
+            "displayName": "Ada",
+            "email": "ada@example.com"
+        })
+    }
+
+    async fn mount_get(server: &wiremock::MockServer, path: &str, body: serde_json::Value) {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(path))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(body))
+            .mount(server)
+            .await;
+    }
+
+    /// Runs `command` against `server` and returns what it writes.
+    async fn run_get(server: &wiremock::MockServer, command: GetCommand) -> String {
+        let client =
+            crate::atlassian::client::AtlassianClient::new(&server.uri(), "u@t.com", "tok")
+                .unwrap();
+        let mut out = Vec::<u8>::new();
+        command
+            .run(&ConfluenceApi::new(client), &mut out)
+            .await
+            .unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    /// A page whose editing is restricted to Ada and a group, under a folder
+    /// that restricts viewing to Ada.
+    async fn restricted_page() -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        let none = || serde_json::json!([]);
+        mount_get(
+            &server,
+            "/wiki/rest/api/content/12345/restriction",
+            restrictions_body(
+                "page",
+                "Leaf",
+                none(),
+                serde_json::json!([ada()]),
+                serde_json::json!([{"id": "g-1", "name": "devs"}]),
+            ),
+        )
+        .await;
+        mount_get(
+            &server,
+            "/wiki/api/v2/pages/12345/ancestors",
+            serde_json::json!({"results": [{"id": "9", "type": "folder"}]}),
+        )
+        .await;
+        mount_get(
+            &server,
+            "/wiki/rest/api/content/9/restriction",
+            restrictions_body(
+                "folder",
+                "Plans",
+                serde_json::json!([ada()]),
+                none(),
+                none(),
+            ),
+        )
+        .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn get_table_lists_own_restrictions_and_says_ancestors_are_not_shown() {
+        let server = restricted_page().await;
+        let out = run_get(&server, get(false, false, OutputFormat::Table)).await;
+        assert_eq!(
+            out,
+            "OPERATION  TYPE   NAME  ID\n\
+             ---------  -----  ----  --\n\
+             update     user   Ada   acc-1\n\
+             update     group  devs  g-1\n\
+             \n\
+             View restrictions of ancestors are not shown: add --inherited.\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_table_names_the_ancestor_a_restriction_comes_from() {
+        let server = restricted_page().await;
+        let out = run_get(&server, get(true, true, OutputFormat::Table)).await;
+        assert_eq!(
+            out,
+            "OPERATION  TYPE   NAME  ID     EMAIL            FROM ID  FROM TYPE  FROM TITLE\n\
+             ---------  -----  ----  -----  ---------------  -------  ---------  ----------\n\
+             update     user   Ada   acc-1  ada@example.com  -        -          -\n\
+             update     group  devs  g-1    -                -        -          -\n\
+             read       user   Ada   acc-1  ada@example.com  9        folder     Plans\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_shows_no_email_in_any_format_unless_asked() {
+        let server = restricted_page().await;
+        for output in [
+            OutputFormat::Table,
+            OutputFormat::Json,
+            OutputFormat::Yaml,
+            OutputFormat::Yamls,
+            OutputFormat::Jsonl,
+            OutputFormat::Csv,
+            OutputFormat::Plain,
+        ] {
+            let out = run_get(&server, get(true, false, output.clone())).await;
+            assert!(out.contains("acc-1"), "{output:?}: {out}");
+            assert!(!out.contains("ada@example.com"), "{output:?}: {out}");
+            let out = run_get(&server, get(true, true, output.clone())).await;
+            assert!(out.contains("ada@example.com"), "{output:?}: {out}");
+        }
+    }
+
+    #[tokio::test]
+    async fn get_csv_has_the_same_columns_whatever_comes_back() {
+        let server = restricted_page().await;
+        let out = run_get(&server, get(false, false, OutputFormat::Csv)).await;
+        assert_eq!(
+            out,
+            "OPERATION,TYPE,NAME,ID,EMAIL,FROM ID,FROM TYPE,FROM TITLE\r\n\
+             update,user,Ada,acc-1,,,,\r\n\
+             update,group,devs,g-1,,,,\r\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_table_says_what_an_empty_listing_leaves_out() {
+        for (content_type, inherited, expected) in [
+            (
+                "page",
+                false,
+                "No restrictions on page 12345 itself. View restrictions of its ancestors are \
+                 not shown: add --inherited.\n",
+            ),
+            (
+                "page",
+                true,
+                "No restrictions on page 12345, and none inherited.\n",
+            ),
+            ("blogpost", false, "No restrictions on blog post 12345.\n"),
+            ("blogpost", true, "No restrictions on blog post 12345.\n"),
+            ("comment", false, "No restrictions on comment 12345.\n"),
+        ] {
+            let server = wiremock::MockServer::start().await;
+            let none = || serde_json::json!([]);
+            mount_get(
+                &server,
+                "/wiki/rest/api/content/12345/restriction",
+                restrictions_body(content_type, "T", none(), none(), none()),
+            )
+            .await;
+            mount_get(
+                &server,
+                "/wiki/api/v2/pages/12345/ancestors",
+                serde_json::json!({"results": []}),
+            )
+            .await;
+            let out = run_get(&server, get(inherited, false, OutputFormat::Table)).await;
+            assert_eq!(out, expected, "{content_type} {inherited}");
+        }
+    }
+
+    #[tokio::test]
+    async fn get_table_says_when_nothing_is_inherited() {
+        let server = wiremock::MockServer::start().await;
+        let none = || serde_json::json!([]);
+        mount_get(
+            &server,
+            "/wiki/rest/api/content/12345/restriction",
+            restrictions_body("page", "T", serde_json::json!([ada()]), none(), none()),
+        )
+        .await;
+        mount_get(
+            &server,
+            "/wiki/api/v2/pages/12345/ancestors",
+            serde_json::json!({"results": []}),
+        )
+        .await;
+        let out = run_get(&server, get(true, false, OutputFormat::Table)).await;
+        assert!(
+            out.ends_with("\n\nNo view restriction is inherited.\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn restrictions_listing_names_content_of_an_unsaid_type() {
+        let result = ConfluenceRestrictions {
+            id: "7".to_string(),
+            content_type: None,
+            title: None,
+            restrictions: Vec::new(),
+            inherited: Some(Vec::new()),
+        };
+        assert_eq!(
+            restrictions_listing(&result).table_view(),
+            "No restrictions on content 7, and none inherited.\n"
+        );
+    }
+
     // ── execute() end-to-end (drives create_client + the API call) ──
 
     #[tokio::test]
     async fn get_execute_prints_restrictions() {
         use crate::test_support::atlassian_env::AtlassianEnvGuard;
-        let server = wiremock::MockServer::start().await;
-        wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path(
-                "/wiki/rest/api/content/12345/restriction",
-            ))
-            .respond_with(
-                wiremock::ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({"results": [{"operation": "read"}]})),
-            )
-            .mount(&server)
-            .await;
+        let server = restricted_page().await;
         let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
-        GetCommand {
-            id: "12345".to_string(),
+        // Routed through the parent so the `Get` dispatch arm is covered too.
+        RestrictionCommand {
+            command: RestrictionSubcommands::Get(get(true, false, OutputFormat::Json)),
         }
         .execute()
         .await

@@ -43,8 +43,8 @@ use crate::atlassian::confluence_types::{
     ConfluenceSpacePage, PageSummaryPage,
 };
 use crate::atlassian::confluence_types::{
-    ConfluenceGroupSearchResults, ConfluenceSearchResults, ConfluenceUserGetResults,
-    ConfluenceUserSearchResults,
+    ConfluenceGroupSearchResults, ConfluenceRestrictions, ConfluenceSearchResults,
+    ConfluenceUserGetResults, ConfluenceUserSearchResults,
 };
 use crate::atlassian::jira_types::{
     AgileBoardConfig, AgileBoardList, AgileEpicList, AgileIssueResults, AgileSprint,
@@ -710,6 +710,12 @@ impl JsonlSerialize for ConfluenceUserSearchResults {
 impl JsonlSerialize for ConfluenceGroupSearchResults {
     fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
         write_items_jsonl(self.groups.iter(), out)
+    }
+}
+
+impl JsonlSerialize for ConfluenceRestrictions {
+    fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
+        write_scalar_jsonl(self, out)
     }
 }
 
