@@ -210,11 +210,12 @@ impl JiraiyaServer {
     #[tool(
         description = "Suggest values for a field in a JQL query, such as `status`, `labels` or \
                        `assignee`. Returns YAML: each `value` (as a query writes it, quoted \
-                       where needed; an account ID for a field that holds people) and its \
-                       `display_name`. Jira Cloud gives 15 at most and does not say whether \
-                       there are others: narrow them with `text`. An empty list also means a \
-                       field Jira does not know or that offers none. Mirrors `jiraiya jira jql \
-                       suggest`.",
+                       where needed; for a field that holds people an account ID, or a user \
+                       name on Server and Data Center) and its `display_name`. Jira Cloud \
+                       gives 15 at most and does not say whether there are others: narrow \
+                       them with `text`. An empty list means that nothing matches `text`, or \
+                       that Jira does not know the field or has no values for it. Mirrors \
+                       `jiraiya jira jql suggest`.",
         annotations(
             title = "Suggest JQL values",
             read_only_hint = true,

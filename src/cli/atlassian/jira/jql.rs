@@ -42,9 +42,10 @@ pub enum JqlSubcommands {
     /// Suggests values for a field in a JQL query (mirrors the `jira_jql_suggest` MCP tool).
     ///
     /// VALUE is what to put in the query, quoted where it needs to be. For a
-    /// field that holds people it is an account ID, with the person's name
-    /// beside it. Jira Cloud gives 15 suggestions at most and does not say
-    /// whether there are others: narrow them with TEXT. It gives none for a
+    /// field that holds people it is an account ID (a user name on Server and
+    /// Data Center), with the person's name beside it. Jira Cloud gives 15
+    /// suggestions at most and does not say whether there are others: narrow
+    /// them with TEXT. It gives none when TEXT matches nothing, and for a
     /// field that it does not know or that offers no suggestions.
     Suggest(SuggestCommand),
 }
@@ -189,7 +190,10 @@ async fn run_jql_suggest(
     output: &OutputFormat,
 ) -> Result<()> {
     let suggestions = client.get_jql_suggestions(field, text).await?;
-    print_listing(&suggestions, output, || suggestions_listing(&suggestions))
+    let narrowed = text.is_some_and(|text| !text.trim().is_empty());
+    print_listing(&suggestions, output, || {
+        suggestions_listing(&suggestions, narrowed)
+    })
 }
 
 /// Jira's errors and then its warnings, one to a row.
@@ -250,18 +254,23 @@ fn functions_listing(functions: &[JqlFunction]) -> Listing {
         .empty_text("No functions found.")
 }
 
-/// The suggested values as a listing.
-fn suggestions_listing(suggestions: &[JqlSuggestion]) -> Listing {
+/// The suggested values as a listing. `narrowed` says text was given, which
+/// may be why there are none.
+fn suggestions_listing(suggestions: &[JqlSuggestion], narrowed: bool) -> Listing {
     let rows = suggestions.iter().map(|suggestion| {
         vec![
             Cell::new(&suggestion.value),
             Cell::new(&suggestion.display_name),
         ]
     });
-    Listing::new(Table::new(["VALUE", "NAME"]).rows(rows)).empty_text(
+    let empty = if narrowed {
+        "No suggestions match the text. Jira also gives none for a field it does not know \
+         or that offers none: see `jira jql fields`."
+    } else {
         "No suggestions. Jira gives none for a field it does not know or that offers none: \
-         see `jira jql fields`.",
-    )
+         see `jira jql fields`."
+    };
+    Listing::new(Table::new(["VALUE", "NAME"]).rows(rows)).empty_text(empty)
 }
 
 #[cfg(test)]
@@ -346,9 +355,14 @@ mod tests {
 
     #[test]
     fn no_suggestions_says_where_to_look() {
-        let empty = suggestions_listing(&[]).table_view();
-        assert!(empty.starts_with("No suggestions."), "{empty}");
-        assert!(empty.contains("jira jql fields"), "{empty}");
+        for (narrowed, start) in [
+            (false, "No suggestions."),
+            (true, "No suggestions match the text."),
+        ] {
+            let empty = suggestions_listing(&[], narrowed).table_view();
+            assert!(empty.starts_with(start), "{empty}");
+            assert!(empty.contains("jira jql fields"), "{empty}");
+        }
     }
 
     #[tokio::test]

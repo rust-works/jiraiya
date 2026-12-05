@@ -767,7 +767,8 @@ Error: Jira rejected the JQL query: Field 'bogus' does not exist or you do not h
 Jira's search itself answers such a query with no issues (and a count of 0),
 and a query like `project = PROJ OR bogus = 1` with the unknown clause dropped.
 The check costs one more request per search. A user or label that matches
-nothing is not an error: Jira's check does not report it. If the check itself
+nothing is not an error: this check does not report it
+([`jira jql check`](#writing-jql) warns of such a user). If the check itself
 fails, the search runs as before, with a warning. `jira bulk --jql` and the MCP
 `jira_search` and bulk tools check their query the same way. Server and Data
 Center have no parse endpoint, so there the query is sent as before; their
@@ -809,11 +810,13 @@ any case.
 
 `jql suggest FIELD [TEXT]` lists values for a field, written as a query takes
 them, quoted where they need to be. `FIELD` is a field as `jql fields` writes it
-(`status`, `cf[10016]`). For a field that holds people the value is an account ID,
-shown beside the person's name. Jira Cloud gives 15 values at most and does not
-say whether there are others, so narrow them with `TEXT`, which Jira usually
-matches against the start of a value. No suggestions also means a field Jira
-does not know, or one that offers none.
+(`status`, `cf[10016]`, `'"Epic Status"'`), with or without its quotes. For a
+field that holds people the value is an account ID (a user name on Server and
+Data Center), shown beside the person's name. Jira Cloud gives 15 values at most
+and does not say whether there are others, so narrow them with `TEXT`, which
+Jira usually matches against the start of a value. There are no suggestions when
+nothing matches `TEXT`, and for a field Jira does not know or one that offers
+none.
 
 ### Saved filters
 
