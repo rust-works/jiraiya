@@ -497,6 +497,19 @@ fn number_in(id: &str) -> Option<&str> {
     Some(if trimmed.is_empty() { "0" } else { trimmed })
 }
 
+/// Whether `value`, given for an ID, is a name instead: it has a letter, in any
+/// script.
+fn is_name(value: &str) -> bool {
+    value.chars().any(char::is_alphabetic)
+}
+
+/// Whether `id`, a version ID given in a bulk edit, is looked for among the
+/// project's: a number or a name. Any other spelling is left to Jira, which
+/// takes some (a blank beside a good ID, `-1` for none).
+fn is_checked(id: &str) -> bool {
+    number_in(id).is_some() || is_name(id)
+}
+
 /// The entries of `edits`, a bulk edit's `editedFieldsInput`, that Jira applies
 /// to the fields of [`ARCHIVE_BOUND`] that `actions` (its `selectedActions`)
 /// names: of those for one field, only the last (seen live on Cloud).
@@ -563,10 +576,11 @@ fn archive_bound_name(id: &str) -> &'static str {
 }
 
 /// The component IDs that `edits`, a bulk edit's `editedFieldsInput`, adds,
-/// removes or sets, when `actions` (its `selectedActions`) names Components.
-/// `None` stands for a value that is not one of the spellings of a number Jira
-/// takes for an ID (seen live on Cloud). `REMOVE_ALL` gives none: Jira takes it
-/// with an ID that no component has.
+/// removes or sets, when `actions` (its `selectedActions`) names Components. A
+/// number is given as [`number_in`] reads it and a name without the spaces
+/// around it; `None` stands for any other value, among them spellings Jira takes
+/// (seen live on Cloud). `REMOVE_ALL` gives none: Jira takes it with an ID that
+/// no component has.
 fn bulk_components(edits: &serde_json::Value, actions: &[String]) -> Vec<Option<String>> {
     let Some(entry) = edits.get("multiselectComponents") else {
         return Vec::new();
@@ -587,7 +601,12 @@ fn bulk_components(edits: &serde_json::Value, actions: &[String]) -> Vec<Option<
         .into_iter()
         .flatten()
         .map(|component| match component.get("componentId")? {
-            serde_json::Value::String(id) => number_in(id.trim()).map(str::to_string),
+            serde_json::Value::String(id) => {
+                let id = id.trim();
+                number_in(id)
+                    .or_else(|| is_name(id).then_some(id))
+                    .map(str::to_string)
+            }
             serde_json::Value::Number(id) => id.as_u64().map(|id| id.to_string()),
             _ => None,
         })
@@ -597,20 +616,18 @@ fn bulk_components(edits: &serde_json::Value, actions: &[String]) -> Vec<Option<
 /// Refuses a version ID that `given`, the entries of a bulk edit, name and that
 /// is none of `versions`, those of `project`: Jira refuses the whole edit,
 /// whatever the operation and however many good IDs stand beside it (seen live
-/// on Cloud). A number is looked for, and so is a value with a letter in it,
-/// which is a name written for an ID; any other spelling is left to Jira, which
-/// takes some (a blank beside a good ID, `-1` for none). Then refuses an
-/// archived version that is set or added.
+/// on Cloud). Only the values [`is_checked`] picks are looked for. Then refuses
+/// an archived version that is set or added.
 fn check_bulk_versions(
     project: &str,
     given: &[BulkVersions<'_>],
     versions: &[JiraProjectVersion],
 ) -> Result<()> {
     for entry in given {
-        let unknown = entry.ids.iter().find(|id| {
-            (number_in(id).is_some() || id.contains(|c: char| c.is_ascii_alphabetic()))
-                && !versions.iter().any(|v| v.id == **id)
-        });
+        let unknown = entry
+            .ids
+            .iter()
+            .find(|id| is_checked(id) && !versions.iter().any(|v| v.id == **id));
         if let Some(id) = unknown {
             bail!(
                 "Cannot change field \"{}\" ({}) in a bulk edit: project {project} has no version \
@@ -645,10 +662,11 @@ fn check_bulk_versions(
 }
 
 /// Checks `given`, the component IDs of a bulk edit as [`bulk_components`]
-/// reads them, against `known`, those of `project`. When none given is one of
-/// them, Jira refuses the edit. When some are, it ignores an ID that no
-/// component has and refuses one of another project (both seen live on Cloud),
-/// which the project's list cannot tell apart, so that is only warned of.
+/// reads them, against `known`, those of `project`. Jira refuses the edit for a
+/// name, and when every ID given is a number that is none of them. Beside
+/// another value, it ignores an ID that no component has and refuses one of
+/// another project (all seen live on Cloud), which the project's list cannot
+/// tell apart, so that is only warned of.
 fn check_bulk_components(
     project: &str,
     given: &[Option<String>],
@@ -674,6 +692,13 @@ fn check_bulk_components(
         "`jira component list --project {project}` (MCP: `jira_component_list`) lists the \
          project's components and their IDs"
     );
+    if let Some(name) = unknown.iter().find(|id| is_name(id)) {
+        bail!(
+            "Cannot change field \"Components\" (components) in a bulk edit: project {project} \
+             has no component with the ID {name:?}, and Jira refuses a bulk edit that gives a name \
+             for a component ID. {listing}"
+        );
+    }
     if unknown.len() == given.len() {
         bail!(
             "Cannot change field \"Components\" (components) in a bulk edit: project {project} \
@@ -683,7 +708,8 @@ fn check_bulk_components(
     }
     warnings::report(format!(
         "project {project} has no component with the ID {ids}: Jira ignores one that no \
-         component has, and refuses the edit for one of another project. {listing}"
+         component has when it can use another value, and refuses the edit for one of another \
+         project. {listing}"
     ));
     Ok(())
 }
@@ -692,8 +718,8 @@ fn check_bulk_components(
 /// `selectedActions` as written by hand, when Jira would refuse the whole edit
 /// for what they give in Fix versions, Affects versions or Components: a
 /// version ID that is none of the project's ([`check_bulk_versions`]), an
-/// archived version set or added, or component IDs of which none is the
-/// project's ([`check_bulk_components`]). Removing an archived version is left
+/// archived version set or added, a component name, or component IDs of which
+/// none is the project's ([`check_bulk_components`]). Removing an archived version is left
 /// to Jira, which in a company-managed project completes the task and keeps the
 /// version, so it is warned of instead ([`warn_of_bulk_kept_versions`]).
 ///
@@ -712,7 +738,7 @@ pub(crate) async fn check_bulk_ids(
     actions: &[String],
 ) -> Result<()> {
     let versions: Vec<BulkVersions<'_>> = bulk_versions(edits, actions)
-        .filter(|entry| !entry.ids.is_empty())
+        .filter(|entry| entry.ids.iter().any(|id| is_checked(id)))
         .collect();
     let components = bulk_components(edits, actions);
     let asked = !versions.is_empty() || components.iter().any(Option::is_some);
@@ -1986,6 +2012,8 @@ mod tests {
         for (written, shown) in [
             (json!("1.0 final"), "1.0 final"),
             (json!("v1"), "v1"),
+            // A name in another script.
+            (json!("\u{432}1"), "\u{432}1"),
             (json!("099"), "99"),
             (json!("+99"), "99"),
             (json!(0), "0"),
@@ -2110,6 +2138,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_component_name_written_for_an_id_is_refused() {
+        // Jira refuses it however many good IDs stand beside it.
+        for (ids, name) in [
+            (json!(["API"]), "API"),
+            (
+                json!([20, " \u{430}\u{43f}\u{438} "]),
+                "\u{430}\u{43f}\u{438}",
+            ),
+        ] {
+            let server = MockServer::start().await;
+            mount_bulk_components(&server).await;
+
+            let edits = component_edit("ADD", ids);
+            let (result, warned) = bulk_check(&server, edits, &["components"]).await;
+
+            let err = result.unwrap_err().to_string();
+            assert!(
+                err.contains(&format!(
+                    "project P has no component with the ID {name:?}, and Jira refuses a bulk \
+                     edit that gives a name"
+                )),
+                "{err}"
+            );
+            assert!(warned.is_empty(), "{warned:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_hand_written_bulk_edit_of_the_projects_components_goes_ahead() {
         let server = MockServer::start().await;
         mount_bulk_components(&server).await;
@@ -2153,7 +2209,14 @@ mod tests {
             // Jira takes any component ID that none has here.
             (component_edit("REMOVE_ALL", json!([99])), "components"),
             (component_edit("ADD", json!([])), "components"),
-            (component_edit("ADD", json!([-1, "x"])), "components"),
+            (
+                component_edit("ADD", json!([-1, "1.5", null])),
+                "components",
+            ),
+            (
+                bulk(&[version_edit("fixVersions", "ADD", &["", " ", "-1", "1.0"])]),
+                "fixVersions",
+            ),
             (
                 json!({"multiselectComponents": {"fieldId": "customfield_1",
                     "bulkEditMultiSelectFieldOption": "ADD",

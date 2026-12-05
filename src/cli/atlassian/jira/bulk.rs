@@ -65,10 +65,11 @@ pub enum BulkSubcommands {
     /// component IDs, reads the first issue's project and its versions or
     /// components to check them, in a dry run too. It is refused for a version
     /// ID that is none of the project's, for an archived version set or added,
-    /// and for component IDs of which none is the project's. A component ID that
-    /// is not the project's beside one that is only warns: Jira ignores it, or
-    /// refuses the edit if it is another project's. Of several entries for one
-    /// version field Jira applies the last, and only that one is checked.
+    /// for a component name, and for component IDs of which none is the
+    /// project's. A component ID that is not the project's beside one that is
+    /// only warns: Jira ignores it, or refuses the edit if it is another
+    /// project's. Of several entries for one version field Jira applies the
+    /// last, and only that one is checked.
     ///
     /// Jira keeps an archived version the issues hold when an edit sets, clears
     /// or removes either field. Such an edit reads the selected issues, in a dry

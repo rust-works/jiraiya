@@ -1472,6 +1472,7 @@ jiraiya jira bulk create batch.yaml
   | A version ID that is none of the project's, or a name | Refuses the edit                 | Refuses it               |
   | An archived version, set or added                     | Refuses the edit                 | Refuses it               |
   | Component IDs, none of them the project's             | Refuses the edit                 | Refuses it               |
+  | A name as a component ID                              | Refuses the edit                 | Refuses it               |
   | A component ID of no component, beside a good one     | Applies the edit, and ignores it | Sends it, with a warning |
   | Another project's component ID, beside a good one     | Refuses the edit                 | Sends it, with a warning |
 
