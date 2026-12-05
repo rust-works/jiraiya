@@ -348,8 +348,9 @@ default set includes these:
   priority list`) and `GET /rest/api/3/field/{fieldId}/context` with its
   `/option` listing (`jira field options`);
 - `manage:jira-project`: creating, changing and deleting project components and
-  versions. These are writes, but a token with it can also change projects
-  beyond them.
+  versions, and setting or deleting project entity properties (`jira property
+  set|delete --project`). These are writes, but a token with it can also change
+  projects beyond them.
 
 So the token the default login asks for can do more than a read-only use needs.
 To narrow it, name the scopes you want with `--scope` (it replaces the default
