@@ -544,10 +544,7 @@ mod tests {
     }
 
     fn refusal<T>(result: Result<T>) -> String {
-        match result {
-            Ok(_) => panic!("accepted"),
-            Err(error) => error.to_string(),
-        }
+        result.err().expect("accepted").to_string()
     }
 
     async fn yaml(server: &MockServer, call: Result<BulkCall>) -> Value {

@@ -1314,6 +1314,27 @@ mod tests {
         }
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    #[allow(clippy::unwrap_used)]
+    async fn confluence_command_execute_bulk_dispatch() {
+        use crate::test_support::atlassian_env::AtlassianEnvGuard;
+        use clap::Parser;
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/wiki/rest/api/search"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [{"content": {"id": "1", "type": "page", "title": "T"}}]
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        let args = ["confluence", "bulk", "watch", "--cql", "x", "--dry-run"];
+        let cmd = ConfluenceCommand::try_parse_from(args).unwrap();
+        cmd.execute().await.unwrap();
+    }
+
     #[test]
     #[allow(clippy::unwrap_used)]
     fn patch_takes_a_pages_url() {
