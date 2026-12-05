@@ -15,13 +15,15 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 
 use super::{
-    is_not_found, is_scope_mismatch, ConfluenceApi, Gap, RestrictionSubject, MAX_PAGE_LIMIT,
+    is_not_found, is_scope_mismatch, looks_like_group_id, sentence_list, ConfluenceApi, Gap,
+    RestrictionSubject, MAX_PAGE_LIMIT,
 };
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_types::{
-    ConfluenceAccess, ConfluenceAccessEntry, ConfluenceContentType, GeneralAccess,
+    ConfluenceAccess, ConfluenceAccessEntry, ConfluenceContentType, ConfluenceGroup, GeneralAccess,
 };
 use crate::atlassian::error::AtlassianError;
+use crate::atlassian::oauth::scopes as oauth_scopes;
 use crate::atlassian::request_url::{path_segment, query_value};
 
 /// The content types these operations serve, each with its v2 collection, in
@@ -177,13 +179,14 @@ impl ConfluenceApi {
     /// # Errors
     ///
     /// When none has it, which is also how content the caller may not view is
-    /// answered; when an OAuth login lacks the scope of a collection that may
-    /// have it; and when a read fails otherwise.
+    /// answered; [`AtlassianError::OAuthScopeMismatch`], naming every missing
+    /// scope, when an OAuth login lacks those of collections that may have it;
+    /// and when a read fails otherwise.
     pub async fn find_access_target(&self, content_id: &str) -> Result<AccessTarget> {
         self.require_cloud(FEATURE, Gap::CloudOnly)?;
         path_segment("content ID", content_id)?;
         let mut not_found = None;
-        let mut refused = None;
+        let mut refused = Vec::new();
         for (content_type, collection) in ACCESS_COLLECTIONS {
             let url = self.restriction_state_url(collection, content_id)?;
             let read = async {
@@ -212,7 +215,7 @@ impl ConfluenceApi {
                 // The login reads a page's, so this refusal is of one other
                 // type alone.
                 Err(error) if not_found.is_some() && is_scope_mismatch(&error) => {
-                    refused.get_or_insert(error);
+                    refused.push((content_type, collection, error));
                 }
                 Err(error) => {
                     return Err(error.context(format!(
@@ -221,11 +224,8 @@ impl ConfluenceApi {
                 }
             }
         }
-        if let Some(refusal) = refused {
-            return Err(refusal.context(format!(
-                "No content {content_id} was found among the types this OAuth login could read, \
-                 and Atlassian refused it the others"
-            )));
+        if !refused.is_empty() {
+            return Err(self.unread_types(content_id, refused));
         }
         let missing = format!(
             "No page, blog post, folder, whiteboard or database {content_id} was found that you \
@@ -235,6 +235,44 @@ impl ConfluenceApi {
             Some(error) => error.context(missing),
             None => anyhow::anyhow!(missing),
         })
+    }
+
+    /// What to say when no type that could be read has `content_id`, and an
+    /// OAuth login was `refused` the reads of the others, each a content type,
+    /// its collection and the refusal: every scope missing for them.
+    fn unread_types(
+        &self,
+        content_id: &str,
+        mut refused: Vec<(&str, &str, anyhow::Error)>,
+    ) -> anyhow::Error {
+        let mut types = Vec::new();
+        let mut scopes = Vec::new();
+        for (content_type, collection, _) in &refused {
+            let path = format!("/wiki/api/v2/{collection}/{{id}}/restriction-state");
+            let needed = oauth_scopes::scopes_of("GET", &path);
+            let missing = oauth_scopes::missing(needed, self.client.oauth_granted());
+            if !missing.is_empty() {
+                types.push(format!("a {content_type}"));
+                scopes.extend(missing.iter().map(|scope| format!("`{scope}`")));
+            }
+        }
+        if scopes.is_empty() {
+            // The login has the scopes: the refusal says what is left to try.
+            let (content_type, _, refusal) = refused.swap_remove(0);
+            return refusal.context(format!(
+                "Whether {content_id} is a {content_type} could not be told"
+            ));
+        }
+        AtlassianError::OAuthScopeMismatch(format!(
+            "No content {content_id} was found among the types read, and whether it is {} could \
+             not be told: Atlassian refused this OAuth login those reads, which need {}. Add the \
+             scopes to the app under Permissions in the Atlassian developer console, then run \
+             `jiraiya login --scope` naming them with every other scope wanted (see \
+             docs/oauth.md)",
+            sentence_list(&types, "or"),
+            sentence_list(&scopes, "and"),
+        ))
+        .into()
     }
 
     /// Reads the general access of a content item and the users and groups
@@ -260,8 +298,12 @@ impl ConfluenceApi {
     /// Reads what a grant or revocation needs first: the user or group that
     /// `account_id` or `group` names ([`Self::resolve_subject`]), the content
     /// ([`Self::find_access_target`]) and how it lists them
-    /// ([`Self::find_access_entries`]). `operation`, when given, must be `read`
-    /// or `update`. The arguments are checked before any request is sent.
+    /// ([`Self::find_access_entries`]). `operation` is a grant's, `read` or
+    /// `update`, and `None` for a revocation. The arguments are checked before
+    /// any request is sent.
+    ///
+    /// A revocation also takes the ID of a group the content lists that the
+    /// group lookup does not find, so that its entry can still be removed.
     pub async fn read_subject_access(
         &self,
         content_id: &str,
@@ -274,7 +316,19 @@ impl ConfluenceApi {
         if let Some(operation) = operation {
             check_access_operation(operation)?;
         }
-        let subject = self.resolve_subject(account_id, group).await?;
+        let subject = match self.resolve_subject(account_id, group).await {
+            Ok(subject) => subject,
+            Err(error) => {
+                let revoked_id = group
+                    .map(str::trim)
+                    .filter(|_| operation.is_none() && account_id.is_none())
+                    .filter(|id| looks_like_group_id(id));
+                let Some(id) = revoked_id else {
+                    return Err(error);
+                };
+                return self.listed_group(content_id, id).await?.ok_or(error);
+            }
+        };
         let target = self.find_access_target(content_id).await?;
         let operations = self.find_access_entries(&target, &subject).await?;
         Ok(SubjectAccess {
@@ -282,6 +336,26 @@ impl ConfluenceApi {
             subject,
             operations,
         })
+    }
+
+    /// How `content_id` lists the group with ID `group_id`, which has no name
+    /// to go by, or `None` when it does not list it.
+    async fn listed_group(
+        &self,
+        content_id: &str,
+        group_id: &str,
+    ) -> Result<Option<SubjectAccess>> {
+        let target = self.find_access_target(content_id).await?;
+        let subject = RestrictionSubject::Group(ConfluenceGroup {
+            id: group_id.to_string(),
+            name: group_id.to_string(),
+        });
+        let operations = self.find_access_entries(&target, &subject).await?;
+        Ok((!operations.is_empty()).then_some(SubjectAccess {
+            target,
+            subject,
+            operations,
+        }))
     }
 
     /// The operations `subject` is listed with on `target`: none when it is
@@ -468,7 +542,6 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
-    use crate::atlassian::confluence_types::ConfluenceGroup;
     use crate::test_support::oauth_site::{gateway_path, OAuthSite};
 
     const ACCOUNT: &str = "000000000000000000000abc";
@@ -643,10 +716,15 @@ mod tests {
         assert!(sent(&server).await.is_empty());
     }
 
-    /// An OAuth site that answers 404 to the reads of pages, blog posts and
-    /// folders, and refuses those of `refused` for their scope.
+    /// An OAuth site that refuses the restriction state reads of `refused` for
+    /// their scope, and answers 404 to the others.
     async fn oauth_site(refused: &[&str]) -> (OAuthSite, ConfluenceApi) {
         let (site, client) = OAuthSite::start(3600).await;
+        refuse_reads(&site, refused).await;
+        (site, ConfluenceApi::new(client))
+    }
+
+    async fn refuse_reads(site: &OAuthSite, refused: &[&str]) {
         for collection in ["pages", "blogposts", "folders", "whiteboards", "databases"] {
             let response = if refused.contains(&collection) {
                 ResponseTemplate::new(401).set_body_json(json!({
@@ -662,11 +740,10 @@ mod tests {
                 .mount(&site.server)
                 .await;
         }
-        (site, ConfluenceApi::new(client))
     }
 
     #[tokio::test]
-    async fn a_type_the_login_may_not_read_is_named_when_no_other_has_the_id() {
+    async fn every_scope_missing_for_a_type_that_could_not_be_read_is_named() {
         let (_site, api) = oauth_site(&["whiteboards", "databases"]).await;
 
         let error = api.find_access_target("123").await.unwrap_err();
@@ -674,8 +751,28 @@ mod tests {
         assert!(is_scope_mismatch(&error), "{error:#}");
         let text = format!("{error:#}");
         for part in [
-            "No content 123 was found among the types this OAuth login could read",
-            "read:whiteboard:confluence",
+            "whether it is a whiteboard or a database could not be told",
+            "`read:whiteboard:confluence` and `read:database:confluence`",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_read_refused_despite_its_scope_does_not_ask_for_it() {
+        let (site, client) = OAuthSite::start_granted(3600, &["read:whiteboard:confluence"]).await;
+        refuse_reads(&site, &["whiteboards"]).await;
+
+        let error = ConfluenceApi::new(client)
+            .find_access_target("123")
+            .await
+            .unwrap_err();
+
+        assert!(is_scope_mismatch(&error), "{error:#}");
+        let text = format!("{error:#}");
+        for part in [
+            "Whether 123 is a whiteboard could not be told",
+            "adding scopes is unlikely to help",
         ] {
             assert!(text.contains(part), "{part}: {text}");
         }
@@ -1033,6 +1130,58 @@ mod tests {
         let target = page(&server, "OPEN").await;
         assert!(api.grant_access(&target, &user(), "delete").await.is_err());
         assert!(sent(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_listed_group_the_lookup_does_not_find_can_still_be_revoked() {
+        const GONE: &str = "5f0c2e1a-3b4d-4c6e-8f9a-0b1c2d3e4f5a";
+        let server = MockServer::start().await;
+        mount(
+            &server,
+            "GET",
+            "/wiki/rest/api/group/by-id",
+            ResponseTemplate::new(404),
+        )
+        .await;
+        mount(
+            &server,
+            "GET",
+            "/wiki/rest/api/group/picker",
+            ok(json!({"results": []})),
+        )
+        .await;
+        mount_state(&server, "pages", "OPEN").await;
+        mount(
+            &server,
+            "GET",
+            &permissions_path("pages"),
+            ok(json!({"results": [entry("read", "group", GONE)]})),
+        )
+        .await;
+        let api = api(&server);
+
+        let read = api
+            .read_subject_access("123", None, None, Some(GONE))
+            .await
+            .unwrap();
+
+        assert_eq!(read.operations, ["read"]);
+        assert_eq!(read.subject.label(), format!("group {GONE} ({GONE})"));
+        // A grant, and an ID the content does not list, still fail.
+        for (operation, id) in [
+            (Some("read"), GONE),
+            (None, "00000000-0000-0000-0000-000000000000"),
+            (None, "devs"),
+        ] {
+            let error = api
+                .read_subject_access("123", operation, None, Some(id))
+                .await
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("No Confluence group has the"),
+                "{error:#}"
+            );
+        }
     }
 
     #[test]
