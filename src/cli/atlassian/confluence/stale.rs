@@ -22,12 +22,12 @@ pub struct StaleCommand {
     pub days: u32,
 
     /// Only the space with this key. Also takes a URL in the space.
-    #[arg(long, value_parser = pasted_url::space_key)]
+    #[arg(long, value_parser = space_key)]
     pub space: Option<String>,
 
     /// Only what is below this page or folder ID, at any depth. Also takes its
     /// URL.
-    #[arg(long, value_name = "ID", value_parser = pasted_url::page_id)]
+    #[arg(long, value_name = "ID", value_parser = page_id)]
     pub under: Option<String>,
 
     /// Content types to look through, comma-separated. Default: `page`.
@@ -56,6 +56,25 @@ pub struct StaleCommand {
     /// Output format.
     #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table)]
     pub output: OutputFormat,
+}
+
+/// Refuses a blank value, which would otherwise widen the search to the whole
+/// site, as an unset shell variable does.
+fn given(input: &str) -> Result<&str, String> {
+    if input.trim().is_empty() {
+        return Err("it must not be blank".to_string());
+    }
+    Ok(input)
+}
+
+/// A space key or a URL in the space, not blank.
+fn space_key(input: &str) -> Result<String, String> {
+    pasted_url::space_key(given(input)?)
+}
+
+/// A page or folder ID or its URL, not blank.
+fn page_id(input: &str) -> Result<String, String> {
+    pasted_url::page_id(given(input)?)
 }
 
 impl StaleCommand {
@@ -87,12 +106,28 @@ async fn run_stale(
     cmd: &StaleCommand,
     out: &mut (dyn Write + Send),
 ) -> Result<()> {
-    let report = api.find_stale(&cmd.query()).await?;
-    write_listing(&report, &cmd.output, out, || stale_listing(&report))
+    let query = cmd.query();
+    let report = api.find_stale(&query).await?;
+    write_listing(&report, &cmd.output, out, || stale_listing(&report, &query))
+}
+
+/// The flags to raise to read past where the finder stopped: the bound it
+/// reached, or either when that cannot be told.
+fn bounds_to_raise(report: &StaleReport, query: &StaleQuery) -> &'static str {
+    let reached = |bound: u32, count: u32| bound > 0 && count >= bound;
+    match (
+        reached(query.limit, report.total),
+        reached(query.scan_limit, report.examined),
+    ) {
+        (true, false) => "--limit",
+        (false, true) => "--scan-limit",
+        (true, true) => "--limit and --scan-limit",
+        (false, false) => "--limit or --scan-limit",
+    }
 }
 
 /// The footnotes of a report: what was left unexamined, and what was skipped.
-fn stale_notes(report: &StaleReport) -> Vec<String> {
+fn stale_notes(report: &StaleReport, query: &StaleQuery) -> Vec<String> {
     let mut notes = Vec::new();
     if report.has_more {
         let of = report
@@ -100,8 +135,9 @@ fn stale_notes(report: &StaleReport) -> Vec<String> {
             .map_or_else(String::new, |total| format!(" of {total}"));
         notes.push(format!(
             "Read the views of {}{of} stale results, oldest first; more may match. Raise \
-             --limit or --scan-limit, or pass 0 for no bound, to see more.",
-            report.examined
+             {}, or pass 0 for no bound, to see more.",
+            report.examined,
+            bounds_to_raise(report, query)
         ));
     }
     if !report.skipped.is_empty() {
@@ -115,7 +151,7 @@ fn stale_notes(report: &StaleReport) -> Vec<String> {
 }
 
 /// Stale content as a listing.
-fn stale_listing(report: &StaleReport) -> Listing {
+fn stale_listing(report: &StaleReport, query: &StaleQuery) -> Listing {
     let columns = [
         Column::new("ID"),
         Column::new("TYPE"),
@@ -138,10 +174,18 @@ fn stale_listing(report: &StaleReport) -> Listing {
             Cell::new(&content.title),
         ]
     });
-    let notes = stale_notes(report);
+    let notes = stale_notes(report, query);
+    let nothing = if report.examined == 0 {
+        "No stale pages found.".to_string()
+    } else {
+        format!(
+            "Nothing to list among the {} stale results looked at.",
+            report.examined
+        )
+    };
     // `table` prints no footnote under an empty table, so the line in its
     // place says them.
-    let empty = std::iter::once("No stale pages found.".to_string())
+    let empty = std::iter::once(nothing)
         .chain(notes.iter().cloned())
         .collect::<Vec<_>>()
         .join("\n");
@@ -231,9 +275,55 @@ mod tests {
         assert!(
             out.ends_with(
                 "\nRead the views of 1 of 2 stale results, oldest first; more may match. Raise \
-                 --limit or --scan-limit, or pass 0 for no bound, to see more.\n"
+                 --limit, or pass 0 for no bound, to see more.\n"
             ),
             "{out}"
+        );
+    }
+
+    #[test]
+    fn the_note_names_the_bound_that_was_reached() {
+        let report = |total, examined| StaleReport {
+            cql: String::new(),
+            views_from: None,
+            results: Vec::new(),
+            total,
+            examined,
+            stale_total: None,
+            has_more: true,
+            skipped: Vec::new(),
+        };
+        let query = StaleQuery {
+            limit: 5,
+            scan_limit: 10,
+            ..StaleQuery::default()
+        };
+        for (total, examined, flags) in [
+            (5, 7, "--limit"),
+            (2, 10, "--scan-limit"),
+            (5, 10, "--limit and --scan-limit"),
+            (2, 7, "--limit or --scan-limit"),
+        ] {
+            assert_eq!(bounds_to_raise(&report(total, examined), &query), flags);
+        }
+        assert_eq!(
+            stale_notes(&report(5, 7), &query),
+            [
+                "Read the views of 7 stale results, oldest first; more may match. Raise --limit, \
+              or pass 0 for no bound, to see more."
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_filter_that_drops_every_page_does_not_say_none_is_stale() {
+        let server = MockServer::start().await;
+        mount_search(&server, &["1"]).await;
+        mount_count(&server, "1", "views", 3).await;
+        let out = run(&server, &["--max-views", "0"]).await;
+        assert_eq!(
+            out,
+            "Nothing to list among the 1 stale results looked at.\n"
         );
     }
 
@@ -252,7 +342,7 @@ mod tests {
         let out = run(&server, &[]).await;
         assert_eq!(
             out,
-            "No stale pages found.\n\
+            "Nothing to list among the 1 stale results looked at.\n\
              Left out, as Confluence has no view counts for them (gone since it indexed \
              them, perhaps): 1\n"
         );
@@ -310,6 +400,8 @@ mod tests {
             vec!["stale", "--type", "folder"],
             vec!["stale", "--days", "-1"],
             vec!["stale", "--views-from", "2026-13-01"],
+            vec!["stale", "--space", ""],
+            vec!["stale", "--under", "  "],
         ] {
             assert!(StaleCommand::try_parse_from(&args).is_err(), "{args:?}");
         }
