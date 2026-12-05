@@ -79,6 +79,10 @@ scopes:
     description: "Claude Code project configuration: skills, hooks and settings"
     examples: ["claude: add a release skill", "claude: run cargo fmt after edits"]
     file_patterns: [".claude/**", "CLAUDE.md", "AGENTS.md"]
+  - name: "agents"
+    description: "Antigravity project configuration: skills, hooks and adapters"
+    examples: ["agents: register project skills for Antigravity", "agents: wire Antigravity lifecycle hooks"]
+    file_patterns: [".agents/**", "AGENTS.md", "scripts/test_antigravity_hooks.py"]
 
 # Paths that legitimately belong to no scope: generic/shared files that don't
 # belong to any single subsystem. Checked by `omni-dev config scopes lint`.
