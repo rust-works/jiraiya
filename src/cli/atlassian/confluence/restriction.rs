@@ -38,7 +38,7 @@ pub enum RestrictionSubcommands {
     Grant(SubjectCommand),
     /// Revokes a user's or group's restriction for an operation (mirrors the `confluence_restriction_revoke` MCP tool).
     ///
-    /// Prompts for confirmation unless `--force`. Before asking, and for `--dry-run`, reads what the content is and whether the restriction is in place: one that is not is said so, with nothing revoked. Trashed content is refused, as Confluence does not give its restrictions.
+    /// Prompts for confirmation unless `--force`. Before asking, and for `--dry-run`, reads what the content is and whether the restriction is in place: one that is not is said so, with nothing revoked. Content in the trash is refused, as Confluence does not give its restrictions.
     Revoke(RevokeCommand),
 }
 

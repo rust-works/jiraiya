@@ -1182,8 +1182,8 @@ These behave as the CLI does:
   restriction is in place first. When it is not, nothing is sent, and the
   result adds `changed: false` and a `message` to `status: ok`. A user is not
   looked up, so an account ID that names nobody is answered the same way.
-  Content that is missing, or in the trash, whose restrictions Confluence does
-  not give, fails the call.
+  Content that is missing fails the call, and so does content in the trash,
+  whose restrictions Confluence does not give.
 - `confluence_copy` returns the title of the new page. Confluence renames a
   copy whose title is taken, and `requested_title` then gives the one asked for.
   It takes `parent_id` (a page or folder) or `space_key` (the top of a space).

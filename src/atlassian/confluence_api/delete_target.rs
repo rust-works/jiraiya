@@ -18,7 +18,9 @@ use super::{
 };
 use crate::atlassian::adf_compare::same_document;
 use crate::atlassian::client::AtlassianClient;
-use crate::atlassian::confluence_types::{CommentKind, ConfluenceContentType};
+use crate::atlassian::confluence_types::{
+    CommentKind, ConfluenceContentType, ConfluenceV2ContentState,
+};
 use crate::atlassian::delete_target::{capitalised, missing_target, missing_target_of};
 use crate::atlassian::request_url::path_segment;
 use crate::utils::terminal;
@@ -519,7 +521,8 @@ impl ConfluenceApi {
     ///
     /// Confluence keeps the restrictions of trashed content but answers 404
     /// for them, so a 404 is followed by a read of the content, to tell the
-    /// trash from content that is missing.
+    /// trash from content that is missing. Content is called missing only when
+    /// each of those reads answers 404 too.
     async fn explain_unread_restrictions(
         &self,
         err: anyhow::Error,
@@ -529,9 +532,10 @@ impl ConfluenceApi {
         if !is_not_found(&err) {
             return err.context(unread_restriction(&content));
         }
-        match self.read_v2_content(content_id, TRASHABLE_READS).await {
-            None => missing_target_of(err, &content, "revoked"),
-            Some((content_type, state)) => {
+        match self.find_trashable(content_id).await {
+            Err(failed) => failed.context(unread_restriction(&content)),
+            Ok(None) => missing_target_of(err, &content, "revoked"),
+            Ok(Some((content_type, state))) => {
                 let name = format!("{} {content_id}", content_noun(Some(content_type)));
                 if state.status == "trashed" {
                     err.context(format!(
@@ -543,6 +547,57 @@ impl ConfluenceApi {
                     err.context(unread_restriction(&name))
                 }
             }
+        }
+    }
+
+    /// The type and state of content `content_id` among the types read to
+    /// find it in the trash ([`TRASHABLE_READS`]), or `None` when each read
+    /// answers 404, as for an ID that is not a number, which they do not take.
+    ///
+    /// # Errors
+    ///
+    /// The first read that failed, when no other found the content.
+    async fn find_trashable(
+        &self,
+        content_id: &str,
+    ) -> Result<Option<(&'static str, ConfluenceV2ContentState)>> {
+        if !content_id.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Ok(None);
+        }
+        let mut failed = None;
+        for &(content_type, collection) in TRASHABLE_READS {
+            match self.read_content_state(collection, content_id).await {
+                Ok(Some(state)) => return Ok(Some((content_type, state))),
+                Ok(None) => {}
+                Err(err) => {
+                    failed.get_or_insert(err);
+                }
+            }
+        }
+        failed.map_or(Ok(None), Err)
+    }
+
+    /// The state of content `content_id` as the v2 `collection` reads it, or
+    /// `None` when that answers 404.
+    async fn read_content_state(
+        &self,
+        collection: &str,
+        content_id: &str,
+    ) -> Result<Option<ConfluenceV2ContentState>> {
+        let url = self.container_url(collection, content_id)?;
+        let response = self
+            .client
+            .get_json(&url)
+            .await
+            .context("Failed to fetch Confluence content")?;
+        match AtlassianClient::ensure_success(response).await {
+            Err(err) if is_not_found(&err) => Ok(None),
+            response => AtlassianClient::parse_json(
+                response?,
+                "Failed to parse Confluence content response",
+            )
+            .await
+            .map(Some),
         }
     }
 }
@@ -1392,6 +1447,57 @@ mod tests {
             "Could not read the restriction on folder 456, so nothing was revoked"
         );
         assert!(format!("{err:#}").contains("404"), "{err:#}");
+    }
+
+    /// A page, blog post or folder read that fails after the restrictions'
+    /// 404 does not call the content missing: it may be in the trash.
+    #[tokio::test]
+    async fn content_is_not_called_missing_when_a_trash_read_fails() {
+        for response in [
+            ResponseTemplate::new(403),
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({})),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/wiki/api/v2/pages/456"))
+                .respond_with(response)
+                .mount(&server)
+                .await;
+            let err = removal_target(&api(&server.uri()), "456")
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "Could not read the restriction on content 456, so nothing was revoked"
+            );
+            let chain = format!("{err:#}");
+            assert!(chain.contains("403") || chain.contains("parse"), "{chain}");
+            // The other types are still asked.
+            assert_eq!(requested(&server).await.len(), 4);
+        }
+    }
+
+    #[tokio::test]
+    async fn trashed_content_is_found_past_a_read_that_fails() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/456"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+        serve(
+            &server,
+            "/wiki/api/v2/folders/456",
+            serde_json::json!({"id": "456", "status": "trashed", "title": "T", "spaceId": "1"}),
+        )
+        .await;
+        let err = removal_target(&api(&server.uri()), "456")
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().starts_with("Folder 456 is in the trash"),
+            "{err}"
+        );
     }
 
     #[tokio::test]
