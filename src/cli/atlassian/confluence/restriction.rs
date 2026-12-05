@@ -38,7 +38,7 @@ pub enum RestrictionSubcommands {
     ///
     /// Keeps the grant from shutting you out, as `confluence bulk restrict` does. Where the operation has no user or group yet, and the one named is not you, your own account is granted first. Someone a view restriction names can edit only if an edit restriction names them too, so the first `read` restriction on content that is not restricted for editing grants you `update` first. The output says what you were granted.
     ///
-    /// Reads the content's restrictions, your account and a user named other than you before granting. A user or group the restriction already names is said so, with nothing sent. Content that is missing or in the trash is refused.
+    /// Reads your account and the content's restrictions before granting, and looks up a user named other than you where you are to be granted ahead of them. A user or group the restriction already names is said so, with nothing sent. Content that is missing or in the trash is refused.
     Grant(GrantCommand),
     /// Revokes a user's or group's restriction for an operation (mirrors the `confluence_restriction_revoke` MCP tool).
     ///

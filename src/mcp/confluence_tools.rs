@@ -2982,10 +2982,11 @@ fn add_group(result: &mut serde_json::Value, subject: &RestrictionSubject) {
 }
 
 /// Grants a user or group a content restriction, with what keeps the caller's
-/// own access ([`ConfluenceApi::plan_restriction_grant`]), and returns YAML
-/// `{status: ok}` (with the group it resolved, for a group). A `message` says
-/// what the caller was granted too. For a user or group already named,
-/// nothing is sent and the result says `changed: false`.
+/// own access ([`ConfluenceApi::plan_restriction_grant`]).
+///
+/// Returns YAML `{status: ok}` (with the group it resolved, for a group). A
+/// `message` says what the caller was granted too. For a user or group already
+/// named, nothing is sent and the result says `changed: false`.
 ///
 /// A dry run makes the same reads, and says what would be granted by which
 /// requests, or that nothing would be.
@@ -3986,8 +3987,9 @@ impl JiraiyaServer {
                        the caller is granted it first, and the first `read` restriction on \
                        content not restricted for editing grants the caller `update` first, \
                        since someone a view restriction names can edit only if an edit \
-                       restriction names them too. Reads the content's restrictions, the \
-                       caller and a user named other than the caller before granting. \
+                       restriction names them too. Reads the caller and the content's \
+                       restrictions before granting, and looks up a user named other than \
+                       the caller where the caller is granted ahead of them. \
                        Returns YAML `{status: ok}`, plus `group: {id, name}` for a group and \
                        a `message` when the caller was granted something too; when already \
                        named nothing is sent, and the result adds `changed: false` and a \

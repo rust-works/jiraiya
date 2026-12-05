@@ -52,6 +52,11 @@ pub(super) struct CallerGrants {
 }
 
 impl CallerGrants {
+    /// Whether the caller is granted anything.
+    const fn any(self) -> bool {
+        self.keep_editing || self.caller_first
+    }
+
     /// What a dry run says of the grants to the caller.
     pub(super) fn foretold(self, operation: &str) -> Option<String> {
         match (self.keep_editing, self.caller_first) {
@@ -201,33 +206,39 @@ impl RestrictionGrantPlan {
 }
 
 impl ConfluenceApi {
-    /// The restriction of `subject` for `operation`, with the caller read. A
-    /// user other than the caller must be one that can be looked up: the
-    /// caller may be granted before them, so an account ID that names nobody
-    /// would leave content restricted to the caller.
+    /// The restriction of `subject` for `operation`, with the caller read.
     pub(super) async fn named_restriction(
         &self,
         operation: &str,
         subject: RestrictionSubject,
     ) -> Result<Restriction> {
-        let restriction = Restriction {
+        Ok(Restriction {
             operation: operation.to_string(),
             subject,
             caller: self.current_account_id().await?,
+        })
+    }
+
+    /// Fails unless the user `restriction` names, when not the caller, can be
+    /// looked up. It is asked before the caller is granted anything ahead of
+    /// them: an account ID that names nobody would leave content restricted to
+    /// the caller.
+    pub(super) async fn ensure_user_exists(&self, restriction: &Restriction) -> Result<()> {
+        let RestrictionSubject::User(id) = &restriction.subject else {
+            return Ok(());
         };
-        if let RestrictionSubject::User(id) = &restriction.subject {
-            if *id != restriction.caller {
-                let user = self
-                    .client
-                    .get_confluence_user(id)
-                    .await
-                    .context("Failed to look up the user; nothing was changed")?;
-                if let Some(why) = user.error {
-                    bail!("The user {id} cannot be looked up ({why}), so nothing was changed");
-                }
-            }
+        if *id == restriction.caller {
+            return Ok(());
         }
-        Ok(restriction)
+        let user = self
+            .client
+            .get_confluence_user(id)
+            .await
+            .context("Failed to look up the user; nothing was changed")?;
+        if let Some(why) = user.error {
+            bail!("The user {id} cannot be looked up ({why}), so nothing was changed");
+        }
+        Ok(())
     }
 
     /// The requests that grant `restriction` on content `id`, with what keeps
@@ -258,17 +269,19 @@ impl ConfluenceApi {
         caller: CallerGrants,
     ) -> Result<bool> {
         let requests = self.grant_requests(id, restriction, caller)?;
-        self.send_grant_requests(&requests).await
+        let asked = format!("the {} restriction", restriction.operation);
+        self.send_grant_requests(&requests, &asked).await
     }
 
-    /// Sends `requests` in order. Returns false, with nothing sent, when the
-    /// work was cancelled first.
+    /// Sends `requests` in order, `asked` naming the grant asked for in the
+    /// error of one that is sent alone. Returns false, with nothing sent, when
+    /// the work was cancelled first.
     ///
     /// # Errors
     ///
     /// At the first grant that fails, with nothing after it sent. The error is
     /// [`HalfGranted`] when grants before it were made.
-    async fn send_grant_requests(&self, requests: &Requests) -> Result<bool> {
+    async fn send_grant_requests(&self, requests: &Requests, asked: &str) -> Result<bool> {
         if interrupt::requested() {
             return Ok(false);
         }
@@ -277,7 +290,7 @@ impl ConfluenceApi {
             if made.is_empty() {
                 self.grant_restriction(request).await.with_context(|| {
                     if requests.len() == 1 {
-                        format!("Could not grant the {operation} restriction")
+                        format!("Could not grant {asked}")
                     } else {
                         format!(
                             "Could not grant you the {operation} restriction first, so nothing \
@@ -312,8 +325,9 @@ impl ConfluenceApi {
     /// run does.
     ///
     /// The ID, operation and subject are checked and a group looked up, as
-    /// [`Self::resolve_restriction`] does, then the caller, a user named who is
-    /// not the caller, and the content's restrictions are read.
+    /// [`Self::resolve_restriction`] does, then the caller and the content's
+    /// restrictions are read. Where the caller is to be granted ahead of
+    /// another user, that user is looked up too.
     ///
     /// # Errors
     ///
@@ -345,7 +359,14 @@ impl ConfluenceApi {
         let grant = restriction.grant(&on);
         let requests = match grant {
             Grant::InPlace => Vec::new(),
-            Grant::Needed(caller) => self.grant_requests(content_id, &restriction, caller)?,
+            Grant::Needed(caller) => {
+                // A grant sent alone leaves nothing behind when the user it
+                // names turns out to be nobody.
+                if caller.any() {
+                    self.ensure_user_exists(&restriction).await?;
+                }
+                self.grant_requests(content_id, &restriction, caller)?
+            }
         };
         Ok(RestrictionGrantPlan {
             content: format!("{noun} {content_id}"),
@@ -367,20 +388,21 @@ impl ConfluenceApi {
         if plan.requests.is_empty() {
             return Ok(());
         }
+        let asked = format!(
+            "the {} restriction on {} to {}",
+            plan.restriction.operation,
+            plan.content,
+            terminal::line(&plan.restriction.subject.label())
+        );
         let sent = self
-            .send_grant_requests(&plan.requests)
+            .send_grant_requests(&plan.requests, &asked)
             .await
             .map_err(|error| {
                 // A grant sent alone already says what failed.
                 if plan.requests.len() == 1 {
                     return error;
                 }
-                error.context(format!(
-                    "Could not grant the {} restriction on {} to {}",
-                    plan.restriction.operation,
-                    plan.content,
-                    terminal::line(&plan.restriction.subject.label())
-                ))
+                error.context(format!("Could not grant {asked}"))
             })?;
         if !sent {
             return Err(Cancelled(NOTHING_SUBMITTED.to_string()).into());
@@ -407,6 +429,18 @@ mod tests {
     type Named = (&'static [&'static str], &'static [&'static str]);
 
     const NOBODY: Named = (&[], &[]);
+
+    /// The view and edit restrictions content has, the grant of an operation
+    /// to a user (or with none the group `devs`), the paths it sends and what
+    /// it foretells.
+    type Case = (
+        Named,
+        Named,
+        &'static str,
+        Option<&'static str>,
+        Vec<String>,
+        Option<&'static str>,
+    );
 
     fn at(tail: &str) -> String {
         format!("/wiki/rest/api/content/1/restriction/byOperation/{tail}")
@@ -459,7 +493,7 @@ mod tests {
         const UPDATE_TOO: &str = "you are granted update too, so that you can still edit";
         const READ_TOO: &str = "not restricted for read yet, so you are granted it too";
         const EDIT_TOO: &str = "not restricted for update yet, so you are granted it too";
-        let cases: [(Named, Named, &str, Option<&str>, Vec<String>, Option<&str>); 8] = [
+        let cases: [Case; 8] = [
             (
                 NOBODY,
                 NOBODY,
@@ -627,23 +661,55 @@ mod tests {
             .apply_restriction_grant(&plan)
             .await
             .unwrap_err();
-        assert_eq!(error.to_string(), "Could not grant the update restriction");
+        assert_eq!(
+            error.to_string(),
+            format!("Could not grant the update restriction on content 1 to user {ME}")
+        );
         assert!(format!("{error:#}").contains("403"), "{error:#}");
+    }
+
+    /// A site that answers every user lookup with 404, where content `1` has
+    /// these view and edit restrictions.
+    async fn site_without_the_user(read: Named, update: Named) -> MockServer {
+        let server = MockServer::start().await;
+        mount(&server, "GET", "/wiki/rest/api/user", 404).await;
+        mount_people(&server).await;
+        mount_restrictions(&server, "1", read, update).await;
+        server
     }
 
     /// The caller is granted before the user named, so one who cannot be
     /// looked up is refused before anything is granted.
     #[tokio::test]
-    async fn a_user_who_cannot_be_looked_up_is_refused() {
-        let server = MockServer::start().await;
-        mount(&server, "GET", "/wiki/rest/api/user", 404).await;
-        mount_people(&server).await;
+    async fn a_user_who_cannot_be_looked_up_is_refused_when_the_caller_goes_first() {
+        let server = site_without_the_user(NOBODY, NOBODY).await;
         let error = plan(&server, "read", Some(OTHER)).await.unwrap_err();
         assert!(
             error.to_string().contains("cannot be looked up (HTTP 404"),
             "{error}"
         );
         assert!(writes(&server).await.is_empty());
+    }
+
+    /// A grant that adds nothing for the caller, or sends nothing, does not
+    /// depend on looking the user up.
+    #[tokio::test]
+    async fn a_user_is_not_looked_up_where_the_caller_is_granted_nothing() {
+        for (read, in_place) in [(&[ME][..], false), (&[OTHER][..], true)] {
+            let server = MockServer::start().await;
+            mount(&server, "GET", "/wiki/rest/api/user", 404).await;
+            mount_people(&server).await;
+            mount_restrictions(&server, "1", (read, &[]), (&[], &[])).await;
+            let plan = plan(&server, "read", Some(OTHER)).await.unwrap();
+            assert_eq!(plan.is_in_place(), in_place);
+            let looked_up = server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .any(|request| request.url.path() == "/wiki/rest/api/user");
+            assert!(!looked_up);
+        }
     }
 
     #[tokio::test]

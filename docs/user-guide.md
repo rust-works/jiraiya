@@ -3421,10 +3421,11 @@ Would grant read restriction on page 12345678 to user YOUR_ACCOUNT_ID: you are g
 
 The output of the grant says what you were granted. A user or group the
 restriction already names is said so, with nothing sent. Before granting,
-`grant` reads your account, a user named other than you (one who cannot be
-looked up is refused) and the content's restrictions; content that is missing or
-in the trash is refused. If a grant fails after one to you was made, yours stays,
-and the error says so. `--dry-run` makes the same reads and grants nothing.
+`grant` reads your account and the content's restrictions; content that is
+missing or in the trash is refused. Where you are to be granted ahead of another
+user, that user is looked up first, and one who cannot be is refused. If a grant
+fails after one to you was made, yours stays, and the error says so. `--dry-run`
+makes the same reads and grants nothing.
 
 The rule is applied when a restriction is granted. Content already restricted for
 viewing with no `update` restriction naming you is not repaired by another `read`

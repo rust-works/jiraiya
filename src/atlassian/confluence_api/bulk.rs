@@ -640,6 +640,7 @@ impl ConfluenceApi {
                     .resolve_subject(account_id.as_deref(), group.as_deref())
                     .await?;
                 let named = self.named_restriction(operation, subject).await?;
+                self.ensure_user_exists(&named).await?;
                 if operation == "read" {
                     notes.push(
                         "Confluence passes a view restriction down to everything under a page."
