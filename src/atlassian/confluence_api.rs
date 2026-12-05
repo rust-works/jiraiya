@@ -559,9 +559,10 @@ struct UnreadContainer {
 /// `items` as a list in a sentence, `or` or `and` before the last.
 fn sentence_list(items: &[String], last: &str) -> String {
     match items {
-        [] => String::new(),
-        [only] => only.clone(),
-        [others @ .., end] => format!("{} {last} {end}", others.join(", ")),
+        [others @ .., end] if !others.is_empty() => {
+            format!("{} {last} {end}", others.join(", "))
+        }
+        _ => items.concat(),
     }
 }
 
@@ -24853,6 +24854,25 @@ mod oauth_container_tests {
         let text = format!("{:#}", find(&api).await.unwrap_err());
 
         assert!(text.contains("403"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_container_that_cannot_be_parsed_is_reported() {
+        let (site, api) = site().await;
+        refuse(&site, &["whiteboards"]).await;
+        get(
+            &site,
+            "/wiki/api/v2/databases/123",
+            json(serde_json::json!([])),
+        )
+        .await;
+
+        let text = format!("{:#}", find(&api).await.unwrap_err());
+
+        assert!(
+            text.contains("Failed to parse the database response"),
+            "{text}"
+        );
     }
 
     #[tokio::test]
