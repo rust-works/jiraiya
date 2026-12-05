@@ -696,7 +696,11 @@ set-owner` (`confluence_set_owner`), which sends a page's body back. Neither a
 publish nor an owner change has a flag to send it anyway: restore the
 attachment, or write the draft or page with the media removed from the document,
 which keeps a draft a draft. Writing it with `--unlink-media` does not help: the
-draft or page still reads as unknown media, so it would still be refused.
+draft or page still reads as unknown media, so it would still be refused, and
+the write can lose the reference that restoring the attachment needs. A draft
+created with `--unlink-media` from another page's media instead shows it once
+files of those names are uploaded to the draft (see
+[Media on a New Page or Blog Post](#media-on-a-new-page-or-blog-post)).
 
 A create is checked too (`confluence create`, `confluence blog create` and their
 MCP tools, dry runs included), since Confluence stores such media in the new

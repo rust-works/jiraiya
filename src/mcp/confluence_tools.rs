@@ -3350,7 +3350,8 @@ impl JiraiyaServer {
                        whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which \
                        publishing would unlink: restore the attachment, or remove the media \
                        from the draft with `confluence_write` (writing it with \
-                       `unlink_media: true` does not clear it). Set `dry_run: true` to read \
+                       `unlink_media: true` does not clear it, and can lose the reference). \
+                       Set `dry_run: true` to read \
                        the page, check its title and return the request that would be sent \
                        (method, path, body) without publishing. Mirrors \
                        `jiraiya confluence publish --force` (and \
