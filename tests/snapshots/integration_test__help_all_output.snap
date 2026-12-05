@@ -3221,12 +3221,14 @@ jiraiya jira link create - Creates a link between two issues (mirrors the `jira_
 
 Creates a link between two issues (mirrors the `jira_link_create` MCP tool)
 
-Usage: create --type <TYPE> --inward <INWARD> --outward <OUTWARD>
+Usage: create [OPTIONS] --type <TYPE> --inward <INWARD> --outward <OUTWARD>
 
 Options:
       --type <TYPE>        Link type name (e.g., "Blocks", "Clones")
       --inward <INWARD>    Source issue key (e.g., for "Blocks": the issue doing the blocking). Also takes the issue's URL
       --outward <OUTWARD>  Target issue key (e.g., for "Blocks": the issue being blocked). Also takes the issue's URL
+      --comment <JFM>      Add a comment (JFM markdown) with the link, in the same request. Jira adds it to the `--inward` issue. Running the command again adds the comment again, even when the link exists, and Jira may create the link though it refuses the comment. On a Jira Service Management project the comment is public, which is warned of
+      --dry-run            Prints the request that would create the link without sending it. With `--comment`, reads the project types of both issues, and warns as the command would
   -h, --help               Print help
 
 

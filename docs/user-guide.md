@@ -1147,10 +1147,15 @@ This covers every way jiraiya adds a comment to an issue:
 - `jira transition execute --comment`: when the project type cannot be read,
   neither the transition nor the comment is sent. `transition execute` has no
   dry run, so the warning comes as the transition is made;
+- [`jira link create --comment`](#links), also with `--dry-run`. It reads the
+  projects of **both** linked issues, since Jira was seen to add the comment to
+  the inward one and Atlassian describes it as added to the outward one, warns
+  when either has customers, and sends nothing when either cannot be read;
 - a [bulk edit](#moving-issues-and-bulk-changes) of the `comment` field with
   `--edits`, also with `--dry-run`, which reads the projects of all the
   selected issues;
-- the MCP tools `jira_comment`, `jira_transition` and `jira_bulk_edit`.
+- the MCP tools `jira_comment`, `jira_transition`, `jira_link_create` and
+  `jira_bulk_edit`.
 
 A `--visibility-type` restriction does not silence the warning: whether it
 hides a comment from customers is not known. `comment edit` adds no comment and
@@ -1184,8 +1189,8 @@ operation with `public: false`, and only that way:
 - It takes no visibility restriction, and is refused for an issue of a
   `software`, `business` or `product_discovery` project, which has no
   customers.
-- It has no form on `transition execute` or a bulk edit: make the change without
-  the comment, then add the note with `comment add --internal`.
+- It has no form on `transition execute`, `link create` or a bulk edit: make the
+  change without the comment, then add the note with `comment add --internal`.
 - With an OAuth login it needs a scope `jiraiya login` does not ask for: see
   [OAuth](oauth.md#jira-service-management-internal-comments).
 
@@ -1719,6 +1724,35 @@ jiraiya jira link parent --remove --child PROJ-2          # take the story out o
 `--epic` and `--issue` are accepted for `--parent` and `--child`. A sub-task's
 parent cannot be removed; Jira refuses it.
 
+`link create` can send a comment (JFM) with the new link:
+
+```bash
+jiraiya jira link create --type Blocks --inward PROJ-1 --outward PROJ-2 \
+  --comment "Waiting on the schema change." --dry-run
+jiraiya jira link create --type Blocks --inward PROJ-1 --outward PROJ-2 \
+  --comment "Waiting on the schema change."
+```
+
+- **The comment goes to the `--inward` issue** (`PROJ-1` above). Jira Cloud
+  was seen to add it there, although Atlassian's description of the operation
+  says the outward issue
+  ([JRACLOUD-98338](https://jira.atlassian.com/browse/JRACLOUD-98338)).
+  Jira does not return the comment's ID; `comment list` shows it.
+- **Running the command again adds the comment again.** Jira does not make a
+  second link, but does add the comment.
+- **A refused comment may leave the link behind.** Atlassian's description says
+  that a comment Jira refuses leaves no link, but Jira Cloud was seen to
+  create the link and answer `400` for the comment. The error says to check
+  with `link list`; running the command again with a comment Jira takes adds it
+  without making a second link.
+- It takes no visibility restriction and cannot be internal: for either, create
+  the link without a comment, then use [`comment add`](#comments).
+- On a Service Management project it is public, [which is warned
+  of](#comments-on-a-service-management-project).
+- `--dry-run` prints the request without sending it. With `--comment` it reads
+  both issues' project types, and warns as the command would.
+- Server and Data Center take no comment here; a link without one works.
+
 Remote links point at pages outside Jira:
 
 ```bash
@@ -2042,7 +2076,7 @@ These commands, and their MCP tools, work with a personal access token:
 
 | Area                    | Commands                                                                                                                                                                                       |
 |-------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| Issues                  | `search` (and `--count`), `changelog`, `delete`, `label add/remove`, `link create/list/remove/types`, `link remote create/list/delete`                                                         |
+| Issues                  | `search` (and `--count`), `changelog`, `delete`, `label add/remove`, `link create` (without a comment), `link list/remove/types`, `link remote create/list/delete`                             |
 | Transitions             | `transition list`, and `transition execute` without a comment, a rich-text field or a user field                                                                                               |
 | Comments and worklogs   | `comment delete`, `worklog add` and `worklog edit` without a comment (the reply shows none), `worklog delete`                                                                                  |
 | Notifications           | `notify` without `--user` (`--to` and `--group`)                                                                                                                                               |
@@ -2063,7 +2097,7 @@ These are refused until each gets its Server/Data Center form:
 
 - **Rich text** (ADF on Cloud, wiki markup there): `read`, `write`, `edit`,
   `create`, `clone`, `comment list/add/edit`, `worklog list`, and a comment on
-  `transition execute`, `worklog add` or `worklog edit`.
+  `link create`, `transition execute`, `worklog add` or `worklog edit`.
 - **Cloud-only endpoints**: `read` with several keys (MCP `jira_read_many`),
   `field options`, `filter list` and
   `filter list --mine` (Server and Data Center list only favourite filters:

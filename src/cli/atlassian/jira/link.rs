@@ -1,18 +1,23 @@
 //! CLI commands for JIRA issue links.
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 
 use std::io::{self, BufRead, Write};
 
-use crate::atlassian::client::AtlassianClient;
+use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocument};
+use crate::atlassian::client::{issue_link_body, AtlassianClient};
+use crate::atlassian::comment_body::check_comment_body;
+use crate::atlassian::jira_marks::check_marks;
 use crate::atlassian::jira_types::{JiraIssueLink, JiraLinkType, JiraRemoteIssueLink};
 use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::format::{print_listing, Cell, Column, Listing, OutputFormat, Table};
 use crate::cli::atlassian::helpers::create_client;
+use crate::cli::atlassian::jira::comment_audience::check_link_comment;
+use crate::cli::atlassian::jira::visibility::Caller;
 use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
-use crate::utils::terminal::{safe_println, safe_writeln};
+use crate::utils::terminal::{self, safe_println, safe_writeln};
 
 /// Manages JIRA issue links.
 #[derive(Parser)]
@@ -105,13 +110,150 @@ pub struct CreateLinkCommand {
     /// Target issue key (e.g., for "Blocks": the issue being blocked). Also takes the issue's URL.
     #[arg(long, value_parser = pasted_url::issue_key)]
     pub outward: String,
+
+    /// Add a comment (JFM markdown) with the link, in the same request. Jira
+    /// adds it to the `--inward` issue. Running the command again adds the
+    /// comment again, even when the link exists, and Jira may create the link
+    /// though it refuses the comment. On a Jira Service Management project the
+    /// comment is public, which is warned of.
+    #[arg(long, value_name = "JFM")]
+    pub comment: Option<String>,
+
+    /// Prints the request that would create the link without sending it. With
+    /// `--comment`, reads the project types of both issues, and warns as the
+    /// command would.
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 impl CreateLinkCommand {
     /// Creates the issue link.
     pub async fn execute(self) -> Result<()> {
+        // Read first, so that a blank or unsendable comment is refused before
+        // any request.
+        let link = NewLink::new(
+            &self.r#type,
+            &self.inward,
+            &self.outward,
+            self.comment.as_deref(),
+            Caller::Cli,
+        )?;
         let (client, _instance_url) = create_client()?;
-        run_create_link(&client, &self.r#type, &self.inward, &self.outward).await
+        run_create_link(&client, &link, self.dry_run, &mut io::stdout()).await
+    }
+}
+
+/// A link to make between two issues, with the comment to send with it when
+/// there is one: `jira link create` and MCP `jira_link_create`.
+#[derive(Debug)]
+pub(crate) struct NewLink<'a> {
+    link_type: &'a str,
+    inward: &'a str,
+    outward: &'a str,
+    comment: Option<ValidatedAdfDocument>,
+}
+
+/// What a dry run of a [`NewLink`] shows.
+#[derive(Debug)]
+pub(crate) struct LinkPreview {
+    /// The issue the comment would be added to, when there is one.
+    pub(crate) commented: Option<String>,
+    /// The path the `POST` would go to.
+    pub(crate) path: String,
+    /// The request body.
+    pub(crate) body: serde_json::Value,
+}
+
+impl<'a> NewLink<'a> {
+    /// The link of type `link_type` between `inward` and `outward`, with the
+    /// comment `comment` (JFM) of `caller`; an empty one is no comment.
+    ///
+    /// # Errors
+    ///
+    /// When the comment is otherwise blank (see [`check_comment_body`]), or is
+    /// not one Jira takes.
+    pub(crate) fn new(
+        link_type: &'a str,
+        inward: &'a str,
+        outward: &'a str,
+        comment: Option<&str>,
+        caller: Caller,
+    ) -> Result<Self> {
+        let comment = comment
+            .filter(|text| !text.is_empty())
+            .map(body_to_validated_adf)
+            .transpose()?;
+        if let Some(adf) = &comment {
+            check_comment_body(adf, caller.either("`--comment`", "`comment`"))?;
+            check_marks(adf)?;
+        }
+        Ok(Self {
+            link_type,
+            inward,
+            outward,
+            comment,
+        })
+    }
+
+    /// The issue the comment goes to, the inward one, when there is a
+    /// comment (see [`AtlassianClient::create_issue_link_with_comment`]).
+    pub(crate) fn commented(&self) -> Option<&'a str> {
+        self.comment.as_ref().map(|_| self.inward)
+    }
+
+    /// Before the link: with a comment, warns when customers may see it, and
+    /// fails when that cannot be told (see [`check_link_comment`]). A link
+    /// without one reads nothing.
+    async fn check(&self, client: &AtlassianClient, caller: Caller) -> Result<()> {
+        if self.comment.is_none() {
+            return Ok(());
+        }
+        check_link_comment(client, self.inward, self.outward, caller)
+            .await
+            .context("the link was not created and the comment was not added")
+    }
+
+    /// Checks and creates the link.
+    pub(crate) async fn create(&self, client: &AtlassianClient, caller: Caller) -> Result<()> {
+        self.check(client, caller).await?;
+        match &self.comment {
+            Some(comment) => {
+                client
+                    .create_issue_link_with_comment(
+                        self.link_type,
+                        self.inward,
+                        self.outward,
+                        comment,
+                    )
+                    .await
+            }
+            None => {
+                client
+                    .create_issue_link(self.link_type, self.inward, self.outward)
+                    .await
+            }
+        }
+    }
+
+    /// Checks the link as [`Self::create`] does, and returns what creating it
+    /// would send, without sending it.
+    pub(crate) async fn preview(
+        &self,
+        client: &AtlassianClient,
+        caller: Caller,
+    ) -> Result<LinkPreview> {
+        let body = issue_link_body(
+            self.link_type,
+            self.inward,
+            self.outward,
+            self.comment.as_ref(),
+        )?;
+        self.check(client, caller).await?;
+        Ok(LinkPreview {
+            commented: self.commented().map(str::to_string),
+            path: client.jira_api_path("issueLink"),
+            body,
+        })
     }
 }
 
@@ -444,21 +586,47 @@ async fn run_link_types(client: &AtlassianClient, output: &OutputFormat) -> Resu
     print_listing(&types, output, || link_types_listing(&types))
 }
 
-/// Creates a link between two issues.
+/// Creates a link between two issues and reports it, or with `dry_run` shows
+/// the request that would create it. With a comment, either warns when
+/// customers may see it.
 async fn run_create_link(
     client: &AtlassianClient,
-    link_type: &str,
-    inward: &str,
-    outward: &str,
+    link: &NewLink<'_>,
+    dry_run: bool,
+    writer: &mut (dyn Write + Send),
 ) -> Result<()> {
-    client.create_issue_link(link_type, inward, outward).await?;
-    safe_println!(
-        "Linked {} {} {} (type: {}).",
-        inward,
-        format_link_direction(link_type),
-        outward,
-        link_type
+    let described = format!(
+        "{} {} {} (type: {})",
+        link.inward,
+        format_link_direction(link.link_type),
+        link.outward,
+        link.link_type
     );
+    if dry_run {
+        let preview = link.preview(client, Caller::Cli).await?;
+        let comment = preview
+            .commented
+            .map_or_else(String::new, |key| format!(", with a comment on {key}"));
+        let body =
+            serde_json::to_string_pretty(&preview.body).context("Failed to render the request")?;
+        safe_writeln!(
+            writer,
+            "Would link {}{}.\n\nPOST {}\n{}",
+            terminal::line(&described),
+            terminal::line(&comment),
+            terminal::line(&preview.path),
+            terminal::json(&body)
+        )?;
+        return Ok(());
+    }
+    link.create(client, Caller::Cli).await?;
+    match link.commented() {
+        Some(key) => safe_writeln!(
+            writer,
+            "Linked {described}, and added the comment to {key}."
+        )?,
+        None => safe_writeln!(writer, "Linked {described}.")?,
+    }
     Ok(())
 }
 
@@ -553,6 +721,9 @@ fn remote_links_listing(key: &str, links: &[JiraRemoteIssueLink]) -> Listing {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::atlassian::client::ISSUE_LINK_COMMENT;
+    use crate::atlassian::jira_comment_audience::mount_project_type;
+    use crate::atlassian::warnings;
 
     fn sample_link_type(id: &str, name: &str, inward: &str, outward: &str) -> JiraLinkType {
         JiraLinkType {
@@ -682,6 +853,8 @@ mod tests {
                 r#type: "Blocks".to_string(),
                 inward: "PROJ-1".to_string(),
                 outward: "PROJ-2".to_string(),
+                comment: None,
+                dry_run: false,
             }),
         };
         assert!(matches!(cmd.command, LinkSubcommands::Create(_)));
@@ -730,6 +903,8 @@ mod tests {
             r#type: "Blocks".to_string(),
             inward: "PROJ-1".to_string(),
             outward: "PROJ-2".to_string(),
+            comment: None,
+            dry_run: false,
         };
         assert_eq!(cmd.r#type, "Blocks");
         assert_eq!(cmd.inward, "PROJ-1");
@@ -864,9 +1039,11 @@ mod tests {
             .await;
 
         let client = mock_client(&server.uri());
-        assert!(run_create_link(&client, "Blocks", "PROJ-1", "PROJ-2")
-            .await
-            .is_ok());
+        let (result, warned) = run_link(&client, "Blocks", None, false).await;
+        assert_eq!(result.unwrap(), "Linked PROJ-1 → PROJ-2 (type: Blocks).\n");
+        assert!(warned.is_empty(), "{warned:?}");
+        // Nothing is read for a link without a comment.
+        assert_eq!(requests(&server).await, ["POST /rest/api/3/issueLink"]);
     }
 
     #[tokio::test]
@@ -879,10 +1056,273 @@ mod tests {
             .await;
 
         let client = mock_client(&server.uri());
-        let err = run_create_link(&client, "Bad", "PROJ-1", "PROJ-2")
+        let error = run_link(&client, "Bad", None, false).await.0.unwrap_err();
+        assert!(error.to_string().contains("400"));
+        assert!(!format!("{error:#}").contains("comment"), "{error:#}");
+    }
+
+    /// Runs `link create` of PROJ-1 and PROJ-2, and returns what it printed
+    /// with the warnings it reported.
+    async fn run_link(
+        client: &AtlassianClient,
+        link_type: &str,
+        comment: Option<&str>,
+        dry_run: bool,
+    ) -> (Result<String>, Vec<String>) {
+        warnings::collect(async {
+            let link = NewLink::new(link_type, "PROJ-1", "PROJ-2", comment, Caller::Cli)?;
+            let mut out = Vec::new();
+            run_create_link(client, &link, dry_run, &mut out).await?;
+            Ok(String::from_utf8(out).unwrap())
+        })
+        .await
+    }
+
+    async fn requests(server: &wiremock::MockServer) -> Vec<String> {
+        server
+            .received_requests()
             .await
-            .unwrap_err();
-        assert!(err.to_string().contains("400"));
+            .unwrap()
+            .iter()
+            .map(|r| format!("{} {}", r.method, r.url.path()))
+            .collect()
+    }
+
+    /// The body of a `Blocks` link of PROJ-1 and PROJ-2 with the comment
+    /// `note`.
+    fn commented_body() -> serde_json::Value {
+        serde_json::json!({
+            "type": {"name": "Blocks"},
+            "inwardIssue": {"key": "PROJ-1"},
+            "outwardIssue": {"key": "PROJ-2"},
+            "comment": {"body": {"version": 1, "type": "doc", "content": [
+                {"type": "paragraph", "content": [{"type": "text", "text": "note"}]}
+            ]}}
+        })
+    }
+
+    async fn mount_commented_link(server: &wiremock::MockServer, status: u16, expected: u64) {
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/issueLink"))
+            .and(wiremock::matchers::body_json(commented_body()))
+            .respond_with(wiremock::ResponseTemplate::new(status))
+            .expect(expected)
+            .mount(server)
+            .await;
+    }
+
+    async fn mount_project_types(server: &wiremock::MockServer, inward: &str, outward: &str) {
+        mount_project_type(server, "PROJ-1", inward).await;
+        mount_project_type(server, "PROJ-2", outward).await;
+    }
+
+    const READS: [&str; 2] = [
+        "GET /rest/api/3/issue/PROJ-1",
+        "GET /rest/api/3/issue/PROJ-2",
+    ];
+    const POST: &str = "POST /rest/api/3/issueLink";
+
+    #[tokio::test]
+    async fn a_comment_is_sent_with_the_link() {
+        let server = wiremock::MockServer::start().await;
+        mount_project_types(&server, "software", "business").await;
+        mount_commented_link(&server, 201, 1).await;
+        let client = mock_client(&server.uri());
+        let (result, warned) = run_link(&client, "Blocks", Some("note"), false).await;
+        assert_eq!(
+            result.unwrap(),
+            "Linked PROJ-1 → PROJ-2 (type: Blocks), and added the comment to PROJ-1.\n"
+        );
+        assert!(warned.is_empty(), "{warned:?}");
+        assert_eq!(requests(&server).await, [READS[0], READS[1], POST]);
+    }
+
+    /// The one warning of a commented link between issues in projects of
+    /// the types `inward` and `outward`, made or only previewed.
+    async fn link_warning(inward: &str, outward: &str, dry_run: bool) -> String {
+        let server = wiremock::MockServer::start().await;
+        mount_project_types(&server, inward, outward).await;
+        mount_commented_link(&server, 201, u64::from(!dry_run)).await;
+        let client = mock_client(&server.uri());
+        let (result, mut warned) = run_link(&client, "Blocks", Some("note"), dry_run).await;
+        result.unwrap();
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        warned.remove(0)
+    }
+
+    #[tokio::test]
+    async fn a_link_comment_on_a_service_project_is_warned_of() {
+        for (kind, says) in [
+            ("service_desk", "customers who can see the request"),
+            ("customer_service", "does not know whether"),
+        ] {
+            for dry_run in [false, true] {
+                for outward in ["software", "service_desk"] {
+                    let warning = link_warning(kind, outward, dry_run).await;
+                    assert!(warning.starts_with("PROJ-1 is in a"), "{warning}");
+                    assert!(warning.contains(says), "{warning}");
+                    assert!(
+                        warning.ends_with(
+                            "create the link without `--comment` and add the note with `jira \
+                             comment add --internal`"
+                        ),
+                        "{warning}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Atlassian's description names the outward issue as the commented one.
+    #[tokio::test]
+    async fn a_service_project_on_the_outward_side_is_warned_of_too() {
+        let warning = link_warning("software", "service_desk", false).await;
+        assert!(
+            warning.starts_with(
+                "Jira has been seen to add a link's comment to the inward issue (PROJ-1), but \
+                 Atlassian describes it as added to the outward one, so check where it lands. \
+                 PROJ-2 is in a Jira Service Management project"
+            ),
+            "{warning}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_commented_link_is_not_sent_when_a_project_cannot_be_read() {
+        for (unread, dry_run) in [("PROJ-1", false), ("PROJ-2", false), ("PROJ-2", true)] {
+            let server = wiremock::MockServer::start().await;
+            let read = if unread == "PROJ-1" {
+                "PROJ-2"
+            } else {
+                "PROJ-1"
+            };
+            mount_project_type(&server, read, "software").await;
+            let client = mock_client(&server.uri());
+            let error = run_link(&client, "Blocks", Some("note"), dry_run)
+                .await
+                .0
+                .unwrap_err();
+            let text = format!("{error:#}");
+            assert!(
+                text.starts_with("the link was not created and the comment was not added: "),
+                "{text}"
+            );
+            assert!(
+                text.contains(&format!("could not tell whether {unread}")),
+                "{text}"
+            );
+            let requests = requests(&server).await;
+            assert!(!requests.iter().any(|r| r == POST), "{requests:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_shows_the_link_and_sends_nothing() {
+        let server = wiremock::MockServer::start().await;
+        let client = mock_client(&server.uri());
+        let printed = run_link(&client, "Blocks", None, true).await.0.unwrap();
+        assert!(
+            printed.starts_with(
+                "Would link PROJ-1 → PROJ-2 (type: Blocks).\n\nPOST /rest/api/3/issueLink\n"
+            ),
+            "{printed}"
+        );
+        assert!(!printed.contains("comment"), "{printed}");
+        assert!(requests(&server).await.is_empty());
+
+        mount_project_types(&server, "software", "software").await;
+        let printed = run_link(&client, "Blocks", Some("note"), true)
+            .await
+            .0
+            .unwrap();
+        let (head, body) = printed.split_once("/rest/api/3/issueLink\n").unwrap();
+        assert_eq!(
+            head,
+            "Would link PROJ-1 → PROJ-2 (type: Blocks), with a comment on PROJ-1.\n\nPOST "
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(body).unwrap(),
+            commented_body()
+        );
+        assert_eq!(requests(&server).await, READS);
+    }
+
+    /// Jira was seen to create the link when it refused the comment with 400.
+    #[tokio::test]
+    async fn a_refused_comment_says_the_link_may_exist() {
+        for (status, may_exist) in [(400, true), (404, false), (413, false), (501, false)] {
+            let server = wiremock::MockServer::start().await;
+            mount_project_types(&server, "software", "software").await;
+            mount_commented_link(&server, status, 1).await;
+            let client = mock_client(&server.uri());
+            let error = run_link(&client, "Blocks", Some("note"), false)
+                .await
+                .0
+                .unwrap_err();
+            let text = format!("{error:#}");
+            assert_eq!(
+                text.starts_with(
+                    "the comment was not added, but Jira may have created the link all the \
+                     same: check with `jira link list PROJ-1` (MCP: `jira_link_list`)."
+                ),
+                may_exist,
+                "{status}: {text}"
+            );
+            assert!(!text.contains("may have been added"), "{status}: {text}");
+        }
+    }
+
+    #[test]
+    fn an_empty_comment_is_none_and_a_blank_one_is_refused() {
+        let link = NewLink::new("Blocks", "PROJ-1", "PROJ-2", Some(""), Caller::Cli).unwrap();
+        assert_eq!(link.commented(), None);
+        for (caller, names) in [(Caller::Cli, "`--comment`"), (Caller::Mcp, "`comment`")] {
+            let error =
+                NewLink::new("Blocks", "PROJ-1", "PROJ-2", Some("  \n "), caller).unwrap_err();
+            assert!(error.to_string().contains(names), "{error}");
+            assert!(error.to_string().contains("is blank"), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn server_and_data_center_take_no_link_comment() {
+        let server = wiremock::MockServer::start().await;
+        let client = AtlassianClient::with_auth(
+            &server.uri(),
+            &crate::atlassian::auth::AtlassianAuth::Bearer {
+                token: "pat".into(),
+            },
+        )
+        .unwrap();
+        for dry_run in [false, true] {
+            let error = run_link(&client, "Blocks", Some("note"), dry_run)
+                .await
+                .0
+                .unwrap_err();
+            let text = format!("{error:#}");
+            assert!(text.contains(ISSUE_LINK_COMMENT), "{text}");
+        }
+        assert!(requests(&server).await.is_empty());
+        // A link without one is made as before.
+        run_link(&client, "Blocks", None, true).await.0.unwrap();
+    }
+
+    #[tokio::test]
+    async fn create_link_command_refuses_a_blank_comment_before_any_credentials() {
+        let cmd = CreateLinkCommand::try_parse_from([
+            "create",
+            "--type",
+            "Blocks",
+            "--inward",
+            "PROJ-1",
+            "--outward",
+            "PROJ-2",
+            "--comment",
+            "  ",
+        ])
+        .unwrap();
+        let error = cmd.execute().await.unwrap_err();
+        assert!(error.to_string().contains("is blank"), "{error}");
     }
 
     #[tokio::test]

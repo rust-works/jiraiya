@@ -11,7 +11,7 @@ use anyhow::{bail, Context, Result};
 use serde_json::Value;
 
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
-use crate::atlassian::client::{comment_body, AtlassianClient};
+use crate::atlassian::client::{comment_body, AtlassianClient, ISSUE_LINK_COMMENT};
 use crate::atlassian::jira_bulk::{describe_keys, issue_count};
 use crate::atlassian::jira_comment_audience::{
     edits_comments, internal_comment_body, internal_comment_text, CommentAudience,
@@ -31,6 +31,9 @@ pub(crate) enum AddedBy {
     CommentAdd,
     /// A transition's comment.
     Transition,
+    /// The comment of a new issue link: `jira link create --comment`, MCP
+    /// `jira_link_create` `comment`.
+    LinkCreate,
 }
 
 impl AddedBy {
@@ -45,6 +48,12 @@ impl AddedBy {
                 "For a note to the team only, run the transition without `--comment` and add the \
                  note with `jira comment add --internal`",
                 "For a note to the team only, run the transition without `comment` and add the \
+                 note with `jira_comment` (`action: \"add\"`, `internal: true`)",
+            ),
+            Self::LinkCreate => caller.either(
+                "For a note to the team only, create the link without `--comment` and add the \
+                 note with `jira comment add --internal`",
+                "For a note to the team only, create the link without `comment` and add the \
                  note with `jira_comment` (`action: \"add\"`, `internal: true`)",
             ),
         }
@@ -100,6 +109,44 @@ pub(crate) async fn check_public_comment(
     if let Some(warning) =
         public_comment_warning(key, &audience, visibility.is_some(), added_by, caller)
     {
+        warnings::report(warning);
+    }
+    Ok(())
+}
+
+/// Checks who may see the comment of a new link between `inward` and
+/// `outward`, and warns when that may be customers.
+///
+/// Jira has been seen to add the comment to the inward issue, but Atlassian's
+/// description of the operation names the outward one, so the projects of both
+/// are read.
+///
+/// # Errors
+///
+/// When either issue's project type cannot be read, so that the comment is not
+/// sent without knowing; or on Server and Data Center, where jiraiya adds no
+/// comment.
+pub(crate) async fn check_link_comment(
+    client: &AtlassianClient,
+    inward: &str,
+    outward: &str,
+    caller: Caller,
+) -> Result<()> {
+    client.require_jira_cloud(ISSUE_LINK_COMMENT, ServerDcGap::RichText)?;
+    let on_inward = read_audience(client, inward).await?;
+    let on_outward = read_audience(client, outward).await?;
+    let warn =
+        |key, audience| public_comment_warning(key, audience, false, AddedBy::LinkCreate, caller);
+    let warning = warn(inward, &on_inward).or_else(|| {
+        warn(outward, &on_outward).map(|warning| {
+            format!(
+                "Jira has been seen to add a link's comment to the inward issue ({inward}), but \
+                 Atlassian describes it as added to the outward one, so check where it lands. \
+                 {warning}"
+            )
+        })
+    });
+    if let Some(warning) = warning {
         warnings::report(warning);
     }
     Ok(())

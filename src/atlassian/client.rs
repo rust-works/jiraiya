@@ -820,6 +820,47 @@ pub(crate) fn comment_body(
     Ok(body)
 }
 
+/// What a comment sent with a new issue link is called when it is refused.
+pub(crate) const ISSUE_LINK_COMMENT: &str = "Adding a comment with a Jira issue link";
+
+/// The request body of a new issue link, with its `comment` when it has one. A
+/// comment with a mark Jira refuses is an error (see [`check_marks`]).
+pub(crate) fn issue_link_body(
+    type_name: &str,
+    inward_key: &str,
+    outward_key: &str,
+    comment: Option<&ValidatedAdfDocument>,
+) -> Result<serde_json::Value> {
+    let mut body = serde_json::json!({
+        "type": {"name": type_name},
+        "inwardIssue": {"key": inward_key},
+        "outwardIssue": {"key": outward_key},
+    });
+    if let Some(adf) = comment {
+        body["comment"] = comment_body(adf, None::<&JiraVisibility>)?;
+    }
+    Ok(body)
+}
+
+/// `err`, from a link of `inward_key` sent with a comment, saying of a `400`
+/// that the link may exist without the comment: Jira was seen to create it
+/// when it refused the comment.
+fn commented_link_refused(inward_key: &str, err: anyhow::Error) -> anyhow::Error {
+    let bad_request = matches!(
+        err.downcast_ref::<AtlassianError>(),
+        Some(AtlassianError::ApiRequestFailed { status: 400, .. })
+    );
+    if bad_request {
+        err.context(format!(
+            "the comment was not added, but Jira may have created the link all the same: check \
+             with `jira link list {inward_key}` (MCP: `jira_link_list`). Asking again with a \
+             comment Jira takes adds it without making a second link"
+        ))
+    } else {
+        err
+    }
+}
+
 /// Builds the `error` string stored on a stub user record when a single
 /// account-ID lookup fails. Includes a short body snippet when the API
 /// returned one so callers can distinguish "not found" from "no permission".
@@ -18848,9 +18889,45 @@ impl AtlassianClient {
         outward_key: &str,
     ) -> Result<()> {
         let url = self.jira_api_url("issueLink");
-        let body = serde_json::json!({"type": {"name": type_name}, "inwardIssue": {"key": inward_key}, "outwardIssue": {"key": outward_key}});
+        let body = issue_link_body(type_name, inward_key, outward_key, None)?;
         let response = self.post_json(&url, &body).await?;
         Self::ensure_success(response).await?;
+        Ok(())
+    }
+
+    /// Creates a link between two JIRA issues with a comment, in one request.
+    /// Jira Cloud has been seen to add the comment to the inward issue, though
+    /// Atlassian's description of the operation names the outward one
+    /// ([JRACLOUD-98338](https://jira.atlassian.com/browse/JRACLOUD-98338)).
+    ///
+    /// Jira answers with no body, so the comment's ID is not known. It also
+    /// takes a request for a link that exists, and adds the comment again, so
+    /// a failure that may have left the comment added says so. When it refused
+    /// a comment with `400`, it was seen to create the link all the same,
+    /// though the description says it does not.
+    ///
+    /// On a Jira Service Management project the comment is an ordinary one,
+    /// which customers can see; this method does not check for that.
+    pub async fn create_issue_link_with_comment(
+        &self,
+        type_name: &str,
+        inward_key: &str,
+        outward_key: &str,
+        comment: &ValidatedAdfDocument,
+    ) -> Result<()> {
+        self.require_jira_cloud(ISSUE_LINK_COMMENT, ServerDcGap::RichText)?;
+        let url = self.jira_api_url("issueLink");
+        let body = issue_link_body(type_name, inward_key, outward_key, Some(comment))?;
+        let create = Create::new(
+            format!("The comment may have been added to {inward_key}, with the link"),
+            format!(
+                "with `jira comment list {inward_key}` (MCP: `jira_comment` with `action: list`)"
+            ),
+        );
+        let response = self.post_create(&url, &body, &create).await?;
+        Self::ensure_created(response, &create)
+            .await
+            .map_err(|error| commented_link_refused(inward_key, error))?;
         Ok(())
     }
 

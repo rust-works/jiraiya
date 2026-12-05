@@ -51,6 +51,7 @@ use crate::atlassian::jira_types::{
 use crate::atlassian::request_url::{path_segment, query_value};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::jira::changelog::collect_changelogs;
+use crate::cli::atlassian::jira::link::NewLink;
 use crate::cli::atlassian::jira::read::dedupe_keys;
 use crate::cli::atlassian::jira::visibility::Caller;
 use crate::cli::atlassian::jira::worklog::{check_worklog_added, check_worklog_edited};
@@ -1790,8 +1791,18 @@ pub struct LinkCreateParams {
     pub inward: String,
     /// Target (outward) issue key — e.g. for `Blocks`, the issue being blocked.
     pub outward: String,
+    /// Optional comment (JFM markdown) to add with the link, in the same
+    /// request; Jira adds it to the `inward` issue. `""` adds none; one that
+    /// is otherwise blank is refused before anything is sent. Asking again adds
+    /// the comment again, even when the link exists, and Jira may create the
+    /// link though it refuses the comment. On a Jira Service Management project
+    /// it is public (customers can see it); for a note to the team, leave it
+    /// out and use `jira_comment` with `internal: true`.
+    #[serde(default)]
+    pub comment: Option<String>,
     /// When true, validate and return the would-be request (method, path,
-    /// body) without creating the link. Defaults to `false`.
+    /// body) without creating the link. With a `comment`, reads the project
+    /// types of both issues, and warns as the call would. Defaults to `false`.
     #[serde(default)]
     pub dry_run: bool,
 }
@@ -1801,20 +1812,23 @@ pub(crate) async fn link_create_yaml(
     link_type: &str,
     inward: &str,
     outward: &str,
+    comment: Option<&str>,
     dry_run: bool,
 ) -> Result<String> {
+    let link = NewLink::new(link_type, inward, outward, comment, Caller::Mcp)?;
     if dry_run {
-        return dry_run_request_yaml(
-            "POST",
-            client.jira_api_path("issueLink"),
-            Some(serde_json::json!({
-                "type": { "name": link_type },
-                "inwardIssue": { "key": inward },
-                "outwardIssue": { "key": outward },
-            })),
-        );
+        let preview = link.preview(client, Caller::Mcp).await?;
+        return match preview.commented {
+            Some(key) => dry_run_outcome_yaml(
+                format!("The link would be created, and the comment added to {key}."),
+                "POST",
+                preview.path,
+                Some(preview.body),
+            ),
+            None => dry_run_request_yaml("POST", preview.path, Some(preview.body)),
+        };
     }
-    client.create_issue_link(link_type, inward, outward).await?;
+    link.create(client, Caller::Mcp).await?;
     serde_norway::to_string(&STATUS_OK).context("Failed to serialize status as YAML")
 }
 
@@ -4257,6 +4271,13 @@ impl JiraiyaServer {
                        use `jira_link_parent` instead. Returns YAML `{status: ok}`. \
                        Set `dry_run: true` to preview the request that would be sent (method, \
                        path, body) without creating the link. \
+                       `comment` (JFM markdown) adds a comment to the `inward` issue in the \
+                       same request; asking again adds it again, even when the link exists, and \
+                       Jira may create the link though it refuses the comment. On an issue of a \
+                       Jira Service Management project that comment is public (customers can see \
+                       it), which is warned of (nothing is sent when either issue's project type \
+                       cannot be read); for a note to the team, link without it and use \
+                       `jira_comment` with `internal: true`. \
                        Mirrors `jiraiya jira link create`.",
         annotations(
             title = "Link Jira issues",
@@ -4277,6 +4298,7 @@ impl JiraiyaServer {
                 &params.link_type,
                 &params.inward,
                 &params.outward,
+                params.comment.as_deref(),
                 params.dry_run,
             )
             .await
@@ -4946,6 +4968,7 @@ impl JiraiyaServer {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::atlassian::jira_comment_audience::mount_project_type;
     use crate::atlassian::jira_types::{JiraVisibility, JiraVisibilityTarget, JiraVisibilityType};
     use crate::mcp::jira_core_tools::JiraVisibilityKind;
     use std::collections::BTreeMap;
@@ -7983,7 +8006,7 @@ mod tests {
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let yaml = link_create_yaml(&client, "Blocks", "PROJ-1", "PROJ-2", false)
+        let yaml = link_create_yaml(&client, "Blocks", "PROJ-1", "PROJ-2", None, false)
             .await
             .unwrap();
         assert!(yaml.contains("ok"));
@@ -7998,10 +8021,82 @@ mod tests {
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let err = link_create_yaml(&client, "Bad", "PROJ-1", "PROJ-2", false)
+        let err = link_create_yaml(&client, "Bad", "PROJ-1", "PROJ-2", None, false)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("400"));
+    }
+
+    #[tokio::test]
+    async fn link_create_yaml_sends_a_comment_and_warns_of_customers() {
+        for dry_run in [true, false] {
+            let server = MockServer::start().await;
+            mount_project_type(&server, "PROJ-1", "service_desk").await;
+            mount_project_type(&server, "PROJ-2", "software").await;
+            Mock::given(method("POST"))
+                .and(path("/rest/api/3/issueLink"))
+                .and(body_partial_json(serde_json::json!({
+                    "comment": {"body": {"type": "doc"}},
+                    "inwardIssue": {"key": "PROJ-1"},
+                })))
+                .respond_with(ResponseTemplate::new(201))
+                .expect(u64::from(!dry_run))
+                .mount(&server)
+                .await;
+            let client = mock_client(&server.uri());
+            let (yaml, warned) = crate::atlassian::warnings::collect(link_create_yaml(
+                &client,
+                "Blocks",
+                "PROJ-1",
+                "PROJ-2",
+                Some("note"),
+                dry_run,
+            ))
+            .await;
+            let yaml = yaml.unwrap();
+            if dry_run {
+                assert!(
+                    yaml.contains(
+                        "outcome: The link would be created, and the comment added to PROJ-1."
+                    ),
+                    "{yaml}"
+                );
+                assert!(yaml.contains("text: note"), "{yaml}");
+            } else {
+                assert_eq!(yaml, "status: ok\n");
+            }
+            let [warning] = warned.as_slice() else {
+                panic!("{warned:?}")
+            };
+            assert!(
+                warning.contains("PROJ-1 is in a Jira Service Management"),
+                "{warning}"
+            );
+            assert!(
+                warning.ends_with(
+                    "create the link without `comment` and add the note with `jira_comment` \
+                     (`action: \"add\"`, `internal: true`)"
+                ),
+                "{warning}"
+            );
+        }
+    }
+
+    /// The tool passes its `comment` on, and a blank one sends nothing.
+    #[tokio::test]
+    async fn link_create_yaml_refuses_a_blank_comment() {
+        let server = MockServer::start().await;
+        let client = mock_client(&server.uri());
+        let error = link_create_yaml(&client, "Blocks", "PROJ-1", "PROJ-2", Some(" "), false)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("`comment`"), "{error}");
+        assert!(server.received_requests().await.unwrap().is_empty());
+        let params: LinkCreateParams = serde_json::from_value(serde_json::json!({
+            "link_type": "Blocks", "inward": "PROJ-1", "outward": "PROJ-2", "comment": "note"
+        }))
+        .unwrap();
+        assert_eq!(params.comment.as_deref(), Some("note"));
     }
 
     #[tokio::test]
@@ -8132,7 +8227,7 @@ mod tests {
     #[tokio::test]
     async fn link_create_yaml_dry_run_previews_without_api() {
         let client = mock_client("http://127.0.0.1:1");
-        let yaml = link_create_yaml(&client, "Blocks", "PROJ-1", "PROJ-2", true)
+        let yaml = link_create_yaml(&client, "Blocks", "PROJ-1", "PROJ-2", None, true)
             .await
             .unwrap();
         assert!(yaml.contains("dry_run: true"));

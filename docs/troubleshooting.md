@@ -323,8 +323,9 @@ reported as they are. So is any other status, `503 Service Unavailable` among
 them: it says the server could not take the request.
 
 These creates say it: Jira issues (also by `jira bulk create` and `jira clone`),
-comments, worklogs, sprints, versions, components, filters, attachments and
-remote links without a global ID; and Confluence pages, blog posts, drafts of
+comments (also the one sent with a new issue link, though the link itself can be
+asked for again), worklogs, sprints, versions, components, filters, attachments
+and remote links without a global ID; and Confluence pages, blog posts, drafts of
 either, folders, footer and inline comments, replies, page copies, attachments
 and new attachment versions. An [internal
 comment](user-guide.md#comments-on-a-service-management-project) says, in its
