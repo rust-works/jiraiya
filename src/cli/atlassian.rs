@@ -10,6 +10,7 @@ pub mod jira;
 pub mod login;
 pub(crate) mod pasted_url;
 pub(crate) mod patch;
+pub mod search;
 pub(crate) mod section;
 pub(crate) mod web;
 
@@ -18,7 +19,7 @@ use clap::Args;
 /// `--instance`: per-invocation Atlassian tenant override.
 ///
 /// Scoped to the commands that read Atlassian credentials — subtree-global on
-/// `jira` and `confluence`, and a plain flag on `auth status` — per the
+/// `jira` and `confluence`, and a plain flag on `search` and `auth status` — per the
 /// placement rule (attach a flag to the narrowest node whose subtree reads it). `convert`, `auth login`,
 /// and `auth logout` never load credentials, so they reject it (#1778).
 #[derive(Args, Debug, Clone, Default)]
@@ -120,6 +121,7 @@ mod tests {
             &["jiraiya", "jira", "--instance", url, "read", "K-1"][..],
             &["jiraiya", "jira", "read", "K-1", "--instance", url],
             &["jiraiya", "confluence", "--instance", url, "read", "1"],
+            &["jiraiya", "search", "query", "--instance", url],
             &["jiraiya", "auth", "status", "--instance", url],
         ] {
             assert!(Cli::try_parse_from(argv).is_ok(), "{argv:?}");

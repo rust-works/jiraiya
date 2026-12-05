@@ -76,6 +76,7 @@ pub(crate) mod query_literal;
 pub mod recheck;
 pub(crate) mod rendered_html;
 pub(crate) mod request_url;
+pub mod search;
 pub mod section_view;
 pub mod transition_fields;
 pub(crate) mod unconfirmed_create;
