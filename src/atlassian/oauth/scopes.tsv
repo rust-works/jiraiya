@@ -183,9 +183,12 @@ confluence-v1	GET	/wiki/rest/api/settings/systemInfo	manage:confluence-configura
 confluence-v1	PUT	/wiki/rest/api/space/{spaceKey}	write:confluence-space	spec
 confluence-v1	DELETE	/wiki/rest/api/space/{spaceKey}	write:confluence-space	spec
 confluence-v1	GET	/wiki/rest/api/space/{spaceKey}/watch	read:watcher:confluence read:user:confluence	assumed: the granular scopes the operation's REST reference page gives, which names no classic one
+confluence-v1	POST	/wiki/rest/api/template	write:confluence-content	spec
+confluence-v1	PUT	/wiki/rest/api/template	write:confluence-content	spec
 confluence-v1	GET	/wiki/rest/api/template/blueprint	read:confluence-content.summary	spec
 confluence-v1	GET	/wiki/rest/api/template/page	read:confluence-content.summary	spec
 confluence-v1	GET	/wiki/rest/api/template/{contentTemplateId}	read:confluence-content.summary	spec
+confluence-v1	DELETE	/wiki/rest/api/template/{contentTemplateId}	write:confluence-content	spec
 confluence-v1	GET	/wiki/rest/api/user	read:confluence-user	spec
 confluence-v1	GET	/wiki/rest/api/user/current	read:confluence-user	spec
 confluence-v1	GET	/wiki/rest/api/user/watch/content/{contentId}	read:confluence-content.summary	spec

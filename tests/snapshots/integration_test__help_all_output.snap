@@ -2029,12 +2029,54 @@ Lists and reads Confluence page templates; `create --template` creates a page fr
 Usage: template <COMMAND>
 
 Commands:
-  list  Lists the global or a space's templates (mirrors the `confluence_template_list` MCP tool)
-  read  Prints a template's body as JFM, ADF or storage format (mirrors the `confluence_template_read` MCP tool)
-  help  Print this message or the help of the given subcommand(s)
+  list    Lists the global or a space's templates (mirrors the `confluence_template_list` MCP tool)
+  read    Prints a template's body as JFM, ADF or storage format (mirrors the `confluence_template_read` MCP tool)
+  create  Creates a Confluence content template (mirrors the `confluence_template_create` MCP tool)
+  update  Updates a Confluence content template (mirrors the `confluence_template_update` MCP tool)
+  delete  Permanently deletes a Confluence content template (mirrors the `confluence_template_delete` MCP tool)
+  help    Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help  Print help
+
+
+================================================================================
+
+jiraiya confluence template create - Creates a Confluence content template (mirrors the `confluence_template_create` MCP tool)
+
+Creates a Confluence content template (mirrors the `confluence_template_create` MCP tool)
+
+Usage: create [OPTIONS] --name <NAME> [FILE]
+
+Arguments:
+  [FILE]  Input file containing the template body (reads from stdin if omitted or "-")
+
+Options:
+      --name <NAME>                Display name for the new template
+      --space <SPACE>              Space key (e.g. `ENG`) for a space template; omit for a global template. Also takes a URL in the space
+      --description <DESCRIPTION>  Plain-text description for the template
+      --label <LABEL>              Global label to attach to the template (repeatable)
+      --format <FORMAT>            Input format: `jfm` (body-only markdown), `adf` (ADF JSON) or `storage` (Confluence storage format) [default: jfm] [possible values: jfm, adf, storage]
+      --dry-run                    Validates the input and prints the request without creating the template
+  -o, --output <OUTPUT>            Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help                       Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya confluence template delete - Permanently deletes a Confluence content template (mirrors the `confluence_template_delete` MCP tool)
+
+Permanently deletes a Confluence content template (mirrors the `confluence_template_delete` MCP tool)
+
+Usage: delete [OPTIONS] <ID>
+
+Arguments:
+  <ID>  Template ID, as `template list` shows it
+
+Options:
+      --force    Skips the confirmation prompt
+      --dry-run  Reads the template and prints what would be deleted without deleting it
+  -h, --help     Print help (see more with '--help')
 
 
 ================================================================================
@@ -2068,6 +2110,29 @@ Arguments:
 Options:
       --format <FORMAT>  Output format: `jfm` (markdown), `adf` (ADF JSON) or `storage` (Confluence storage format, as Confluence keeps the template) [default: jfm] [possible values: jfm, adf, storage]
   -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya confluence template update - Updates a Confluence content template (mirrors the `confluence_template_update` MCP tool)
+
+Updates a Confluence content template (mirrors the `confluence_template_update` MCP tool)
+
+Usage: update [OPTIONS] <ID>
+
+Arguments:
+  <ID>  Template ID, as `template list` shows it
+
+Options:
+      --file <FILE>                File containing the replacement body (`"-"` for stdin); omit to keep the current body
+      --format <FORMAT>            Input format for `--file`: `jfm` (body-only markdown), `adf` (ADF JSON) or `storage` (Confluence storage format) [default: jfm] [possible values: jfm, adf, storage]
+      --name <NAME>                New display name for the template
+      --description <DESCRIPTION>  New description for the template; pass `""` to clear it
+      --label <LABEL>              Replacement global labels (repeatable); replaces existing labels
+      --clear-labels               Removes all labels from the template
+      --dry-run                    Reads the template and prints the merged request without updating it
+  -o, --output <OUTPUT>            Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help                       Print help (see more with '--help')
 
 
 ================================================================================

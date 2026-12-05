@@ -407,7 +407,13 @@ pub const TOOLSETS: &[Toolset] = &[
     Toolset {
         name: "confluence-templates",
         description: "Page templates",
-        tools: &["confluence_template_list", "confluence_template_read"],
+        tools: &[
+            "confluence_template_list",
+            "confluence_template_read",
+            "confluence_template_create",
+            "confluence_template_update",
+            "confluence_template_delete",
+        ],
     },
     Toolset {
         name: "atlassian",
