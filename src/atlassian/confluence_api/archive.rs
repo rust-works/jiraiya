@@ -575,4 +575,40 @@ mod tests {
             .is_err());
         assert!(sent_requests(&server).await.is_empty());
     }
+
+    #[test]
+    fn a_plan_naming_no_number_has_no_body() {
+        let plan = ArchivePlan {
+            pages: vec![ArchiveSubject {
+                id: "abc".to_string(),
+                title: "Plan".to_string(),
+                version: None,
+                parent: None,
+                children_left: Vec::new(),
+            }],
+        };
+        assert!(plan.body().is_err());
+    }
+
+    #[tokio::test]
+    async fn an_archive_that_cannot_be_sent_says_so() {
+        let plan = ArchivePlan {
+            pages: vec![ArchiveSubject {
+                id: "1".to_string(),
+                title: "Plan".to_string(),
+                version: None,
+                parent: None,
+                children_left: Vec::new(),
+            }],
+        };
+        // Nothing listens there, so nothing can have been archived.
+        let api = ConfluenceApi::new(
+            AtlassianClient::new("http://127.0.0.1:1", "u@t.com", "token").unwrap(),
+        );
+        let error = api.send_archive(&plan).await.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("Failed to send the Confluence archive request"),
+            "{error:#}"
+        );
+    }
 }

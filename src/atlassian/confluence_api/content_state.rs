@@ -1332,6 +1332,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_change_that_cannot_be_sent_says_so() {
+        let server = site(in_progress_state()).await;
+        for request in [None, Some(StateRequest::Id(12))] {
+            let change = plan(&server, request).await.unwrap();
+            // Nothing listens there, so nothing can have been changed.
+            let nowhere = ConfluenceApi::new(
+                AtlassianClient::new("http://127.0.0.1:1", "u@t.com", "token").unwrap(),
+            );
+            let error = nowhere.send_state_change(&change).await.unwrap_err();
+            assert!(
+                format!("{error:#}").contains("Failed to send the Confluence status change"),
+                "{error:#}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_status_by_name_and_colour_replaces_the_one_there_is() {
+        let server = site(in_progress_state()).await;
+        let change = plan(&server, Some(named("Brand new", Some("#000000"))))
+            .await
+            .unwrap();
+        assert!(!change.unchanged);
+        assert_eq!(
+            change.would(),
+            "Would set the status of page 123 (Plan) to \"Brand new\" (#000000), replacing \"In \
+             progress\" (#2684ff)."
+        );
+    }
+
+    #[tokio::test]
+    async fn a_differing_draft_of_a_live_doc_says_to_wait() {
+        let server = MockServer::start().await;
+        let read = |text: &str, status: &str| {
+            ResponseTemplate::new(200).set_body_json(json!({
+                "id": "123", "title": "Plan", "status": status, "subtype": "live",
+                "spaceId": "1", "version": {"number": 4},
+                "body": {"atlas_doc_format": {"value": paragraph_body(text).to_string()}}
+            }))
+        };
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/123"))
+            .and(query_param("get-draft", "true"))
+            .respond_with(read("Typed.", "draft"))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/123"))
+            .respond_with(read("Published.", "current"))
+            .mount(&server)
+            .await;
+        mount_content_state(&server, "123", in_progress_state()).await;
+        let error = plan(&server, None).await.unwrap_err().to_string();
+        assert!(
+            error.contains("Wait, then change the status if you still want to"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
     async fn a_differing_editor_draft_refuses_the_change_unless_allowed() {
         let server = MockServer::start().await;
         mount_editor_draft(&server, "pages", "123", "Plan", &paragraph_body("Pending.")).await;

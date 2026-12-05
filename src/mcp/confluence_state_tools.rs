@@ -191,13 +191,13 @@ async fn change_status(
         if change.unchanged {
             return dry_run_no_change_yaml(change.nothing_to_do());
         }
-        let preview = dry_run_outcome_yaml(
+        return dry_run_outcome_yaml(
             change.would(),
             change.method(),
             api.state_change_path(&change)?,
             change.target.as_ref().map(StateTarget::body),
-        )?;
-        return Ok(prepend_warnings_key(&change.warnings, preview));
+        )
+        .map(|preview| prepend_warnings_key(&change.warnings, preview));
     }
     if change.unchanged {
         return Ok(change.nothing_to_do());
