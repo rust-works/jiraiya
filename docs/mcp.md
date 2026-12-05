@@ -339,6 +339,7 @@ Every tool is in at least one toolset.
 | `confluence-tasks`        | 3     | Inline tasks                                                                                                           |
 | `confluence-watchers`     | 3     | Page and space watching                                                                                                |
 | `confluence-restrictions` | 3     | Page view and edit restrictions                                                                                        |
+| `confluence-bulk`         | 7     | One change to every page a CQL query matches                                                                           |
 | `confluence-analytics`    | 2     | Page view counts, and finding stale pages                                                                              |
 | `confluence-templates`    | 2     | Page templates                                                                                                         |
 | `atlassian`               | 2     | Offline JFM and ADF conversion, and the credential status                                                              |
@@ -458,7 +459,7 @@ of `account_id` in their output. `jira_notify` calls v2 too, but refuses
 `users`, which it names by account ID. The user guide lists
 [what works on Jira Server and Data Center](user-guide.md#jira-server-and-data-center).
 
-### Confluence (74 tools)
+### Confluence (81 tools)
 
 | Family       | Tools                                                                                                                                                                                                                                                                                                                                                              |
 |--------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -478,6 +479,7 @@ of `account_id` in their output. `jira_notify` calls v2 too, but refuses
 | Watchers     | `confluence_watcher_add`, `confluence_watcher_remove`, `confluence_watcher_status` (a page, a space or a label)                                                                                                                                                                                                                                                    |
 | Restrictions | `confluence_restriction_get`, `confluence_restriction_grant`, `confluence_restriction_revoke`                                                                                                                                                                                                                                                                      |
 | Templates    | `confluence_template_list` (global, a space's, or blueprints), `confluence_template_read` (JFM, ADF or storage format); `confluence_create` with `template_id` creates a page from one                                                                                                                                                                             |
+| Bulk         | `confluence_bulk_label_add`, `confluence_bulk_label_remove`, `confluence_bulk_move`, `confluence_bulk_delete` (to the trash), `confluence_bulk_restrict`, `confluence_bulk_watch`, `confluence_bulk_unwatch`. See [Confluence bulk changes](#confluence-bulk-changes-confluence_bulk_)                                                                             |
 | Analytics    | `confluence_views` (views and distinct viewers of pages and blog posts, as counts), `confluence_stale_pages` (pages unchanged in `days` days, with views; `max_views` filters); both only read                                                                                                                                                                     |
 
 `confluence_history`, `confluence_compare`, `confluence_comment_list`,
@@ -741,6 +743,8 @@ Other long-running tools stop at the next safe point:
 - `jira_move`, `jira_bulk_transition`, `jira_bulk_edit`, `jira_bulk_delete`,
   `jira_bulk_watch` and `jira_bulk_unwatch` stop reading what they are to
   change, such as the pages of a `jql` selection, and submit nothing.
+- The [`confluence_bulk_*`](#confluence-bulk-changes-confluence_bulk_) tools
+  stop running the query and reading its matches, and change nothing.
 - `confluence_download` sends no more requests and writes no more pages. Once
   it has found its root, the pages it finished stay in place, `manifest.json`
   lists them and `download.log` ends with `cancelled`, so a later download can
@@ -761,6 +765,7 @@ which it waits for, so that what it did is known:
 | `jira_sprint_add`, `jira_backlog_add`, `jira_board_add`, `jira_issue_rank` | batches of 50 issues                |
 | `confluence_label_add`                                                     | batches of 20 labels                |
 | `confluence_label_remove`                                                  | labels                              |
+| [`confluence_bulk_*`](#confluence-bulk-changes-confluence_bulk_)           | matches                             |
 | `confluence_delete`, `confluence_blog_delete` with `purge: true`           | the move to the trash and the purge |
 | `confluence_attachment_delete` with `purge: true`                          | the move to the trash and the purge |
 
@@ -1252,7 +1257,9 @@ These tools accept `dry_run`, mirroring the CLI's `--dry-run`: `jira_create`,
 `confluence_label_remove`, `confluence_watcher_remove`,
 `confluence_restriction_revoke`, `confluence_folder_create`,
 `confluence_folder_delete`, `confluence_folder_restore`,
-`confluence_status_set`, `confluence_status_clear` and `confluence_archive`. The
+`confluence_status_set`, `confluence_status_clear`, `confluence_archive` and the
+seven [`confluence_bulk_*`](#confluence-bulk-changes-confluence_bulk_) tools,
+whose dry run returns a report of every match rather than a request. The
 `*_patch` tools return the change as a diff rather than the request (see
 [Section edits](#section-edits-_patch-tools)).
 
@@ -1401,6 +1408,7 @@ where that call would fail before writing. These read from the site:
 | `confluence_status_set`         | the page or blog post and its status; the statuses available on it; the editor's draft                                                                                                                            |
 | `confluence_status_clear`       | the page or blog post and its status; the editor's draft                                                                                                                                                          |
 | `confluence_archive`            | each page, and the pages and folders directly under it                                                                                                                                                            |
+| the `confluence_bulk_*` tools   | the query; for a move, the target and the ancestors of it and of each match; for a restriction, the group when one is given, your account and each match's restrictions                                           |
 
 `jira_edit`, and a `jira_write` document, also read the versions the issue holds
 when they set Fix versions or Affects versions
@@ -1438,7 +1446,10 @@ that account or an administrator can change its owner back.
 The bulk changes `jira_move`, `jira_bulk_transition`, `jira_bulk_edit` and
 `jira_bulk_delete`, which act on up to 1,000 issues, require it too, except for
 a dry run. `jira_bulk_watch` and `jira_bulk_unwatch` do not: they change only
-the caller's own watch.
+the caller's own watch. The same holds of the
+[`confluence_bulk_*`](#confluence-bulk-changes-confluence_bulk_) tools: all but
+`confluence_bulk_watch` and `confluence_bulk_unwatch` require it, and all seven
+require `expected_count`.
 
 `confirm` is optional and defaults to `false`, so leaving it out is the same as
 passing `confirm: false`. Without it they return an error such as ``Refusing to
@@ -1713,6 +1724,62 @@ repeats a change that was submitted.
 group (they do not exist, or the caller cannot transition them), and
 `jira_move` refuses a subtask type without a `parent`.
 
+### Confluence bulk changes (`confluence_bulk_*`)
+
+These make one change to every page and blog post a CQL query matches, one at a
+time, as [`jiraiya confluence bulk`](user-guide.md#bulk-changes-by-cql) does,
+and follow its rules. A run takes at most 500 results, refuses a query that
+matches anything the tool does not take, and is for Confluence Cloud only.
+
+| Tool                                                        | Parameters besides `cql`, `expected_count` and `dry_run`             |
+|-------------------------------------------------------------|----------------------------------------------------------------------|
+| `confluence_bulk_label_add`, `confluence_bulk_label_remove` | `labels`, `confirm`                                                  |
+| `confluence_bulk_move`                                      | `target_id`, `allow_cross_space`, `confirm`                          |
+| `confluence_bulk_delete`                                    | `confirm`                                                            |
+| `confluence_bulk_restrict`                                  | `operation` (`read` or `update`), `account_id` or `group`, `confirm` |
+| `confluence_bulk_watch`, `confluence_bulk_unwatch`          |                                                                      |
+
+Call with `dry_run: true` first. It lists every match with what it would get and
+returns `matched`, which the call that changes anything must pass as
+`expected_count`. When the query then matches another number, nothing is
+changed, so a query that has come to match more cannot act. The number does not
+tell one set of matches from another of the same size: to act on exactly what
+was previewed, pass `id IN (…)` as `cql`.
+
+The result is YAML:
+
+```yaml
+operation: label add
+cql: space = ENG AND label = "draft"
+dry_run: false
+matched: 2
+failure: 'Bulk label add did not complete: of 2 matched, 1 failed'
+ids:
+  changed:
+  - '12345678'
+  failed:
+  - '23456789'
+results:
+- id: '12345678'
+  type: page
+  space_key: ENG
+  title: Release plan
+  outcome: changed
+  detail: added reviewed
+- id: '23456789'
+  type: blogpost
+  space_key: ENG
+  title: Release notes
+  outcome: failed
+  detail: …
+```
+
+A match that fails does not stop the rest, and the call still succeeds: check
+`failure` and `ids.failed`. `ids` groups the IDs by outcome (`would_change` in a
+dry run, then `changed`, `unchanged`, `failed` and `not_tried`), and `notes`
+says what else a change does, such as what happens to the children of a deleted
+page.
+
 ### Warnings
 
 When a tool call loses part of what it was given, it says so in its result.
@@ -1813,6 +1880,7 @@ than the cap by that much:
 | `jira_write`                                                                                                      | the first line, such as `Updated PROJ-1.`; the changes listed after it can be cut                         |
 | `jira_comment_edit`, `jira_sprint_create`, `jira_version_create`, `jira_component_create`                         | the first line, the `id`; the content echoed after it can be cut                                          |
 | `jira_worklog_add`, `jira_worklog_update`                                                                         | `status` and the worklog's `id`                                                                           |
+| the `confluence_bulk_*` tools                                                                                     | the report up to `results`: any `failure` and the `ids` by outcome                                        |
 | `confluence_copy`                                                                                                 | all but the finished `task` of a tree copy: the new page, or `task_id` and `failure`                      |
 | `confluence_archive`                                                                                              | all but the finished `task`: `task_id`, `page_ids`, `archived` and any `failure`                          |
 | `jira_move`, `jira_bulk_transition`, `jira_bulk_edit`, `jira_bulk_delete`, `jira_bulk_watch`, `jira_bulk_unwatch` | the report up to `progress.failed_issues`: `task_id`, any `failure` and `processed_issue_ids`             |

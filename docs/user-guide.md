@@ -334,7 +334,7 @@ These commands ask for confirmation:
 | `jira component delete`    | `confluence attachment delete`  |
 | `jira sprint delete`       | `confluence watcher remove`     |
 | `jira link remove`         | `confluence restriction revoke` |
-| `jira link remote delete`  |                                 |
+| `jira link remote delete`  | `confluence bulk`               |
 | `jira label remove`        |                                 |
 | `jira watcher remove`      | `confluence blog patch`         |
 | `jira vote remove`         | `confluence status clear`       |
@@ -382,7 +382,8 @@ Delete PROJ-123 (Fix login)? [y/N]
   label command's content that says what it is (a blog post, or a folder that
   is refused): `confluence delete`, `blog delete` and `attachment delete`
   always make the status read. `confluence comment delete` makes all its checks
-  either way.
+  either way, and `confluence bulk` makes all its reads with or without
+  `--force`.
   Dry runs of `jira write`, `confluence write` and `confluence comment
   reanchor` read from the site where there is something to check. So do dry
   runs of `jira move`, `jira bulk transition`, `jira bulk edit` and
@@ -394,8 +395,9 @@ Delete PROJ-123 (Fix login)? [y/N]
   group up. `confluence status clear` and `confluence archive` read what they
   change with or without `--force`, dry run included, and after a `y` read it
   again, changing nothing if the [status](#page-statuses) or the
-  [pages](#archiving-pages) changed while the question waited. The other
-  commands in the table preview without calling the API.
+  [pages](#archiving-pages) changed while the question waited. A dry run of
+  [`confluence bulk`](#bulk-changes-by-cql) runs the query. The other commands
+  in the table preview without calling the API.
 - After a `y` to one of these deletes, which cannot be undone, the target is
   read again, and nothing is deleted if it changed while the question waited:
   run the command again to be asked about it as it is.
@@ -3341,6 +3343,11 @@ match wins over one that differs only in case). A value shaped like a group ID
 (a UUID) is looked up as an ID, then as a name. [`group search`](#groups) lists
 names and IDs, and `restriction get` shows each group's ID next to its name.
 
+Someone a `read` restriction names can only view, unless an `update` restriction
+names them too, even when nothing else restricts editing (as seen on a Cloud
+site). So grant yourself `update` before you restrict viewing of content you
+mean to go on editing; `restriction grant` grants only what it is asked to.
+
 Without `--force`, and with `--dry-run`, `restriction revoke` first reads what
 the content is and whether the restriction is in place on it. Its question and
 result name the content by that type (`folder 23456789`), and a restriction that
@@ -3403,6 +3410,96 @@ The `watcher` commands take a page ID, `--space KEY` or `--label NAME`, one of
 the three. Confluence watches a space by its key, not its ID. There is no command that lists all of a page's watchers; `watcher
 status` answers for one user. Confluence refuses a watch on a label no content
 has yet.
+
+### Bulk changes by CQL
+
+`confluence bulk` makes one change to every page and blog post a CQL query
+matches:
+
+```bash
+# See what the query matches, and how many. Nothing changes.
+jiraiya confluence bulk label add --cql 'space = ENG AND label = "draft"' --labels reviewed --dry-run
+
+# Change them, if the query still matches that many.
+jiraiya confluence bulk label add --cql 'space = ENG AND label = "draft"' --labels reviewed --expect-count 12
+
+jiraiya confluence bulk label remove --cql 'space = ENG AND type = page' --labels draft --expect-count 40 --force
+jiraiya confluence bulk move --cql 'label = "to-archive" AND type = page' --target 12345678 --expect-count 3
+jiraiya confluence bulk delete --cql 'label = "obsolete" AND type = page' --expect-count 5
+jiraiya confluence bulk restrict --cql 'ancestor = 12345678 AND type = page' --operation update --group editors --expect-count 8
+jiraiya confluence bulk watch --cql 'space = ENG AND type = page AND creator = currentUser()' --expect-count 7
+jiraiya confluence bulk unwatch --cql 'label = "release-notes"' --expect-count 2
+```
+
+A query can easily match more than was meant, so:
+
+- `--dry-run` lists every match with its ID, type, space and title, says what
+  each would get, and gives the number matched.
+- Every run that changes anything needs `--expect-count N`, with `--force` or
+  without, and the query must match exactly `N` results when it runs.
+  Otherwise nothing is changed. Confluence's search follows changes with a
+  delay, so the number can differ from that of a moment before.
+- Without `--force` the matches are listed and the command
+  [asks first](#commands-that-ask-first).
+- A run takes at most 500 results; a query that matches more is refused.
+- A query that matches anything the command does not take (a comment,
+  attachment, folder, space and so on, and for `move` a blog post too) refuses
+  the whole run rather than pass it over. Add `type = page`, or
+  `type IN (page, blogpost)`.
+- The number does not tell one set of matches from another of the same size.
+  To act on exactly what a dry run listed, name its IDs:
+  `--cql 'id IN (12345678, 87654321)'`.
+
+| Command        | What each match gets                                        | Left as it is                                |
+|----------------|-------------------------------------------------------------|----------------------------------------------|
+| `label add`    | the `--labels` it lacks                                     | when it has them all                         |
+| `label remove` | those of the `--labels` it has, removed                     | when it has none of them                     |
+| `move`         | moved under `--target`, a page or folder, as its last child | when it is already directly under the target |
+| `delete`       | moved to the trash                                          |                                              |
+| `restrict`     | the `--operation` restriction granted to a user or group    | when it already names them                   |
+| `watch`        | your watch                                                  |                                              |
+| `unwatch`      | your watch removed                                          |                                              |
+
+`watch` and `unwatch` change only your own watch, and report a match as changed
+whether or not you were watching it.
+
+`move` takes pages only. A matched page that is under another matched page is
+not moved by itself, since it goes with that one: moving both would take it out
+from under it. Everything under a page moves with it, matched or not. Pages are
+moved in the order the query gives them, so `ORDER BY title` appends them by
+title. Before anything moves, the run is refused when the query matches the
+target or a page above it, or a page to be moved is in another space than the
+target's and `--allow-cross-space` is not given.
+
+`delete` only moves to the trash; there is no bulk purge.
+[`confluence restore`](#drafts-the-trash-and-old-versions) brings a page back.
+Pages and folders under a deleted page that the query does not match move up to
+its parent, and restoring the page does not move them back.
+
+`restrict` takes `--account-id` or `--group`, as [`restriction
+grant`](#labels-watchers-and-restrictions) does, and keeps you from shutting
+yourself out:
+
+- Where a match has no user or group for the operation yet, and the one named is
+  not you, your own account is granted first.
+- Someone a view restriction names can edit only if an edit restriction names
+  them too. So the first `read` restriction on content that is not restricted
+  for editing grants you `update` first, which leaves editing it to you.
+
+The dry run says where either happens. If a later grant on a match fails, those
+made to you stay, and the report says so.
+
+Confluence has no bulk form of these requests, so the matches are changed one at
+a time, each with the requests of the single-page command. One that fails does
+not stop the rest: the report gives every match's outcome (`changed`,
+`unchanged`, `failed` or `not tried`) with the reason, and the command exits
+non-zero. `-o json` or `-o yaml` gives `operation`, `cql`, `dry_run`,
+`matched`, the IDs by outcome (`ids`), `notes` and the `results`, and `failure`
+when the run did not do all it set out to.
+
+These commands are for Confluence Cloud. With an [OAuth login](oauth.md) they
+need no scope beyond those of the single-page commands and of
+`confluence search`.
 
 ### Tasks
 

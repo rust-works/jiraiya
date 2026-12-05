@@ -3,6 +3,7 @@
 pub(crate) mod archive;
 pub(crate) mod attachment;
 pub(crate) mod blog;
+pub(crate) mod bulk;
 pub(crate) mod children;
 pub(crate) mod comment;
 pub(crate) mod compare;
@@ -322,6 +323,22 @@ pub enum ConfluenceSubcommands {
     ///
     /// Confluence Cloud only. Page analytics needs a paid Confluence plan.
     Stale(stale::StaleCommand),
+    /// Changes every page or blog post a CQL query matches: labels, moves, deletes, restrictions and watches.
+    ///
+    /// Each subcommand takes `--cql`. Run it with `--dry-run` first, which
+    /// lists what the query matches and changes nothing, then with
+    /// `--expect-count` and the number it counted: without that option, or when
+    /// the query matches another number, nothing is changed. It then lists the
+    /// matches and asks, unless `--force`.
+    ///
+    /// A run takes at most 500 results. A query matching anything the
+    /// subcommand does not take (a comment, an attachment, a folder, ...) is
+    /// refused whole: say `type = page`. Confluence has no bulk form of these
+    /// requests, so pages are changed one at a time; one that fails does not
+    /// stop the rest, and the command then exits non-zero.
+    ///
+    /// Confluence Cloud only.
+    Bulk(bulk::BulkCommand),
 }
 
 impl ConfluenceCommand {
@@ -363,6 +380,7 @@ impl ConfluenceCommand {
             ConfluenceSubcommands::Template(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Views(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Stale(cmd) => cmd.execute().await,
+            ConfluenceSubcommands::Bulk(cmd) => cmd.execute().await,
         }
     }
 }
