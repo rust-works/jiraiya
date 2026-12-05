@@ -775,6 +775,28 @@ Center have no parse endpoint, so there the query is sent as before; their
 search validates it itself (`validateQuery`, on by default), and answers an
 unknown name with an error.
 
+### Entity properties
+
+```bash
+jiraiya jira property list --issue PROJ-123
+jiraiya jira property get --issue PROJ-123 my.app.meta
+jiraiya jira property set --project PROJ my.app.config --value '{"enabled":true}'
+jiraiya jira property set --comment 10001 my.app.tag --file value.json --dry-run
+jiraiya jira property delete --user me my.app.pref --force
+```
+
+`jira property` lists, reads, sets, and deletes Jira entity properties on an
+issue (`--issue`), project (`--project`), comment (`--comment`), or user
+(`--user`). `--issue` and `--project` also accept a pasted Jira URL.
+`--user me` resolves the authenticated user's account ID on Jira Cloud (user
+properties are Cloud-only).
+
+`property set` takes valid JSON via `--value` or `--file` (`-` reads standard
+input); plain strings must be JSON-quoted (for example `'"hello"'`). Pass
+`--dry-run` to preview the `PUT` path and payload without writing.
+`property delete` prompts for confirmation unless `--force` is passed, and
+supports `--dry-run`.
+
 ### Writing JQL
 
 ```bash

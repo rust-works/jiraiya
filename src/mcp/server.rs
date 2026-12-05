@@ -57,6 +57,7 @@ impl JiraiyaServer {
             + Self::jira_filter_tool_router()
             + Self::jira_filter_share_tool_router()
             + Self::jira_jql_tool_router()
+            + Self::jira_property_tool_router()
             + Self::confluence_tool_router()
             + Self::confluence_analytics_tool_router()
             + Self::confluence_blog_tool_router()

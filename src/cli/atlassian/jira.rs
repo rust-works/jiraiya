@@ -25,6 +25,7 @@ pub(crate) mod open;
 pub(crate) mod patch;
 pub(crate) mod priority;
 pub(crate) mod project;
+pub(crate) mod property;
 pub(crate) mod rank;
 pub(crate) mod read;
 pub(crate) mod resolution;
@@ -181,6 +182,8 @@ pub enum JiraSubcommands {
     Dev(dev::DevCommand),
     /// Lists JIRA projects and shows one project's details, issue types, statuses and create screen.
     Project(project::ProjectCommand),
+    /// Manages JIRA entity properties on issues, projects, comments and users.
+    Property(property::PropertyCommand),
     /// Lists JIRA issue priorities.
     Priority(priority::PriorityCommand),
     /// Lists JIRA issue resolutions.
@@ -255,6 +258,7 @@ impl JiraCommand {
             JiraSubcommands::Bulk(cmd) => cmd.execute().await,
             JiraSubcommands::Dev(cmd) => cmd.execute().await,
             JiraSubcommands::Project(cmd) => cmd.execute().await,
+            JiraSubcommands::Property(cmd) => cmd.execute().await,
             JiraSubcommands::Priority(cmd) => cmd.execute().await,
             JiraSubcommands::Resolution(cmd) => cmd.execute().await,
             JiraSubcommands::Field(cmd) => cmd.execute().await,
@@ -886,5 +890,71 @@ mod tests {
         .unwrap();
         crate::cli::atlassian::pasted_url::take_parsed_urls();
         assert!(matches!(cmd.command, JiraSubcommands::Patch(patch) if patch.key == "PROJ-1"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[allow(clippy::unwrap_used)]
+    async fn property_runs_through_the_command() {
+        use crate::test_support::atlassian_env::AtlassianEnvGuard;
+        use clap::Parser;
+
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/properties",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"keys": [{"key": "app.k"}]})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/properties/app.k",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"key": "app.k", "value": 1})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/properties/app.k",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/properties/app.k",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        for args in [
+            vec![
+                "jira", "property", "list", "--issue", "PROJ-1", "-o", "yaml",
+            ],
+            vec![
+                "jira", "property", "get", "--issue", "PROJ-1", "app.k", "-o", "json",
+            ],
+            vec![
+                "jira", "property", "set", "--issue", "PROJ-1", "app.k", "--value", "1",
+            ],
+            vec![
+                "jira", "property", "delete", "--issue", "PROJ-1", "app.k", "--force",
+            ],
+        ] {
+            let cmd = JiraCommand::try_parse_from(args).unwrap();
+            cmd.execute().await.unwrap();
+        }
     }
 }

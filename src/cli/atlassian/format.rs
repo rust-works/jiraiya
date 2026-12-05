@@ -48,6 +48,7 @@ use crate::atlassian::confluence_types::{
     ConfluenceSearchResults, ConfluenceUserGetResults, ConfluenceUserSearchResults,
     ConfluenceWatcherList,
 };
+use crate::atlassian::jira_property::JiraEntityProperty;
 use crate::atlassian::jira_types::{
     AgileBoardConfig, AgileBoardList, AgileEpicList, AgileIssueResults, AgileSprint,
     AgileSprintList, CreateMeta, JiraDevStatus, JiraDevStatusSummary, JiraIssueCount,
@@ -809,6 +810,12 @@ impl JsonlSerialize for JiraUserSearchResults {
 impl JsonlSerialize for JiraUserGetResults {
     fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
         write_items_jsonl(self.users.iter(), out)
+    }
+}
+
+impl JsonlSerialize for JiraEntityProperty {
+    fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
+        write_scalar_jsonl(self, out)
     }
 }
 

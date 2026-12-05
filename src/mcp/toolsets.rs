@@ -93,6 +93,16 @@ pub const TOOLSETS: &[Toolset] = &[
         ],
     },
     Toolset {
+        name: "jira-properties",
+        description: "Entity properties on issues, projects, comments and users",
+        tools: &[
+            "jira_property_list",
+            "jira_property_get",
+            "jira_property_set",
+            "jira_property_delete",
+        ],
+    },
+    Toolset {
         name: "jira-users",
         description: "Find Jira users and who can be assigned",
         tools: &["jira_user_search", "jira_user_get", "jira_user_assignable"],

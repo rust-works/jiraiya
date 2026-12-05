@@ -23,6 +23,10 @@ jira-platform	POST	/rest/api/3/bulk/issues/unwatch	write:jira-work	spec
 jira-platform	POST	/rest/api/3/bulk/issues/watch	write:jira-work	spec
 jira-platform	GET	/rest/api/3/bulk/queue/{taskId}	read:jira-work	spec
 jira-platform	POST	/rest/api/3/changelog/bulkfetch	read:jira-work	spec
+jira-platform	GET	/rest/api/3/comment/{commentId}/properties	read:jira-work	spec
+jira-platform	GET	/rest/api/3/comment/{commentId}/properties/{propertyKey}	read:jira-work	spec
+jira-platform	PUT	/rest/api/3/comment/{commentId}/properties/{propertyKey}	write:jira-work	spec
+jira-platform	DELETE	/rest/api/3/comment/{commentId}/properties/{propertyKey}	write:jira-work	spec
 jira-platform	POST	/rest/api/3/component	manage:jira-project	spec
 jira-platform	GET	/rest/api/3/component/{id}	read:jira-work	spec
 jira-platform	PUT	/rest/api/3/component/{id}	manage:jira-project	spec
@@ -61,6 +65,10 @@ jira-platform	PUT	/rest/api/3/issue/{issueIdOrKey}/comment/{id}	write:jira-work	
 jira-platform	DELETE	/rest/api/3/issue/{issueIdOrKey}/comment/{id}	write:jira-work	spec
 jira-platform	GET	/rest/api/3/issue/{issueIdOrKey}/editmeta	read:jira-work	spec
 jira-platform	POST	/rest/api/3/issue/{issueIdOrKey}/notify	write:jira-work	spec
+jira-platform	GET	/rest/api/3/issue/{issueIdOrKey}/properties	read:jira-work	spec
+jira-platform	GET	/rest/api/3/issue/{issueIdOrKey}/properties/{propertyKey}	read:jira-work	spec
+jira-platform	PUT	/rest/api/3/issue/{issueIdOrKey}/properties/{propertyKey}	write:jira-work	spec
+jira-platform	DELETE	/rest/api/3/issue/{issueIdOrKey}/properties/{propertyKey}	write:jira-work	spec
 jira-platform	GET	/rest/api/3/issue/{issueIdOrKey}/remotelink	read:jira-work	spec
 jira-platform	POST	/rest/api/3/issue/{issueIdOrKey}/remotelink	write:jira-work	spec
 jira-platform	GET	/rest/api/3/issue/{issueIdOrKey}/remotelink/{linkId}	read:jira-work	spec
@@ -90,6 +98,10 @@ jira-platform	GET	/rest/api/3/priority/search	manage:jira-configuration	spec
 jira-platform	GET	/rest/api/3/project/search	read:jira-work	spec
 jira-platform	GET	/rest/api/3/project/{projectIdOrKey}	read:jira-work	spec
 jira-platform	GET	/rest/api/3/project/{projectIdOrKey}/components	read:jira-work	spec
+jira-platform	GET	/rest/api/3/project/{projectIdOrKey}/properties	read:jira-work	spec
+jira-platform	GET	/rest/api/3/project/{projectIdOrKey}/properties/{propertyKey}	read:jira-work	spec
+jira-platform	PUT	/rest/api/3/project/{projectIdOrKey}/properties/{propertyKey}	manage:jira-project	spec
+jira-platform	DELETE	/rest/api/3/project/{projectIdOrKey}/properties/{propertyKey}	manage:jira-project	spec
 jira-platform	GET	/rest/api/3/project/{projectIdOrKey}/statuses	read:jira-work	spec
 jira-platform	GET	/rest/api/3/project/{projectIdOrKey}/versions	read:jira-work	spec
 jira-platform	GET	/rest/api/3/resolution/search	read:jira-work	spec
@@ -99,6 +111,10 @@ jira-platform	GET	/rest/api/3/status	read:jira-work	spec
 jira-platform	GET	/rest/api/3/user	read:jira-user	spec
 jira-platform	GET	/rest/api/3/user/assignable/multiProjectSearch	read:jira-user	spec
 jira-platform	GET	/rest/api/3/user/assignable/search	read:jira-user	spec
+jira-platform	GET	/rest/api/3/user/properties	read:jira-user	spec
+jira-platform	GET	/rest/api/3/user/properties/{propertyKey}	read:jira-user	spec
+jira-platform	PUT	/rest/api/3/user/properties/{propertyKey}	manage:jira-configuration	spec
+jira-platform	DELETE	/rest/api/3/user/properties/{propertyKey}	manage:jira-configuration	spec
 jira-platform	GET	/rest/api/3/user/search	read:jira-user	spec
 jira-platform	POST	/rest/api/3/version	manage:jira-project	spec
 jira-platform	GET	/rest/api/3/version/{id}	read:jira-work	spec
