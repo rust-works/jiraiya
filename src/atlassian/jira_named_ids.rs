@@ -34,14 +34,19 @@
 //! does the same in the list of versions it is given for a version picker
 //! custom field.
 //!
-//! The check only ever adds a refusal Jira would make: when the project, its
-//! list, the fields or an issue cannot be read, the value is sent as written,
-//! with a warning.
+//! A removal from a custom field that picks a single version never removes
+//! what it lists: Jira sets the field to that (seen live). Such a removal in a
+//! raw bulk edit is refused too.
+//!
+//! But for that, which Jira would carry out, the check only ever adds a
+//! refusal Jira would make. When the project, its list, the fields or an issue
+//! cannot be read, the value is sent as written, with a warning.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
+use tokio::sync::OnceCell;
 
 use crate::atlassian::auth::AuthMode;
 use crate::atlassian::client::AtlassianClient;
@@ -49,7 +54,7 @@ use crate::atlassian::custom_fields::{resolve_custom_fields, Named};
 use crate::atlassian::jira_bulk::{describe_keys, issue_count, BulkFieldOption};
 use crate::atlassian::jira_bulk_edit::issue_project;
 use crate::atlassian::jira_bulk_read::field_of;
-use crate::atlassian::jira_types::{EditMeta, JiraProjectVersion};
+use crate::atlassian::jira_types::{EditMeta, JiraField, JiraProjectVersion};
 use crate::atlassian::jira_write::matching_ids;
 use crate::atlassian::request_url::path_segment;
 use crate::atlassian::warnings;
@@ -57,10 +62,13 @@ use crate::atlassian::warnings;
 /// The fields Jira neither adds an archived version to nor removes one from.
 const ARCHIVE_BOUND: [&str; 2] = ["fixVersions", "versions"];
 
+/// The type of the version picker custom field that takes one version.
+const SINGLE_VERSION_PICKER: &str = "com.atlassian.jira.plugin.system.customfieldtypes:version";
+
 /// The types of the version picker custom fields, which take one version or
 /// several.
 const VERSION_PICKERS: [&str; 2] = [
-    "com.atlassian.jira.plugin.system.customfieldtypes:version",
+    SINGLE_VERSION_PICKER,
     "com.atlassian.jira.plugin.system.customfieldtypes:multiversion",
 ];
 
@@ -782,6 +790,100 @@ fn check_bulk_components(
     Ok(())
 }
 
+/// The site's fields, read when first asked for and no more than once. A failed
+/// read is kept too, as the error it gave.
+type SiteFields = OnceCell<std::result::Result<Vec<JiraField>, String>>;
+
+/// The fields of the site of `client`, as `read` holds them.
+async fn site_fields<'a>(
+    client: &AtlassianClient,
+    read: &'a SiteFields,
+) -> std::result::Result<&'a [JiraField], &'a str> {
+    read.get_or_init(|| async { client.get_fields().await.map_err(|err| format!("{err:#}")) })
+        .await
+        .as_deref()
+        .map_err(String::as_str)
+}
+
+/// The field `id` of `fields`, when its type is one of `kinds`.
+fn field_of_type<'a>(fields: &'a [JiraField], id: &str, kinds: &[&str]) -> Option<&'a JiraField> {
+    fields.iter().find(|field| {
+        field.id == id
+            && field
+                .schema_custom
+                .as_deref()
+                .is_some_and(|kind| kinds.contains(&kind))
+    })
+}
+
+/// Whether `entry` is a removal that Jira, were its field a version picker of
+/// one version, would not carry out as one: a `REMOVE`, or a `REMOVE_ALL` that
+/// lists a number or a name. A `REMOVE_ALL` that lists neither empties the
+/// field.
+fn is_picker_removal(entry: &BulkVersions<'_>) -> bool {
+    !ARCHIVE_BOUND.contains(&entry.field)
+        && match entry.operation {
+            Some("REMOVE") => true,
+            Some("REMOVE_ALL") => entry.ids.iter().any(|id| is_checked(id)),
+            _ => false,
+        }
+}
+
+/// Refuses a removal in `given`, the entries of a bulk edit, from a version
+/// picker custom field of one version. Jira does not remove what such an entry
+/// lists: it sets the field to it, so a version the issue did not hold is put
+/// there. A `REMOVE` that lists nothing empties the field (all seen live on
+/// Cloud). The fields are read only for an entry [`is_picker_removal`] picks.
+///
+/// # Errors
+///
+/// When an entry is such a removal.
+async fn check_picker_removals(
+    client: &AtlassianClient,
+    given: &[BulkVersions<'_>],
+    read: &SiteFields,
+) -> Result<()> {
+    let removals: Vec<_> = given
+        .iter()
+        .filter(|entry| is_picker_removal(entry))
+        .collect();
+    if removals.is_empty() {
+        return Ok(());
+    }
+    let fields = match site_fields(client, read).await {
+        Ok(fields) => fields,
+        Err(err) => {
+            let ids: Vec<&str> = removals.iter().map(|entry| entry.field).collect();
+            warnings::report(format!(
+                "removals from {} not checked: the fields were not read: {err}. Jira does not \
+                 remove a version from a picker of one version: it sets the field to what a \
+                 `REMOVE` or `REMOVE_ALL` lists",
+                ids.join(", ")
+            ));
+            return Ok(());
+        }
+    };
+    for entry in removals {
+        let Some(field) = field_of_type(fields, entry.field, &[SINGLE_VERSION_PICKER]) else {
+            continue;
+        };
+        let (verb, option) = match entry.operation {
+            Some("REMOVE") => ("remove from", "REMOVE"),
+            _ => ("clear", "REMOVE_ALL"),
+        };
+        bail!(
+            "Cannot {verb} field \"{}\" ({}) with `{option}` in a bulk edit: it picks a single \
+             version, and Jira does not remove what such an entry lists, but sets the field to it, \
+             or empties the field when it lists nothing. To empty the field, give `REMOVE_ALL` \
+             with an empty `versions` list (Jira refuses that where the field is required); to set \
+             a version, give it in `singleVersionPickerFields`",
+            field.name,
+            field.id
+        );
+    }
+    Ok(())
+}
+
 /// Checks `given`, the entries of a bulk edit for custom fields, against
 /// `versions`, those of `project`. The fields are read only when an entry gives
 /// a number or a name that is none of them, and only a version picker is
@@ -800,6 +902,7 @@ async fn check_bulk_pickers(
     project: &str,
     given: &[&BulkVersions<'_>],
     versions: &[JiraProjectVersion],
+    read: &SiteFields,
 ) -> Result<()> {
     let known = |id: &str| versions.iter().any(|v| v.id == id);
     let doubted: Vec<_> = given
@@ -809,26 +912,19 @@ async fn check_bulk_pickers(
     if doubted.is_empty() {
         return Ok(());
     }
-    let fields = match client.get_fields().await {
+    let fields = match site_fields(client, read).await {
         Ok(fields) => fields,
         Err(err) => {
             let ids: Vec<&str> = doubted.iter().map(|entry| entry.field).collect();
             warnings::report(format!(
-                "version IDs of {} not checked: the fields were not read: {err:#}",
+                "version IDs of {} not checked: the fields were not read: {err}",
                 ids.join(", ")
             ));
             return Ok(());
         }
     };
     for entry in doubted {
-        let picker = fields.iter().find(|field| {
-            field.id == entry.field
-                && field
-                    .schema_custom
-                    .as_deref()
-                    .is_some_and(|kind| VERSION_PICKERS.contains(&kind))
-        });
-        let Some(field) = picker else {
+        let Some(field) = field_of_type(fields, entry.field, &VERSION_PICKERS) else {
             continue;
         };
         let values: Vec<Option<&str>> = entry
@@ -946,21 +1042,25 @@ fn refused_removal(removal: &ArchivedRemoval) -> String {
 /// version picker custom field: a version ID that is none of the project's
 /// ([`check_bulk_versions`], [`check_bulk_pickers`]), an archived version set
 /// or added to Fix versions or Affects versions, a component name, or component
-/// IDs of which none is the project's ([`check_bulk_components`]).
+/// IDs of which none is the project's ([`check_bulk_components`]). Refuses too
+/// a removal from a picker of one version, which Jira would carry out as
+/// something else ([`check_picker_removals`]).
 ///
 /// Returns the archived versions that `edits` removes from Fix versions or
 /// Affects versions, which [`check_bulk_held_versions`] judges by what the
 /// issues hold.
 ///
-/// Only an edit that gives such an ID reads anything: the project of the first
-/// of `keys`, the issues edited (Jira bulk edits these fields only on issues of
-/// one project), and its versions or components; then the fields, for an
-/// unknown ID given to a custom field. What cannot be read is warned of, and
-/// the edit goes on.
+/// A removal from a custom field reads the fields. Otherwise only an edit that
+/// gives such an ID reads anything: the project of the first of `keys`, the
+/// issues edited (Jira bulk edits these fields only on issues of one project),
+/// and its versions or components; then the fields, for an unknown ID given to
+/// a custom field. The fields are read once. What cannot be read is warned of,
+/// and the edit goes on.
 ///
 /// # Errors
 ///
-/// When Jira would refuse the edit for one of those IDs.
+/// When Jira would refuse the edit for one of those IDs, or an entry removes
+/// from a picker of one version.
 pub(crate) async fn check_bulk_ids(
     client: &AtlassianClient,
     keys: &[String],
@@ -968,9 +1068,10 @@ pub(crate) async fn check_bulk_ids(
     actions: &[String],
 ) -> Result<Vec<ArchivedRemoval>> {
     let mut removals = Vec::new();
-    let versions: Vec<BulkVersions<'_>> = bulk_versions(edits, actions)
-        .filter(|entry| entry.ids.iter().any(|id| is_checked(id)))
-        .collect();
+    let mut versions: Vec<BulkVersions<'_>> = bulk_versions(edits, actions).collect();
+    let fields = SiteFields::new();
+    check_picker_removals(client, &versions, &fields).await?;
+    versions.retain(|entry| entry.ids.iter().any(|id| is_checked(id)));
     let components = bulk_components(edits, actions);
     let asked = !versions.is_empty() || components.iter().any(Option::is_some);
     let Some(first) = keys.first().filter(|_| asked) else {
@@ -992,7 +1093,7 @@ pub(crate) async fn check_bulk_ids(
                     .iter()
                     .partition(|entry| ARCHIVE_BOUND.contains(&entry.field));
                 check_bulk_versions(&project, &bound, &listed)?;
-                check_bulk_pickers(client, &project, &custom, &listed).await?;
+                check_bulk_pickers(client, &project, &custom, &listed, &fields).await?;
                 removals = archived_removals(&bound, &listed);
             }
             Err(err) => warnings::report(format!("version IDs not checked: {err:#}")),
@@ -2677,8 +2778,7 @@ mod tests {
             // A version picker takes an archived version.
             single_edit("customfield_1", json!("+010")),
             bulk(&[version_edit("customfield_1", "ADD", &["10", "011"])]),
-            bulk(&[version_edit("customfield_1", "REMOVE_ALL", &["10"])]),
-            bulk(&[version_edit("customfield_1", "REMOVE", &["10", "-1"])]),
+            bulk(&[version_edit("customfield_1", "REPLACE", &["10", "-1"])]),
         ] {
             let server = MockServer::start().await;
             mount_bulk_project(&server, 1).await;
@@ -2694,7 +2794,13 @@ mod tests {
     #[tokio::test]
     async fn a_picker_given_only_unknown_versions_in_a_list_is_refused() {
         for (field, name) in PICKERS {
-            for option in ["ADD", "REMOVE", "REPLACE", "REMOVE_ALL"] {
+            // A removal from the picker of one version is refused as such.
+            let options: &[&str] = if field == "customfield_1" {
+                &["ADD", "REPLACE"]
+            } else {
+                &["ADD", "REMOVE", "REPLACE", "REMOVE_ALL"]
+            };
+            for option in options {
                 let server = MockServer::start().await;
                 mount_bulk_project(&server, 1).await;
                 mount_fields(&server, 1).await;
@@ -2829,6 +2935,185 @@ mod tests {
 
             assert_eq!(result.is_err(), refused, "{edits}");
             assert!(warned.is_empty(), "{warned:?}");
+        }
+    }
+
+    // ── removals from a picker of one version (rust-works/jiraiya#788)
+
+    /// A bulk edit that lists `versions`, as written, for `field` under
+    /// `option`.
+    fn listed_edit(field: &str, option: &str, versions: serde_json::Value) -> serde_json::Value {
+        bulk(&[json!({
+            "fieldId": field, "bulkEditMultiSelectFieldOption": option, "versions": versions
+        })])
+    }
+
+    #[tokio::test]
+    async fn a_removal_from_a_picker_of_one_version_is_refused() {
+        let id = |id: &str| json!([{"versionId": id}]);
+        for (option, verb, versions) in [
+            // A version of the project, which an issue may hold or not.
+            ("REMOVE", "remove from", id("11")),
+            ("REMOVE_ALL", "clear", id("11")),
+            // An archived one, which the picker takes.
+            ("REMOVE", "remove from", id("10")),
+            ("REMOVE_ALL", "clear", id("+010")),
+            ("REMOVE_ALL", "clear", json!([{"versionId": 11}])),
+            (
+                "REMOVE",
+                "remove from",
+                json!([{"versionId": "11"}, {"versionId": "12"}]),
+            ),
+            // What Jira would refuse anyway is refused for the same reason.
+            ("REMOVE", "remove from", id("99")),
+            ("REMOVE_ALL", "clear", id("1.0 final")),
+            ("REMOVE", "remove from", id("-1")),
+            // A `REMOVE` that lists nothing empties the field.
+            ("REMOVE", "remove from", json!([])),
+            ("REMOVE", "remove from", json!([{}])),
+            ("REMOVE", "remove from", id("")),
+        ] {
+            let server = MockServer::start().await;
+            mount_fields(&server, 1).await;
+
+            let edits = listed_edit("customfield_1", option, versions);
+            let (result, warned) = bulk_check(&server, edits.clone(), &["customfield_1"]).await;
+
+            let err = result.unwrap_err().to_string();
+            assert!(
+                err.starts_with(&format!(
+                    "Cannot {verb} field \"Target\" (customfield_1) with `{option}` in a bulk \
+                     edit: it picks a single version, and Jira does not remove what such an entry \
+                     lists, but sets the field to it"
+                )),
+                "{edits}: {err}"
+            );
+            assert!(
+                err.contains("give `REMOVE_ALL` with an empty `versions` list"),
+                "{err}"
+            );
+            assert!(err.contains("`singleVersionPickerFields`"), "{err}");
+            assert!(warned.is_empty(), "{warned:?}");
+            // The refusal needs neither the project nor its versions.
+            assert_eq!(
+                server.received_requests().await.unwrap().len(),
+                1,
+                "{edits}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_remove_all_that_lists_no_version_empties_a_picker() {
+        for versions in [
+            json!([]),
+            json!([{}]),
+            json!([{"versionId": ""}]),
+            json!([{"versionId": null}]),
+            // Jira refuses it, and is left to.
+            json!([{"versionId": "-1"}]),
+        ] {
+            let server = MockServer::start().await;
+
+            let edits = listed_edit("customfield_1", "REMOVE_ALL", versions);
+            let (result, warned) = bulk_check(&server, edits, &["customfield_1"]).await;
+
+            result.unwrap();
+            assert!(warned.is_empty(), "{warned:?}");
+            assert!(server.received_requests().await.unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_removal_from_another_custom_field_goes_ahead() {
+        // A picker of several versions, a text field, and one the field list
+        // does not give.
+        for field in ["customfield_2", "customfield_3", "customfield_4"] {
+            for option in ["REMOVE", "REMOVE_ALL"] {
+                let server = MockServer::start().await;
+                mount_bulk_project(&server, 1).await;
+                mount_fields(&server, 1).await;
+
+                let edits = bulk(&[version_edit(field, option, &["11"])]);
+                let (result, warned) = bulk_check(&server, edits, &[field]).await;
+
+                result.unwrap();
+                assert!(warned.is_empty(), "{warned:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_fields_are_read_once_for_a_removal_and_its_ids() {
+        let server = MockServer::start().await;
+        mount_bulk_project(&server, 1).await;
+        mount_fields(&server, 1).await;
+
+        let edits = bulk(&[version_edit("customfield_2", "REMOVE", &["99", "11"])]);
+        let (result, warned) = bulk_check(&server, edits, &["customfield_2"]).await;
+
+        result.unwrap();
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        assert!(
+            warned[0].starts_with("project P has no version with the ID 99, given for"),
+            "{warned:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn only_the_removal_jira_applies_to_a_picker_is_refused() {
+        let entry = |option: &str| version_edit("customfield_1", option, &["11"]);
+        // A `singleVersionPickerFields` entry beside a removal does not apply.
+        let mut beside = single_edit("customfield_1", json!("11"));
+        beside["multipleVersionPickerFields"] = json!([entry("REMOVE")]);
+        for (edits, refused) in [
+            (bulk(&[entry("REMOVE"), entry("REPLACE")]), false),
+            (bulk(&[entry("REPLACE"), entry("REMOVE")]), true),
+            (beside, true),
+        ] {
+            let server = MockServer::start().await;
+            mount_bulk_project(&server, u64::from(!refused)).await;
+            mount_fields(&server, u64::from(refused)).await;
+
+            let (result, warned) = bulk_check(&server, edits.clone(), &["customfield_1"]).await;
+
+            assert_eq!(result.is_err(), refused, "{edits}");
+            assert!(warned.is_empty(), "{warned:?}");
+        }
+
+        // Jira applies no entry for a field the edit does not select.
+        let server = MockServer::start().await;
+        let (result, warned) = bulk_check(&server, bulk(&[entry("REMOVE")]), &[]).await;
+        result.unwrap();
+        assert!(warned.is_empty(), "{warned:?}");
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_removal_goes_ahead_with_a_warning_when_the_fields_cannot_be_read() {
+        let removal = "removals from customfield_1 not checked: the fields were not read";
+        // With no ID to check, then with one that is not the project's.
+        for (versions, ids) in [(json!([]), false), (json!([{"versionId": "99"}]), true)] {
+            let server = MockServer::start().await;
+            mount_bulk_project(&server, u64::from(ids)).await;
+            mount(&server, "/rest/api/3/field", ResponseTemplate::new(403), 1).await;
+
+            let edits = listed_edit("customfield_1", "REMOVE", versions);
+            let (result, warned) = bulk_check(&server, edits, &["customfield_1"]).await;
+
+            result.unwrap();
+            assert_eq!(warned.len(), 1 + usize::from(ids), "{warned:?}");
+            assert!(warned[0].starts_with(removal), "{warned:?}");
+            assert!(
+                warned[0].contains("it sets the field to what a `REMOVE` or `REMOVE_ALL` lists"),
+                "{warned:?}"
+            );
+            if ids {
+                assert!(
+                    warned[1].starts_with("version IDs of customfield_1 not checked"),
+                    "{warned:?}"
+                );
+            }
         }
     }
 

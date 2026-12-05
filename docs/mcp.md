@@ -1569,7 +1569,11 @@ them, are of the issues so named.
   none is the project's, and an unknown component ID beside a good one is warned
   of, as is an unknown version ID beside a good one in a
   `multipleVersionPickerFields` entry of a version picker (see the
-  [user guide](user-guide.md#ids-in-raw-bulk-edits)).
+  [user guide](user-guide.md#ids-in-raw-bulk-edits)). On a picker of a single
+  version Jira sets the field to what a removal there lists, so `REMOVE`, and a
+  `REMOVE_ALL` that lists a version, are refused (see
+  [removals from a single-version
+  picker](user-guide.md#removals-from-a-single-version-picker)).
 
 - **`jira_bulk_delete`** deletes the issues permanently; they cannot be
   restored. Sub-tasks of the selected issues go with them: Jira deletes a

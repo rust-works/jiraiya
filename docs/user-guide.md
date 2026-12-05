@@ -1471,7 +1471,8 @@ jiraiya jira bulk create batch.yaml
   <a id="ids-in-raw-bulk-edits"></a>An edit that gives version IDs for Fix
   versions, Affects versions or a version picker custom field, or component IDs,
   reads the first issue's project and its versions or components, in a dry run
-  too, and is refused what Jira refused on Jira Cloud:
+  too, and is refused what Jira refused on Jira Cloud (for what Jira carries out
+  as something else, see [below](#removals-from-a-single-version-picker)):
 
   | Given in the edits                                                      | Jira                             | jiraiya                  |
   |-------------------------------------------------------------------------|----------------------------------|--------------------------|
@@ -1492,7 +1493,8 @@ jiraiya jira bulk create batch.yaml
   In Fix versions and Affects versions a good ID beside an unknown version ID
   does not save the edit, and a `singleVersionPickerFields` entry of either adds
   the version. A custom field's type is read, from the field list, only when it
-  is given an ID that is none of the project's; Jira takes such an entry for
+  is given an ID that is none of the project's, or a
+  [removal](#removals-from-a-single-version-picker); Jira takes such an ID for
   some fields that are no version picker, so nothing else is judged. The
   `multipleVersionPickerFields` rows were seen on a picker of one version; a
   picker of several is treated alike but has not been tried. An archived version
@@ -1506,6 +1508,25 @@ jiraiya jira bulk create batch.yaml
   last, only to a field the other list does not name. Only the entry it applies
   is checked. If the project, a list, the fields or the issues cannot be read,
   the edit goes ahead with a warning of what was not checked.
+
+  <a id="removals-from-a-single-version-picker"></a>On a custom field that picks
+  a single version, Jira does not remove what a `multipleVersionPickerFields`
+  removal lists. It sets the field to it, even a version the issue did not hold,
+  or an archived one, and reports the task as complete (seen on Jira Cloud; a
+  task that lists two versions fails). So such an edit is refused, in a dry run
+  too:
+
+  | `multipleVersionPickerFields`, single-version picker | Jira                     | jiraiya    |
+  |------------------------------------------------------|--------------------------|------------|
+  | `REMOVE` that lists a version, held or not           | Sets the field to it     | Refuses it |
+  | `REMOVE_ALL` that lists a version, held or not       | Sets the field to it     | Refuses it |
+  | `REMOVE` that lists nothing                          | Tries to empty the field | Refuses it |
+  | `REMOVE_ALL` that lists nothing (`versions: []`)     | Tries to empty the field | Sends it   |
+
+  `singleVersionPickerFields` sets the field. `REMOVE_ALL` with an empty
+  `versions` list is how to empty it: the one picker tried is required, and
+  Jira answered that it is, so emptying a picker that way has not been seen to
+  complete. Removals from a picker of several versions are sent as written.
 
 - Move, transition and edit [ask first](#commands-that-ask-first), naming the
   issues; `--dry-run` prints the request instead of sending it. Jira emails a
