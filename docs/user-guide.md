@@ -1563,12 +1563,19 @@ jiraiya jira bulk create batch.yaml
 
 ```bash
 jiraiya jira project list
+jiraiya jira project list --query shop          # key or name contains "shop"
 jiraiya jira project read PROJ
 jiraiya jira project issue-types PROJ
 jiraiya jira project statuses PROJ
 jiraiya jira project create-meta --project PROJ --issue-type Task
 ```
 
+- `list --query TEXT` keeps the projects whose key or name contains the text,
+  in any case; spaces count, and a blank value filters nothing. Jira Cloud does
+  the matching (`query` of its project search). Server and Data Center list
+  every project at once and take no query, so jiraiya picks the matching ones
+  from that list, by the same rule, before `--limit` applies. Write a value
+  that starts with a hyphen as `--query=-old`.
 - `read` shows a project's ID, name, type, style (`classic` for
   company-managed, `next-gen` for team-managed), lead, description and issue
   types.
@@ -1637,6 +1644,7 @@ jiraiya jira write PROJ-123 --set-field "Severity=High"        # 3. set it
 
 ```bash
 jiraiya jira board list --project PROJ --type scrum
+jiraiya jira board list --name "web shop"       # boards whose name contains it
 jiraiya jira board issues --board-id 1 --jql 'status = "To Do"'
 jiraiya jira board issues --board-id 1 --fields "Story Points,Sprint"
 jiraiya jira board config --board-id 1          # columns, filter, estimation, rank field
@@ -1666,6 +1674,10 @@ warning is logged), shows its ID alone. `board epics` lists the
 epics on a board, with whether each is done; `--done true` or `--done false`
 keeps only those that are or are not. A team-managed project's epics have no
 name, so the table shows their summary.
+
+`board list --name TEXT` keeps the boards whose name contains the text, and
+combines with `--project` and `--type`. Jira does the matching (Jira Cloud
+ignores case, and spaces count); a blank value filters nothing.
 
 `sprint add` moves the issues into the sprint, out of any other active or
 future sprint. Like the backlog commands below, it sends at most 50 issues per

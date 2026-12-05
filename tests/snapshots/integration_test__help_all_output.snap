@@ -2287,6 +2287,7 @@ Usage: list [OPTIONS]
 Options:
       --project <PROJECT>  Filter by project key or ID. Also takes the project's URL
       --type <TYPE>        Filter by board type: `scrum`, `kanban` or `simple`, or a comma-separated list (e.g. `scrum,kanban`)
+      --name <TEXT>        Filter by board name: boards whose name contains this text. A blank value filters nothing
       --limit <LIMIT>      Maximum number of results, 0 for unlimited (default: 50) [default: 50]
   -o, --output <OUTPUT>    Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help               Print help (see more with '--help')
@@ -3546,6 +3547,7 @@ Lists all accessible JIRA projects (mirrors the `jira_project_list` MCP tool)
 Usage: list [OPTIONS]
 
 Options:
+      --query <TEXT>     Filter by key or name: projects whose key or name contains this text, in any case. A blank value filters nothing
       --limit <LIMIT>    Maximum number of results, 0 for unlimited (default: 50) [default: 50]
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')

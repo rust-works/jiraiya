@@ -413,10 +413,14 @@ project or value is an error with Jira's message (`Jira rejected the JQL query:
 `jira_board_list` filters as `jiraiya jira board list` does. `project` (a key or
 an ID) lists the boards relevant to the project, which Jira decides: those whose
 filter references it, including boards located in another project; a project Jira
-cannot find is an error. That call goes to Jira each time; calls without a project
-are served from the cached board list ([ADR-0024](adrs/adr-0024.md)). `board_type`
-takes `scrum`, `kanban` or `simple`, in any case, or a comma-separated list such as
-`scrum,kanban`; any other type is an error, as it is from Jira.
+cannot find is an error. `name` lists the boards whose name contains the text, as
+Jira matches it. `board_type` takes `scrum`, `kanban` or `simple`, in any case, or
+a comma-separated list such as `scrum,kanban`; any other type is an error, as it
+is from Jira. `jira_project_list` takes `query` and lists the projects whose key
+or name contains it, in any case, as `jiraiya jira project list --query` does. A
+call with `project`, `name` or `query` goes to Jira each time; other calls are
+served from the cached board or project list ([ADR-0024](adrs/adr-0024.md)). A
+blank `name` or `query` filters nothing.
 
 `jira_board_config` gives each column's statuses as `{id, name, category}`,
 naming them from Jira's status list; `category` is Jira's status category key

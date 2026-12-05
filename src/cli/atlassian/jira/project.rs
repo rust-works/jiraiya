@@ -56,6 +56,11 @@ impl ProjectCommand {
 /// Lists all accessible JIRA projects.
 #[derive(Parser)]
 pub struct ListCommand {
+    /// Filter by key or name: projects whose key or name contains this text,
+    /// in any case. A blank value filters nothing.
+    #[arg(long, value_name = "TEXT")]
+    pub query: Option<String>,
+
     /// Maximum number of results, 0 for unlimited (default: 50).
     #[arg(long, default_value_t = 50)]
     pub limit: u32,
@@ -69,17 +74,18 @@ impl ListCommand {
     /// Fetches and displays projects.
     pub async fn execute(self) -> Result<()> {
         let (client, _instance_url) = create_client()?;
-        run_list_projects(&client, self.limit, &self.output).await
+        run_list_projects(&client, self.query.as_deref(), self.limit, &self.output).await
     }
 }
 
 /// Fetches and displays projects.
 async fn run_list_projects(
     client: &AtlassianClient,
+    query: Option<&str>,
     limit: u32,
     output: &OutputFormat,
 ) -> Result<()> {
-    let result = client.get_projects(limit).await?;
+    let result = client.search_projects(query, limit).await?;
     print_listing(&result, output, || projects_listing(&result))
 }
 
@@ -476,7 +482,7 @@ mod tests {
             .await;
 
         let client = mock_client(&server.uri());
-        assert!(run_list_projects(&client, 50, &OutputFormat::Table)
+        assert!(run_list_projects(&client, None, 50, &OutputFormat::Table)
             .await
             .is_ok());
     }
@@ -494,7 +500,7 @@ mod tests {
             .await;
 
         let client = mock_client(&server.uri());
-        assert!(run_list_projects(&client, 50, &OutputFormat::Json)
+        assert!(run_list_projects(&client, None, 50, &OutputFormat::Json)
             .await
             .is_ok());
     }
@@ -509,10 +515,36 @@ mod tests {
             .await;
 
         let client = mock_client(&server.uri());
-        let err = run_list_projects(&client, 50, &OutputFormat::Table)
+        let err = run_list_projects(&client, None, 50, &OutputFormat::Table)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("403"));
+    }
+
+    #[tokio::test]
+    async fn run_list_projects_sends_the_query_flag() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/project/search"))
+            .and(wiremock::matchers::query_param("query", "Web Shop"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"values": [], "total": 0})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let command = ProjectCommand::try_parse_from(["project", "list", "--query", "Web Shop"])
+            .unwrap()
+            .command;
+        let ProjectSubcommands::List(list) = command else {
+            panic!("not the list subcommand");
+        };
+        let client = mock_client(&server.uri());
+        run_list_projects(&client, list.query.as_deref(), list.limit, &list.output)
+            .await
+            .unwrap();
     }
 
     // ── dispatch ───────────────────────────────────────────────────
@@ -521,6 +553,7 @@ mod tests {
     fn project_command_list_variant() {
         let cmd = ProjectCommand {
             command: ProjectSubcommands::List(ListCommand {
+                query: None,
                 limit: 50,
                 output: OutputFormat::Table,
             }),
@@ -531,6 +564,7 @@ mod tests {
     #[test]
     fn list_command_defaults() {
         let cmd = ListCommand {
+            query: None,
             limit: 50,
             output: OutputFormat::Table,
         };
