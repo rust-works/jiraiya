@@ -204,12 +204,12 @@ impl ConfluenceApi {
         options: RestrictionReadOptions,
     ) -> Result<ConfluenceRestrictions> {
         self.require_cloud("Reading Confluence page restrictions", Gap::CloudOnly)?;
-        let read = self
+        let mut read = self
             .read_restrictions(content_id, options.include_email)
             .await?;
         let inherited = if options.inherited {
-            let content_type = match &read.content_type {
-                Some(content_type) => content_type.clone(),
+            let content_type = match read.content_type.take() {
+                Some(content_type) => content_type,
                 None => self
                     .content_type_and_status(content_id, TREE_READS)
                     .await?
@@ -221,10 +221,11 @@ impl ConfluenceApi {
                         )
                     })?,
             };
-            Some(
-                self.inherited_restrictions(content_id, &content_type, options.include_email)
-                    .await?,
-            )
+            let inherited = self
+                .inherited_restrictions(content_id, &content_type, options.include_email)
+                .await?;
+            read.content_type = Some(content_type);
+            Some(inherited)
         } else {
             None
         };
@@ -299,9 +300,17 @@ impl ConfluenceApi {
                  only for a page, folder or other content of the page tree, or a blog post"
             );
         };
-        let ancestors = self.get_container_ancestors(collection, content_id).await?;
+        let walk = self.walk_ancestors(collection, content_id).await?;
+        // An ancestor above where the list stops could restrict viewing.
+        if !walk.reaches_top {
+            anyhow::bail!(
+                "Incomplete listing of the ancestors of {content_id}: those above the highest \
+                 of the {} read could not be listed, so what {content_id} inherits is not known",
+                walk.ancestors.len()
+            );
+        }
         let mut inherited = Vec::new();
-        for ancestor in ancestors {
+        for ancestor in walk.ancestors {
             let read = self
                 .read_restrictions(&ancestor.id, include_email)
                 .await
@@ -775,8 +784,35 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(read.content_type, None);
+        assert_eq!(read.content_type.as_deref(), Some("page"));
         assert_eq!(read.inherited, Some(Vec::new()));
+    }
+
+    #[tokio::test]
+    async fn ancestors_that_cannot_be_listed_to_the_top_fail_the_read() {
+        // A full batch topped by a type that is not known to list ancestors,
+        // and one topped by the content asked from.
+        for (top_id, top_type) in [("1000", "hologram"), ("4", "page")] {
+            let server = MockServer::start().await;
+            mount_restrictions(&server, "4", restrictions("page", "Leaf", &[], &[])).await;
+            let mut batch: Vec<Value> = (0..250)
+                .map(|n| json!({"id": (2000 + n).to_string(), "type": "page"}))
+                .collect();
+            batch[0] = json!({"id": top_id, "type": top_type});
+            mount_ancestors(&server, "pages", "4", Value::Array(batch)).await;
+
+            let err = api(&server)
+                .get_content_restrictions("4", inherited_options())
+                .await
+                .unwrap_err();
+
+            assert_eq!(
+                err.to_string(),
+                "Incomplete listing of the ancestors of 4: those above the highest of the 250 \
+                 read could not be listed, so what 4 inherits is not known"
+            );
+            assert_eq!(paths(&server).await.len(), 2, "{top_type}");
+        }
     }
 
     #[tokio::test]

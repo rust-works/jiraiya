@@ -469,6 +469,14 @@ impl TitleScope {
     }
 }
 
+/// The ancestors read of some content.
+struct AncestorWalk {
+    /// From the highest one read down to the parent.
+    ancestors: Vec<FolderAncestor>,
+    /// Whether nothing is above the highest one.
+    reaches_top: bool,
+}
+
 /// The content type of a [`ChildPage`] that is a folder.
 const FOLDER_CONTENT_TYPE: &str = "folder";
 
@@ -7528,12 +7536,19 @@ impl ConfluenceApi {
     ///
     /// The ancestors endpoint returns the nearest [`ANCESTOR_LIMIT`]; higher
     /// ones are read by asking again from the topmost one returned, through
-    /// the collection of its own type.
+    /// the collection of its own type. The list stops short of the top of the
+    /// space when that cannot be done (see [`Self::walk_ancestors`]).
     async fn get_container_ancestors(
         &self,
         collection: &str,
         content_id: &str,
     ) -> Result<Vec<FolderAncestor>> {
+        Ok(self.walk_ancestors(collection, content_id).await?.ancestors)
+    }
+
+    /// [`Self::get_container_ancestors`], saying whether the list reaches the
+    /// top of the space.
+    async fn walk_ancestors(&self, collection: &str, content_id: &str) -> Result<AncestorWalk> {
         let mut ancestors: Vec<FolderAncestor> = Vec::new();
         let mut from = self.container_url(collection, content_id)?;
         loop {
@@ -7564,13 +7579,19 @@ impl ConfluenceApi {
             higher.append(&mut ancestors);
             ancestors = higher;
             let Some(top) = top.filter(|_| full) else {
-                return Ok(ancestors);
+                return Ok(AncestorWalk {
+                    ancestors,
+                    reaches_top: true,
+                });
             };
             let Some((_, collection)) = TREE_COLLECTIONS
                 .iter()
                 .find(|(known, _)| *known == top.content_type)
             else {
-                return Ok(ancestors);
+                return Ok(AncestorWalk {
+                    ancestors,
+                    reaches_top: false,
+                });
             };
             let next = format!(
                 "{}/wiki/api/v2/{collection}/{}",
@@ -7578,7 +7599,10 @@ impl ConfluenceApi {
                 path_segment("ancestor ID", &top.id)?
             );
             if next == from {
-                return Ok(ancestors);
+                return Ok(AncestorWalk {
+                    ancestors,
+                    reaches_top: false,
+                });
             }
             from = next;
         }
