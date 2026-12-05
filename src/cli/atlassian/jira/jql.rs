@@ -447,4 +447,27 @@ mod tests {
             assert!(cmd.execute().await.is_err(), "{args:?}");
         }
     }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[allow(clippy::await_holding_lock)]
+    async fn every_subcommand_runs_from_jira() {
+        let server = MockServer::start().await;
+        let guard = crate::atlassian::auth::test_util::EnvGuard::take();
+        let _home = guard.set_credentials(&server.uri());
+
+        let run = |args: &'static [&'static str]| {
+            crate::cli::atlassian::jira::JiraCommand::try_parse_from(args)
+                .unwrap()
+                .execute()
+        };
+        mount_jql_check(&server, &[], &[]).await;
+        run(&["jira", "jql", "check", "a = 1"]).await.unwrap();
+        for args in [&["jira", "jql", "fields"], &["jira", "jql", "functions"]] {
+            server.reset().await;
+            mount_reference(&server).await;
+            run(args).await.unwrap();
+        }
+        mount_suggestions(&server, serde_json::json!([])).await;
+        run(&["jira", "jql", "suggest", "status"]).await.unwrap();
+    }
 }
