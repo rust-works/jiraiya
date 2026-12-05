@@ -1439,6 +1439,7 @@ impl ConfluenceApi {
         ConfluenceContent {
             api: self,
             content_type,
+            version_message: None,
         }
     }
 }
@@ -1626,9 +1627,18 @@ impl ConfluenceApi {
 pub struct ConfluenceContent<'a> {
     api: &'a ConfluenceApi,
     content_type: ConfluenceContentType,
+    version_message: Option<String>,
 }
 
 impl ConfluenceContent<'_> {
+    /// Stores `message` with the version each update through this makes
+    /// (rust-works/jiraiya#509).
+    #[must_use]
+    pub fn with_version_message(mut self, message: Option<String>) -> Self {
+        self.version_message = message;
+        self
+    }
+
     /// The type of content this reads and writes.
     pub fn content_type(&self) -> ConfluenceContentType {
         self.content_type
@@ -1689,10 +1699,18 @@ impl AtlassianApi for ConfluenceContent<'_> {
         title: Option<&'a str>,
         base_version: Option<u32>,
     ) -> Pin<Box<dyn Future<Output = Result<Option<u32>>> + Send + 'a>> {
-        Box::pin(
-            self.api
-                .update_content_of(self.content_type, id, body_adf, title, base_version),
-        )
+        Box::pin(self.api.update_content_of(
+            self.content_type,
+            id,
+            body_adf,
+            title,
+            base_version,
+            self.version_message.as_deref(),
+        ))
+    }
+
+    fn version_message(&self) -> Option<&str> {
+        self.version_message.as_deref()
     }
 
     fn verify_auth<'a>(&'a self) -> Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>> {
@@ -1742,6 +1760,7 @@ impl AtlassianApi for ConfluenceApi {
             body_adf,
             title,
             base_version,
+            None,
         ))
     }
 
@@ -1845,8 +1864,9 @@ impl ConfluenceApi {
         })
     }
 
-    /// Replaces the body, and optionally the title, of a page or blog post.
-    /// See [`AtlassianApi::update_content`].
+    /// Replaces the body, and optionally the title, of a page or blog post,
+    /// storing `message` with the version made. See
+    /// [`AtlassianApi::update_content`].
     async fn update_content_of(
         &self,
         content_type: ConfluenceContentType,
@@ -1854,6 +1874,7 @@ impl ConfluenceApi {
         body_adf: &ValidatedAdfDocument,
         title: Option<&str>,
         base_version: Option<u32>,
+        message: Option<&str>,
     ) -> Result<Option<u32>> {
         self.require_cloud("Writing a Confluence page or blog post", Gap::RichText)?;
         // Fetch the current content to get its status, version number and title.
@@ -1907,7 +1928,7 @@ impl ConfluenceApi {
             },
             version: ConfluenceUpdateVersion {
                 number: version,
-                message: None,
+                message: message.map(str::to_string),
             },
             owner_id: None,
         };
@@ -25455,6 +25476,40 @@ mod oauth_container_tests {
         }
         for path in paths {
             assert!(!oauth_scopes::scopes_of("GET", &path).is_empty(), "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_update_stores_the_version_message_it_was_given() {
+        use crate::atlassian::api::AtlassianApi;
+
+        // Issue rust-works/jiraiya#509.
+        for content_type in [ConfluenceContentType::Page, ConfluenceContentType::BlogPost] {
+            let server = wiremock::MockServer::start().await;
+            crate::test_support::mount_sectioned_content(&server, content_type, "12345").await;
+            let api = ConfluenceApi::new(
+                AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap(),
+            );
+            let adf = ValidatedAdfDocument::empty();
+            for message in [Some("Why it changed"), None] {
+                let content = api
+                    .content(content_type)
+                    .with_version_message(message.map(str::to_string));
+                assert_eq!(content.version_message(), message);
+                content
+                    .update_content("12345", &adf, None, None)
+                    .await
+                    .unwrap();
+            }
+            let sent = crate::test_support::put_bodies(&server).await;
+            assert_eq!(
+                sent[0]["version"],
+                serde_json::json!({"number": 4, "message": "Why it changed"})
+            );
+            assert_eq!(
+                sent[1]["version"],
+                serde_json::json!({"number": 4, "message": null})
+            );
         }
     }
 }

@@ -19,7 +19,7 @@ use crate::atlassian::confluence_links::{body_warnings, LinkWrite};
 use crate::atlassian::confluence_media::{check_unknown_media, BodyWrite, OnUnknownMedia};
 use crate::atlassian::confluence_rendered::refuse_rendered;
 use crate::atlassian::confluence_types::{ConfluenceContentType, PageStatus};
-use crate::atlassian::confluence_write::{same_site, PageContent};
+use crate::atlassian::confluence_write::{draft_message_warning, same_site, PageContent};
 use crate::atlassian::convert::markdown_to_adf;
 use crate::atlassian::document::declares_jfm_frontmatter;
 use crate::atlassian::editor_draft::{check_write_draft, OnEditorDraft};
@@ -416,6 +416,10 @@ pub async fn plan_patch(
     }
 
     let mut warnings = patched.warnings;
+    // An edit that sends nothing makes no version to describe.
+    if !unchanged {
+        warnings.extend(draft_message_warning(api.version_message(), current));
+    }
     // An edit that sends nothing discards nothing.
     if !unchanged {
         let warning = check_stale_read(&id, checks.stale_read, checks.on_changed_section)?;

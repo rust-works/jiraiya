@@ -12,6 +12,7 @@ use clap::{Parser, Subcommand};
 
 use crate::atlassian::confluence_api::ConfluenceApi;
 use crate::atlassian::confluence_types::{BlogPostSummaryPage, ConfluenceContentType};
+use crate::atlassian::confluence_write::check_version_message;
 use crate::cli::atlassian::format::{
     print_listing, Cell, ContentFormat, Listing, OutputFormat, Table,
 };
@@ -76,7 +77,8 @@ pub enum BlogSubcommands {
     /// given; `--force` does not skip this check.
     ///
     /// A document with the blog post's own title and body is not written, since
-    /// there is nothing to change, unless `--allow-unchanged` is given.
+    /// there is nothing to change, unless `--allow-unchanged` or `--message` is
+    /// given.
     ///
     /// Confluence overwrites the blog post's draft in its editor with what is
     /// written, so a write to a published blog post whose draft differs from it,
@@ -356,17 +358,25 @@ pub struct EditBlogCommand {
     /// Confluence blog post ID (e.g., 12345678). Also takes the blog post's URL.
     #[arg(value_parser = pasted_url::blog_post_id)]
     pub id: String,
+
+    /// A message to store with the new version, which `confluence history
+    /// --blog` shows. Nothing is sent, the message included, when the edit
+    /// changes neither the title nor the body. A draft keeps no message.
+    #[arg(long, value_name = "TEXT")]
+    pub message: Option<String>,
 }
 
 impl EditBlogCommand {
     /// Fetches the blog post, opens it in the editor, and pushes changes.
     pub async fn execute(self) -> Result<()> {
+        check_version_message(self.message.as_deref())?;
         let (client, instance_url) = create_client()?;
         let api = ConfluenceApi::new(client);
         run_edit(
             &api,
             ConfluenceContentType::BlogPost,
             &self.id,
+            self.message,
             &instance_url,
         )
         .await
@@ -420,6 +430,12 @@ pub struct WriteBlogCommand {
     #[arg(long)]
     pub overwrite_editor_draft: bool,
 
+    /// A message to store with the new version, which `confluence history
+    /// --blog` shows. A write with a message is sent even when the document
+    /// has the blog post's own title and body. A draft keeps no message.
+    #[arg(long, value_name = "TEXT")]
+    pub message: Option<String>,
+
     /// Skips the confirmation prompt.
     #[arg(long)]
     pub force: bool,
@@ -442,6 +458,7 @@ impl From<WriteBlogCommand> for WriteCommand {
             unlink_media: cmd.unlink_media,
             allow_unchanged: cmd.allow_unchanged,
             overwrite_editor_draft: cmd.overwrite_editor_draft,
+            message: cmd.message,
             force: cmd.force,
             dry_run: cmd.dry_run,
         }
@@ -481,6 +498,12 @@ pub struct PatchBlogCommand {
     /// Without it such an edit is refused.
     #[arg(long)]
     pub overwrite_editor_draft: bool,
+
+    /// A message to store with the new version, which `confluence history
+    /// --blog` shows. Nothing is sent, the message included, when the edit
+    /// leaves the body as it is. A draft keeps no message.
+    #[arg(long, value_name = "TEXT")]
+    pub message: Option<String>,
 }
 
 impl From<PatchBlogCommand> for PatchCommand {
@@ -492,6 +515,7 @@ impl From<PatchBlogCommand> for PatchCommand {
             detach_comments: cmd.detach_comments,
             unlink_media: cmd.unlink_media,
             overwrite_editor_draft: cmd.overwrite_editor_draft,
+            message: cmd.message,
         }
     }
 }
@@ -1007,6 +1031,7 @@ mod tests {
         // The read fails, so no editor is opened.
         let err = BlogCommand {
             command: BlogSubcommands::Edit(EditBlogCommand {
+                message: None,
                 id: "777".to_string(),
             }),
         }
@@ -1082,6 +1107,7 @@ mod tests {
     #[test]
     fn blog_commands_become_the_page_commands_without_page_only_flags() {
         let write = WriteCommand::from(WriteBlogCommand {
+            message: None,
             id: "777".to_string(),
             file: Some("post.md".to_string()),
             format: ContentFormat::Adf,
@@ -1112,6 +1138,7 @@ mod tests {
         assert_eq!(create.space.as_deref(), Some("ENG"));
 
         let patch = PatchCommand::from(PatchBlogCommand {
+            message: None,
             id: "777".to_string(),
             args: crate::cli::atlassian::patch::PatchArgs {
                 file: None,
@@ -1223,6 +1250,7 @@ mod tests {
         let body = Some(body.to_str().unwrap().to_string());
         let commands = [
             BlogSubcommands::Write(WriteBlogCommand {
+                message: None,
                 id: "777".to_string(),
                 file: body.clone(),
                 format: ContentFormat::Adf,
@@ -1254,6 +1282,7 @@ mod tests {
                 section: crate::cli::atlassian::section::SectionArgs::default(),
             }),
             BlogSubcommands::Edit(EditBlogCommand {
+                message: None,
                 id: "777".to_string(),
             }),
             BlogSubcommands::Delete(DeleteBlogCommand {
@@ -1292,6 +1321,7 @@ mod tests {
         mount_sectioned_content(&server, ConfluenceContentType::BlogPost, "777").await;
         let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
         let command = BlogSubcommands::Patch(PatchBlogCommand {
+            message: None,
             overwrite_editor_draft: false,
             id: "777".to_string(),
             args: crate::cli::atlassian::patch::PatchArgs {
@@ -1319,5 +1349,34 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("Start it."));
+    }
+
+    #[tokio::test]
+    async fn a_blank_message_is_refused_before_any_credential_is_needed() {
+        // Issue rust-works/jiraiya#509.
+        let cmd = EditBlogCommand {
+            id: "777".to_string(),
+            message: Some("  ".to_string()),
+        };
+        let err = cmd.execute().await.unwrap_err();
+        assert!(err.to_string().contains("is blank"), "{err}");
+    }
+
+    #[test]
+    fn the_message_of_a_blog_write_or_patch_reaches_the_shared_command() {
+        let write = WriteBlogCommand::try_parse_from(["write", "777", "--message", "Why"]).unwrap();
+        assert_eq!(WriteCommand::from(write).message.as_deref(), Some("Why"));
+        let patch = PatchBlogCommand::try_parse_from([
+            "patch",
+            "777",
+            "--find",
+            "a",
+            "--replace",
+            "b",
+            "--message",
+            "Why",
+        ])
+        .unwrap();
+        assert_eq!(PatchCommand::from(patch).message.as_deref(), Some("Why"));
     }
 }

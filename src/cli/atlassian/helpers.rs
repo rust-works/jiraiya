@@ -19,8 +19,8 @@ use crate::atlassian::confluence_links::{body_losses, LinkWrite};
 use crate::atlassian::confluence_media::{check_unknown_media, BodyWrite, OnUnknownMedia};
 use crate::atlassian::confluence_types::{ConfluenceContentType, PageStatus};
 use crate::atlassian::confluence_write::{
-    no_new_version_message, plan_page_write, unchanged_edit_message, OnMismatch, OnStaleVersion,
-    PageContent,
+    draft_message_warning, no_new_version_message, plan_page_write, unchanged_edit_message,
+    unrecorded_message_note, OnMismatch, OnStaleVersion, PageContent,
 };
 use crate::atlassian::convert::markdown_to_adf;
 use crate::atlassian::custom_fields::ids_to_key_by;
@@ -188,6 +188,7 @@ pub fn print_dry_run(
     adf: &AdfDocument,
     title: &str,
     status: Option<&str>,
+    message: Option<&str>,
     source: Option<&str>,
 ) -> Result<()> {
     safe_println!("Dry run for {id}:");
@@ -197,7 +198,16 @@ pub fn print_dry_run(
     if let Some(status) = status {
         safe_println!("  Status: {status}");
     }
+    print_version_message(message);
     print_adf_and_validation(adf, source)
+}
+
+/// Prints, under a write's title and status, the message of the version it
+/// makes, if it has one.
+pub fn print_version_message(message: Option<&str>) {
+    if let Some(message) = message {
+        safe_println!("  Version message: {}", terminal::line(message));
+    }
 }
 
 /// Prints `adf` as a write would send it, and its validation result, failing
@@ -635,14 +645,18 @@ pub fn print_jira_offline_dry_run(
 /// as `content_type` says. Applies the title and body, writing nothing when
 /// neither changes, and rejects frontmatter changes a write cannot make. When
 /// the ID is the other type's, the error names the command that edits it.
+/// The write stores `message` with the version it makes.
 pub async fn run_edit(
     confluence: &ConfluenceApi,
     content_type: ConfluenceContentType,
     id: &str,
+    message: Option<String>,
     instance_url: &str,
 ) -> Result<()> {
     safe_println!("Fetching {id}...");
-    let api = confluence.content(content_type);
+    let api = confluence
+        .content(content_type)
+        .with_version_message(message);
     let item = confluence
         .hint_content_type(api.get_content(id).await, content_type, id, EDIT_CLI)
         .await?;
@@ -803,7 +817,11 @@ async fn apply_page_edit(
                 lost.join("; ")
             );
         }
-        safe_println!("{}", unchanged_edit_message(content_type, id));
+        safe_println!(
+            "{}{}",
+            unchanged_edit_message(content_type, id),
+            unrecorded_message_note(api.version_message())
+        );
         return Ok(Applied::Whole);
     }
     let mut validated = match &original.body_adf {
@@ -866,6 +884,8 @@ async fn apply_page_edit(
         .await?,
     );
 
+    plan.warnings
+        .extend(draft_message_warning(api.version_message(), &current));
     print_write_warnings(&plan.warnings);
     let kept = api
         .update_content(id, &validated, plan.title.as_deref(), plan.base_version)
@@ -873,10 +893,13 @@ async fn apply_page_edit(
     // The edit said something the content did not, and Confluence stored no
     // change: the document is the only copy of it.
     if let Some(version) = kept {
-        bail!(
-            "{}",
-            no_new_version_message(content_type.noun(), id, version)
-        );
+        let mut refusal = no_new_version_message(content_type.noun(), id, version);
+        let unrecorded = unrecorded_message_note(api.version_message());
+        if !unrecorded.is_empty() {
+            refusal.push('.');
+            refusal.push_str(unrecorded);
+        }
+        bail!("{refusal}");
     }
     safe_println!("Updated {id} successfully.");
     Ok(Applied::without(lost))
@@ -1130,6 +1153,8 @@ mod tests {
         editor_draft: Option<EditorDraft>,
         /// The version an update is answered as having kept.
         kept_version: Option<u32>,
+        /// The message each update stores with its version.
+        version_message: Option<String>,
     }
 
     impl MockApi {
@@ -1157,6 +1182,7 @@ mod tests {
                 inline_comments: Vec::new(),
                 editor_draft: None,
                 kept_version: None,
+                version_message: None,
             }
         }
 
@@ -1182,6 +1208,7 @@ mod tests {
                 inline_comments: Vec::new(),
                 editor_draft: None,
                 kept_version: None,
+                version_message: None,
             }
         }
 
@@ -1191,6 +1218,10 @@ mod tests {
     }
 
     impl AtlassianApi for MockApi {
+        fn version_message(&self) -> Option<&str> {
+            self.version_message.as_deref()
+        }
+
         fn get_content<'a>(
             &'a self,
             _id: &'a str,
@@ -1419,7 +1450,7 @@ mod tests {
     #[test]
     fn print_dry_run_with_title() {
         let adf = AdfDocument::default();
-        let result = print_dry_run("PROJ-1", &adf, "My Title", None, None);
+        let result = print_dry_run("PROJ-1", &adf, "My Title", None, None, None);
         assert!(result.is_ok());
     }
 
@@ -1453,7 +1484,7 @@ mod tests {
         }"#;
         let adf = AdfDocument::from_json_str(adf_json).unwrap();
 
-        let result = print_dry_run("12345", &adf, "Title", None, None);
+        let result = print_dry_run("12345", &adf, "Title", None, None, None);
         assert!(result.is_err());
         let err = format!("{}", result.unwrap_err());
         // Two `expand` children inside a `panel` produce three violations:
@@ -1485,7 +1516,7 @@ mod tests {
         }"#;
         let adf = AdfDocument::from_json_str(adf_json).unwrap();
 
-        let result = print_dry_run("12345", &adf, "Title", None, None);
+        let result = print_dry_run("12345", &adf, "Title", None, None, None);
         assert!(result.is_err());
         let err = format!("{}", result.unwrap_err());
         assert!(err.contains("ADF validation failed"), "got: {err}");
@@ -1494,7 +1525,7 @@ mod tests {
     #[test]
     fn print_dry_run_without_title() {
         let adf = AdfDocument::default();
-        let result = print_dry_run("PROJ-1", &adf, "", None, None);
+        let result = print_dry_run("PROJ-1", &adf, "", None, None, None);
         assert!(result.is_ok());
     }
 
@@ -1512,7 +1543,7 @@ mod tests {
             }]
         }"#;
         let adf = AdfDocument::from_json_str(adf_json).unwrap();
-        let result = print_dry_run("12345", &adf, "Title", None, None);
+        let result = print_dry_run("12345", &adf, "Title", None, None, None);
         assert!(result.is_err());
         let err = format!("{}", result.unwrap_err());
         assert!(
@@ -1537,7 +1568,7 @@ mod tests {
             }]
         }"#;
         let adf = AdfDocument::from_json_str(adf_json).unwrap();
-        let result = print_dry_run("12345", &adf, "Title", None, None);
+        let result = print_dry_run("12345", &adf, "Title", None, None, None);
         assert!(result.is_err());
         let err = format!("{}", result.unwrap_err());
         assert!(
@@ -2831,7 +2862,7 @@ mod tests {
             let api =
                 ConfluenceApi::new(AtlassianClient::new(&server.uri(), "u@t.com", "t").unwrap());
             // It fails before the terminal is used.
-            let err = run_edit(&api, content_type, "777", &server.uri())
+            let err = run_edit(&api, content_type, "777", None, &server.uri())
                 .await
                 .unwrap_err();
             assert!(
@@ -2853,7 +2884,7 @@ mod tests {
             let api =
                 ConfluenceApi::new(AtlassianClient::new(&server.uri(), "u@t.com", "t").unwrap());
             // It fails before the terminal is used.
-            let err = run_edit(&api, asked, "777", &server.uri())
+            let err = run_edit(&api, asked, "777", None, &server.uri())
                 .await
                 .unwrap_err();
             assert_eq!(err.to_string(), other_type_hint("777", asked, EDIT_CLI));
@@ -4144,5 +4175,70 @@ mod tests {
         assert_eq!(input_name(None), "standard input");
         assert_eq!(input_name(Some("-")), "standard input");
         assert_eq!(input_name(Some("note.md")), "file note.md");
+    }
+
+    // ── the version message of an edit (issue rust-works/jiraiya#509) ──
+
+    #[tokio::test]
+    async fn an_edit_with_a_message_writes_the_change() {
+        for status in ["current", "draft"] {
+            let mut api = mock_blog_post(status);
+            api.version_message = Some("Why".to_string());
+            let (result, _) =
+                drive_page_edit(&api, "e\na\n", &[("title: Test Page", "title: Renamed")]).await;
+            result.unwrap();
+            assert!(api.was_update_called());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_edit_with_a_message_that_changes_nothing_writes_nothing() {
+        let mut api = respellable();
+        api.version_message = Some("Why".to_string());
+        let original = content_item_to_document(&api.content, "https://example.atlassian.net")
+            .unwrap()
+            .render()
+            .unwrap();
+        let edited = replaced(&original, RESPELT);
+        apply_page_edit(
+            "12345",
+            &api,
+            "https://example.atlassian.net",
+            &api.content,
+            &edited,
+        )
+        .await
+        .unwrap();
+        assert!(!api.was_update_called());
+    }
+
+    #[tokio::test]
+    async fn an_edit_whose_message_confluence_makes_no_version_for_says_so() {
+        for message in [Some("Why"), None] {
+            let mut api = MockApi::confluence_page(None);
+            api.kept_version = Some(1);
+            api.version_message = message.map(str::to_string);
+            let original = content_item_to_document(&api.content, "https://example.atlassian.net")
+                .unwrap()
+                .render()
+                .unwrap();
+            let edited = original.replace("title: Test Page", "title: Renamed");
+            let err = apply_page_edit(
+                "12345",
+                &api,
+                "https://example.atlassian.net",
+                &api.content,
+                &edited,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("made no new version"), "{err}");
+            assert_eq!(
+                err.ends_with(". The version message was not recorded."),
+                message.is_some(),
+                "{err}"
+            );
+        }
     }
 }

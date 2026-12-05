@@ -7,7 +7,7 @@ use clap::Args;
 
 use crate::atlassian::adf_patch::{Matches, PatchEdit, SectionSelector};
 use crate::atlassian::api::{AtlassianApi, ContentItem};
-use crate::atlassian::confluence_write::no_new_version_message;
+use crate::atlassian::confluence_write::{no_new_version_message, unrecorded_message_note};
 use crate::atlassian::content_patch::{
     parse_fragment, plan_patch, recheck_patch, send_patch, Fragment, PatchChecks, PatchPlan,
     PatchProduct,
@@ -15,7 +15,9 @@ use crate::atlassian::content_patch::{
 use crate::atlassian::inline_comment::OnDetach;
 use crate::atlassian::section_view::SectionRead;
 use crate::cli::atlassian::format::ContentFormat;
-use crate::cli::atlassian::helpers::{print_new_warnings, print_write_warnings, read_input};
+use crate::cli::atlassian::helpers::{
+    print_new_warnings, print_version_message, print_write_warnings, read_input,
+};
 use crate::utils::terminal::{self, safe_print, safe_println};
 
 /// What to edit, and how.
@@ -143,10 +145,14 @@ pub(crate) async fn run_patch(
     let plan = plan_patch(api, current, edit, checks).await?;
     print_write_warnings(&plan.warnings);
     if plan.unchanged {
-        safe_println!("{}", unchanged_patch_message(api, noun, &plan.id));
+        safe_println!(
+            "{}{}",
+            unchanged_patch_message(api, noun, &plan.id),
+            unrecorded_message_note(api.version_message())
+        );
         return Ok(());
     }
-    print_plan(&plan, noun, args.dry_run);
+    print_plan(&plan, noun, api.version_message(), args.dry_run);
     if args.dry_run {
         return Ok(());
     }
@@ -160,7 +166,8 @@ pub(crate) async fn run_patch(
         print_new_warnings(&warnings, &plan.warnings);
     }
     let kept = send_patch(api, &plan).await?;
-    safe_println!("{}", sent_patch_message(noun, &plan.id, kept));
+    let unrecorded = kept.map_or("", |_| unrecorded_message_note(api.version_message()));
+    safe_println!("{}{unrecorded}", sent_patch_message(noun, &plan.id, kept));
     Ok(())
 }
 
@@ -208,7 +215,7 @@ fn version_line(base: u32, next: u32, dry_run: bool) -> String {
 }
 
 /// Prints what `plan` changes.
-fn print_plan(plan: &PatchPlan, noun: &str, dry_run: bool) {
+fn print_plan(plan: &PatchPlan, noun: &str, message: Option<&str>, dry_run: bool) {
     let heading = if dry_run {
         "Dry run of the edit"
     } else {
@@ -220,6 +227,7 @@ fn print_plan(plan: &PatchPlan, noun: &str, dry_run: bool) {
     if let (Some(base), Some(next)) = (plan.base_version, plan.next_version) {
         safe_println!("{}", version_line(base, next, dry_run));
     }
+    print_version_message(message);
     println!();
     safe_print!("{}", plan.diff);
 }

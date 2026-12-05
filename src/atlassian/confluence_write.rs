@@ -512,6 +512,43 @@ pub fn no_new_version_message(noun: &str, id: &str, version: u32) -> String {
     )
 }
 
+/// Refuses a blank version message.
+pub fn check_version_message(message: Option<&str>) -> Result<()> {
+    if message.is_some_and(|message| message.trim().is_empty()) {
+        bail!("The version message is blank: give some text, or leave it out");
+    }
+    Ok(())
+}
+
+/// Warns, when there is a version `message` and `current` is a draft, that the
+/// message is not kept: a draft has no version history, and publishing it does
+/// not bring the message along.
+pub fn draft_message_warning(message: Option<&str>, current: &ContentItem) -> Option<String> {
+    message?;
+    match &current.metadata {
+        ContentMetadata::Confluence {
+            content_type,
+            status: Some(status),
+            ..
+        } if PageStatus::parse(status) == Some(PageStatus::Draft) => Some(format!(
+            "{content_type} {} is a draft, which has no version history, so the version message \
+             is not kept",
+            current.id
+        )),
+        _ => None,
+    }
+}
+
+/// What a report of an update that made no version, or of nothing sent, adds
+/// about the version `message`: a sentence of its own, led by a space, or
+/// nothing when there is none.
+pub fn unrecorded_message_note(message: Option<&str>) -> &'static str {
+    match message {
+        Some(_) => " The version message was not recorded.",
+        None => "",
+    }
+}
+
 /// Says what became of an accepted write of the `content_type` `id`: that it
 /// was updated, or, with the version it was `kept` at, that Confluence made no
 /// new one.
@@ -1866,5 +1903,39 @@ mod tests {
         )
         .unwrap();
         assert!(!section.contains("digest"), "{section}");
+    }
+
+    #[test]
+    fn a_blank_version_message_is_refused() {
+        check_version_message(None).unwrap();
+        check_version_message(Some("why")).unwrap();
+        for blank in ["", "  ", "\n\t"] {
+            let err = check_version_message(Some(blank)).unwrap_err();
+            assert!(err.to_string().contains("is blank"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_message_for_a_draft_is_warned_about() {
+        let draft = page_with_status("draft");
+        let warning = draft_message_warning(Some("why"), &draft).unwrap();
+        assert!(
+            warning.contains("is a draft, which has no version history"),
+            "{warning}"
+        );
+        assert_eq!(draft_message_warning(None, &draft), None);
+        assert_eq!(
+            draft_message_warning(Some("why"), &page_with_status("current")),
+            None
+        );
+    }
+
+    #[test]
+    fn a_message_that_was_not_recorded_is_said_so() {
+        assert_eq!(unrecorded_message_note(None), "");
+        assert_eq!(
+            unrecorded_message_note(Some("why")),
+            " The version message was not recorded."
+        );
     }
 }

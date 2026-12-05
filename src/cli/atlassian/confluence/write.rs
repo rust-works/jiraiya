@@ -11,7 +11,8 @@ use crate::atlassian::confluence_links::{body_warnings, LinkWrite};
 use crate::atlassian::confluence_media::{check_unknown_media, BodyWrite, OnUnknownMedia};
 use crate::atlassian::confluence_types::{ConfluenceContentType, PageStatus};
 use crate::atlassian::confluence_write::{
-    check_target, describes_other_target, name_refused_target, plan_page_write, unchanged_message,
+    check_target, check_version_message, describes_other_target, draft_message_warning,
+    name_refused_target, plan_page_write, unchanged_message, unrecorded_message_note,
     written_message, OnMismatch, OnStaleVersion, PageContent, PageWritePlan,
 };
 use crate::atlassian::editor_draft::{check_write_draft, OnEditorDraft};
@@ -20,8 +21,8 @@ use crate::atlassian::pasted_url::offline_reason;
 use crate::atlassian::recheck::recheck_write;
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::{
-    confirm_apply, create_client, print_dry_run, print_new_warnings, print_write_warnings,
-    read_input,
+    confirm_apply, create_client, print_dry_run, print_new_warnings, print_version_message,
+    print_write_warnings, read_input,
 };
 use crate::cli::atlassian::pasted_url;
 use crate::utils::terminal::{self, safe_eprintln, safe_println};
@@ -74,6 +75,12 @@ pub struct WriteCommand {
     #[arg(long)]
     pub overwrite_editor_draft: bool,
 
+    /// A message to store with the new version, which `confluence history`
+    /// shows. A write with a message is sent even when the document has the
+    /// page's own title and body. A draft keeps no message.
+    #[arg(long, value_name = "TEXT")]
+    pub message: Option<String>,
+
     /// Skips the confirmation prompt.
     #[arg(long)]
     pub force: bool,
@@ -117,6 +124,7 @@ impl WriteCommand {
         F: FnOnce() -> Result<(AtlassianClient, String)>,
         C: FnOnce() -> Result<bool>,
     {
+        check_version_message(self.message.as_deref())?;
         let input = read_input(self.file.as_deref())?;
         let content = match self.format {
             ContentFormat::Jfm => PageContent::from_document(&input)?,
@@ -193,7 +201,9 @@ impl WriteCommand {
         )?;
         let (client, instance_url) = make_client()?;
         let confluence = ConfluenceApi::new(client);
-        let api = confluence.content(content_type);
+        let api = confluence
+            .content(content_type)
+            .with_version_message(self.message.clone());
         let current = confluence
             .hint_content_type(
                 api.get_content(&self.id).await,
@@ -214,6 +224,8 @@ impl WriteCommand {
             return Ok(());
         }
         plan.warnings.extend(media_warnings);
+        plan.warnings
+            .extend(draft_message_warning(api.version_message(), &current));
         // The update checks the title again, but a taken one is better found
         // before the question is asked.
         api.check_title_change(&self.id, &current, plan.title.as_deref())
@@ -253,7 +265,9 @@ impl WriteCommand {
         let (title, status) = match make_client() {
             Ok((client, instance_url)) => {
                 let confluence = ConfluenceApi::new(client);
-                let api = confluence.content(content_type);
+                let api = confluence
+                    .content(content_type)
+                    .with_version_message(self.message.clone());
                 let current = confluence
                     .hint_content_type(
                         api.get_content(&self.id).await,
@@ -274,6 +288,8 @@ impl WriteCommand {
                     return Ok(());
                 }
                 plan.warnings.extend(media_warnings);
+                plan.warnings
+                    .extend(draft_message_warning(api.version_message(), &current));
                 print_write_warnings(&plan.warnings);
                 // The write checks the new title against the space as it sends it.
                 api.check_title_change(&self.id, &current, plan.title.as_deref())
@@ -307,16 +323,18 @@ impl WriteCommand {
             &content.adf,
             &title,
             status.map(PageStatus::as_str),
+            self.message.as_deref(),
             content.source.as_deref(),
         )
     }
 }
 
 impl WriteCommand {
-    /// Reports, and returns `true`, when `plan` changes nothing and
-    /// `--allow-unchanged` was not given, so the write is to be skipped.
+    /// Reports, and returns `true`, when `plan` changes nothing and neither
+    /// `--allow-unchanged` nor `--message`, which asks for a version, was
+    /// given, so the write is to be skipped.
     fn skips_unchanged(&self, plan: &PageWritePlan, content_type: ConfluenceContentType) -> bool {
-        if !plan.unchanged || self.allow_unchanged {
+        if !plan.unchanged || self.allow_unchanged || self.message.is_some() {
             return false;
         }
         print_write_warnings(&plan.warnings);
@@ -355,6 +373,7 @@ async fn run_write(
         safe_println!("About to update {id}:");
         safe_println!("  Title: {}", terminal::line(&plan.describe_title()));
         safe_println!("  Status: {}", plan.status.as_str());
+        print_version_message(api.version_message());
         if !confirm()? {
             return Ok(());
         }
@@ -368,7 +387,11 @@ async fn run_write(
     let kept = api
         .update_content(id, adf, plan.title.as_deref(), plan.base_version)
         .await?;
-    safe_println!("{}", written_message(content_type, id, kept));
+    let mut report = written_message(content_type, id, kept);
+    if kept.is_some() {
+        report.push_str(unrecorded_message_note(api.version_message()));
+    }
+    safe_println!("{report}");
 
     Ok(())
 }
@@ -385,6 +408,7 @@ mod tests {
 
     fn command(file: &std::path::Path) -> WriteCommand {
         WriteCommand {
+            message: None,
             id: "12345".to_string(),
             file: Some(file.to_str().unwrap().to_string()),
             format: ContentFormat::Jfm,
@@ -2115,5 +2139,91 @@ mod tests {
                 assert!(updates.is_empty(), "{updates:?}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_message_is_stored_with_the_new_version() {
+        // Issue rust-works/jiraiya#509.
+        let (result, sent) = write(DOCUMENT, |cmd| cmd.message = Some("Why".to_string())).await;
+        result.unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["version"]["message"], "Why");
+    }
+
+    #[tokio::test]
+    async fn a_message_writes_a_document_that_changes_nothing() {
+        for dry_run in [false, true] {
+            let (result, sent) = write_to(mock_unchanged_page().await, DOCUMENT, |cmd| {
+                cmd.message = Some("Reviewed".to_string());
+                cmd.dry_run = dry_run;
+            })
+            .await;
+            result.unwrap();
+            assert_eq!(sent.len(), usize::from(!dry_run), "{sent:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_message_confluence_makes_no_version_for_does_not_fail_the_write() {
+        let server = mock_unchanged_page().await;
+        crate::test_support::mount_kept_version(&server, "pages", "12345", 3).await;
+        let (result, sent) = write_to(server, DOCUMENT, |cmd| {
+            cmd.message = Some("Reviewed".to_string());
+        })
+        .await;
+        result.unwrap();
+        assert_eq!(sent.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_draft_is_written_with_the_message_it_does_not_keep() {
+        for dry_run in [false, true] {
+            let (result, sent) = write_to(mock_page("draft", 1).await, DOCUMENT, |cmd| {
+                cmd.message = Some("Why".to_string());
+                cmd.dry_run = dry_run;
+            })
+            .await;
+            result.unwrap();
+            assert_eq!(sent.len(), usize::from(!dry_run), "{sent:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_write_with_a_message_sends_it() {
+        let server = mock_page("current", 3).await;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("page.md");
+        fs::write(&file_path, DOCUMENT.replace("INSTANCE", &server.uri())).unwrap();
+        let mut cmd = command(&file_path);
+        cmd.force = false;
+        cmd.message = Some("Why".to_string());
+        cmd.dispatch_asking(
+            ConfluenceContentType::Page,
+            || {
+                let client = AtlassianClient::new(&server.uri(), "user@test.com", "token")?;
+                Ok((client, server.uri()))
+            },
+            || Ok(true),
+        )
+        .await
+        .unwrap();
+        let sent = crate::test_support::put_bodies(&server).await;
+        assert_eq!(sent[0]["version"]["message"], "Why");
+    }
+
+    #[tokio::test]
+    async fn a_blank_message_is_refused_before_any_client_is_built() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("page.md");
+        fs::write(&file_path, DOCUMENT).unwrap();
+        let mut cmd = command(&file_path);
+        cmd.message = Some(" ".to_string());
+        let err = cmd
+            .dispatch(ConfluenceContentType::Page, || {
+                panic!("no client is needed")
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("is blank"), "{err}");
     }
 }

@@ -1065,6 +1065,9 @@ leaves the body as it is, such as text replaced by itself, sends nothing: the
 reply has `updated: false` and `unchanged: true`, and `version` is the current
 one.
 
+`confluence_patch` and `confluence_blog_patch` take a
+[`version_message`](#version-messages).
+
 A Confluence edit is written only if the page or blog post is still at the
 version it was read at; `version` also refuses one that has moved on from the
 version you read. Dropping the highlight of an open inline comment is refused,
@@ -1077,6 +1080,20 @@ draft in the Confluence editor differs from it is refused unless
 `jira_patch` reads the description again just before the update and refuses the
 edit if it has changed. A change made between that read and the update is still
 overwritten. Only the description is sent.
+
+### Version messages
+
+`confluence_write`, `confluence_blog_write`, `confluence_patch` and
+`confluence_blog_patch` take `version_message`, a message stored with the new
+version, which `confluence_history` shows. A blank one is refused. A write with a
+message is sent even when the content has the current title and body, as with
+`allow_unchanged: true`; a patch that changes nothing still sends nothing, and a
+warning says the message was not recorded, as it also does when Confluence
+accepts an update but makes no new version. A draft keeps no message, and the
+result warns. `dry_run: true` shows the message in the request (writes) or as
+`version_message` (patches). There is no minor-edit parameter, as Confluence
+Cloud ignores the flag on writes of pages and blog posts, and the create tools
+take no message. See [the CLI's account](user-guide.md#version-messages).
 
 ### Downloads
 

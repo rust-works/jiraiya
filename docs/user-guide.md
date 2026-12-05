@@ -2268,6 +2268,32 @@ the page first:
   what is written (see
   [unpublished changes in the editor](#unpublished-changes-in-the-editor)).
 
+#### Version messages
+
+```bash
+jiraiya confluence write 12345678 page.md --message "Update the rollout dates"
+jiraiya confluence edit 12345678 --message "Fix typos"
+jiraiya confluence patch 12345678 --find "v1.2" --replace "v1.3" --message "Release 1.3"
+```
+
+`--message` on `write`, `edit` and `patch` (and their `blog` forms) stores a
+message with the new version, which `confluence history` shows. A blank one is
+refused.
+
+- A `write` with a message is sent even when the document has the page's own
+  title and body, as `--allow-unchanged` would send it, so the message has a
+  version to go in.
+- `edit` and `patch` send nothing, the message included, when the edit changes
+  nothing.
+- When Confluence accepts an update without making a version, the message is not
+  recorded, and the command says so.
+- A draft has no version history and keeps no message: publishing it does not
+  bring one along. The command warns.
+
+A version cannot be marked a minor edit: Confluence Cloud ignores the flag on
+writes of pages and blog posts. Creating a page or blog post takes no version
+message, as Confluence has none to give its first version.
+
 To go back to an old version, restore it with `confluence restore --version`
 (see [drafts, the trash and old versions](#drafts-the-trash-and-old-versions)).
 The full rules are in
@@ -2416,6 +2442,8 @@ jiraiya confluence patch 12345678 install.md --section Install --version 7
   would be sent as, and the change as a diff of the JFM.
 - An edit that leaves the body as it is, such as text replaced by itself,
   sends nothing and says `No changes detected`. `jira patch` does the same.
+- `--message` stores a [version message](#version-messages) with the new
+  version (`confluence patch` and `confluence blog patch` only).
 
 The MCP tools are `confluence_patch`, `confluence_blog_patch` and `jira_patch`
 (see [Section edits](mcp.md#section-edits-_patch-tools)).

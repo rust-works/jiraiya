@@ -439,13 +439,14 @@ jiraiya confluence blog edit - Interactive fetch-edit-push cycle for a blog post
 
 Interactive fetch-edit-push cycle for a blog post
 
-Usage: edit <ID>
+Usage: edit [OPTIONS] <ID>
 
 Arguments:
   <ID>  Confluence blog post ID (e.g., 12345678). Also takes the blog post's URL
 
 Options:
-  -h, --help  Print help (see more with '--help')
+      --message <TEXT>  A message to store with the new version, which `confluence history --blog` shows. Nothing is sent, the message included, when the edit changes neither the title nor the body. A draft keeps no message
+  -h, --help            Print help (see more with '--help')
 
 
 ================================================================================
@@ -494,6 +495,7 @@ Options:
       --detach-comments         Makes an edit that drops the highlight of open inline comments, detaching them from the text. Without it such an edit is refused
       --unlink-media            Makes an edit of a blog post holding media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which Confluence stores as `UNKNOWN_ATTACHMENT`, unlinking them. Without it such an edit is refused
       --overwrite-editor-draft  Makes an edit even though the blog post's draft in the Confluence editor differs from it, discarding unpublished changes it may hold. Without it such an edit is refused
+      --message <TEXT>          A message to store with the new version, which `confluence history --blog` shows. Nothing is sent, the message included, when the edit leaves the body as it is. A draft keeps no message
   -h, --help                    Print help (see more with '--help')
 
 
@@ -580,6 +582,7 @@ Options:
       --unlink-media            Writes a body holding media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which Confluence stores as `UNKNOWN_ATTACHMENT`, unlinking them. Without it such a write is refused
       --allow-unchanged         Sends the write even when the document has the blog post's own title and body. Without it such a write is skipped. Confluence may accept the sent write without making a new version, and the command then says so
       --overwrite-editor-draft  Writes even though the blog post's draft in the Confluence editor differs from it, discarding unpublished changes it may hold. Without it such a write is refused
+      --message <TEXT>          A message to store with the new version, which `confluence history --blog` shows. A write with a message is sent even when the document has the blog post's own title and body. A draft keeps no message
       --force                   Skips the confirmation prompt
       --dry-run                 Shows what would change without writing. Reads the blog post to compare it with the document
   -h, --help                    Print help (see more with '--help')
@@ -1165,13 +1168,14 @@ jiraiya confluence edit - Interactive fetch-edit-push cycle for a Confluence pag
 
 Interactive fetch-edit-push cycle for a Confluence page
 
-Usage: edit <ID>
+Usage: edit [OPTIONS] <ID>
 
 Arguments:
   <ID>  Confluence page ID (e.g., 12345678). Also takes its URL
 
 Options:
-  -h, --help  Print help
+      --message <TEXT>  A message to store with the new version, which `confluence history` shows. Nothing is sent, the message included, when the edit changes neither the title nor the body. A draft keeps no message
+  -h, --help            Print help
 
 
 ================================================================================
@@ -1474,6 +1478,7 @@ Options:
       --detach-comments         Makes an edit that drops the highlight of open inline comments, detaching them from the text. Without it such an edit is refused
       --unlink-media            Makes an edit of a page holding media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which Confluence stores as `UNKNOWN_ATTACHMENT`, unlinking them. Without it such an edit is refused
       --overwrite-editor-draft  Makes an edit even though the page's draft in the Confluence editor differs from the page, discarding unpublished changes it may hold. Without it such an edit is refused
+      --message <TEXT>          A message to store with the new version, which `confluence history` shows. Nothing is sent, the message included, when the edit leaves the body as it is. A draft keeps no message
   -h, --help                    Print help (see more with '--help')
 
 
@@ -2180,6 +2185,7 @@ Options:
       --unlink-media            Writes a body holding media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which Confluence stores as `UNKNOWN_ATTACHMENT`, unlinking them. Without it such a write is refused
       --allow-unchanged         Sends the write even when the document has the page's own title and body. Without it such a write is skipped. Confluence may accept the sent write without making a new version, and the command then says so
       --overwrite-editor-draft  Writes even though the page's draft in the Confluence editor differs from the page, discarding unpublished changes it may hold. Without it such a write is refused
+      --message <TEXT>          A message to store with the new version, which `confluence history` shows. A write with a message is sent even when the document has the page's own title and body. A draft keeps no message
       --force                   Skips the confirmation prompt
       --dry-run                 Shows what would change without writing. Reads the page to compare it with the document
   -h, --help                    Print help (see more with '--help')

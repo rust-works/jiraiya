@@ -8,6 +8,7 @@ use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_api::{ConfluenceApi, PATCH_CLI};
 use crate::atlassian::confluence_media::OnUnknownMedia;
 use crate::atlassian::confluence_types::ConfluenceContentType;
+use crate::atlassian::confluence_write::check_version_message;
 use crate::atlassian::content_patch::{hold_to_read, OnChangedSection, PatchChecks, PatchProduct};
 use crate::atlassian::editor_draft::OnEditorDraft;
 use crate::atlassian::inline_comment::OnDetach;
@@ -48,6 +49,12 @@ pub struct PatchCommand {
     /// Without it such an edit is refused.
     #[arg(long)]
     pub overwrite_editor_draft: bool,
+
+    /// A message to store with the new version, which `confluence history`
+    /// shows. Nothing is sent, the message included, when the edit leaves the
+    /// body as it is. A draft keeps no message.
+    #[arg(long, value_name = "TEXT")]
+    pub message: Option<String>,
 }
 
 impl PatchCommand {
@@ -82,6 +89,7 @@ impl PatchCommand {
         F: FnOnce() -> Result<(AtlassianClient, String)>,
         C: FnOnce() -> Result<bool>,
     {
+        check_version_message(self.message.as_deref())?;
         let (edit, read) = self.args.edit(PatchProduct::Confluence)?;
         let checks = PatchChecks {
             expected_version: self.version,
@@ -107,7 +115,9 @@ impl PatchCommand {
         };
         let (client, instance_url) = make_client()?;
         let confluence = ConfluenceApi::new(client);
-        let api = confluence.content(content_type);
+        let api = confluence
+            .content(content_type)
+            .with_version_message(self.message);
         let current = confluence
             .hint_content_type(
                 api.get_content(&self.id).await,
@@ -141,6 +151,7 @@ mod tests {
 
     fn command(id: &str, file: &std::path::Path) -> PatchCommand {
         PatchCommand {
+            message: None,
             id: id.to_string(),
             args: PatchArgs {
                 file: Some(file.to_str().unwrap().to_string()),
@@ -510,5 +521,68 @@ mod tests {
             );
             assert!(put_bodies(&server).await.is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn a_message_is_stored_with_the_version_the_edit_makes() {
+        // Issue rust-works/jiraiya#509.
+        for dry_run in [false, true] {
+            let (result, sent) = patch(|cmd| {
+                cmd.message = Some("Why".to_string());
+                cmd.args.dry_run = dry_run;
+            })
+            .await;
+            result.unwrap();
+            assert_eq!(sent.len(), usize::from(!dry_run), "{sent:?}");
+            if let Some(sent) = sent.first() {
+                assert_eq!(sent["version"]["message"], "Why");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_message_does_not_send_an_edit_that_changes_nothing() {
+        let (result, sent) = patch(|cmd| {
+            cmd.message = Some("Why".to_string());
+            cmd.args.section = None;
+            cmd.args.file = None;
+            cmd.args.find = Some("Call".to_string());
+            cmd.args.replace = Some("Call".to_string());
+        })
+        .await;
+        result.unwrap();
+        assert!(sent.is_empty(), "{sent:?}");
+    }
+
+    #[tokio::test]
+    async fn a_message_confluence_makes_no_version_for_does_not_fail_the_edit() {
+        let server = wiremock::MockServer::start().await;
+        mount_sectioned_content(&server, ConfluenceContentType::Page, "12345").await;
+        crate::test_support::mount_kept_version(&server, "pages", "12345", 3).await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("section.md");
+        std::fs::write(&file, "Build it.\n").unwrap();
+        let mut cmd = command("12345", &file);
+        cmd.message = Some("Why".to_string());
+        cmd.dispatch(ConfluenceContentType::Page, || {
+            let client = AtlassianClient::new(&server.uri(), "u@t.com", "token")?;
+            Ok((client, server.uri()))
+        })
+        .await
+        .unwrap();
+        assert_eq!(put_bodies(&server).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_blank_message_is_refused_before_the_edit_is_read() {
+        let mut cmd = command("12345", std::path::Path::new("/nonexistent"));
+        cmd.message = Some(String::new());
+        let err = cmd
+            .dispatch(ConfluenceContentType::Page, || {
+                panic!("no client is needed")
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("is blank"), "{err}");
     }
 }

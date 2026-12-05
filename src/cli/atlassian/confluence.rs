@@ -102,7 +102,7 @@ pub enum ConfluenceSubcommands {
     /// is refused (dry run included) unless `--unlink-media` is given.
     ///
     /// A document with the page's own title and body is not written, since there
-    /// is nothing to change, unless `--allow-unchanged` is given.
+    /// is nothing to change, unless `--allow-unchanged` or `--message` is given.
     ///
     /// Confluence overwrites the page's draft in its editor with what is written,
     /// so a write to a published page whose draft differs from it, and may hold
@@ -437,6 +437,7 @@ mod tests {
     fn confluence_subcommands_write_variant() {
         let cmd = ConfluenceCommand {
             command: ConfluenceSubcommands::Write(write::WriteCommand {
+                message: None,
                 id: "12345".to_string(),
                 file: None,
                 format: ContentFormat::Adf,
@@ -458,6 +459,7 @@ mod tests {
     fn confluence_subcommands_edit_variant() {
         let cmd = ConfluenceCommand {
             command: ConfluenceSubcommands::Edit(edit::EditCommand {
+                message: None,
                 id: "12345".to_string(),
             }),
             instance: crate::cli::atlassian::InstanceArg::default(),
