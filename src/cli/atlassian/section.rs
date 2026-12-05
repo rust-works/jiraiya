@@ -151,6 +151,21 @@ mod tests {
             let err = err.unwrap_err().to_string();
             assert!(err.starts_with("--section outputs JFM only"), "{err}");
         }
+        let storage = ["read", "1", "--section", "S", "--format", "storage"];
+        for err in [
+            read::ReadCommand::try_parse_from(storage)
+                .unwrap()
+                .execute()
+                .await,
+            blog::ReadCommand::try_parse_from(storage)
+                .unwrap()
+                .execute()
+                .await,
+        ] {
+            let err = err.unwrap_err().to_string();
+            assert!(err.starts_with("--section outputs JFM only"), "{err}");
+            assert!(err.contains("storage"), "{err}");
+        }
         let err =
             jira::read::ReadCommand::try_parse_from(["read", "PROJ-1,PROJ-2", "--section", "S"])
                 .unwrap()

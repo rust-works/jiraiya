@@ -225,7 +225,8 @@ pipelines ([CSV and plain output](docs/user-guide.md#csv-and-plain-output)).
 # Read a page (current or a historical version)
 jiraiya confluence read 12345678
 jiraiya confluence read 12345678 --version 3
-# Read it as it shows, with macros expanded (read-only)
+# Read it as raw Confluence XHTML storage format, or as it shows with macros expanded (both read-only)
+jiraiya confluence read 12345678 --format storage
 jiraiya confluence read 12345678 --rendered
 
 # Search, create, update

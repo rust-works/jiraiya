@@ -2221,6 +2221,7 @@ Confluence commands with a personal access token are listed in
 jiraiya confluence read 12345678
 jiraiya confluence read 12345678 --out-file page.md
 jiraiya confluence read 12345678 --format adf
+jiraiya confluence read 12345678 --format storage     # raw XHTML storage format, read-only
 jiraiya confluence read 12345678 --version 3          # an older version
 jiraiya confluence read 12345678 --rendered           # as the page shows, read-only
 
@@ -2488,7 +2489,7 @@ jiraiya jira read PROJ-123 --section "## Steps"
   not matter. A section file with no `digest`, as an earlier version of jiraiya
   wrote, still replaces the section, with a warning that it cannot be checked.
 - `--section` outputs JFM only. It goes with `--version` and `--out-file`, and
-  not with `--rendered` or `--format adf`. `jira read --section` takes one key,
+  not with `--rendered`, `--format adf` or `--format storage`. `jira read --section` takes one key,
   and not `--fields` or `--all-fields`.
 
 The full rules are in [section reads](specs/jfm.md#section-reads).
@@ -2958,6 +2959,7 @@ number; writing to it is refused.
 jiraiya confluence blog list --space ENG                  # every space's without --space
 jiraiya confluence blog list --space ENG --status trashed --sort -created-date
 jiraiya confluence blog read 23456789 --out-file post.md
+jiraiya confluence blog read 23456789 --format storage     # raw XHTML storage format, read-only
 jiraiya confluence blog read 23456789 --version 2          # an older version
 jiraiya confluence blog read 23456789 --rendered           # with macros expanded
 jiraiya confluence blog edit 23456789                     # in your editor
@@ -4077,7 +4079,7 @@ work too.
 
 These are refused until each gets its Server/Data Center form:
 
-- **Rendered reads** (`read --rendered`), which use REST API v2.
+- **Rendered and storage-format reads** (`read --rendered`, `read --format storage`), which use REST API v2.
 - **Bodies** (ADF on Cloud, storage format there): `read`, `write`, `edit`,
   `create`, `publish`, `restore` from the trash, `download`, `compare`, every
   `blog` command that reads or writes a body, and
