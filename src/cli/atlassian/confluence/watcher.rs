@@ -1,9 +1,8 @@
 //! CLI commands for managing watchers on Confluence pages, spaces and labels.
 //!
-//! Confluence's public API exposes per-user watch state (check / add / remove),
-//! not a list of every watcher on a page (that requires admin and is not part
-//! of the stable REST surface), so — unlike `jira watcher` — this offers
-//! `status` rather than `list`.
+//! `list` reads who watches a page or a space (Confluence lists no watchers of
+//! a label); `status`, `add` and `remove` act on one user's watch of any of
+//! the three.
 
 use std::io::{self, BufRead, Write};
 
@@ -11,11 +10,12 @@ use anyhow::Result;
 use clap::{ArgGroup, Parser, Subcommand};
 
 use crate::atlassian::confluence_api::ConfluenceApi;
-use crate::atlassian::confluence_types::WatchTarget;
+use crate::atlassian::confluence_types::{ConfluenceWatcherList, WatchTarget, WatcherListOptions};
+use crate::cli::atlassian::format::{write_listing, Cell, Column, Listing, OutputFormat, Table};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
-use crate::utils::terminal::{safe_println, safe_writeln};
+use crate::utils::terminal::{self, safe_println, safe_writeln};
 
 /// Manages watchers on a Confluence page, space or label.
 #[derive(Parser)]
@@ -28,6 +28,12 @@ pub struct WatcherCommand {
 /// Watcher subcommands.
 #[derive(Subcommand)]
 pub enum WatcherSubcommands {
+    /// Lists who watches a page or a space (mirrors the `confluence_watcher_list` MCP tool).
+    ///
+    /// Takes a page or blog post ID, or `--space KEY`. A page's listing holds the watches of the page itself; `--include-space` adds the watchers of its space, whom Confluence also notifies, and a user who watches both is listed once for each. Email addresses are left out unless `--include-email`.
+    ///
+    /// Confluence lists no watchers of a label. Not supported on Server and Data Center.
+    List(ListCommand),
     /// Reports whether a user watches a page, space or label (mirrors the
     /// `confluence_watcher_status` MCP tool).
     Status(WatchArgs),
@@ -45,10 +51,103 @@ impl WatcherCommand {
     /// Executes the watcher command.
     pub async fn execute(self) -> Result<()> {
         match self.command {
+            WatcherSubcommands::List(cmd) => cmd.execute().await,
             WatcherSubcommands::Status(args) => args.run_status().await,
             WatcherSubcommands::Add(args) => args.run_add().await,
             WatcherSubcommands::Remove(cmd) => cmd.execute().await,
         }
+    }
+}
+
+/// Lists who watches a page or a space.
+#[derive(Parser)]
+#[command(group(ArgGroup::new("listed").required(true).args(["id", "space"])))]
+pub struct ListCommand {
+    /// Confluence page or blog post ID. Give this or `--space`. Also takes the
+    /// page's or blog post's URL.
+    #[arg(value_parser = pasted_url::content_id)]
+    pub id: Option<String>,
+
+    /// Key of a space (e.g. `ENG`), instead of a page. Also takes a URL in the space.
+    #[arg(long, value_parser = pasted_url::space_key)]
+    pub space: Option<String>,
+
+    /// Also lists the watchers of the page's space.
+    #[arg(long, conflicts_with = "space")]
+    pub include_space: bool,
+
+    /// Includes each watcher's email address, where Confluence gives it.
+    #[arg(long)]
+    pub include_email: bool,
+
+    /// Output format.
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table)]
+    pub output: OutputFormat,
+}
+
+impl ListCommand {
+    async fn execute(self) -> Result<()> {
+        let (client, _instance_url) = create_client()?;
+        let api = ConfluenceApi::new(client);
+        self.run(&api, &mut io::stdout()).await
+    }
+
+    /// Reads the watchers with the given API and writes them to `out`.
+    async fn run(&self, api: &ConfluenceApi, out: &mut (dyn Write + Send)) -> Result<()> {
+        let target = WatchTarget::listed(self.id.as_deref(), self.space.as_deref())?;
+        let options = WatcherListOptions {
+            include_space: self.include_space,
+            include_email: self.include_email,
+        };
+        let result = api.list_watchers(target, options).await?;
+        write_listing(&result, &self.output, out, || {
+            watchers_listing(&result, target, self.include_space)
+        })
+    }
+}
+
+/// The watchers of `target` as a listing of one watch per row.
+fn watchers_listing(
+    result: &ConfluenceWatcherList,
+    target: WatchTarget<'_>,
+    include_space: bool,
+) -> Listing {
+    let mut table = Table::new([
+        Column::new("NAME"),
+        Column::new("ID"),
+        Column::new("TYPE"),
+        Column::new("WATCHES"),
+        Column::new("EMAIL").when_filled(),
+    ]);
+    for watcher in &result.watchers {
+        table.push(vec![
+            Cell::optional(watcher.display_name.as_ref()),
+            Cell::optional(watcher.account_id.as_ref()),
+            Cell::optional(watcher.account_type.as_ref()),
+            Cell::new(watcher.watches.as_str()),
+            Cell::optional(watcher.email.as_ref()),
+        ]);
+    }
+    let named = terminal::line(&target.to_string());
+    // Only a page's own listing leaves watchers out that could be asked for.
+    let hint = (matches!(target, WatchTarget::Content(_)) && !include_space)
+        .then_some("Watchers of its space are not shown: add --include-space.");
+    if result.watchers.is_empty() {
+        let empty = match hint {
+            Some(hint) => format!("No watchers of {named} itself. {hint}"),
+            None if include_space => format!("No watchers of {named} or its space."),
+            None => format!("No watchers of {named}."),
+        };
+        return Listing::new(table).empty_text(empty);
+    }
+    // The hint is for a reader of the table, so `csv` and `plain` do not
+    // repeat it on stderr.
+    match hint {
+        Some(hint) => {
+            let text = format!("{}\n{hint}\n", table.text());
+            Listing::new(table).text(text)
+        }
+        None => Listing::new(table),
     }
 }
 
@@ -629,6 +728,166 @@ mod tests {
         result.unwrap();
         assert_eq!(out, "Would remove watcher you from label release-notes.\n");
         assert!(requests.is_empty());
+    }
+
+    // ── Listing watchers ────────────────────────────────────────────
+
+    fn list_command(argv: &[&str]) -> ListCommand {
+        ListCommand::try_parse_from(std::iter::once("list").chain(argv.iter().copied())).unwrap()
+    }
+
+    /// A server whose page 12345 and space ENG are watched by `ids`, and
+    /// whose page's space is watched by nobody.
+    async fn watched_by(ids: &[&str]) -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        let results: Vec<_> = ids
+            .iter()
+            .map(|id| {
+                serde_json::json!({"watcher": {
+                    "accountId": id,
+                    "accountType": "atlassian",
+                    "displayName": "Ada",
+                    "email": "ada@example.com"
+                }})
+            })
+            .collect();
+        for (path, results) in [
+            (
+                "/wiki/rest/api/content/12345/notification/child-created",
+                results.clone(),
+            ),
+            (
+                "/wiki/rest/api/content/12345/notification/created",
+                Vec::new(),
+            ),
+            ("/wiki/rest/api/space/ENG/watch", results),
+        ] {
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(path))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"results": results})),
+                )
+                .mount(&server)
+                .await;
+        }
+        server
+    }
+
+    /// What `watcher list` with `argv` prints against `server`.
+    async fn listed(server: &wiremock::MockServer, argv: &[&str]) -> String {
+        let api = ConfluenceApi::new(
+            crate::atlassian::client::AtlassianClient::new(&server.uri(), "u@t.com", "tok")
+                .unwrap(),
+        );
+        let mut out = Vec::new();
+        list_command(argv).run(&api, &mut out).await.unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn list_takes_a_page_or_a_space_and_no_label() {
+        assert_eq!(list_command(&["12345"]).id.as_deref(), Some("12345"));
+        assert_eq!(
+            list_command(&["--space", "ENG"]).space.as_deref(),
+            Some("ENG")
+        );
+        for argv in [
+            &["list"][..],
+            &["list", "12345", "--space", "ENG"],
+            &["list", "--space", "ENG", "--include-space"],
+            &["list", "--label", "release"],
+        ] {
+            assert!(ListCommand::try_parse_from(argv).is_err(), "{argv:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn list_shows_each_watcher_and_says_what_it_left_out() {
+        let server = watched_by(&["acc-1"]).await;
+        let own = listed(&server, &["12345"]).await;
+        assert!(own.starts_with("NAME"), "{own}");
+        assert!(own.contains("acc-1"), "{own}");
+        assert!(own.contains("page"), "{own}");
+        assert!(!own.contains("EMAIL"), "{own}");
+        assert!(!own.contains("ada@example.com"), "{own}");
+        assert!(
+            own.ends_with("Watchers of its space are not shown: add --include-space.\n"),
+            "{own}"
+        );
+
+        let all = listed(&server, &["12345", "--include-space", "--include-email"]).await;
+        assert!(all.contains("EMAIL"), "{all}");
+        assert!(all.contains("ada@example.com"), "{all}");
+        assert!(!all.contains("not shown"), "{all}");
+
+        let space = listed(&server, &["--space", "ENG"]).await;
+        assert!(space.contains("space"), "{space}");
+        assert!(!space.contains("not shown"), "{space}");
+
+        // The data formats carry the same columns whatever was asked, and no
+        // hint.
+        let csv = listed(&server, &["12345", "-o", "csv"]).await;
+        assert_eq!(
+            csv,
+            "NAME,ID,TYPE,WATCHES,EMAIL\r\nAda,acc-1,atlassian,page,\r\n"
+        );
+        let jsonl = listed(&server, &["12345", "-o", "jsonl"]).await;
+        assert_eq!(jsonl.lines().count(), 1, "{jsonl}");
+        assert!(jsonl.contains("\"watches\":\"page\""), "{jsonl}");
+    }
+
+    #[tokio::test]
+    async fn list_says_when_nobody_is_listed() {
+        let server = watched_by(&[]).await;
+        for (argv, line) in [
+            (
+                &["12345"][..],
+                "No watchers of page 12345 itself. Watchers of its space are not shown: add \
+                 --include-space.\n",
+            ),
+            (
+                &["12345", "--include-space"],
+                "No watchers of page 12345 or its space.\n",
+            ),
+            (&["--space", "ENG"], "No watchers of space ENG.\n"),
+        ] {
+            assert_eq!(listed(&server, argv).await, line, "{argv:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn list_execute_reads_the_watchers() {
+        use crate::test_support::atlassian_env::AtlassianEnvGuard;
+        let server = watched_by(&["acc-1"]).await;
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        // Routed through the parent so the `List` dispatch arm is covered too.
+        WatcherCommand {
+            command: WatcherSubcommands::List(list_command(&["12345"])),
+        }
+        .execute()
+        .await
+        .unwrap();
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn list_without_a_target_or_a_readable_page_fails() {
+        let server = wiremock::MockServer::start().await;
+        let api = ConfluenceApi::new(
+            crate::atlassian::client::AtlassianClient::new(&server.uri(), "u@t.com", "tok")
+                .unwrap(),
+        );
+        let mut command = list_command(&["12345"]);
+        let mut out = Vec::new();
+        assert!(command.run(&api, &mut out).await.is_err());
+        command.id = None;
+        let err = command.run(&api, &mut out).await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Give exactly one of a page ID or a space key"
+        );
+        assert!(out.is_empty());
     }
 
     #[tokio::test]

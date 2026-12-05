@@ -143,7 +143,7 @@ mod tests {
         ConfluenceUpdateRequest, ConfluenceUpdateVersion, ConfluenceVersionRestoreParams,
         ConfluenceVersionRestoreRequest, CopyDestination, CopyOptions, CrossSpaceMove,
         InlineAnchor, MovePosition, NewFolder, PageStatus, PageUpdate, SearchExcerpt, SinceFilter,
-        TitleOptions, VersionRestore, WatchTarget,
+        TitleOptions, VersionRestore, WatchTarget, WatcherListOptions,
     };
     use crate::atlassian::confluence_types::{GeneralAccess, RestrictionReadOptions};
     use crate::atlassian::editor_draft::OnEditorDraft;
@@ -764,6 +764,16 @@ mod tests {
         refused!(s, |c| c.grant_restriction(&restriction), CloudOnly);
         refused!(s, |c| c.revoke_restriction(&restriction), CloudOnly);
         refused!(s, |c| c.search_groups("team", 10), CloudOnly);
+        refused!(
+            s,
+            |c| c.list_watchers(WatchTarget::Space("SPACE"), WatcherListOptions::default()),
+            ResponseShape
+        );
+        refused!(
+            s,
+            |c| c.list_watchers(WatchTarget::Content("12345"), WatcherListOptions::default()),
+            ResponseShape
+        );
         refused!(s, |c| c.get_group_by_id("g1"), CloudOnly);
     }
 

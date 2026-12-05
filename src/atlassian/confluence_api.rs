@@ -155,6 +155,7 @@ mod restriction_grant;
 mod restrictions;
 mod server_dc;
 mod templates;
+mod watchers;
 
 pub use access::{inactive_entry_note, AccessTarget, SubjectAccess};
 pub use analytics::{

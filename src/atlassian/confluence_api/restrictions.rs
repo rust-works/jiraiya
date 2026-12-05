@@ -67,11 +67,11 @@ impl<T> RawList<T> {
     }
 }
 
-/// The fields of a restriction's user that are kept. Confluence sends more,
-/// such as the time zone and profile picture.
+/// The fields of a user that are kept, in a restriction or a watch. Confluence
+/// sends more, such as the time zone and profile picture.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct RawUser {
+pub(super) struct RawUser {
     #[serde(default)]
     account_id: Option<String>,
     #[serde(default)]
@@ -85,7 +85,9 @@ struct RawUser {
 }
 
 impl RawUser {
-    fn into_user(self, include_email: bool) -> ConfluenceRestrictionUser {
+    /// The user, with blank fields left out and the email address only when
+    /// `include_email` asks for it.
+    pub(super) fn into_user(self, include_email: bool) -> ConfluenceRestrictionUser {
         let filled = |value: Option<String>| value.filter(|value| !value.is_empty());
         ConfluenceRestrictionUser {
             account_id: filled(self.account_id),

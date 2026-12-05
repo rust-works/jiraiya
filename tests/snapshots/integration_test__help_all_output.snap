@@ -2075,6 +2075,7 @@ Manages watchers on Confluence pages
 Usage: watcher <COMMAND>
 
 Commands:
+  list    Lists who watches a page or a space (mirrors the `confluence_watcher_list` MCP tool)
   status  Reports whether a user watches a page, space or label (mirrors the `confluence_watcher_status` MCP tool)
   add     Adds a watcher to a page, space or label (mirrors the `confluence_watcher_add` MCP tool)
   remove  Removes a watcher from a page, space or label (mirrors the `confluence_watcher_remove` MCP tool)
@@ -2100,6 +2101,25 @@ Options:
       --label <LABEL>            Name of a label, instead of a page
       --account-id <ACCOUNT_ID>  Atlassian `accountId` of the user. Defaults to the authenticated user
   -h, --help                     Print help
+
+
+================================================================================
+
+jiraiya confluence watcher list - Lists who watches a page or a space (mirrors the `confluence_watcher_list` MCP tool)
+
+Lists who watches a page or a space (mirrors the `confluence_watcher_list` MCP tool)
+
+Usage: list [OPTIONS] <ID|--space <SPACE>>
+
+Arguments:
+  [ID]  Confluence page or blog post ID. Give this or `--space`. Also takes the page's or blog post's URL
+
+Options:
+      --space <SPACE>    Key of a space (e.g. `ENG`), instead of a page. Also takes a URL in the space
+      --include-space    Also lists the watchers of the page's space
+      --include-email    Includes each watcher's email address, where Confluence gives it
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help             Print help (see more with '--help')
 
 
 ================================================================================
