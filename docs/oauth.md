@@ -258,7 +258,9 @@ the new login, or others of the same grant, along with it.
 
 `jiraiya login` asks for the union of the scopes the Jira and Confluence
 operations jiraiya makes need, but for one [global-settings
-scope](#admin-level-scopes), plus `offline_access`, 42 in all. One table,
+scope](#admin-level-scopes) and the [Jira Service Management
+one](#jira-service-management-internal-comments), plus `offline_access`,
+42 in all. One table,
 `src/atlassian/oauth/scopes.tsv`, lists each operation by API, method and path with
 the scopes Atlassian's OpenAPI description of that API gives it. The default set,
 the list below and the hint printed on a refusal all come from it, and a test
@@ -307,6 +309,28 @@ for by default: `manage:confluence-configuration`.
 `read:attachment:confluence`, `delete:attachment:confluence`,
 `read:hierarchical-content:confluence`, `read:content.metadata:confluence`,
 `read:task:confluence`, `write:task:confluence`.
+
+### Jira Service Management: internal comments
+
+`jira comment add --internal` (MCP `jira_comment` with `internal: true`) posts
+through the Service Management API, `POST
+/rest/servicedeskapi/request/{issueIdOrKey}/comment`, which needs the classic
+scope `write:servicedesk-request`. `jiraiya login` does **not** ask for it, so
+an app registered as above logs in as before. To use the option with OAuth:
+
+1. In the developer console, add the **Jira Service Management API** to the app
+   under **Permissions** and configure it with `write:servicedesk-request`.
+2. Log in again, naming it with every other scope you want (`--scope` replaces
+   the default set; `jiraiya auth status` shows the current ones):
+
+```bash
+jiraiya login --scope "<the scopes auth status shows> write:servicedesk-request"
+```
+
+Without the scope the internal comment is refused with an error naming it, and
+nothing is posted in its place. An API token needs none of this. The scope is
+taken from Atlassian's Jira Service Management scope reference; none of this
+has been tried with an OAuth login or on a Service Management project.
 
 ### Admin-level scopes
 
@@ -360,6 +384,11 @@ Atlassian's published descriptions:
 | Jira Software        | `https://dac-static.atlassian.com/cloud/jira/software/swagger.v3.json`     |
 | Confluence v1        | `https://dac-static.atlassian.com/cloud/confluence/swagger.v3.json`        |
 | Confluence v2        | `https://dac-static.atlassian.com/cloud/confluence/openapi-v2.v3.json`     |
+
+The one Jira Service Management row is not from these: its scope is the one
+Atlassian's [Jira Service Management scope
+reference](https://developer.atlassian.com/cloud/jira/service-desk/scopes-for-oauth-2-3LO-and-forge-apps/),
+read on 2026-12-05, gives for adding request comments.
 
 Some rows are assumptions, marked as such in the table's last column: the
 published Confluence v1 description is a trimmed subset that leaves out the

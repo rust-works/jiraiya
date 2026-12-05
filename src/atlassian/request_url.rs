@@ -446,6 +446,16 @@ mod builder_tests {
         );
         sends!(
             s,
+            c.comment_audience(RAW),
+            format!("GET {issue}?fields=project")
+        );
+        sends!(
+            s,
+            c.add_internal_comment(RAW, "note"),
+            format!("POST /rest/servicedeskapi/request/{ENC}/comment")
+        );
+        sends!(
+            s,
             c.update_comment(RAW, RAW, &adf, None),
             format!("PUT {issue}/comment/{ENC}")
         );
@@ -582,6 +592,8 @@ mod builder_tests {
             rejects!(s, bad, c.get_editmeta(bad));
             rejects!(s, bad, c.get_comments(bad, 1));
             rejects!(s, bad, c.add_comment(bad, &adf, None));
+            rejects!(s, bad, c.comment_audience(bad));
+            rejects!(s, bad, c.add_internal_comment(bad, "note"));
             rejects!(s, bad, c.update_comment(bad, "1", &adf, None));
             rejects!(s, bad, c.update_comment("PROJ-1", bad, &adf, None));
             rejects!(s, bad, c.delete_comment(bad, "1"));

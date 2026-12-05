@@ -47,8 +47,10 @@ pub struct LoginCommand {
     /// The scopes to request, separated by spaces or commas; repeat the flag to
     /// add more. Replaces the default set, which covers the Jira and
     /// Confluence operations jiraiya has, without the global-settings scope
-    /// `manage:confluence-configuration`, plus `offline_access` for a refresh
-    /// token. See `docs/oauth.md` for what each product needs.
+    /// `manage:confluence-configuration` and the Jira Service Management scope
+    /// `write:servicedesk-request` (for `jira comment add --internal`), plus
+    /// `offline_access` for a refresh token. See `docs/oauth.md` for what each
+    /// product needs.
     #[arg(long, value_name = "SCOPES")]
     pub scope: Vec<String>,
 

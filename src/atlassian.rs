@@ -54,6 +54,7 @@ pub mod jira_bulk_edit;
 pub mod jira_bulk_move;
 pub mod jira_bulk_read;
 pub mod jira_clone;
+pub(crate) mod jira_comment_audience;
 pub mod jira_create_check;
 pub mod jira_deployment;
 pub mod jira_filter;

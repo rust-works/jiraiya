@@ -16,6 +16,7 @@ use crate::cli::atlassian::format::{
     print_listing, Cell, ContentFormat, Listing, OutputFormat, Table,
 };
 use crate::cli::atlassian::helpers::{create_client, input_name, read_input};
+use crate::cli::atlassian::jira::comment_audience::NewComment;
 use crate::cli::atlassian::jira::visibility::{
     self, check_visibility_applied, Caller, RestrictedItem, VisibilityArgs, VisibilityEditArgs,
 };
@@ -40,6 +41,17 @@ pub enum CommentSubcommands {
     /// display name (`author`) and the account ID (`author_account_id`).
     List(ListCommand),
     /// Adds a comment to a JIRA issue (mirrors the `jira_comment` MCP tool with `action: add`).
+    ///
+    /// On an issue of a Jira Service Management project an ordinary comment is
+    /// public: the request's customers can see it. The command reads the
+    /// issue's project type first, warns of that, and sends nothing when the
+    /// type cannot be read.
+    ///
+    /// `--internal` adds an internal comment through the Service Management
+    /// API instead, as plain text: formatting is refused. It never falls back
+    /// to an ordinary comment. It has not been tried on a Service Management
+    /// project. With an OAuth login it needs the `write:servicedesk-request`
+    /// scope, which `jiraiya login` asks for only when `--scope` names it.
     Add(AddCommand),
     /// Edits an existing comment on a JIRA issue (mirrors the `jira_comment_edit` MCP tool).
     Edit(EditCommand),
@@ -101,6 +113,19 @@ pub struct AddCommand {
     /// Who may see the comment; unrestricted when omitted.
     #[command(flatten)]
     pub visibility: VisibilityArgs,
+
+    /// Adds an internal comment, not shown to customers, to a Jira Service
+    /// Management request. The body must be plain text.
+    #[arg(
+        long,
+        conflicts_with_all = ["visibility_type", "visibility_value", "visibility_id"]
+    )]
+    pub internal: bool,
+
+    /// Prints the request that would add the comment without sending it. Reads
+    /// the issue's project type, and warns as the command would.
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 impl AddCommand {
@@ -108,9 +133,17 @@ impl AddCommand {
     pub async fn execute(self) -> Result<()> {
         let adf = parse_comment_input(self.file.as_deref(), self.format)?;
         let visibility = self.visibility.into_visibility("comment")?;
+        let comment = NewComment::new(&adf, visibility.as_ref(), self.internal, Caller::Cli)?;
 
         let (client, _instance_url) = create_client()?;
-        run_add_comment(&client, &self.key, &adf, visibility.as_ref()).await
+        run_add_comment(
+            &client,
+            &self.key,
+            &comment,
+            self.dry_run,
+            &mut std::io::stdout(),
+        )
+        .await
     }
 }
 
@@ -273,16 +306,30 @@ async fn run_list_comments(
     print_listing(&comments, output, || comments_listing(&comments))
 }
 
-/// Posts a comment to an issue, restricted when `visibility` is given.
+/// Adds `comment` to an issue and reports it, or with `dry_run` shows the
+/// request that would add it. Either warns when customers may see it.
 async fn run_add_comment(
     client: &AtlassianClient,
     key: &str,
-    adf: &ValidatedAdfDocument,
-    visibility: Option<&JiraVisibility>,
+    comment: &NewComment<'_>,
+    dry_run: bool,
+    writer: &mut (dyn std::io::Write + Send),
 ) -> Result<()> {
-    let created = client.add_comment(key, adf, visibility).await?;
-    let message = comment_added_message(key, &created, visibility, Caller::Cli)?;
-    safe_println!("{}", terminal::line(&message));
+    if dry_run {
+        let preview = comment.preview(client, key, Caller::Cli).await?;
+        let body =
+            serde_json::to_string_pretty(&preview.body).context("Failed to render the request")?;
+        safe_writeln!(
+            writer,
+            "{}\n\nPOST {}\n{}",
+            terminal::line(&preview.outcome),
+            terminal::line(&preview.path),
+            terminal::json(&body)
+        )?;
+        return Ok(());
+    }
+    let message = comment.add(client, key, Caller::Cli).await?;
+    safe_writeln!(writer, "{}", terminal::line(&message))?;
     Ok(())
 }
 
@@ -438,6 +485,7 @@ fn format_timestamp(ts: &str) -> &str {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::atlassian::jira_comment_audience::mount_project_type;
     use crate::atlassian::jira_types::{
         JiraReportedVisibility, JiraVisibilityTarget, JiraVisibilityType,
     };
@@ -787,6 +835,8 @@ mod tests {
                 file: None,
                 format: ContentFormat::Jfm,
                 visibility: VisibilityArgs::default(),
+                internal: false,
+                dry_run: false,
             }),
         };
         assert!(matches!(cmd.command, CommentSubcommands::Add(_)));
@@ -1205,9 +1255,122 @@ mod tests {
             .is_ok());
     }
 
+    /// Adds an ordinary comment through the command's seam.
+    async fn add_ordinary(
+        client: &AtlassianClient,
+        key: &str,
+        adf: &ValidatedAdfDocument,
+        visibility: Option<&JiraVisibility>,
+    ) -> Result<()> {
+        let comment = NewComment::Ordinary { adf, visibility };
+        run_add_comment(client, key, &comment, false, &mut Vec::new()).await
+    }
+
+    /// `--internal` posts through the Service Management API, and `--dry-run`
+    /// shows that request without sending it (rust-works/jiraiya#757).
+    #[tokio::test]
+    async fn run_add_comment_internal_and_its_dry_run() {
+        let server = wiremock::MockServer::start().await;
+        mount_project_type(&server, "SD-1", "service_desk").await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/rest/servicedeskapi/request/SD-1/comment",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(201)
+                    .set_body_json(serde_json::json!({"id": "9", "public": false})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let adf = body_to_validated_adf("team only").unwrap();
+        let comment = NewComment::new(&adf, None, true, Caller::Cli).unwrap();
+
+        let mut out = Vec::new();
+        run_add_comment(&client, "SD-1", &comment, true, &mut out)
+            .await
+            .unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(
+            out.starts_with("An internal comment would be added to SD-1."),
+            "{out}"
+        );
+        assert!(
+            out.contains("POST /rest/servicedeskapi/request/SD-1/comment\n"),
+            "{out}"
+        );
+        assert!(out.contains("\"public\": false"), "{out}");
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+
+        let mut out = Vec::new();
+        run_add_comment(&client, "SD-1", &comment, false, &mut out)
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "Internal comment 9 added to SD-1.\n"
+        );
+    }
+
+    /// A dry run of an ordinary comment on a service project warns and sends
+    /// nothing (rust-works/jiraiya#757).
+    #[tokio::test]
+    async fn run_add_comment_dry_run_warns_on_a_service_project() {
+        let server = wiremock::MockServer::start().await;
+        mount_project_type(&server, "SD-1", "service_desk").await;
+        let client = mock_client(&server.uri());
+        let adf = body_to_validated_adf("note").unwrap();
+        let comment = NewComment::Ordinary {
+            adf: &adf,
+            visibility: None,
+        };
+        let mut out = Vec::new();
+        let (result, warned) = crate::atlassian::warnings::collect(run_add_comment(
+            &client, "SD-1", &comment, true, &mut out,
+        ))
+        .await;
+        result.unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(
+            out.starts_with("A comment would be added to SD-1."),
+            "{out}"
+        );
+        assert!(
+            out.contains("POST /rest/api/3/issue/SD-1/comment\n"),
+            "{out}"
+        );
+        assert!(
+            warned[0].contains("an ordinary comment is public"),
+            "{warned:?}"
+        );
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    /// `--internal` refuses a restriction at the command line.
+    #[test]
+    fn internal_conflicts_with_a_restriction() {
+        let parse = |args: &[&str]| {
+            AddCommand::try_parse_from(std::iter::once("add").chain(args.iter().copied()))
+        };
+        assert!(parse(&["PROJ-1", "--internal", "--dry-run"]).is_ok());
+        let Err(err) = parse(&[
+            "PROJ-1",
+            "--internal",
+            "--visibility-type",
+            "role",
+            "--visibility-value",
+            "Developers",
+        ]) else {
+            panic!("a restriction was taken with --internal");
+        };
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
     #[tokio::test]
     async fn run_add_comment_success() {
         let server = wiremock::MockServer::start().await;
+        mount_project_type(&server, "PROJ-1", "software").await;
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1/comment"))
             .respond_with(
@@ -1219,12 +1382,13 @@ mod tests {
 
         let client = mock_client(&server.uri());
         let adf = ValidatedAdfDocument::empty();
-        assert!(run_add_comment(&client, "PROJ-1", &adf, None).await.is_ok());
+        assert!(add_ordinary(&client, "PROJ-1", &adf, None).await.is_ok());
     }
 
     #[tokio::test]
     async fn run_add_comment_with_visibility_sends_payload() {
         let server = wiremock::MockServer::start().await;
+        mount_project_type(&server, "PROJ-1", "software").await;
         let adf = ValidatedAdfDocument::empty();
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1/comment"))
@@ -1247,7 +1411,7 @@ mod tests {
             .await;
 
         let client = mock_client(&server.uri());
-        run_add_comment(&client, "PROJ-1", &adf, Some(&role_visibility()))
+        add_ordinary(&client, "PROJ-1", &adf, Some(&role_visibility()))
             .await
             .unwrap();
     }
@@ -1255,6 +1419,7 @@ mod tests {
     #[tokio::test]
     async fn run_add_comment_fails_when_jira_drops_the_restriction() {
         let server = wiremock::MockServer::start().await;
+        mount_project_type(&server, "PROJ-1", "software").await;
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1/comment"))
             .respond_with(
@@ -1267,7 +1432,7 @@ mod tests {
 
         let client = mock_client(&server.uri());
         let adf = ValidatedAdfDocument::empty();
-        let err = run_add_comment(&client, "PROJ-1", &adf, Some(&role_visibility()))
+        let err = add_ordinary(&client, "PROJ-1", &adf, Some(&role_visibility()))
             .await
             .unwrap_err();
         assert!(err.to_string().contains("did not restrict it"));
@@ -1276,6 +1441,7 @@ mod tests {
     #[tokio::test]
     async fn run_add_comment_api_error() {
         let server = wiremock::MockServer::start().await;
+        mount_project_type(&server, "PROJ-1", "software").await;
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1/comment"))
             .respond_with(wiremock::ResponseTemplate::new(403).set_body_string("Forbidden"))
@@ -1284,7 +1450,7 @@ mod tests {
 
         let client = mock_client(&server.uri());
         let adf = ValidatedAdfDocument::empty();
-        let err = run_add_comment(&client, "PROJ-1", &adf, None)
+        let err = add_ordinary(&client, "PROJ-1", &adf, None)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("403"));
@@ -1754,6 +1920,7 @@ mod tests {
     async fn comment_command_execute_add_sends_visibility() {
         use crate::test_support::atlassian_env::AtlassianEnvGuard;
         let server = wiremock::MockServer::start().await;
+        mount_project_type(&server, "PROJ-1", "software").await;
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1/comment"))
             .and(wiremock::matchers::body_partial_json(serde_json::json!({
@@ -1778,6 +1945,8 @@ mod tests {
                 file: Some(file.to_str().unwrap().to_string()),
                 format: ContentFormat::Jfm,
                 visibility: role_args(),
+                internal: false,
+                dry_run: false,
             }),
         }
         .execute()
@@ -1854,6 +2023,8 @@ mod tests {
                     file: path(),
                     format: ContentFormat::Jfm,
                     visibility: VisibilityArgs::default(),
+                    internal: false,
+                    dry_run: false,
                 }),
                 CommentSubcommands::Edit(EditCommand {
                     key: "PROJ-1".to_string(),

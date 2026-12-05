@@ -58,7 +58,8 @@ use crate::atlassian::request_url::path_segment;
 use crate::atlassian::section_view::section_document;
 use crate::atlassian::transition_fields::resolve_transition_fields;
 use crate::cli::atlassian::helpers::{create_client, issue_fields_json};
-use crate::cli::atlassian::jira::comment::{check_comment_edited, comment_added_message};
+use crate::cli::atlassian::jira::comment::check_comment_edited;
+use crate::cli::atlassian::jira::comment_audience::NewComment;
 use crate::cli::atlassian::jira::read::{dedupe_keys, issue_adf_value, render_jfm};
 use crate::cli::atlassian::jira::transition::TransitionComment;
 use crate::cli::atlassian::jira::visibility::Caller;
@@ -66,7 +67,7 @@ use crate::cli::atlassian::jira::visibility::Caller;
 use super::cancel::TaskCall;
 use super::catalogue_cache::CatalogueCache;
 use super::content_input::{name_blank_comment_file, require_content_input, resolve_content_input};
-use super::dry_run::{dry_run_delete_yaml, dry_run_request_yaml};
+use super::dry_run::{dry_run_delete_yaml, dry_run_outcome_yaml, dry_run_request_yaml};
 use super::error::tool_error;
 use super::output_file::{prepare_output_file, OutputFile};
 use super::patch_tools::{SectionReadParams, SECTION_NOT_ADF};
@@ -387,7 +388,10 @@ pub struct JiraTransitionParams {
     /// the transition has a screen, so both apply or neither does; otherwise
     /// posted as a separate comment after the transition succeeds (before it
     /// when restricted). `""` adds no comment; one that is otherwise blank,
-    /// such as spaces alone, is refused before anything is sent.
+    /// such as spaces alone, is refused before anything is sent. On an issue
+    /// of a Jira Service Management project the comment is public (customers
+    /// can see it); for a note to the team, leave it out and use
+    /// `jira_comment` with `internal: true`.
     #[serde(default)]
     pub comment: Option<String>,
     /// Restricts the `comment` to a group or project role, on either path.
@@ -445,6 +449,18 @@ pub struct JiraCommentParams {
     /// only). Unrestricted when omitted.
     #[serde(default)]
     pub visibility: Option<JiraVisibilityParam>,
+    /// Adds an internal comment, not shown to customers, to a Jira Service
+    /// Management request, through the Service Management API (`action =
+    /// "add"` only). The body must be plain text, and `visibility` is not
+    /// taken. When it cannot be posted, nothing is: it is never posted as an
+    /// ordinary comment. Defaults to `false`.
+    #[serde(default)]
+    pub internal: bool,
+    /// Returns the request that would add the comment, without sending it
+    /// (`action = "add"` only). It reads the issue's project type and warns
+    /// as the call would. Defaults to `false`.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 /// A visibility restriction, as the `jira_comment` (add),
@@ -1680,8 +1696,17 @@ fn resolve_transition<'a>(
     }
 }
 
+/// How `jira_comment` adds a comment: the `internal` and `dry_run`
+/// parameters.
+#[derive(Debug, Default, Clone, Copy)]
+struct CommentMode {
+    internal: bool,
+    dry_run: bool,
+}
+
 /// List or add a comment on an issue; an added comment is restricted when
-/// `visibility` is given.
+/// `visibility` is given, or internal. Adding one, or its dry run, warns when
+/// customers may see it.
 async fn run_jira_comment(
     client: &AtlassianClient,
     key: &str,
@@ -1689,11 +1714,15 @@ async fn run_jira_comment(
     body: Option<&str>,
     limit: u32,
     visibility: Option<&JiraVisibilityParam>,
+    mode: CommentMode,
 ) -> Result<String> {
     match action {
         "list" => {
             if visibility.is_some() {
                 anyhow::bail!("`visibility` applies only when action is \"add\"");
+            }
+            if mode.internal || mode.dry_run {
+                anyhow::bail!("`internal` and `dry_run` apply only when action is \"add\"");
             }
             let comments = client.get_comments(key, limit).await?;
             yaml_result(&comments)
@@ -1705,8 +1734,17 @@ async fn run_jira_comment(
             check_comment_body(&adf, "`body`")?;
             check_marks(&adf)?;
             let visibility = visibility.map(|v| v.to_visibility("comment")).transpose()?;
-            let created = client.add_comment(key, &adf, visibility.as_ref()).await?;
-            let message = comment_added_message(key, &created, visibility.as_ref(), Caller::Mcp)?;
+            let comment = NewComment::new(&adf, visibility.as_ref(), mode.internal, Caller::Mcp)?;
+            if mode.dry_run {
+                let preview = comment.preview(client, key, Caller::Mcp).await?;
+                return dry_run_outcome_yaml(
+                    preview.outcome,
+                    "POST",
+                    preview.path,
+                    Some(preview.body),
+                );
+            }
+            let message = comment.add(client, key, Caller::Mcp).await?;
             Ok(format!("{message}\n"))
         }
         other => {
@@ -2238,7 +2276,10 @@ impl JiraiyaServer {
                        otherwise it is posted separately after the transition succeeds (before \
                        it when restricted). `visibility` restricts that \
                        comment to a group or project role on either path, and the result reports \
-                       the restriction Jira applied.",
+                       the restriction Jira applied. On an issue of a Jira Service Management \
+                       project the comment is public (customers can see it), which is warned of; \
+                       for a note to the team, transition without it and use `jira_comment` with \
+                       `internal: true`.",
         annotations(
             title = "Transition Jira issue",
             read_only_hint = false,
@@ -2307,6 +2348,14 @@ impl JiraiyaServer {
                        `visibility = {type: \"group\"|\"role\", value: <name>}` (or \
                        `identifier: <group id>` instead of `value`) restricts the new comment to \
                        that group or project role; listed comments carry their `visibility`. \
+                       On an issue of a Jira Service Management project an ordinary comment is \
+                       public: the request's customers can see it, and adding one warns of that \
+                       (it is not added when the issue's project type cannot be read). \
+                       `internal: true` adds an internal comment through the Service Management \
+                       API instead, as plain text without `visibility`; it is never posted as an \
+                       ordinary comment when that fails, and has not been tried on a Service \
+                       Management project. `dry_run: true` returns the request without sending \
+                       it, with the same warning. \
                        Each listed comment has its author's display name (`author`) and \
                        account ID (`author_account_id`). To change the text of an existing comment use \
                        `jira_comment_edit` (it needs the comment id from the `list` output).",
@@ -2334,12 +2383,19 @@ impl JiraiyaServer {
             body.as_deref(),
             limit,
             params.visibility.as_ref(),
+            CommentMode {
+                internal: params.internal,
+                dry_run: params.dry_run,
+            },
         )
         .await
         .map_err(|err| name_blank_comment_file(err, params.body_path.as_deref(), "body"))
         .map_err(tool_error)?;
-        // A listing is a read.
-        Ok(write_result(params.action == "list", text))
+        // A listing and a dry run are reads.
+        Ok(write_result(
+            params.action == "list" || params.dry_run,
+            text,
+        ))
     }
 
     /// Tool: edit an existing JIRA comment.
@@ -2568,6 +2624,7 @@ impl JiraiyaServer {
 mod tests {
     use super::*;
     use crate::atlassian::auth::{ATLASSIAN_API_TOKEN, ATLASSIAN_EMAIL, ATLASSIAN_INSTANCE_URL};
+    use crate::atlassian::jira_comment_audience::mount_project_type;
     use crate::atlassian::jira_types::JiraVisibilityTarget;
     use crate::mcp::warnings_yaml::parse_with_warnings;
     use wiremock::matchers::{body_json, body_partial_json, method, path, query_param};
@@ -4935,9 +4992,17 @@ mod tests {
             write(None, Some(&raw), true).await,
             write(None, Some(&raw), false).await,
             run_jira_create(&client, &create).await.unwrap_err(),
-            run_jira_comment(&client, "PROJ-1", "add", Some(WIDE), 0, None)
-                .await
-                .unwrap_err(),
+            run_jira_comment(
+                &client,
+                "PROJ-1",
+                "add",
+                Some(WIDE),
+                0,
+                None,
+                CommentMode::default(),
+            )
+            .await
+            .unwrap_err(),
             run_jira_comment_edit(&client, "PROJ-1", "1", WIDE, None, false)
                 .await
                 .unwrap_err(),
@@ -5226,6 +5291,7 @@ mod tests {
     #[tokio::test]
     async fn comment_and_create_bodies_drop_a_documents_frontmatter() {
         let server = MockServer::start().await;
+        mount_project_type(&server, "PROJ-1", "software").await;
         for (verb, route) in [
             ("POST", "/rest/api/3/issue/PROJ-1/comment"),
             ("PUT", "/rest/api/3/issue/PROJ-1/comment/1"),
@@ -5245,9 +5311,17 @@ mod tests {
 
         let document = "---\ntype: jira\nkey: PROJ-1\n---\n\nBody\n";
         let client = mock_client(&server.uri());
-        run_jira_comment(&client, "PROJ-1", "add", Some(document), 0, None)
-            .await
-            .unwrap();
+        run_jira_comment(
+            &client,
+            "PROJ-1",
+            "add",
+            Some(document),
+            0,
+            None,
+            CommentMode::default(),
+        )
+        .await
+        .unwrap();
         run_jira_comment_edit(&client, "PROJ-1", "1", document, None, false)
             .await
             .unwrap();
@@ -5268,8 +5342,12 @@ mod tests {
         assert!(report.contains("issues_created: 1"), "{report}");
 
         let requests = server.received_requests().await.unwrap();
-        assert_eq!(requests.len(), 3);
-        for request in requests {
+        let sent: Vec<_> = requests
+            .iter()
+            .filter(|r| r.method.as_str() != "GET")
+            .collect();
+        assert_eq!(sent.len(), 3);
+        for request in sent {
             let sent: serde_json::Value = request.body_json().unwrap();
             let adf = sent.get("body").unwrap_or(&sent["fields"]["description"]);
             assert_eq!(*adf, adf_paragraph("Body"), "{sent}");
@@ -7155,6 +7233,7 @@ mod tests {
     #[tokio::test]
     async fn run_jira_transition_posts_comment_when_provided() {
         let server = MockServer::start().await;
+        mount_project_type(&server, "PROJ-1", "software").await;
         mount_transitions(
             &server,
             "PROJ-1",
@@ -7190,6 +7269,41 @@ mod tests {
             text,
             "Transitioned PROJ-1 to \"Done\" (id: 21).\nComment c1 added to PROJ-1.\n"
         );
+    }
+
+    /// Issue rust-works/jiraiya#757: a transition comment on a Service
+    /// Management project is warned of as public.
+    #[tokio::test]
+    async fn run_jira_transition_warns_that_a_service_project_comment_is_public() {
+        let server = MockServer::start().await;
+        mount_project_type(&server, "PROJ-1", "service_desk").await;
+        mount_screenless_transitions(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/PROJ-1/comment"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": "c1"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        mount_transition_post(&server, 204, 1).await;
+
+        let client = mock_client(&server.uri());
+        let (result, warned) = crate::atlassian::warnings::collect(run_jira_transition(
+            &client,
+            "PROJ-1",
+            Some("Resolve"),
+            Some("note"),
+            None,
+            None,
+            None,
+            false,
+        ))
+        .await;
+        result.unwrap();
+        let [warning] = warned.as_slice() else {
+            panic!("{warned:?}")
+        };
+        assert!(warning.contains("ordinary comment is public"), "{warning}");
+        assert!(warning.contains("`internal: true`"), "{warning}");
     }
 
     #[tokio::test]
@@ -7252,6 +7366,7 @@ mod tests {
     #[tokio::test]
     async fn run_jira_transition_add_comment_api_error() {
         let server = MockServer::start().await;
+        mount_project_type(&server, "PROJ-1", "software").await;
         mount_transitions(
             &server,
             "PROJ-1",
@@ -7333,6 +7448,9 @@ mod tests {
         has_screen: bool,
         fields: serde_json::Value,
     ) {
+        // A transition comment reads the issue's project type. A mock for
+        // that read mounted first takes this one's place.
+        mount_project_type(server, "PROJ-1", "software").await;
         Mock::given(method("GET"))
             .and(path("/rest/api/3/issue/PROJ-1/transitions"))
             .and(query_param("expand", "transitions.fields"))
@@ -8060,9 +8178,17 @@ mod tests {
             .await;
 
         let client = mock_client(&server.uri());
-        let yaml = run_jira_comment(&client, "PROJ-1", "list", None, 0, None)
-            .await
-            .unwrap();
+        let yaml = run_jira_comment(
+            &client,
+            "PROJ-1",
+            "list",
+            None,
+            0,
+            None,
+            CommentMode::default(),
+        )
+        .await
+        .unwrap();
         assert!(
             yaml.contains(
                 "author: Alice\n  author_account_id: 123456:00000000-0000-0000-0000-00000000000a\n"
@@ -8085,14 +8211,23 @@ mod tests {
             .await;
 
         let client = mock_client(&server.uri());
-        run_jira_comment(&client, "PROJ-1", "list", None, 2, None)
-            .await
-            .unwrap();
+        run_jira_comment(
+            &client,
+            "PROJ-1",
+            "list",
+            None,
+            2,
+            None,
+            CommentMode::default(),
+        )
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
     async fn run_jira_comment_add_posts_comment() {
         let server = MockServer::start().await;
+        mount_project_type(&server, "PROJ-1", "software").await;
         Mock::given(method("POST"))
             .and(path("/rest/api/3/issue/PROJ-1/comment"))
             .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": "1"})))
@@ -8101,9 +8236,17 @@ mod tests {
             .await;
 
         let client = mock_client(&server.uri());
-        run_jira_comment(&client, "PROJ-1", "add", Some("hello"), 0, None)
-            .await
-            .unwrap();
+        run_jira_comment(
+            &client,
+            "PROJ-1",
+            "add",
+            Some("hello"),
+            0,
+            None,
+            CommentMode::default(),
+        )
+        .await
+        .unwrap();
     }
 
     /// Jira added the comment but its answer cannot be read: the error says to
@@ -8111,6 +8254,7 @@ mod tests {
     #[tokio::test]
     async fn run_jira_comment_add_unreadable_answer_names_the_mcp_list() {
         let server = MockServer::start().await;
+        mount_project_type(&server, "PROJ-1", "software").await;
         Mock::given(method("POST"))
             .and(path("/rest/api/3/issue/PROJ-1/comment"))
             .respond_with(ResponseTemplate::new(201).set_body_string("created"))
@@ -8119,9 +8263,17 @@ mod tests {
             .await;
 
         let client = mock_client(&server.uri());
-        let err = run_jira_comment(&client, "PROJ-1", "add", Some("hello"), 0, None)
-            .await
-            .unwrap_err();
+        let err = run_jira_comment(
+            &client,
+            "PROJ-1",
+            "add",
+            Some("hello"),
+            0,
+            None,
+            CommentMode::default(),
+        )
+        .await
+        .unwrap_err();
         assert!(
             err.to_string()
                 .contains("(MCP: `jira_comment` with `action: list`) before adding it again"),
@@ -8132,9 +8284,17 @@ mod tests {
     #[tokio::test]
     async fn run_jira_comment_add_without_body_errors() {
         let client = mock_client("http://127.0.0.1:1");
-        let err = run_jira_comment(&client, "PROJ-1", "add", None, 0, None)
-            .await
-            .unwrap_err();
+        let err = run_jira_comment(
+            &client,
+            "PROJ-1",
+            "add",
+            None,
+            0,
+            None,
+            CommentMode::default(),
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("`body` is required"));
     }
 
@@ -8142,9 +8302,17 @@ mod tests {
     async fn run_jira_comment_add_rejects_invalid_adf_nesting() {
         // Issue #714: invalid body short-circuits before the network call.
         let client = mock_client("http://127.0.0.1:1");
-        let err = run_jira_comment(&client, "PROJ-1", "add", Some(BAD_ADF_JFM), 0, None)
-            .await
-            .unwrap_err();
+        let err = run_jira_comment(
+            &client,
+            "PROJ-1",
+            "add",
+            Some(BAD_ADF_JFM),
+            0,
+            None,
+            CommentMode::default(),
+        )
+        .await
+        .unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("invalid ADF nesting"));
         assert!(msg.contains("`expand` cannot be a child of `panel`"));
@@ -8153,9 +8321,17 @@ mod tests {
     #[tokio::test]
     async fn run_jira_comment_unknown_action_errors() {
         let client = mock_client("http://127.0.0.1:1");
-        let err = run_jira_comment(&client, "PROJ-1", "delete", None, 0, None)
-            .await
-            .unwrap_err();
+        let err = run_jira_comment(
+            &client,
+            "PROJ-1",
+            "delete",
+            None,
+            0,
+            None,
+            CommentMode::default(),
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("unknown comment action"));
     }
 
@@ -8168,24 +8344,41 @@ mod tests {
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let err = run_jira_comment(&client, "NOPE-1", "list", None, 0, None)
-            .await
-            .unwrap_err();
+        let err = run_jira_comment(
+            &client,
+            "NOPE-1",
+            "list",
+            None,
+            0,
+            None,
+            CommentMode::default(),
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("404"));
     }
 
     #[tokio::test]
     async fn run_jira_comment_add_api_error() {
         let server = MockServer::start().await;
+        mount_project_type(&server, "PROJ-1", "software").await;
         Mock::given(method("POST"))
             .and(path("/rest/api/3/issue/PROJ-1/comment"))
             .respond_with(ResponseTemplate::new(403).set_body_string("Forbidden"))
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let err = run_jira_comment(&client, "PROJ-1", "add", Some("hi"), 0, None)
-            .await
-            .unwrap_err();
+        let err = run_jira_comment(
+            &client,
+            "PROJ-1",
+            "add",
+            Some("hi"),
+            0,
+            None,
+            CommentMode::default(),
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("403"));
     }
 
@@ -8456,6 +8649,7 @@ mod tests {
     #[tokio::test]
     async fn run_jira_comment_add_with_visibility_sends_it() {
         let server = MockServer::start().await;
+        mount_project_type(&server, "PROJ-1", "software").await;
         Mock::given(method("POST"))
             .and(path("/rest/api/3/issue/PROJ-1/comment"))
             .and(wiremock::matchers::body_partial_json(serde_json::json!({
@@ -8482,6 +8676,7 @@ mod tests {
             Some("hello"),
             0,
             Some(&visibility),
+            CommentMode::default(),
         )
         .await
         .unwrap();
@@ -8499,9 +8694,17 @@ mod tests {
             value: Some("Administrators".to_string()),
             identifier: None,
         };
-        let err = run_jira_comment(&client, "PROJ-1", "list", None, 0, Some(&visibility))
-            .await
-            .unwrap_err();
+        let err = run_jira_comment(
+            &client,
+            "PROJ-1",
+            "list",
+            None,
+            0,
+            Some(&visibility),
+            CommentMode::default(),
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("only when action is \"add\""));
     }
 
@@ -8513,9 +8716,17 @@ mod tests {
             value: None,
             identifier: None,
         };
-        let err = run_jira_comment(&client, "PROJ-1", "add", Some("hi"), 0, Some(&visibility))
-            .await
-            .unwrap_err();
+        let err = run_jira_comment(
+            &client,
+            "PROJ-1",
+            "add",
+            Some("hi"),
+            0,
+            Some(&visibility),
+            CommentMode::default(),
+        )
+        .await
+        .unwrap_err();
         assert!(
             err.to_string()
                 .starts_with("a comment restricted to a role needs exactly one of a name"),
@@ -8529,6 +8740,7 @@ mod tests {
     async fn jira_comment_handler_adds_restricted_comment() {
         let _lock = env_lock();
         let server = MockServer::start().await;
+        mount_project_type(&server, "PROJ-1", "software").await;
         Mock::given(method("POST"))
             .and(path("/rest/api/3/issue/PROJ-1/comment"))
             .and(wiremock::matchers::body_partial_json(serde_json::json!({
@@ -8555,6 +8767,128 @@ mod tests {
             .await
             .unwrap();
         assert!(!result.is_error.unwrap_or(false));
+    }
+
+    /// Issue rust-works/jiraiya#757: `internal` posts through the Service
+    /// Management API alone, and `dry_run` sends nothing.
+    #[tokio::test]
+    async fn jira_comment_handler_adds_an_internal_comment_or_previews_it() {
+        let _lock = env_lock();
+        let server = MockServer::start().await;
+        mount_project_type(&server, "SD-1", "service_desk").await;
+        Mock::given(method("POST"))
+            .and(path("/rest/servicedeskapi/request/SD-1/comment"))
+            .and(body_json(
+                serde_json::json!({"body": "team note", "public": false}),
+            ))
+            .respond_with(
+                ResponseTemplate::new(201)
+                    .set_body_json(serde_json::json!({"id": "9", "public": false})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/SD-1/comment"))
+            .respond_with(ResponseTemplate::new(201))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let _env = EnvGuard::set(&server.uri());
+
+        for (dry_run, expected) in [
+            (true, "/rest/servicedeskapi/request/SD-1/comment"),
+            (false, "Internal comment 9 added to SD-1."),
+        ] {
+            let params: JiraCommentParams = serde_json::from_value(serde_json::json!({
+                "key": "SD-1",
+                "action": "add",
+                "body": "team note",
+                "internal": true,
+                "dry_run": dry_run
+            }))
+            .unwrap();
+            let result = JiraiyaServer::new()
+                .jira_comment(Parameters(params))
+                .await
+                .unwrap();
+            assert!(!result.is_error.unwrap_or(false));
+            let text = result
+                .content
+                .iter()
+                .filter_map(|c| c.as_text())
+                .map(|t| t.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(text.contains(expected), "{text}");
+            assert!(!text.contains("warnings"), "{text}");
+        }
+    }
+
+    /// A dry run of an ordinary comment on a Service Management project warns
+    /// that it is public, and shows the platform request without sending it.
+    #[tokio::test]
+    async fn run_jira_comment_dry_run_warns_that_a_service_project_comment_is_public() {
+        let server = MockServer::start().await;
+        mount_project_type(&server, "SD-1", "service_desk").await;
+        let client = mock_client(&server.uri());
+        let mode = CommentMode {
+            internal: false,
+            dry_run: true,
+        };
+        let (result, warned) = crate::atlassian::warnings::collect(run_jira_comment(
+            &client,
+            "SD-1",
+            "add",
+            Some("note"),
+            0,
+            None,
+            mode,
+        ))
+        .await;
+        let yaml = result.unwrap();
+        assert!(yaml.contains("/rest/api/3/issue/SD-1/comment"), "{yaml}");
+        let [warning] = warned.as_slice() else {
+            panic!("{warned:?}")
+        };
+        assert!(warning.contains("ordinary comment is public"), "{warning}");
+        assert!(warning.contains("`internal: true`"), "{warning}");
+        let requests = server.received_requests().await.unwrap();
+        assert!(
+            requests.iter().all(|r| r.method.as_str() == "GET"),
+            "{requests:?}"
+        );
+    }
+
+    /// Listing comments adds none, so it takes neither `internal` nor
+    /// `dry_run`.
+    #[tokio::test]
+    async fn run_jira_comment_list_refuses_internal_and_dry_run() {
+        let server = MockServer::start().await;
+        let client = mock_client(&server.uri());
+        for (mode, name) in [
+            (
+                CommentMode {
+                    internal: true,
+                    dry_run: false,
+                },
+                "internal",
+            ),
+            (
+                CommentMode {
+                    internal: false,
+                    dry_run: true,
+                },
+                "dry_run",
+            ),
+        ] {
+            let err = run_jira_comment(&client, "SD-1", "list", None, 0, None, mode)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(name), "{err}");
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -8628,6 +8962,7 @@ mod tests {
     #[tokio::test]
     async fn run_jira_comment_add_names_the_mcp_tools_for_a_dropped_restriction() {
         let server = MockServer::start().await;
+        mount_project_type(&server, "PROJ-1", "software").await;
         Mock::given(method("POST"))
             .and(path("/rest/api/3/issue/PROJ-1/comment"))
             .and(wiremock::matchers::body_partial_json(serde_json::json!({
@@ -8640,10 +8975,18 @@ mod tests {
 
         let client = mock_client(&server.uri());
         let visibility = visibility_param("role", Some("Administrators"), None);
-        let err = run_jira_comment(&client, "PROJ-1", "add", Some("hi"), 0, Some(&visibility))
-            .await
-            .unwrap_err()
-            .to_string();
+        let err = run_jira_comment(
+            &client,
+            "PROJ-1",
+            "add",
+            Some("hi"),
+            0,
+            Some(&visibility),
+            CommentMode::default(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
         assert_eq!(
             err,
             "Jira added comment 1 to PROJ-1 but did not restrict it to role Administrators, so \

@@ -368,9 +368,9 @@ corresponding CLI subcommand's `--help` names its tool, following
 | `jira_patch`           | Edit one part of the description in place: replace the body under a heading (`section`), append to it, or replace text (`find`/`replace`), keeping the rest identical in ADF. See [Section edits](#section-edits-_patch-tools).                                |
 | `jira_edit`            | Set fields by display name or id (labels, selects, numbers, rich text, parent, user pickers by account ID, components and versions by name or ID), coercing values to the API shape; `null` or `""` clears it. Mirrors `jiraiya jira write --set-field`.       |
 | `jira_assign`          | Assign an issue (`user`: a display name or email, looked up among the users who can be assigned it; an account ID; `me`; `none` to unassign; `default`). An ambiguous name is refused with the candidates listed. `dry_run`.                                   |
-| `jira_transition`      | Execute a transition, with optional `resolution`, `custom_fields` and `comment` for screens that need input, checked against the screen. `visibility` (as in `jira_comment`) restricts the `comment`. `list: true` lists transitions instead.                  |
+| `jira_transition`      | Execute a transition, with optional `resolution`, `custom_fields` and `comment` ([public on a service project](#comments-on-a-service-management-project)), checked against the screen. `visibility` restricts the `comment`. `list: true` lists them.         |
 | `jira_transition_list` | List the transitions available from the issue's current status.                                                                                                                                                                                                |
-| `jira_comment`         | List or add comments (`action: list` / `add`); listed comments carry `author_account_id`. `add` takes an optional `visibility` (`{type: "role"\|"group", value: <name>}`, or `identifier: <group id>`) to restrict the new comment.                            |
+| `jira_comment`         | List (`action: list`, with `author_account_id`) or add (`add`) comments. `add` takes `visibility` (`{type: "role"\|"group", value}` or `identifier`), `internal` ([service projects](#comments-on-a-service-management-project)) and `dry_run`.                |
 | `jira_comment_edit`    | Edit a comment, and optionally its `visibility` restriction (same shape), or remove the restriction with `clear_visibility: true`. Fails if Jira does not apply that change.                                                                                   |
 | `jira_comment_delete`  | Delete a comment. Requires `confirm: true`.                                                                                                                                                                                                                    |
 | `jira_dev`             | Development information (pull requests, branches, repositories) linked to an issue. Not with an OAuth login.                                                                                                                                                   |
@@ -1185,9 +1185,10 @@ These tools accept `dry_run`, mirroring the CLI's `--dry-run`:
 `jira_create`, `jira_clone`, `jira_write`, `jira_edit`, `jira_assign`,
 `jira_notify`, `jira_link_create`, `jira_link_parent`, `jira_link_remove`,
 `jira_link_remote_create`, `jira_link_remote_delete`, `jira_delete`,
-`jira_comment_delete`, `jira_attachment_delete`, `jira_sprint_delete`,
-`jira_version_delete`, `jira_component_delete`, `jira_filter_delete`,
-`jira_filter_share_remove`, `jira_label_remove`, `jira_worklog_delete`,
+`jira_comment` (add), `jira_comment_delete`, `jira_attachment_delete`,
+`jira_sprint_delete`, `jira_version_delete`, `jira_component_delete`,
+`jira_filter_delete`, `jira_filter_share_remove`, `jira_label_remove`,
+`jira_worklog_delete`,
 `jira_watcher_remove`, `jira_vote_remove`, `jira_move`,
 `jira_bulk_transition`, `jira_bulk_edit`, `jira_bulk_delete`,
 `jira_bulk_watch`, `jira_bulk_unwatch`, `jira_patch`, `confluence_create`,
@@ -1302,7 +1303,8 @@ where that call would fail before writing. These read from the site:
 | `jira_assign`                   | the current user, for `me`; the users who can be assigned the issue, and the site's users, for a name or email                                                                                                    |
 | `jira_move`                     | the issues `keys` names, or `jql` matches; the project's issue types; for mappings, the issues' statuses and the project's statuses or create screens; the sub-tasks; for a dry run, the parent (and projects)    |
 | `jira_bulk_transition`          | the issues `keys` names, or `jql` matches; the transitions available to the issues                                                                                                                                |
-| `jira_bulk_edit`                | the issues `keys` names, or `jql` matches; the fields the issues can be bulk edited in, for the `*_fields` maps; the project's components or versions, for names; the versions the issues hold, to warn           |
+| `jira_bulk_edit`                | the issues `keys` names, or `jql` matches; the fields they can be bulk edited in, for the `*_fields` maps; the project's components or versions, for names; the versions they hold; for comments, their projects  |
+| `jira_comment` (add)            | the issue's project, to warn of a comment customers can see, or to refuse an `internal` one                                                                                                                       |
 | `jira_link_parent`              | the issue and the new parent (and both projects, for another project's epic); with `remove`, the issue alone                                                                                                      |
 | `jira_link_remove`              | the link, to name it                                                                                                                                                                                              |
 | `jira_link_remote_delete`       | the remote link, to name it                                                                                                                                                                                       |
@@ -1382,6 +1384,26 @@ also passed `delete_subtasks: true`, which deletes them with it. With that flag
 and credentials configured, the refusal reads the issue and names the sub-tasks
 that would go too. See [ADR-0027](adrs/adr-0027.md) for the CLI counterpart
 (`--force` and `--dry-run`).
+
+### Comments on a Service Management project
+
+In a Jira Service Management project an ordinary comment is public: the
+request's customers can see it. Before `jira_comment` (add), `jira_transition`
+with a `comment` and a `jira_bulk_edit` of the `comment` field send anything,
+jiraiya reads the project type of the issue (of every selected issue). On a
+service project the result carries a [warning](#warnings) that customers can
+see the comment; a project type jiraiya does not recognise is warned of too;
+and when the type cannot be read, nothing is sent. A `visibility` restriction
+does not silence the warning. `jira_transition` has no dry run, so its warning
+comes with the call that adds the comment.
+
+For a note to the team only, call `jira_comment` with `action: "add"` and
+`internal: true`. It uses the Service Management API's create request comment
+operation with `public: false`, takes plain text only and no `visibility`, and
+**never posts a public comment instead** when that fails. The rules are those of
+`--internal` in the [user
+guide](user-guide.md#comments-on-a-service-management-project). **None of this
+has been tried on a Service Management project.**
 
 ### Bulk create (`jira_bulk_create`)
 

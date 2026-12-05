@@ -2424,6 +2424,10 @@ Options:
           Group or project role name. Pair with `--visibility-type`
       --visibility-id <VISIBILITY_ID>
           Group ID, instead of a name (Atlassian prefers IDs for groups). Pair with `--visibility-type group`
+      --internal
+          Adds an internal comment, not shown to customers, to a Jira Service Management request. The body must be plain text
+      --dry-run
+          Prints the request that would add the comment without sending it. Reads the issue's project type, and warns as the command would
   -h, --help
           Print help (see more with '--help')
 
@@ -3658,7 +3662,7 @@ Options:
       --resolution <NAME>
           Set the resolution on the transition, e.g. `--resolution Fixed`. Sent as `{"name": "..."}`; the transition screen must accept a resolution
       --comment <JFM>
-          Add a comment (JFM markdown) with the transition. Sent in the transition request when the transition has a screen, so both apply or neither does; otherwise posted as a separate comment
+          Add a comment (JFM markdown) with the transition. Sent in the transition request when the transition has a screen, so both apply or neither does; otherwise posted as a separate comment. On an issue of a Jira Service Management project it is public, which is warned of; use `jira comment add --internal` for a note to the team
       --visibility-type <VISIBILITY_TYPE>
           Restricts the comment to a group or project role. Pair with `--visibility-value` or `--visibility-id` [possible values: group, role]
       --visibility-value <VISIBILITY_VALUE>
@@ -4302,7 +4306,7 @@ Usage: login [OPTIONS]
 
 Options:
       --site <URL_OR_NAME>  The site to sign in to when the login reaches several: its URL or its name. A single site is chosen without asking
-      --scope <SCOPES>      The scopes to request, separated by spaces or commas; repeat the flag to add more. Replaces the default set, which covers the Jira and Confluence operations jiraiya has, without the global-settings scope `manage:confluence-configuration`, plus `offline_access` for a refresh token. See `docs/oauth.md` for what each product needs
+      --scope <SCOPES>      The scopes to request, separated by spaces or commas; repeat the flag to add more. Replaces the default set, which covers the Jira and Confluence operations jiraiya has, without the global-settings scope `manage:confluence-configuration` and the Jira Service Management scope `write:servicedesk-request` (for `jira comment add --internal`), plus `offline_access` for a refresh token. See `docs/oauth.md` for what each product needs
       --port <PORT>         The loopback port to wait on for the redirect, which must be the one in the app's callback URL. Defaults to `JIRAIYA_OAUTH_REDIRECT_PORT`, then 8976
       --timeout <SECONDS>   How long to wait for the browser to return, in seconds [default: 300]
       --no-browser          Prints the URL to open instead of opening it. It is printed anyway when there is no display: an SSH session on macOS or Windows, or neither `DISPLAY` nor `WAYLAND_DISPLAY` set on Linux

@@ -27,6 +27,8 @@ use crate::cli::atlassian::format::{
     write_listing, write_scalar_jsonl, Cell, Column, JsonlSerialize, Listing, OutputFormat, Table,
 };
 use crate::cli::atlassian::helpers::{create_client, read_input};
+use crate::cli::atlassian::jira::comment_audience::check_bulk_comment;
+use crate::cli::atlassian::jira::visibility::Caller;
 use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
 use crate::utils::terminal::{self, safe_write, safe_writeln};
@@ -664,6 +666,7 @@ impl EditCommand {
             (keys, edits, actions)
         };
         warn_of_bulk_kept_versions(client, &keys, &edits, &actions).await;
+        check_bulk_comment(client, &keys, &edits, &actions, Caller::Cli).await?;
         let submission = Submission {
             operation: BulkOperation::Edit,
             summary: format!(

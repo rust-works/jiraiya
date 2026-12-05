@@ -1035,9 +1035,13 @@ jiraiya jira transition execute PROJ-123 "In Progress"   # name, any case
 jiraiya jira transition execute PROJ-123 21              # or ID
 jiraiya jira transition execute PROJ-123 Done \
   --resolution Done --set-field "Severity=High" --comment "Released in 1.4"
-jiraiya jira transition execute PROJ-123 Done --comment "Internal note" \
+jiraiya jira transition execute PROJ-123 Done --comment "Note for admins" \
   --visibility-type role --visibility-value Administrators
 ```
+
+On an issue of a Service Management project a transition's comment is public,
+and no restriction is known to change that: see [comments on a Service
+Management project](#comments-on-a-service-management-project).
 
 `--resolution` and `--set-field` are resolved against the transition's screen,
 before anything is sent. An unknown field name lists the fields the screen has,
@@ -1075,6 +1079,8 @@ echo "Looks good" | jiraiya jira comment add PROJ-123
 jiraiya jira comment add PROJ-123 body.json --format adf
 jiraiya jira comment add PROJ-123 note.md \
   --visibility-type role --visibility-value Administrators
+jiraiya jira comment add PROJ-123 note.md --dry-run
+jiraiya jira comment add SUP-123 note.md --internal   # Service Management only
 jiraiya jira comment edit PROJ-123 10010 revised.md
 jiraiya jira comment edit PROJ-123 10010 revised.md \
   --visibility-type group --visibility-id 00000000-0000-0000-0000-000000000000
@@ -1102,6 +1108,72 @@ Jira's answer does not show the restriction asked for (missing, or a different
 group or role) or still shows one asked to be removed.
 Jira refuses a role you do not hold, and a group restriction when the site has
 turned off group-level comment visibility.
+
+`comment add --dry-run` prints the request (`POST` path and JSON body) that
+would add the comment, and sends nothing. It reads the issue's project type,
+and warns and refuses as the real call does.
+
+#### Comments on a Service Management project
+
+> **Not verified on a Service Management project.** What this section says about
+> one comes from Atlassian's published API descriptions and tests against mock
+> servers. No part of it has been tried on a service project, so check the first
+> comments you add to one in Jira.
+
+In a Jira Service Management project an ordinary comment is **public**: the
+request's customers can see it. Before it adds a comment, jiraiya reads the
+type of the issue's project (one more request):
+
+| Project type                                | An ordinary comment                                        |
+|---------------------------------------------|------------------------------------------------------------|
+| `service_desk` (Service Management)         | is added, with a warning that customers can see it         |
+| `software`, `business`, `product_discovery` | is added                                                   |
+| any other                                   | is added, with a warning that jiraiya does not know        |
+| cannot be read                              | **is not added**: jiraiya does not send it without knowing |
+
+This covers every way jiraiya adds a comment to an issue:
+
+- `jira comment add`, also with `--dry-run`;
+- `jira transition execute --comment`: when the project type cannot be read,
+  neither the transition nor the comment is sent. `transition execute` has no
+  dry run, so the warning comes as the transition is made;
+- a [bulk edit](#moving-issues-and-bulk-changes) of the `comment` field with
+  `--edits`, also with `--dry-run`, which reads the projects of all the
+  selected issues;
+- the MCP tools `jira_comment`, `jira_transition` and `jira_bulk_edit`.
+
+A `--visibility-type` restriction does not silence the warning: whether it
+hides a comment from customers is not known. `comment edit` adds no comment and
+is not checked.
+
+For a note to the team only, add an **internal** comment:
+
+```bash
+echo "Customer is on the legacy plan." | jiraiya jira comment add SUP-123 --internal
+```
+
+`--internal` posts through the Service Management API's [create request
+comment](https://developer.atlassian.com/cloud/jira/service-desk/rest/api-group-request/#api-rest-servicedeskapi-request-issueidorkey-comment-post)
+operation with `public: false`, and only that way:
+
+- **It never falls back to a public comment.** If Jira refuses the request (an
+  issue that is not a customer request, a missing permission or OAuth scope),
+  nothing is posted. If Jira does not answer, or answers with a server error,
+  the message says to check the issue before adding the comment again. If its
+  answer does not say the comment is internal, the command fails, naming the
+  comment to check; it deletes nothing.
+- **The body is plain text**, since the operation takes a string rather than
+  ADF: paragraphs, line breaks, bare URLs and `:emoji:` names. Headings, lists,
+  bold text, code, mentions, links with their own text and anything else are
+  refused before anything is sent. Escape a character Markdown reads as
+  formatting with a backslash. How Jira formats the string is not verified.
+- It takes no visibility restriction, and is refused for an issue of a
+  `software`, `business` or `product_discovery` project, which has no
+  customers.
+- It has no form on `transition execute` or a bulk edit: make the change without
+  the comment, then add the note with `comment add --internal`.
+- With an OAuth login it needs a scope `jiraiya login` does not ask for: see
+  [OAuth](oauth.md#jira-service-management-internal-comments).
 
 ### Notifications
 
@@ -1374,8 +1446,10 @@ jiraiya jira bulk create batch.yaml
   as JSON or YAML. `jira bulk fields` lists the field IDs and the multi-value
   options (`ADD`, `REMOVE`, `REPLACE`, `REMOVE_ALL`); `-o yaml` adds the
   options a field offers (`options`, with the IDs the edit sends). The fields to
-  change are taken from the file; `--action FIELD_ID` names them instead. To
-  add a label:
+  change are taken from the file; `--action FIELD_ID` names them instead. An
+  edit of the `comment` field adds a comment to each issue, which is public in a
+  [Service Management
+  project](#comments-on-a-service-management-project). To add a label:
 
   ```yaml
   labelsFields:

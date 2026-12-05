@@ -802,7 +802,7 @@ fn author_names(author: Option<JiraCommentAuthor>) -> (String, Option<String>) {
 /// `visibility` key when the restriction is set (an object) or removed
 /// (`null`). Without the key, Jira keeps an edited comment's restriction. A
 /// body with a mark Jira refuses is an error (see [`check_marks`]).
-fn comment_body(
+pub(crate) fn comment_body(
     body_adf: &ValidatedAdfDocument,
     visibility: Option<&impl serde::Serialize>,
 ) -> Result<serde_json::Value> {

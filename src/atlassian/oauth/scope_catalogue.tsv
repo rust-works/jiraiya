@@ -2,6 +2,8 @@
 # whose document names it: those its OAuth security scheme defines and those its
 # operations list.
 # Nothing compares this file with the published documents automatically; docs/oauth.md says when it was read.
+# The jira-service-management row is the one scope of the table that comes from Atlassian's
+# Jira Service Management scope reference instead (the rest of that API's scopes are not listed).
 #
 # Columns, separated by tabs: API, scope.
 jira-platform	delete:async-task:jira
@@ -241,6 +243,7 @@ jira-software	write:remote-link:jira-software
 jira-software	write:security:jira
 jira-software	write:source-code:jira-software
 jira-software	write:sprint:jira-software
+jira-service-management	write:servicedesk-request
 confluence-v1	delete:attachment:confluence
 confluence-v1	delete:blogpost:confluence
 confluence-v1	delete:comment:confluence
