@@ -95,7 +95,8 @@ Formulas are not neutralised, so open `csv`, not `plain`, in a spreadsheet. Spli
 Where the table view is not one table, the rows are as below. A single item is
 what `jira project read`, `jira sprint read`, `jira version show`, `jira filter
 show`, `jira bulk status`, `confluence space get`, `confluence folder get`,
-`confluence task get` and `confluence long-task status` show.
+`confluence status get`, `confluence task get` and `confluence long-task status`
+show.
 
 | Command                                                              | Rows and columns                                                                                                 |
 |----------------------------------------------------------------------|------------------------------------------------------------------------------------------------------------------|
@@ -336,8 +337,8 @@ These commands ask for confirmation:
 | `jira link remote delete`  |                                 |
 | `jira label remove`        |                                 |
 | `jira watcher remove`      | `confluence blog patch`         |
-| `jira vote remove`         |                                 |
-| `jira attachment delete`   |                                 |
+| `jira vote remove`         | `confluence status clear`       |
+| `jira attachment delete`   | `confluence archive`            |
 | `jira move`                |                                 |
 | `jira bulk transition`     |                                 |
 | `jira bulk edit`           |                                 |
@@ -390,7 +391,11 @@ Delete PROJ-123 (Fix login)? [y/N]
   move` also reads [what happens to
   sub-tasks](#moving-issues-and-bulk-changes)), and
   a dry run of `confluence restriction revoke` for a group, which looks the
-  group up. The other commands in the table preview without calling the API.
+  group up. `confluence status clear` and `confluence archive` read what they
+  change with or without `--force`, dry run included, and after a `y` read it
+  again, changing nothing if the [status](#page-statuses) or the
+  [pages](#archiving-pages) changed while the question waited. The other
+  commands in the table preview without calling the API.
 - After a `y` to one of these deletes, which cannot be undone, the target is
   read again, and nothing is deleted if it changed while the question waited:
   run the command again to be asked about it as it is.
@@ -419,9 +424,9 @@ Delete PROJ-123 (Fix login)? [y/N]
 
 `jira edit` and `confluence edit` ask through their
 [editor menu](configuration.md#editor) instead. Other commands that change data,
-such as transitions, sprint updates, page moves and uploads, do not ask. The MCP
-tools that delete, remove or revoke require
-[`confirm: true`](mcp.md#confirm-true).
+such as transitions, sprint updates, page moves, uploads and setting a page's
+status, do not ask. The MCP tools that delete, remove or revoke, and
+`confluence_archive`, require [`confirm: true`](mcp.md#confirm-true).
 
 ### Exit status
 
@@ -2644,6 +2649,93 @@ an inline comment or an unpublished change in the editor would now be lost. Run
 it again to be asked about the page as it is (see
 [version conflicts](specs/jfm.md#version-conflicts)).
 
+### Page statuses
+
+A status, which Confluence's API calls a content state, is the coloured label
+beside the title of a page or blog post.
+
+```bash
+jiraiya confluence status get 12345678
+jiraiya confluence status list 12345678                     # what can be set on it
+jiraiya confluence status set 12345678 "In progress" --dry-run
+jiraiya confluence status set 12345678 "In progress"
+jiraiya confluence status set 12345678 --state-id 42
+jiraiya confluence status set 12345678 "Legal review" --color "#ffc400"   # a custom status
+jiraiya confluence status clear 12345678                    # asks first
+```
+
+The commands take the ID of a page or a blog post; with `--blog` it must be a
+blog post's.
+
+- `get` shows the status, or says there is none, and also whether the content is
+  current, a draft or archived. It reads the status of a draft that was never
+  published and of archived content too; trashed content is refused.
+- `list` shows the statuses the content is offered: those its space suggests
+  (`space`), then your own custom ones (`custom`), of which Confluence gives only
+  the three published last. It needs permission to edit the content.
+- `set NAME` takes one of those, ignoring case. A name that none of them has is
+  refused with the list, so a typo makes no new status. `--color '#rrggbb'` with
+  `NAME` sets the status of that name and colour, which Confluence makes as a
+  custom status of yours when there is none and the space allows custom
+  statuses; it also says which of two statuses of one name you mean.
+  `--state-id` takes an ID from `list`. Confluence was seen to change the IDs it
+  lists for a space's suggested statuses once one was first used, so list again
+  rather than keep an ID.
+- `clear` removes the status, after asking.
+
+`list`, `set` and `clear` need published, current content. Setting or removing a
+status publishes a **new version** of the content, with the same body, so a
+document read before is out of date for a `write`: read it again. Content that
+has the status already, or has none to remove, is left as it is: nothing is sent.
+
+Because it publishes a version, a change of status is refused, dry run included,
+for a page whose draft in the Confluence editor differs from it, as a write is
+(see [unpublished changes in the editor](#unpublished-changes-in-the-editor));
+`--overwrite-editor-draft` makes it anyway. What a status change does to such a
+draft has not been observed, so treat it as able to discard it. A change to a
+live doc warns.
+
+Which statuses a space suggests, and whether it allows custom ones, are space
+settings: jiraiya neither lists nor changes them. Statuses are a Confluence Cloud
+feature; with a personal access token (Server or Data Center) these commands are
+refused before anything is sent.
+
+### Archiving pages
+
+```bash
+jiraiya confluence archive 12345678 --dry-run
+jiraiya confluence archive 12345678                         # asks first
+jiraiya confluence archive 12345678 23456789 --force        # Premium or Enterprise
+jiraiya confluence archive 12345678 --force --no-wait
+```
+
+**jiraiya cannot unarchive a page.** Atlassian publishes no API that does
+([CONFCLOUD-75065](https://jira.atlassian.com/browse/CONFCLOUD-75065) asks for
+one), so restore an archived page in Confluence itself. `confluence restore`
+restores from the trash, not from the archive.
+
+Archiving is not offered on the Confluence Free plan, and archiving several pages
+in one request needs Premium or Enterprise. On a Standard plan Confluence refused
+such a request and archived nothing; jiraiya says so, and does not send the pages
+one by one in its place. Server and Data Center are refused before anything is
+sent. Atlassian marks the archive API as experimental.
+
+`archive` takes page IDs. It reads each page first and refuses, archiving
+nothing, an ID that is not a current page: a draft, an archived or trashed page,
+a blog post or a folder. The question and `--dry-run` name the pages and list the
+pages and folders directly under each that are not among them. Those are **not**
+archived: a child page was seen to stay current and move up to the archived
+page's parent. Give their IDs too to archive them (several at once, or one at a
+time, lowest first).
+
+After you agree, the pages are read again, and nothing is archived if one of
+them, or what is directly under it, changed while the question waited. `--force`
+skips the question. Confluence archives pages in a long-running task: the command
+waits up to ten minutes for it, then reads each page, and exits non-zero if the
+task failed or a page is not archived. `--no-wait` prints the task ID instead,
+for `confluence long-task status`. An archived page keeps its status and version
+number; writing to it is refused.
+
 ### Blog posts
 
 ```bash
@@ -3542,8 +3634,9 @@ These are refused until each gets its Server/Data Center form:
   `blog` command that reads or writes a body, and
   `comment list/replies/add/add-inline/edit/reply/audit/reanchor`.
 - **Discarding a draft**: `delete --draft` and `blog delete --draft`.
-- **Cloud-only endpoints**: `move`, `copy`, `restore --version`, `views`,
-  `stale`, every `folder` and `task` command, `comment resolve/reopen`,
+- **Cloud-only endpoints**: `move`, `copy`, `restore --version`, `archive`,
+  `views`, `stale`, every `folder`, `status` and `task` command,
+  `comment resolve/reopen`,
   `restriction get/grant/revoke`, `group search`, `user search`, and
   `watcher` on a label.
 - **A different request or response**: `search` and `long-task status`.

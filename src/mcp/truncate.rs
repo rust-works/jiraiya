@@ -408,7 +408,8 @@ mod tests {
 
     /// Functions of other files of `src/mcp` that answer a write through one of
     /// [`RECORD_BUILDERS`], each with its file.
-    const RECORD_WRAPPERS: [(&str, &str); 6] = [
+    const RECORD_WRAPPERS: [(&str, &str); 7] = [
+        ("mcp/confluence_state_tools.rs", "archive_result"),
         ("mcp/confluence_tools.rs", "change_result"),
         ("mcp/confluence_tools.rs", "copy_tool_result"),
         ("mcp/jira_bulk_tools.rs", "submitted_result"),

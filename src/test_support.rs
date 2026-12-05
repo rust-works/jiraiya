@@ -902,6 +902,105 @@ pub(crate) async fn mount_page_status(server: &wiremock::MockServer, id: &str, s
         .await;
 }
 
+/// Serves content `id` of `collection` (`pages` or `blogposts`) titled `Plan`,
+/// under page `7`, with `status` and the paragraph `Published.`, as the reads
+/// of a status change or an archive see it (rust-works/jiraiya#463).
+pub(crate) async fn mount_state_page(
+    server: &wiremock::MockServer,
+    collection: &str,
+    id: &str,
+    status: &str,
+) {
+    mount_delete_target(
+        server,
+        &format!("/wiki/api/v2/{collection}/{id}"),
+        serde_json::json!({
+            "id": id, "title": "Plan", "status": status, "spaceId": "1",
+            "version": {"number": 4}, "parentId": "7", "parentType": "page",
+            "body": {"atlas_doc_format": {"value": paragraph_body("Published.").to_string()}}
+        }),
+    )
+    .await;
+}
+
+/// Serves the current pages `children` as those directly under page `id`.
+pub(crate) async fn mount_children(server: &wiremock::MockServer, id: &str, children: &[&str]) {
+    let results: Vec<_> = children
+        .iter()
+        .map(|child| {
+            serde_json::json!({
+                "id": child, "title": format!("Child {child}"), "type": "page",
+                "status": "current"
+            })
+        })
+        .collect();
+    mount_delete_target(
+        server,
+        &format!("/wiki/api/v2/pages/{id}/direct-children"),
+        serde_json::json!({"results": results}),
+    )
+    .await;
+}
+
+/// Answers the read of the status of content `id` with `state`, or with no
+/// status when it is null.
+pub(crate) async fn mount_content_state(
+    server: &wiremock::MockServer,
+    id: &str,
+    state: serde_json::Value,
+) {
+    mount_delete_target(
+        server,
+        &format!("/wiki/rest/api/content/{id}/state"),
+        serde_json::json!({"contentState": state, "lastUpdated": "2026-01-02T03:04:05.000Z"}),
+    )
+    .await;
+}
+
+/// The status `In progress`, as Confluence sends one.
+pub(crate) fn in_progress_state() -> serde_json::Value {
+    serde_json::json!({"id": 11, "name": "In progress", "color": "#2684ff"})
+}
+
+/// Serves the statuses available on content `id`: the space's `In progress`
+/// (11) and `Verified` (12), and the custom `Verified` (21, another colour)
+/// and `Parked` (22).
+pub(crate) async fn mount_available_states(server: &wiremock::MockServer, id: &str) {
+    mount_delete_target(
+        server,
+        &format!("/wiki/rest/api/content/{id}/state/available"),
+        serde_json::json!({
+            "spaceContentStates": [
+                in_progress_state(),
+                {"id": 12, "name": "Verified", "color": "#1d7afc"}
+            ],
+            "customContentStates": [
+                {"id": 21, "name": "Verified", "color": "#57d9a3"},
+                {"id": 22, "name": "Parked", "color": "#ffc400"}
+            ]
+        }),
+    )
+    .await;
+}
+
+/// The method, path and query of every request `server` got, in order.
+pub(crate) async fn sent_requests(server: &wiremock::MockServer) -> Vec<String> {
+    server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .map(|request| {
+            let query = request
+                .url
+                .query()
+                .map(|query| format!("?{query}"))
+                .unwrap_or_default();
+            format!("{} {}{query}", request.method, request.url.path())
+        })
+        .collect()
+}
+
 /// Answers `GET route` with `body`: the read of a delete's target that its
 /// prompt and dry run make to name it (rust-works/jiraiya#490).
 pub(crate) async fn mount_delete_target(

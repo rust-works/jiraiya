@@ -462,8 +462,8 @@ pub struct ConfluenceCopyParams {
 /// Parameters for the `confluence_long_task_status` tool.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ConfluenceLongTaskStatusParams {
-    /// The long-running task ID, as `confluence_copy` with `recursive`
-    /// returned it.
+    /// The long-running task ID, as `confluence_copy` with `recursive` or
+    /// `confluence_archive` returned it.
     pub task_id: String,
 }
 
@@ -2379,7 +2379,8 @@ async fn copy_result(
 /// How long `confluence_copy` waits for a tree copy: shorter than the CLI's
 /// ten minutes, since an MCP client gives up on a slow call and would lose
 /// the task ID.
-const MCP_LONG_TASK_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+pub(super) const MCP_LONG_TASK_WAIT_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(60);
 
 /// How a tree copy waits for its task (`None` returns at once): the poll
 /// interval and timeout.
@@ -3443,7 +3444,8 @@ impl JiraiyaServer {
     /// Tool: show a Confluence long-running task.
     #[tool(
         description = "Show the progress or result of a Confluence long-running task, such \
-                       as the page hierarchy copy `confluence_copy` starts with `recursive`. \
+                       as the page hierarchy copy `confluence_copy` starts with `recursive` \
+                       or the archive `confluence_archive` starts. \
                        Returns YAML {id, name, status, finished, successful, \
                        percentage_complete, elapsed_ms, destination_id (a tree copy's new \
                        root page), pages_to_copy, messages, errors}. Mirrors `jiraiya \
@@ -6059,7 +6061,7 @@ pub(super) fn change_result(dry_run: bool, text: String) -> CallToolResult {
 /// lists them under `warnings` instead (see [`prepend_warnings_key`]). Each
 /// warning is one line, a line break in it (an error's response body) read as a
 /// space, so that [`change_result`] tells the warnings from what was done.
-fn warning_lines(warnings: &[String]) -> String {
+pub(super) fn warning_lines(warnings: &[String]) -> String {
     let mut lines = String::new();
     for warning in warnings {
         lines.push_str("warning: ");

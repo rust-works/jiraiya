@@ -11,6 +11,7 @@ pub mod catalogue_cache;
 pub mod config_tools;
 pub mod confluence_analytics_tools;
 pub mod confluence_blog_tools;
+pub mod confluence_state_tools;
 pub mod confluence_template_tools;
 pub mod confluence_tools;
 pub mod content_input;

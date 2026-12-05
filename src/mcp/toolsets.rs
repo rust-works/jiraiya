@@ -224,7 +224,7 @@ pub const TOOLSETS: &[Toolset] = &[
     },
     Toolset {
         name: "confluence-pages",
-        description: "Read, search, create, write, move, copy, publish, restore and delete pages, and their versions",
+        description: "Read, search, create, write, move, copy, publish, archive, restore and delete pages, their statuses and their versions",
         tools: &[
             "confluence_read",
             "confluence_read_to_file",
@@ -238,6 +238,11 @@ pub const TOOLSETS: &[Toolset] = &[
             "confluence_move",
             "confluence_copy",
             "confluence_long_task_status",
+            "confluence_archive",
+            "confluence_status_get",
+            "confluence_status_list",
+            "confluence_status_set",
+            "confluence_status_clear",
             "confluence_children",
             "confluence_history",
             "confluence_compare",

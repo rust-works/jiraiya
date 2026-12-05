@@ -19,7 +19,7 @@
 //!   loading credentials refuses a URL for another site before any request.
 //!
 //! A new tool whose key or ID parameter uses one of the names [`kind_of`]
-//! knows (`key`, `keys`, `issue_keys`, `before`, `page_id`, `space_key`, `board_id`,
+//! knows (`key`, `keys`, `issue_keys`, `before`, `page_id`, `page_ids`, `space_key`, `board_id`,
 //! `project`, `filter_id`, ...) takes URLs with no change. One with another
 //! name, or a Confluence `id`, is added to [`kind_of`], and one inside the
 //! objects of a list to `NESTED`; a test fails until it is.
@@ -31,7 +31,7 @@ use url::Url;
 use crate::atlassian::pasted_url::{resolve, RefKind};
 
 /// Confluence tools whose `id` is a page or a blog post (with `blog: true`).
-const CONTENT_ID_TOOLS: [&str; 11] = [
+const CONTENT_ID_TOOLS: [&str; 15] = [
     "confluence_comment_add",
     "confluence_comment_add_inline",
     "confluence_comment_audit",
@@ -43,6 +43,10 @@ const CONTENT_ID_TOOLS: [&str; 11] = [
     "confluence_label_add",
     "confluence_label_list",
     "confluence_label_remove",
+    "confluence_status_clear",
+    "confluence_status_get",
+    "confluence_status_list",
+    "confluence_status_set",
 ];
 
 /// Confluence tools whose `id` names something other than a page, folder or
@@ -112,7 +116,7 @@ pub fn kind_of(tool: &str, param: &str) -> Option<RefKind> {
         "id" if CONTENT_ID_TOOLS.contains(&tool) => Some(RefKind::Content),
         // Any other tool's `id` is a page or folder, and so is what
         // `confluence_stale_pages` looks `under`.
-        "id" | "page_id" | "parent_id" | "target_id" | "under" => Some(RefKind::Page),
+        "id" | "page_id" | "page_ids" | "parent_id" | "target_id" | "under" => Some(RefKind::Page),
         _ => None,
     }
 }
@@ -324,7 +328,7 @@ mod tests {
     /// Parameter names that hold a key or ID on some tool. Each one a Jira or
     /// Confluence tool has must take a URL ([`kind_of`]) unless [`NOT_URL`]
     /// lists it.
-    const NAMES: [&str; 25] = [
+    const NAMES: [&str; 26] = [
         "project",
         "projects",
         "filter",
@@ -336,6 +340,7 @@ mod tests {
         "issue_keys",
         "id",
         "page_id",
+        "page_ids",
         "parent",
         "parent_id",
         "child",

@@ -120,7 +120,9 @@ Commands:
   restore      Restores a Confluence page from the trash, or an earlier version of it (mirrors the `confluence_restore` MCP tool)
   move         Moves or reparents a Confluence page or folder (mirrors the `confluence_move` MCP tool)
   copy         Copies a Confluence page, alone or with its descendants, under a parent or to the top of a space (mirrors the `confluence_copy` MCP tool)
-  long-task    Shows Confluence long-running tasks, such as a page hierarchy copy
+  archive      Archives Confluence pages (mirrors the `confluence_archive` MCP tool)
+  long-task    Shows Confluence long-running tasks, such as a page hierarchy copy or an archive
+  status       Reads and changes the status of Confluence pages and blog posts: the coloured label beside the title
   label        Manages labels on Confluence pages and blog posts
   attachment   Manages attachments on Confluence pages
   folder       Creates, reads, deletes and restores Confluence folders
@@ -143,6 +145,24 @@ Commands:
 Options:
       --instance <URL>  Overrides the Atlassian instance URL (e.g. `https://org.atlassian.net`) for this JIRA/Confluence command
   -h, --help            Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya confluence archive - Archives Confluence pages (mirrors the `confluence_archive` MCP tool)
+
+Archives Confluence pages (mirrors the `confluence_archive` MCP tool)
+
+Usage: archive [OPTIONS] <ID>...
+
+Arguments:
+  <ID>...  Page IDs to archive. Also takes their URLs
+
+Options:
+      --force    Skips the confirmation prompt
+      --dry-run  Prints what would be archived without archiving it. Reads the pages to name them and check them
+      --no-wait  Prints the task ID instead of waiting for the archive to finish; check it with `jiraiya confluence long-task status`
+  -h, --help     Print help (see more with '--help')
 
 
 ================================================================================
@@ -1102,9 +1122,9 @@ Options:
 
 ================================================================================
 
-jiraiya confluence long-task - Shows Confluence long-running tasks, such as a page hierarchy copy
+jiraiya confluence long-task - Shows Confluence long-running tasks, such as a page hierarchy copy or an archive
 
-Shows Confluence long-running tasks, such as a page hierarchy copy
+Shows Confluence long-running tasks, such as a page hierarchy copy or an archive
 
 Usage: long-task <COMMAND>
 
@@ -1447,6 +1467,99 @@ Options:
       --scan-limit <N>     Maximum number of stale pages whose views are read, oldest first, 0 for no bound. Each costs one request, and each page listed with views one more [default: 500]
   -o, --output <OUTPUT>    Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help               Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya confluence status - Reads and changes the status of Confluence pages and blog posts: the coloured label beside the title
+
+Reads and changes the status of Confluence pages and blog posts: the coloured label beside the title
+
+Usage: status <COMMAND>
+
+Commands:
+  get    Shows the status of a Confluence page or blog post (mirrors the `confluence_status_get` MCP tool)
+  list   Lists the statuses that can be set on a Confluence page or blog post (mirrors the `confluence_status_list` MCP tool)
+  set    Sets or changes the status of a Confluence page or blog post (mirrors the `confluence_status_set` MCP tool)
+  clear  Removes the status of a Confluence page or blog post (mirrors the `confluence_status_clear` MCP tool)
+  help   Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya confluence status clear - Removes the status of a Confluence page or blog post (mirrors the `confluence_status_clear` MCP tool)
+
+Removes the status of a Confluence page or blog post (mirrors the `confluence_status_clear` MCP tool)
+
+Usage: clear [OPTIONS] <ID>
+
+Arguments:
+  <ID>  Confluence page or blog post ID (e.g., 12345678). Also takes the page's or blog post's URL
+
+Options:
+      --blog                    The ID is a blog post's: a page's is then refused
+      --force                   Skips the confirmation prompt
+      --dry-run                 Prints what would be removed without removing it. Reads the content to check it
+      --overwrite-editor-draft  Removes the status although the page's draft in the Confluence editor differs from the page, which may discard unpublished changes it holds
+  -h, --help                    Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya confluence status get - Shows the status of a Confluence page or blog post (mirrors the `confluence_status_get` MCP tool)
+
+Shows the status of a Confluence page or blog post (mirrors the `confluence_status_get` MCP tool)
+
+Usage: get [OPTIONS] <ID>
+
+Arguments:
+  <ID>  Confluence page or blog post ID (e.g., 12345678). Also takes the page's or blog post's URL
+
+Options:
+      --blog             The ID is a blog post's: a page's is then refused
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya confluence status list - Lists the statuses that can be set on a Confluence page or blog post (mirrors the `confluence_status_list` MCP tool)
+
+Lists the statuses that can be set on a Confluence page or blog post (mirrors the `confluence_status_list` MCP tool)
+
+Usage: list [OPTIONS] <ID>
+
+Arguments:
+  <ID>  Confluence page or blog post ID (e.g., 12345678). Also takes the page's or blog post's URL
+
+Options:
+      --blog             The ID is a blog post's: a page's is then refused
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya confluence status set - Sets or changes the status of a Confluence page or blog post (mirrors the `confluence_status_set` MCP tool)
+
+Sets or changes the status of a Confluence page or blog post (mirrors the `confluence_status_set` MCP tool)
+
+Usage: set [OPTIONS] <ID> [NAME]
+
+Arguments:
+  <ID>    Confluence page or blog post ID (e.g., 12345678). Also takes the page's or blog post's URL
+  [NAME]  Name of the status, such as `In progress`. Give this or `--state-id`
+
+Options:
+      --blog                    The ID is a blog post's: a page's is then refused
+      --color <#RRGGBB>         Colour of the status, as `#rrggbb`, with NAME: sets the status of that name and colour, making a custom one when there is none
+      --state-id <ID>           ID of the status, as `status list` shows it
+      --dry-run                 Prints what would change without changing it. Reads the content to check it
+      --overwrite-editor-draft  Changes the status although the page's draft in the Confluence editor differs from the page, which may discard unpublished changes it holds
+  -h, --help                    Print help (see more with '--help')
 
 
 ================================================================================

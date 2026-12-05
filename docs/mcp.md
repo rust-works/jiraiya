@@ -315,34 +315,34 @@ searched for a misplaced MCP tool selection`.
 `jira` and `confluence` are umbrellas: each is every toolset of its family.
 Every tool is in at least one toolset.
 
-| Toolset                   | Tools | What they do                                                                                   |
-|---------------------------|-------|------------------------------------------------------------------------------------------------|
-| `jira-core`               | 22    | Read, search, create, write, edit, assign, transition, comment on, label and delete issues     |
-| `jira-users`              | 3     | Find Jira users and who can be assigned                                                        |
-| `jira-agile`              | 15    | Boards, sprints, the backlog and ranking                                                       |
-| `jira-links`              | 8     | Issue links, remote links and parents                                                          |
-| `jira-attachments`        | 5     | Issue attachments                                                                              |
-| `jira-worklogs`           | 4     | Work logged on issues                                                                          |
-| `jira-watchers`           | 6     | Issue watchers and votes                                                                       |
-| `jira-projects`           | 9     | Projects, issue types, statuses, fields, priorities and resolutions                            |
-| `jira-admin`              | 14    | Project versions and components                                                                |
-| `jira-filters`            | 10    | Saved filters and their sharing                                                                |
-| `jira-bulk`               | 10    | Create, move, transition, edit, watch and delete many issues at once                           |
-| `confluence-pages`        | 17    | Read, search, create, write, move, copy, publish, restore and delete pages, and their versions |
-| `confluence-blogs`        | 9     | Blog posts                                                                                     |
-| `confluence-comments`     | 11    | Footer and inline comments                                                                     |
-| `confluence-labels`       | 3     | Page and blog post labels                                                                      |
-| `confluence-attachments`  | 5     | Page and blog post attachments                                                                 |
-| `confluence-folders`      | 4     | Folders                                                                                        |
-| `confluence-spaces`       | 3     | Spaces and their pages                                                                         |
-| `confluence-users`        | 3     | Find Confluence users and groups                                                               |
-| `confluence-tasks`        | 3     | Inline tasks                                                                                   |
-| `confluence-watchers`     | 3     | Page and space watching                                                                        |
-| `confluence-restrictions` | 3     | Page view and edit restrictions                                                                |
-| `confluence-analytics`    | 2     | Page view counts, and finding stale pages                                                      |
-| `confluence-templates`    | 2     | Page templates                                                                                 |
-| `atlassian`               | 2     | Offline JFM and ADF conversion, and the credential status                                      |
-| `log`                     | 1     | Search the local request log                                                                   |
+| Toolset                   | Tools | What they do                                                                                                           |
+|---------------------------|-------|------------------------------------------------------------------------------------------------------------------------|
+| `jira-core`               | 22    | Read, search, create, write, edit, assign, transition, comment on, label and delete issues                             |
+| `jira-users`              | 3     | Find Jira users and who can be assigned                                                                                |
+| `jira-agile`              | 15    | Boards, sprints, the backlog and ranking                                                                               |
+| `jira-links`              | 8     | Issue links, remote links and parents                                                                                  |
+| `jira-attachments`        | 5     | Issue attachments                                                                                                      |
+| `jira-worklogs`           | 4     | Work logged on issues                                                                                                  |
+| `jira-watchers`           | 6     | Issue watchers and votes                                                                                               |
+| `jira-projects`           | 9     | Projects, issue types, statuses, fields, priorities and resolutions                                                    |
+| `jira-admin`              | 14    | Project versions and components                                                                                        |
+| `jira-filters`            | 10    | Saved filters and their sharing                                                                                        |
+| `jira-bulk`               | 10    | Create, move, transition, edit, watch and delete many issues at once                                                   |
+| `confluence-pages`        | 22    | Read, search, create, write, move, copy, publish, archive, restore and delete pages, their statuses and their versions |
+| `confluence-blogs`        | 9     | Blog posts                                                                                                             |
+| `confluence-comments`     | 11    | Footer and inline comments                                                                                             |
+| `confluence-labels`       | 3     | Page and blog post labels                                                                                              |
+| `confluence-attachments`  | 5     | Page and blog post attachments                                                                                         |
+| `confluence-folders`      | 4     | Folders                                                                                                                |
+| `confluence-spaces`       | 3     | Spaces and their pages                                                                                                 |
+| `confluence-users`        | 3     | Find Confluence users and groups                                                                                       |
+| `confluence-tasks`        | 3     | Inline tasks                                                                                                           |
+| `confluence-watchers`     | 3     | Page and space watching                                                                                                |
+| `confluence-restrictions` | 3     | Page view and edit restrictions                                                                                        |
+| `confluence-analytics`    | 2     | Page view counts, and finding stale pages                                                                              |
+| `confluence-templates`    | 2     | Page templates                                                                                                         |
+| `atlassian`               | 2     | Offline JFM and ADF conversion, and the credential status                                                              |
+| `log`                     | 1     | Search the local request log                                                                                           |
 
 The member tools of each toolset are listed in
 [`src/mcp/toolsets.rs`](../src/mcp/toolsets.rs).
@@ -458,7 +458,7 @@ of `account_id` in their output. `jira_notify` calls v2 too, but refuses
 `users`, which it names by account ID. The user guide lists
 [what works on Jira Server and Data Center](user-guide.md#jira-server-and-data-center).
 
-### Confluence (68 tools)
+### Confluence (73 tools)
 
 | Family       | Tools                                                                                                                                                                                                                                                                                                                                                              |
 |--------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -466,6 +466,7 @@ of `account_id` in their output. `jira_notify` calls v2 too, but refuses
 | Blog posts   | `confluence_blog_list`, `confluence_blog_read`, `confluence_blog_create`, `confluence_blog_write`, `confluence_blog_patch`, `confluence_blog_delete`, `confluence_blog_publish`, `confluence_blog_restore`                                                                                                                                                         |
 | To file      | `confluence_read_to_file`, `confluence_blog_read_to_file` (a read into a local file; see [`*_to_file` tools](#_to_file-tools))                                                                                                                                                                                                                                     |
 | Versions     | `confluence_history`, `confluence_compare` (structural diff; `detail`: `summary`, `outline` or `full`; returns drill-in cursors), `confluence_compare_section` (one section via a cursor; `format`: `unified`, `side_by_side` or `markdown_inline`)                                                                                                                |
+| Statuses     | `confluence_status_get`, `confluence_status_list`, `confluence_status_set`, `confluence_status_clear` (the coloured label beside a title), `confluence_archive` (pages; jiraiya cannot unarchive)                                                                                                                                                                  |
 | Comments     | `confluence_comment_list`, `confluence_comment_replies`, `confluence_comment_add`, `confluence_comment_add_inline`, `confluence_comment_reply`, `confluence_comment_edit`, `confluence_comment_delete`, `confluence_comment_resolve`, `confluence_comment_reopen`, `confluence_comment_audit` (anchor drift), `confluence_comment_reanchor`                        |
 | Labels       | `confluence_label_list`, `confluence_label_add`, `confluence_label_remove`                                                                                                                                                                                                                                                                                         |
 | Attachments  | `confluence_attachment_list`, `confluence_attachment_upload`, `confluence_attachment_update`, `confluence_attachment_download`, `confluence_attachment_delete`                                                                                                                                                                                                     |
@@ -560,6 +561,23 @@ that a restore would not move them back; the refusal without `confirm` says that
 they move up. A blog post, a purge of a trashed page, a draft and a delete under
 a Server or Data Center token have no such sentence.
 
+`confluence_status_get`, `confluence_status_list`, `confluence_status_set` and
+`confluence_status_clear` take a page's or blog post's `id` (with `blog: true`,
+only a blog post's) and behave as [the CLI does](user-guide.md#page-statuses).
+Setting or removing a status publishes a new version with the same body, so a
+document read before is out of date for a write. A change that would do nothing
+is not sent, and its dry run returns `changed: false`.
+
+`confluence_archive` archives the pages in `page_ids` and **cannot be undone
+with jiraiya**: Atlassian publishes no API that unarchives a page. Several pages
+in one call need Confluence Premium or Enterprise. The `outcome` of its dry run
+lists the pages and folders directly under each that are not being archived (see
+[archiving pages](user-guide.md#archiving-pages)). It returns `task_id` and
+`page_ids`, and by default waits up to 60 s for the task, adding `archived`
+(whether every page then read as archived), the finished `task` and any
+`failure`. Once the task is started the result always names `task_id`; `wait:
+false` returns at once, and `confluence_long_task_status` reads the task.
+
 `confluence_publish` and `confluence_blog_publish` publish only a draft that has
 never been published. The unpublished changes of a published page or blog post
 live in its Confluence editor draft, which the API cannot publish reliably.
@@ -567,15 +585,16 @@ live in its Confluence editor draft, which the API cannot publish reliably.
 The write and restore tools change that draft, and can discard what it holds, so
 `confluence_write`, `confluence_blog_write`, `confluence_patch`,
 `confluence_blog_patch`, `confluence_comment_reanchor` and a `version` restore
-with `confluence_restore` or `confluence_blog_restore` refuse, dry run
-included, a published page or blog post whose draft differs from it. Ask the
-user to publish or discard the changes in the editor, or, once they agree to
-lose them, set `overwrite_editor_draft: true`; the result then warns. A live doc
-has nothing to publish or discard: wait about half a minute and read it again
-before retrying, as its edits can be published without a new version. The draft
-does not yet hold what is being typed there: a write sent then was merged into
-the typing, but a `version` restore removed it for good, so such a restore warns
-and the user should confirm that nobody is typing (see
+with `confluence_restore` or `confluence_blog_restore` refuse, dry run included,
+a published page or blog post whose draft differs from it, as do
+`confluence_status_set` and `confluence_status_clear`, which publish a version
+too. Ask the user to publish or discard the changes in the editor, or, once they
+agree to lose them, set `overwrite_editor_draft: true`; the result then warns. A
+live doc has nothing to publish or discard: wait about half a minute and read it
+again before retrying, as its edits can be published without a new version. The
+draft does not yet hold what is being typed there: a write sent then was merged
+into the typing, but a `version` restore removed it for good, so such a restore
+warns and the user should confirm that nobody is typing (see
 [changes while a live doc is edited](specs/jfm.md#changes-while-a-live-doc-is-edited)).
 A read of one
 therefore gives a `digest` in its frontmatter (keep it), and
@@ -631,7 +650,8 @@ Each has a `title` (such as "Search Jira issues") and sets all four hints:
   changes of where something sits or what state it is in (rank, sprint and
   board moves, page moves, publishing a draft, releasing, unreleasing,
   archiving or unarchiving a version, completing a task, resolving a comment)
-  are not destructive.
+  are not destructive. `confluence_archive` is destructive, as jiraiya cannot
+  undo it.
 - `idempotentHint` is `true` when repeating the call with the same arguments
   changes nothing more: deletes, removes, adds of a label, watcher or vote, and
   sets of a value. Creates, comments, uploads, transitions and downloads are
@@ -724,10 +744,11 @@ Other long-running tools stop at the next safe point:
   it has found its root, the pages it finished stay in place, `manifest.json`
   lists them and `download.log` ends with `cancelled`, so a later download can
   pick up from there. No page or attachment file is left half-written.
-- `jira_move` and the `jira_bulk_*` changes with `wait: true`, and
-  `confluence_copy` with `recursive`, stop waiting. The task keeps running on
-  Jira or Confluence: `jira_bulk_status` or `confluence_long_task_status`
-  reads it. A call cancelled before the change was submitted submits nothing.
+- `jira_move` and the `jira_bulk_*` changes with `wait: true`, `confluence_copy`
+  with `recursive`, and `confluence_archive`, stop waiting. The task keeps
+  running on Jira or Confluence: `jira_bulk_status` or
+  `confluence_long_task_status` reads it. A call cancelled before the change was
+  submitted submits nothing.
 
 A change made of several requests sends no request after the one in flight,
 which it waits for, so that what it did is known:
@@ -873,17 +894,17 @@ sprint ID, or a Confluence page, folder, blog post or space, also takes the
 address a browser shows for it: `key`, `keys`, `issue_keys`, `parent`, `child`,
 `inward`, `outward`, `before`, `after`, `board_id`, `sprint_id`, `filter_id`,
 `project` and `projects` on the `jira_*` tools; `id`, `page_id`, `parent_id`,
-`target_id`, `content_id`, `blog_post_id`, `space`, `space_key` (and `keys` on
-`confluence_space_list`) on the `confluence_*` tools. So do the `project` of a
-`share` or `editors` entry of `jira_filter_create` and `jira_filter_update`,
-the `project` of each of `jira_bulk_create`'s `issues`, and the `inward` and
-`outward` of its `links`. Their descriptions say so, and `board_id` and
-`sprint_id` accept a string as well as an integer. The URL forms are those of the CLI, listed in the
-[user guide](user-guide.md#keys-ids-and-urls): `/browse/PROJ-123`,
-`?selectedIssue=`, `/wiki/spaces/SPACE/pages/123456/Title`, blog post and
-folder URLs, `?pageId=`, tiny links (`/wiki/x/AbCd`), `/wiki/spaces/SPACE`,
-`/boards/42`, `?sprint=17`, `/issues/?filter=10000` and
-`/jira/software/projects/PROJ`.
+`page_ids`, `target_id`, `content_id`, `blog_post_id`, `space`, `space_key` (and
+`keys` on `confluence_space_list`) on the `confluence_*` tools. So do the
+`project` of a `share` or `editors` entry of `jira_filter_create` and
+`jira_filter_update`, the `project` of each of `jira_bulk_create`'s `issues`,
+and the `inward` and `outward` of its `links`. Their descriptions say so, and
+`board_id` and `sprint_id` accept a string as well as an integer. The URL forms
+are those of the CLI, listed in the [user
+guide](user-guide.md#keys-ids-and-urls): `/browse/PROJ-123`, `?selectedIssue=`,
+`/wiki/spaces/SPACE/pages/123456/Title`, blog post and folder URLs, `?pageId=`,
+tiny links (`/wiki/x/AbCd`), `/wiki/spaces/SPACE`, `/boards/42`, `?sprint=17`,
+`/issues/?filter=10000` and `/jira/software/projects/PROJ`.
 
 ```json
 {"name": "jira_read", "arguments": {"key": "https://example.atlassian.net/browse/PROJ-123"}}
@@ -1194,27 +1215,27 @@ These behave as the CLI does:
 
 ### `dry_run: true`
 
-These tools accept `dry_run`, mirroring the CLI's `--dry-run`:
-`jira_create`, `jira_clone`, `jira_write`, `jira_edit`, `jira_assign`,
-`jira_notify`, `jira_link_create`, `jira_link_parent`, `jira_link_remove`,
+These tools accept `dry_run`, mirroring the CLI's `--dry-run`: `jira_create`,
+`jira_clone`, `jira_write`, `jira_edit`, `jira_assign`, `jira_notify`,
+`jira_link_create`, `jira_link_parent`, `jira_link_remove`,
 `jira_link_remote_create`, `jira_link_remote_delete`, `jira_delete`,
 `jira_comment` (add), `jira_comment_delete`, `jira_attachment_delete`,
 `jira_sprint_delete`, `jira_version_delete`, `jira_component_delete`,
 `jira_filter_delete`, `jira_filter_share_remove`, `jira_label_remove`,
-`jira_worklog_delete`,
-`jira_watcher_remove`, `jira_vote_remove`, `jira_move`,
-`jira_bulk_transition`, `jira_bulk_edit`, `jira_bulk_delete`,
-`jira_bulk_watch`, `jira_bulk_unwatch`, `jira_patch`, `confluence_create`,
-`confluence_write`, `confluence_patch`, `confluence_delete`,
-`confluence_publish`, `confluence_restore`, `confluence_blog_create`,
-`confluence_blog_write`, `confluence_blog_patch`, `confluence_blog_delete`,
-`confluence_blog_publish`, `confluence_blog_restore`,
-`confluence_comment_delete`, `confluence_comment_reanchor`,
-`confluence_attachment_delete`, `confluence_label_remove`,
-`confluence_watcher_remove`, `confluence_restriction_revoke`,
-`confluence_folder_create`, `confluence_folder_delete` and
-`confluence_folder_restore`. The `*_patch` tools return the change as a diff
-rather than the request (see [Section edits](#section-edits-_patch-tools)).
+`jira_worklog_delete`, `jira_watcher_remove`, `jira_vote_remove`, `jira_move`,
+`jira_bulk_transition`, `jira_bulk_edit`, `jira_bulk_delete`, `jira_bulk_watch`,
+`jira_bulk_unwatch`, `jira_patch`, `confluence_create`, `confluence_write`,
+`confluence_patch`, `confluence_delete`, `confluence_publish`,
+`confluence_restore`, `confluence_blog_create`, `confluence_blog_write`,
+`confluence_blog_patch`, `confluence_blog_delete`, `confluence_blog_publish`,
+`confluence_blog_restore`, `confluence_comment_delete`,
+`confluence_comment_reanchor`, `confluence_attachment_delete`,
+`confluence_label_remove`, `confluence_watcher_remove`,
+`confluence_restriction_revoke`, `confluence_folder_create`,
+`confluence_folder_delete`, `confluence_folder_restore`,
+`confluence_status_set`, `confluence_status_clear` and `confluence_archive`. The
+`*_patch` tools return the change as a diff rather than the request (see
+[Section edits](#section-edits-_patch-tools)).
 
 A dry run does all local resolution and ADF validation (so malformed JFM or
 ADF still errors) but changes nothing, returning the request it would have sent
@@ -1278,9 +1299,11 @@ removals include any context path the instance URL has.
 
 When there is nothing to remove, the dry runs of `jira_label_remove` (the issue
 has none of the labels), `confluence_label_remove` (nor has the content),
-`confluence_restriction_revoke` (the restriction is not in place) and
-`confluence_watcher_remove` (no such watch) return `changed: false` with an
-`outcome` that says so instead of a request.
+`confluence_restriction_revoke` (the restriction is not in place),
+`confluence_status_clear` (there is no status), and `confluence_status_set` for
+a status the content has already, as well as `confluence_watcher_remove` (no
+such watch), return `changed: false` with an `outcome` that says so instead of a
+request.
 
 The dry runs of `jira_link_remove` and `jira_link_remote_delete` read the link
 and add an `outcome` that names it
@@ -1355,6 +1378,9 @@ where that call would fail before writing. These read from the site:
 | `confluence_folder_create`      | the space; the folders that may hold the title; the parent                                                                                                                                                        |
 | `confluence_folder_delete`      | the folder's status                                                                                                                                                                                               |
 | `confluence_folder_restore`     | the folder; the folders of its space that may hold its title, found by search and under the home page                                                                                                             |
+| `confluence_status_set`         | the page or blog post and its status; the statuses available on it; the editor's draft                                                                                                                            |
+| `confluence_status_clear`       | the page or blog post and its status; the editor's draft                                                                                                                                                          |
+| `confluence_archive`            | each page, and the pages and folders directly under it                                                                                                                                                            |
 
 `jira_edit`, and a `jira_write` document, also read the versions the issue holds
 when they set Fix versions or Affects versions
@@ -1381,7 +1407,10 @@ which needs none:
 - Confluence: `confluence_delete`, `confluence_blog_delete`,
   `confluence_folder_delete`, `confluence_comment_delete`,
   `confluence_attachment_delete`, `confluence_label_remove`,
-  `confluence_watcher_remove`, `confluence_restriction_revoke`
+  `confluence_watcher_remove`, `confluence_restriction_revoke`,
+  `confluence_status_clear`
+
+`confluence_archive` requires it too, as jiraiya cannot unarchive a page.
 
 The bulk changes `jira_move`, `jira_bulk_transition`, `jira_bulk_edit` and
 `jira_bulk_delete`, which act on up to 1,000 issues, require it too, except for
@@ -1697,15 +1726,14 @@ media in a `mediaGroup` [among them](specs/jfm.md#links-and-comments-on-media)),
 table cells, [inline file borders](specs/jfm.md#border-mark-on-media) or
 [media](specs/jfm.md#mediainline) Confluence will change or drop, a blog post
 create, publish or restore whose title could not be checked, and a comment
-delete that leaves replies behind. A
-result that is a YAML document (the dry-run previews of `confluence_create`,
-`confluence_blog_create`, `confluence_write`, `confluence_blog_write`,
-`confluence_restore`, `confluence_blog_publish` and `confluence_blog_restore`,
-the result of `confluence_comment_delete`,
-and both the preview and the created issue of a `jira_create` from a
-`document`) lists every one of them
-under a first `warnings` key of that document, quoted the same way, so it still
-parses as one document:
+delete that leaves replies behind. A result that is a YAML document (the dry-run
+previews of `confluence_create`, `confluence_blog_create`, `confluence_write`,
+`confluence_blog_write`, `confluence_restore`, `confluence_blog_publish`,
+`confluence_blog_restore`, `confluence_status_set` and
+`confluence_status_clear`, the result of `confluence_comment_delete`, and both
+the preview and the created issue of a `jira_create` from a `document`) lists
+every one of them under a first `warnings` key of that document, quoted the same
+way, so it still parses as one document:
 
 ```yaml
 warnings:
@@ -1719,13 +1747,14 @@ path: /wiki/api/v2/pages
 
 A result that is plain text instead starts with one `warning: …` line per
 warning: the ID `confluence_create` and `confluence_blog_create` return, the
-`Updated …` of `confluence_write` and `confluence_blog_write`, the
-`Published …` of `confluence_blog_publish`, and the `Restored …` of
-`confluence_restore` and `confluence_blog_restore`. `jira_write` lists what a
-document write leaves out under `warnings` after its `changes`, which name the
-description only when it is sent. The conversion warnings above still come in
-their own block after any of these, and so does the unchecked title of a
-`confluence_blog_create` that is not a dry run.
+`Updated …` of `confluence_write` and `confluence_blog_write`, the `Published …`
+of `confluence_blog_publish`, the `Restored …` of `confluence_restore` and
+`confluence_blog_restore`, and what `confluence_status_set` and
+`confluence_status_clear` did. `jira_write` lists what a document write leaves
+out under `warnings` after its `changes`, which name the description only when
+it is sent. The conversion warnings above still come in their own block after
+any of these, and so does the unchecked title of a `confluence_blog_create` that
+is not a dry run.
 
 `jira_write` sends the description only when `content` differs from it in
 content, whatever its form: a JFM document, plain markdown or raw ADF. When
@@ -1754,24 +1783,27 @@ than the cap by that much:
 |-------------------------------------------------------------------------------------------------------------------|-----------------------------------------------------------------------------------------------------------|
 | `confluence_create`, `confluence_write`, `confluence_delete`, `confluence_publish`, `confluence_restore`          | what was done, such as the new ID or `Updated …`; the `warning:` lines before it can be cut               |
 | the same five `confluence_blog_*` tools                                                                           | as above                                                                                                  |
+| `confluence_status_set`, `confluence_status_clear`                                                                | what was done; the `warning:` lines before it can be cut                                                  |
 | `confluence_patch`, `confluence_blog_patch`, `jira_patch`                                                         | `id` to `version`; the `warnings` before and `edit`, `target`, `matches` and `diff` after can be cut      |
 | `jira_create`, `jira_clone`, `confluence_comment_delete`                                                          | all but the `warnings` list the answer opens with: a new key, a clone's `failed` and `clones`, the delete |
 | `jira_write`                                                                                                      | the first line, such as `Updated PROJ-1.`; the changes listed after it can be cut                         |
 | `jira_comment_edit`, `jira_sprint_create`, `jira_version_create`, `jira_component_create`                         | the first line, the `id`; the content echoed after it can be cut                                          |
 | `jira_worklog_add`, `jira_worklog_update`                                                                         | `status` and the worklog's `id`                                                                           |
 | `confluence_copy`                                                                                                 | all but the finished `task` of a tree copy: the new page, or `task_id` and `failure`                      |
+| `confluence_archive`                                                                                              | all but the finished `task`: `task_id`, `page_ids`, `archived` and any `failure`                          |
 | `jira_move`, `jira_bulk_transition`, `jira_bulk_edit`, `jira_bulk_delete`, `jira_bulk_watch`, `jira_bulk_unwatch` | the report up to `progress.failed_issues`: `task_id`, any `failure` and `processed_issue_ids`             |
 | `jira_filter_create`, `jira_filter_update`, `jira_filter_favourite`                                               | the filter's `id`                                                                                         |
 | `jira_filter_share_add`                                                                                           | first, YAML comments saying the share was added, or why not; the permission list can be cut               |
 | every other tool that writes to the site, such as `jira_bulk_create`, `jira_transition` or `jira_delete`          | the whole answer                                                                                          |
 
-Each reason in `jira_bulk_create`'s `error`s, a clone's `failed` and a copy's
-`failure` is shortened to 2,000 bytes. A dry run writes nothing, so its preview is capped like any other result, and so
-are the listings of `jira_comment` and `jira_transition`. The tools that only
-write local files (`jira_read_to_file`, `confluence_read_to_file`,
-`confluence_blog_read_to_file`, `jira_attachment_download`,
-`jira_attachment_images`, `confluence_attachment_download` and
-`confluence_download`) are capped like reads.
+Each reason in `jira_bulk_create`'s `error`s, a clone's `failed` and the
+`failure` of a copy or an archive is shortened to 2,000 bytes. A dry run writes
+nothing, so its preview is capped like any other result, and so are the listings
+of `jira_comment` and `jira_transition`. The tools that only write local files
+(`jira_read_to_file`, `confluence_read_to_file`, `confluence_blog_read_to_file`,
+`jira_attachment_download`, `jira_attachment_images`,
+`confluence_attachment_download` and `confluence_download`) are capped like
+reads.
 
 `jira_read`, `jira_read_many`, `confluence_read`, `confluence_blog_read`,
 `confluence_template_read` and `atlassian_convert` return a document whole,

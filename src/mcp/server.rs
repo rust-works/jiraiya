@@ -59,6 +59,7 @@ impl JiraiyaServer {
             + Self::confluence_tool_router()
             + Self::confluence_analytics_tool_router()
             + Self::confluence_blog_tool_router()
+            + Self::confluence_state_tool_router()
             + Self::confluence_template_tool_router()
             + Self::patch_tool_router()
             + Self::atlassian_tool_router()
@@ -1107,6 +1108,11 @@ mod tests {
             "confluence_watcher_status",
             "confluence_watcher_add",
             "confluence_watcher_remove",
+            "confluence_status_get",
+            "confluence_status_list",
+            "confluence_status_set",
+            "confluence_status_clear",
+            "confluence_archive",
             "confluence_restriction_get",
             "confluence_restriction_grant",
             "confluence_restriction_revoke",

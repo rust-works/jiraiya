@@ -7,7 +7,9 @@
 //! was seen to merge it, and the next one to replace it, losing the edit. As
 //! the API does not say which a write will do, any change to a published page
 //! or blog post whose draft says something else is refused unless the caller
-//! allows it.
+//! allows it. Setting or removing a status publishes a new version too, so it
+//! is held to the same check; what that does to such a draft has not been
+//! observed (rust-works/jiraiya#463).
 //!
 //! A command that asks before making the change checks once more after the
 //! answer, as the draft may have been saved while the question waited
@@ -75,6 +77,8 @@ enum DraftChange {
     Write,
     /// A restore of this earlier version, with its title or without.
     Restore { version: u32, with_title: bool },
+    /// Setting or removing the status, which publishes a new version.
+    Status,
 }
 
 impl DraftChange {
@@ -91,6 +95,7 @@ impl DraftChange {
         match self {
             Self::Write => "the write",
             Self::Restore { .. } => "the restore",
+            Self::Status => "the status change",
         }
     }
 
@@ -101,6 +106,7 @@ impl DraftChange {
             Self::Restore { version, .. } => {
                 format!("Refusing to restore version {version} of {target}")
             }
+            Self::Status => format!("Refusing to change the status of {target}"),
         }
     }
 
@@ -109,6 +115,7 @@ impl DraftChange {
         match self {
             Self::Write => "Nothing was written",
             Self::Restore { .. } => "Nothing was restored",
+            Self::Status => "Nothing was changed",
         }
     }
 
@@ -126,6 +133,7 @@ impl DraftChange {
             Self::Restore { .. } => {
                 "Wait, read what was published, then restore if you still want to"
             }
+            Self::Status => "Wait, then change the status if you still want to",
         };
         format!(
             "it is a live doc, which has no Publish or Update button, as Confluence publishes \
@@ -140,6 +148,7 @@ impl DraftChange {
         let verb = match self {
             Self::Write => "write",
             Self::Restore { .. } => "restore",
+            Self::Status => "change",
         };
         hint.map(|hint| format!(". To {verb} it anyway, {hint}"))
             .unwrap_or_default()
@@ -233,6 +242,48 @@ pub async fn check_restore_draft(
     let mut warnings = report_draft(&published, draft, DraftChange::of(restore), on_draft)?;
     if restore.live_doc {
         warnings.insert(0, live_doc_restore_warning(published.noun, id));
+    }
+    Ok(warnings)
+}
+
+/// Checks setting or removing the status of the published page or blog post
+/// `id` against its draft in the Confluence editor, as [`check_write_draft`]
+/// checks a write: Confluence publishes a new version to change a status.
+///
+/// Returns the warnings to show with the change. A change to a live doc always
+/// has one, as no check can tell whether someone is typing in it.
+pub(crate) async fn check_status_draft(
+    api: &ConfluenceApi,
+    content_type: ConfluenceContentType,
+    id: &str,
+    live_doc: bool,
+    on_draft: OnEditorDraft,
+) -> Result<Vec<String>> {
+    let held = api.held_content(content_type, id).await?;
+    // A body that is not JSON is left as text, which no draft's body matches.
+    let body = held
+        .body
+        .as_deref()
+        .map(|body| serde_json::from_str(body).unwrap_or_else(|_| Value::from(body)));
+    let published = Published {
+        noun: content_type.noun(),
+        id,
+        title: &held.title,
+        body: body.as_ref(),
+        live_doc,
+    };
+    let draft = api.editor_draft_of(content_type, id).await;
+    let mut warnings = report_draft(&published, draft, DraftChange::Status, on_draft)?;
+    if live_doc {
+        warnings.insert(
+            0,
+            format!(
+                "{} {id} is a live doc, and changing its status publishes a new version of it. \
+                 What is being typed in its editor may not be saved yet, which no check sees, so \
+                 make sure nobody is typing in it",
+                content_type.noun()
+            ),
+        );
     }
     Ok(warnings)
 }

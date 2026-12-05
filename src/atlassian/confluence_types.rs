@@ -1086,7 +1086,7 @@ impl From<ConfluenceSpacePageSummaryEntry> for PageSummary {
 pub(crate) const PAGE_CONTENT_TYPE: &str = "page";
 
 /// A page, or other content that can hold pages, returned from a listing.
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ChildPage {
     /// Content ID.
     pub id: String,
