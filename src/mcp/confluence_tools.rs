@@ -3581,8 +3581,10 @@ impl JiraiyaServer {
                        With `inherited: true`, `inherited` lists each ancestor that has a view \
                        restriction, from the top of the space down (`id`, `type`, `title`, \
                        `users`, `groups`): view restrictions pass down to everything under a \
-                       page or folder, edit restrictions do not, and a user must be named by \
-                       each one listed to view the content. Space permissions are not shown. \
+                       page or folder, edit restrictions do not, and to view the content a \
+                       user must be named, directly or through a group, by its own `read` \
+                       restriction, if it has one, and by every inherited one. Space \
+                       permissions are not shown. \
                        Email addresses are left out unless `include_email: true`. Mirrors \
                        `jiraiya confluence restriction get`.",
         annotations(
