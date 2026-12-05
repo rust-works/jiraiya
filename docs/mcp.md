@@ -319,6 +319,7 @@ Every tool is in at least one toolset.
 |---------------------------|-------|------------------------------------------------------------------------------------------------------------------------|
 | `jira-core`               | 22    | Read, search, create, write, edit, assign, transition, comment on, label and delete issues                             |
 | `jira-jql`                | 4     | Check JQL queries and look up their fields, functions and values                                                       |
+| `jira-properties`         | 4     | Entity properties on issues, projects, comments and users                                                              |
 | `jira-users`              | 3     | Find Jira users and who can be assigned                                                                                |
 | `jira-agile`              | 15    | Boards, sprints, the backlog and ranking                                                                               |
 | `jira-links`              | 8     | Issue links, remote links and parents                                                                                  |
@@ -396,6 +397,7 @@ project or value is an error with Jira's message (`Jira rejected the JQL query:
 | Resolutions | `jira_resolution_list`                                                                                                                                                                                                                                |
 | Fields      | `jira_field_list`, `jira_field_options` (each option's `disabled`, and a cascading child's `parent_id`/`parent_value`)                                                                                                                                |
 | JQL         | `jira_jql_check` (`valid`, `errors`, `warnings`), `jira_jql_fields` (`search`; `total`, `has_more`), `jira_jql_functions`, `jira_jql_suggest`. See [Writing JQL](user-guide.md#writing-jql)                                                           |
+| Properties  | `jira_property_list`, `jira_property_get`, `jira_property_set` (`dry_run`), `jira_property_delete` (`confirm`, `dry_run`) on `issue`, `project`, `comment` and `user` (`me` on Cloud). See [Entity properties](user-guide.md#entity-properties)         |
 | Boards      | `jira_board_list` (`total`, `has_more`), `jira_board_issues` (`fields` adds issue fields), `jira_board_backlog` (rank order), `jira_board_config` (columns, filter, estimation, rank field), `jira_board_epics`, `jira_board_add` (backlog to board)  |
 | Sprints     | `jira_sprint_list` (`total`, `has_more`), `jira_sprint_read`, `jira_sprint_issues` (`fields` as for boards), `jira_sprint_add`, `jira_sprint_create`, `jira_sprint_update`, `jira_sprint_delete`                                                      |
 | Backlog     | `jira_backlog_add` (out of sprints, or to a board's backlog), `jira_issue_rank` (before or after an issue)                                                                                                                                            |

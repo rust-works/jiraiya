@@ -1,5 +1,6 @@
 ---
 source: tests/integration_test.rs
+assertion_line: 19
 expression: help_output
 ---
 jiraiya - CLI and MCP server for Jira and Confluence, reading and writing them as JFM markdown.
@@ -2341,6 +2342,7 @@ Commands:
   bulk        Applies one transition or field edit to many issues, and creates issues in bulk
   dev         Shows development status (linked PRs, branches, repositories) for a JIRA issue (mirrors the `jira_dev` MCP tool)
   project     Lists JIRA projects and shows one project's details, issue types, statuses and create screen
+  property    Manages JIRA entity properties on issues, projects, comments and users
   priority    Lists JIRA issue priorities
   resolution  Lists JIRA issue resolutions
   field       Manages JIRA field definitions and options
@@ -4013,6 +4015,105 @@ Arguments:
 Options:
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira property - Manages JIRA entity properties on issues, projects, comments and users
+
+Manages JIRA entity properties on issues, projects, comments and users
+
+Usage: property <COMMAND>
+
+Commands:
+  list    Lists property keys on a JIRA issue, project, comment or user (mirrors the `jira_property_list` MCP tool)
+  get     Fetches a JIRA entity property value by key (mirrors the `jira_property_get` MCP tool)
+  set     Creates or updates a JIRA entity property value (mirrors the `jira_property_set` MCP tool)
+  delete  Deletes a JIRA entity property (mirrors the `jira_property_delete` MCP tool)
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+
+
+================================================================================
+
+jiraiya jira property delete - Deletes a JIRA entity property (mirrors the `jira_property_delete` MCP tool)
+
+Deletes a JIRA entity property (mirrors the `jira_property_delete` MCP tool)
+
+Usage: delete [OPTIONS] <--issue <KEY>|--project <KEY>|--comment <ID>|--user <USER>> <KEY>
+
+Arguments:
+  <KEY>  Property key to delete
+
+Options:
+      --issue <KEY>    Issue key or ID (e.g. `PROJ-123`). Also takes the issue's URL
+      --project <KEY>  Project key or ID (e.g. `PROJ`). Also takes the project's URL
+      --comment <ID>   Issue comment ID (e.g. `10001`)
+      --user <USER>    User account ID, or `me` for the authenticated user (Jira Cloud only)
+      --force          Skips the confirmation prompt
+      --dry-run        Prints what would be deleted without deleting it
+  -h, --help           Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira property get - Fetches a JIRA entity property value by key (mirrors the `jira_property_get` MCP tool)
+
+Fetches a JIRA entity property value by key (mirrors the `jira_property_get` MCP tool)
+
+Usage: get [OPTIONS] <--issue <KEY>|--project <KEY>|--comment <ID>|--user <USER>> <KEY>
+
+Arguments:
+  <KEY>  Property key to fetch
+
+Options:
+      --issue <KEY>      Issue key or ID (e.g. `PROJ-123`). Also takes the issue's URL
+      --project <KEY>    Project key or ID (e.g. `PROJ`). Also takes the project's URL
+      --comment <ID>     Issue comment ID (e.g. `10001`)
+      --user <USER>      User account ID, or `me` for the authenticated user (Jira Cloud only)
+  -o, --output <OUTPUT>  Output format [default: json] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira property list - Lists property keys on a JIRA issue, project, comment or user (mirrors the `jira_property_list` MCP tool)
+
+Lists property keys on a JIRA issue, project, comment or user (mirrors the `jira_property_list` MCP tool)
+
+Usage: list [OPTIONS] <--issue <KEY>|--project <KEY>|--comment <ID>|--user <USER>>
+
+Options:
+      --issue <KEY>      Issue key or ID (e.g. `PROJ-123`). Also takes the issue's URL
+      --project <KEY>    Project key or ID (e.g. `PROJ`). Also takes the project's URL
+      --comment <ID>     Issue comment ID (e.g. `10001`)
+      --user <USER>      User account ID, or `me` for the authenticated user (Jira Cloud only)
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira property set - Creates or updates a JIRA entity property value (mirrors the `jira_property_set` MCP tool)
+
+Creates or updates a JIRA entity property value (mirrors the `jira_property_set` MCP tool)
+
+Usage: set [OPTIONS] <--issue <KEY>|--project <KEY>|--comment <ID>|--user <USER>> <--value <JSON>|--file <PATH>> <KEY>
+
+Arguments:
+  <KEY>  Property key to set
+
+Options:
+      --issue <KEY>    Issue key or ID (e.g. `PROJ-123`). Also takes the issue's URL
+      --project <KEY>  Project key or ID (e.g. `PROJ`). Also takes the project's URL
+      --comment <ID>   Issue comment ID (e.g. `10001`)
+      --user <USER>    User account ID, or `me` for the authenticated user (Jira Cloud only)
+      --value <JSON>   JSON value to store (for example `{"enabled":true}` or `"text"`)
+      --file <PATH>    Read the JSON value from a file, or `-` for standard input
+      --dry-run        Show the request that would be sent without writing the property
+  -h, --help           Print help (see more with '--help')
 
 
 ================================================================================
