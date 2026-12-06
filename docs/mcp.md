@@ -327,7 +327,7 @@ Every tool is in at least one toolset.
 | `jira-worklogs`           | 5     | Work logged on issues                                                                                                  |
 | `jira-watchers`           | 6     | Issue watchers and votes                                                                                               |
 | `jira-projects`           | 15    | Projects, roles, workflows, screens, issue types, statuses, fields, priorities and resolutions                         |
-| `jira-admin`              | 15    | Project versions and components                                                                                        |
+| `jira-admin`              | 17    | Project versions and components                                                                                        |
 | `jira-filters`            | 10    | Saved filters and their sharing                                                                                        |
 | `jira-dashboards`         | 3     | Dashboards and their gadgets                                                                                           |
 | `jira-bulk`               | 10    | Create, move, transition, edit, watch and delete many issues at once                                                   |
@@ -397,7 +397,7 @@ the query with Jira's JQL parser first, so a query that names an unknown field,
 project or value is an error with Jira's message (`Jira rejected the JQL query:
 ...`), not an empty result. See [Searching](user-guide.md#searching).
 
-### Jira: everything else (109 tools)
+### Jira: everything else (111 tools)
 
 | Family      | Tools                                                                                                                                                                                                                                                                      |
 |-------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -423,7 +423,7 @@ project or value is an error with Jira's message (`Jira rejected the JQL query:
 | Votes       | `jira_vote_list` (count, `has_voted`, the voters you may see), `jira_vote_add`, `jira_vote_remove` (your own vote; report whether it changed)                                                                                                                              |
 | Notify      | `jira_notify` (email the issue's `reporter`, `assignee`, `watchers` or `voters`, `users` by account ID and `groups` by name; JFM `body`; `dry_run`)                                                                                                                        |
 | Worklogs    | `jira_worklog_list`, `jira_worklog_timesheet` (cross-issue by user/`all` and date range, with totals; Cloud only), `jira_worklog_add`, `jira_worklog_update`, `jira_worklog_delete` (`adjust_estimate`, `notify_users`, `visibility`, `clear_visibility`)                 |
-| Versions    | `jira_version_list`, `jira_version_get` (issue counts), `jira_version_create`, `jira_version_edit`, `jira_version_release`, `jira_version_unrelease`, `jira_version_archive`, `jira_version_unarchive`, `jira_version_rename`, `jira_version_merge`, `jira_version_delete` |
+| Versions    | `jira_version_list`, `jira_version_get` (issue counts), `jira_version_related_work` (Cloud), `jira_version_release_notes` (JFM or YAML, Cloud), `jira_version_create`, `jira_version_edit`, `jira_version_release`, `jira_version_unrelease`, `jira_version_archive`, `jira_version_unarchive`, `jira_version_rename`, `jira_version_merge`, `jira_version_delete` |
 | Components  | `jira_component_list`, `jira_component_create`, `jira_component_update`, `jira_component_delete`                                                                                                                                                                           |
 | Bulk        | `jira_move`, `jira_bulk_transition`, `jira_bulk_transition_list`, `jira_bulk_edit`, `jira_bulk_fields`, `jira_bulk_delete`, `jira_bulk_watch`, `jira_bulk_unwatch`, `jira_bulk_status`. See [Bulk changes](#bulk-changes-jira_move-jira_bulk_).                            |
 | Filters     | `jira_filter_list`, `jira_filter_get`, `jira_filter_create` and `jira_filter_update` (both take `share` and `editors`), `jira_filter_delete`, `jira_filter_favourite` (`favourite: false` removes)                                                                         |
@@ -460,6 +460,13 @@ Software API on Jira Cloud, which reports no count: there `total` is the number
 returned and `has_more` says the limit cut the listing. With a Server or Data
 Center personal access token they read the agile 1.0 listings, whose `total` is
 Jira's count.
+
+`jira_version_related_work` lists the related work items linked to a Jira Cloud
+version, and `jira_version_release_notes` generates frontmatter-free JFM
+release notes from the version's issues (`fixVersion = version_id`) and related
+work (`group_by`: `type`, `status`, `priority` or `none`; `resolved_only`;
+`include_related_work`; `limit`; `format`: `jfm` default or `yaml`), ready to
+pass as `body` to `confluence_create`. Both are Jira Cloud only.
 
 `jira_version_edit` removes a date with `clear_start_date: true` or
 `clear_release_date: true`, which it refuses beside the date they remove, and
