@@ -2807,6 +2807,8 @@ before anything is sent.
 ```bash
 jiraiya confluence delete 12345678 --dry-run
 jiraiya confluence delete 12345678               # to the trash; asks first
+jiraiya confluence delete 12345678 --recursive --dry-run
+jiraiya confluence delete 12345678 --recursive   # trash page and subtree; asks first
 jiraiya confluence delete 12345678 --purge       # delete permanently
 jiraiya confluence delete 12345678 --draft       # discard a draft; asks first
 ```
@@ -2815,19 +2817,35 @@ Deleting moves a page to the space trash, from which `confluence restore`
 restores it, though not to its old place (see
 [drafts, the trash and old versions](#drafts-the-trash-and-old-versions)). On
 Confluence Cloud the page's child pages, and the folders under it, are not
-deleted with it: they move up to its parent, or to the top level of the space
-when it has none, and restoring the page does not move them back. The question
-and `--dry-run` say where they go (`Would move page 12345678 (Release plan) to
-the trash. Any pages and folders under it would move up to page 23456789, not be
-deleted, and a restore would not move them back.`); a purge of a page already in
-the trash, a draft and a blog post have no such sentence, and neither does a
-Server or Data Center delete, which does not read the parent. The trash does not
-keep that parent, so the result names the page or folder the deleted page was
-under:
+deleted with it unless `--recursive` is passed: without `--recursive` they move
+up to its parent, or to the top level of the space when it has none, and
+restoring the page does not move them back. The question and `--dry-run` say
+where they go (`Would move page 12345678 (Release plan) to the trash. Any pages
+and folders under it would move up to page 23456789, not be deleted, and a
+restore would not move them back.`); a purge of a page already in the trash, a
+draft and a blog post have no such sentence, and neither does a Server or Data
+Center delete, which does not read the parent. The trash does not keep that
+parent, so the result names the page or folder the deleted page was under:
 
 ```text
 Moved page 12345678 to the trash on https://example.atlassian.net. It was under page 23456789; a restore from the trash puts it under the space's home page.
 ```
+
+`--recursive` (Confluence Cloud only) walks every page and folder under the
+page, prints the whole indented subtree with its item count on `--dry-run` and
+before the `[y/N]` prompt, re-walks the subtree after confirmation so any page
+added, moved or renamed while the prompt waited stops the delete before anything
+is sent, and moves every item to the trash leaves first so no child is
+reparented upward. `--expect-count N` holds a scripted `--recursive --force` run
+to the exact subtree count `--dry-run` reported. A subtree of more than 500
+items, a space's home page, a subtree containing non-current items (such as an
+unpublished draft) or content types jiraiya cannot move to the trash
+(`whiteboard`, `database`, `embed`, `slide`), and `--purge` or `--draft` with
+`--recursive` are refused before anything is deleted. If a `DELETE` fails
+partway through, the run stops immediately before any ancestor of the failed
+item is deleted, prints the per-item outcomes (`trashed`, `failed`, `not tried`)
+and exits non-zero. Restoring items from the trash puts each page or folder back
+under the space's home page on its own (`confluence move` re-nests them).
 
 `--purge` deletes permanently, cannot be undone and needs space administrator
 permission. Confluence purges only a page that is already in the trash, so a
@@ -4159,17 +4177,17 @@ Error: Reading a Confluence page or blog post is not supported on Confluence Ser
 
 These commands, and their MCP tools, work with a personal access token:
 
-| Area        | Commands                                                             |
-|-------------|----------------------------------------------------------------------|
-| Labels      | `label list`, `label add`, `label remove`                            |
-| Tree        | `children` (an ID or `--space`, and `--recursive`)                   |
-| Spaces      | `space list`, `space get`, `space pages`                             |
-| History     | `history`                                                            |
-| Blog posts  | `blog list`, `blog delete`                                           |
-| Deleting    | `delete` (to the trash, or with `--purge`), `comment delete`         |
-| Attachments | `attachment list`, `download`, `upload`, `update`, `delete`          |
-| Watchers    | `watcher status/add/remove` on a page or a space, for yourself       |
-| Other       | `auth status --service confluence`                                   |
+| Area        | Commands                                                                 |
+|-------------|--------------------------------------------------------------------------|
+| Labels      | `label list`, `label add`, `label remove`                                |
+| Tree        | `children` (an ID or `--space`, and `--recursive`)                       |
+| Spaces      | `space list`, `space get`, `space pages`                                 |
+| History     | `history`                                                                |
+| Blog posts  | `blog list`, `blog delete`                                               |
+| Deleting    | `delete` (single page to the trash, or with `--purge`), `comment delete` |
+| Attachments | `attachment list`, `download`, `upload`, `update`, `delete`              |
+| Watchers    | `watcher status/add/remove` on a page or a space, for yourself           |
+| Other       | `auth status --service confluence`                                       |
 
 Some of them answer differently there, because the v1 API does:
 
@@ -4215,12 +4233,11 @@ These are refused until each gets its Server/Data Center form:
   `blog` command that reads or writes a body, and
   `comment list/replies/add/add-inline/edit/reply/audit/reanchor`.
 - **Discarding a draft**: `delete --draft` and `blog delete --draft`.
-- **Cloud-only endpoints**: `move`, `copy`, `restore --version`, `archive`,
-  `views`, `stale`, every `folder`, `status` and `task` command,
-  `comment resolve/reopen`,
-  `restriction get/grant/revoke`, `access get/set/grant/revoke`,
-  `group search`, `user search`, and
-  `watcher` on a label.
+- **Cloud-only endpoints**: `delete --recursive`, `move`, `copy`,
+  `restore --version`, `archive`, `views`, `stale`, every `folder`, `status` and
+  `task` command, `comment resolve/reopen`, `restriction get/grant/revoke`,
+  `access get/set/grant/revoke`, `group search`, `user search`, and `watcher` on
+  a label.
 - **A different request or response**: `search`, `space create/update/delete`,
   `long-task status` and `watcher list`.
 - **Account IDs**: `user get`, `set-owner`, and `watcher` with `--account-id`.

@@ -2856,6 +2856,26 @@ pub(crate) struct ConfluenceLongTaskRef {
     pub id: String,
 }
 
+/// Deserializes an optional ID that Confluence may encode as a string or an
+/// integer.
+fn opt_string_or_int<'de, D>(deserializer: D) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Value {
+        Text(String),
+        Int(u64),
+    }
+    Ok(
+        Option::<Value>::deserialize(deserializer)?.map(|v| match v {
+            Value::Text(s) => s,
+            Value::Int(n) => n.to_string(),
+        }),
+    )
+}
+
 /// The status of a page and where it sits, from
 /// `GET /wiki/api/v2/pages/{id}`.
 #[derive(Deserialize)]
@@ -2866,6 +2886,8 @@ pub(crate) struct ConfluencePageStatus {
     pub(crate) status: Option<String>,
     #[serde(default)]
     pub(crate) version: Option<ConfluenceVersion>,
+    #[serde(rename = "spaceId", default, deserialize_with = "opt_string_or_int")]
+    pub(crate) space_id: Option<String>,
     #[serde(rename = "parentId", default)]
     pub(crate) parent_id: Option<String>,
     #[serde(rename = "parentType", default)]
@@ -2892,11 +2914,12 @@ impl ConfluencePageStatus {
 }
 
 /// The page or folder a page sits under. It displays as `page 123`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ContentParent {
     /// Content ID.
     pub id: String,
     /// `page`, `folder`, ..., when Confluence says.
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
     pub content_type: Option<String>,
 }
 

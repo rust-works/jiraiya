@@ -4180,3 +4180,115 @@ async fn jira_dashboard_tools_round_trip_through_wiremock() -> Result<()> {
     assert_eq!(gadgets["gadgets"][0]["id"].as_u64(), Some(20001));
     Ok(())
 }
+
+/// Issue #511: `confluence_delete` with `recursive: true` previews the subtree
+/// on `dry_run: true`, refuses without `expected_count`, and moves leaves to
+/// the trash before the root page on confirmation.
+#[tokio::test]
+async fn confluence_delete_recursive_dry_run_and_confirmed_over_mcp() -> Result<()> {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/wiki/api/v2/pages/100"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "100",
+            "title": "Root",
+            "status": "current",
+            "spaceId": "98765",
+            "parentId": "50",
+            "parentType": "page"
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/wiki/api/v2/spaces/98765"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "key": "ENG",
+            "homepageId": "1"
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/wiki/api/v2/pages/100/direct-children"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "results": [
+                {"id": "200", "type": "page", "title": "Child", "status": "current"}
+            ]
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/wiki/api/v2/pages/200/direct-children"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "results": []
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("DELETE"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&mock)
+        .await;
+
+    let uri = mock.uri();
+    let calls = [
+        (
+            "confluence_delete",
+            serde_json::json!({"id": "100", "recursive": true, "dry_run": true}),
+        ),
+        (
+            "confluence_delete",
+            serde_json::json!({"id": "100", "recursive": true, "confirm": true}),
+        ),
+        (
+            "confluence_delete",
+            serde_json::json!({
+                "id": "100",
+                "recursive": true,
+                "confirm": true,
+                "expected_count": 2
+            }),
+        ),
+    ];
+    let (results, _stderr) = run_mcp(
+        None,
+        None,
+        &[
+            ("ATLASSIAN_INSTANCE_URL", &uri),
+            ("ATLASSIAN_EMAIL", "user@example.com"),
+            ("ATLASSIAN_API_TOKEN", "test-token"),
+        ],
+        &calls,
+    )
+    .await?;
+
+    assert_ne!(results[0]["isError"], true, "{:?}", results[0]);
+    let preview: serde_norway::Value =
+        serde_norway::from_str(results[0]["content"][0]["text"].as_str().unwrap())?;
+    assert_eq!(preview["count"].as_u64(), Some(2));
+
+    assert_eq!(results[1]["isError"], true, "{:?}", results[1]);
+    assert!(results[1]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("expected_count"));
+
+    assert_ne!(results[2]["isError"], true, "{:?}", results[2]);
+    let report: serde_norway::Value =
+        serde_norway::from_str(results[2]["content"][0]["text"].as_str().unwrap())?;
+    assert_eq!(report["count"].as_u64(), Some(2));
+    let deletes: Vec<String> = mock
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.method.as_str() == "DELETE")
+        .map(|r| r.url.path().to_string())
+        .collect();
+    assert_eq!(
+        deletes,
+        ["/wiki/api/v2/pages/200", "/wiki/api/v2/pages/100"]
+    );
+    Ok(())
+}

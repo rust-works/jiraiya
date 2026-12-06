@@ -1445,4 +1445,101 @@ mod builder_tests {
             ]
         );
     }
+
+    /// Subtree discovery and bottom-up trashing encode page, space and folder
+    /// IDs across every read and `DELETE`, and reject path-traversal IDs.
+    #[tokio::test]
+    async fn confluence_subtree_delete_encodes_every_request() {
+        use crate::atlassian::confluence_api::SUBTREE_CLI;
+
+        let s = MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(format!(
+                "/wiki/api/v2/pages/{ENC}"
+            )))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": RAW,
+                    "title": "Root",
+                    "status": "current",
+                    "spaceId": RAW,
+                    "version": { "number": 1 }
+                })),
+            )
+            .mount(&s)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(format!(
+                "/wiki/api/v2/spaces/{ENC}"
+            )))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "key": "ENG" })),
+            )
+            .mount(&s)
+            .await;
+        let child_folder = format!("folder-{RAW}");
+        let child_folder_enc = format!("folder-{ENC}");
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(format!(
+                "/wiki/api/v2/pages/{ENC}/direct-children"
+            )))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [{
+                        "id": child_folder,
+                        "type": "folder",
+                        "title": "Specs",
+                        "status": "current"
+                    }]
+                })),
+            )
+            .mount(&s)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(format!(
+                "/wiki/api/v2/folders/{child_folder_enc}/direct-children"
+            )))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "results": [] })),
+            )
+            .mount(&s)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .mount(&s)
+            .await;
+
+        let api = ConfluenceApi::new(client(&s));
+        let plan = api.plan_subtree_delete(RAW, SUBTREE_CLI).await.unwrap();
+        let report = api
+            .apply_subtree_delete(&plan, Some(2), SUBTREE_CLI)
+            .await
+            .unwrap();
+        assert!(report.failure.is_none());
+
+        let sent: Vec<String> = s
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| format!("{} {}", r.method, r.url.path()))
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                format!("GET /wiki/api/v2/pages/{ENC}"),
+                format!("GET /wiki/api/v2/spaces/{ENC}"),
+                format!("GET /wiki/api/v2/pages/{ENC}/direct-children"),
+                format!("GET /wiki/api/v2/folders/{child_folder_enc}/direct-children"),
+                format!("DELETE /wiki/api/v2/folders/{child_folder_enc}"),
+                format!("DELETE /wiki/api/v2/pages/{ENC}"),
+            ]
+        );
+
+        for bad in BAD {
+            rejects!(s, bad, api.plan_subtree_delete(bad, SUBTREE_CLI));
+        }
+    }
 }

@@ -7,14 +7,16 @@ use anyhow::Result;
 use clap::Parser;
 
 use crate::atlassian::confluence_api::{
-    former_parent_note, ChildrenMove, ConfluenceApi, ContentRemoval, DELETE_CLI,
+    former_parent_note, ChildrenMove, ConfluenceApi, ContentRemoval, SubtreeDeletePlan,
+    SubtreeDeleteReport, DELETE_CLI, SUBTREE_CLI,
 };
 use crate::atlassian::confluence_types::ConfluenceContentType;
 use crate::atlassian::recheck::{read_asked_removal, recheck_removal};
+use crate::cli::atlassian::format::{Cell, Columnar, Listing, Table};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
-use crate::utils::terminal::{self, safe_writeln};
+use crate::utils::terminal::{self, safe_write, safe_writeln};
 
 /// Deletes a Confluence page.
 #[derive(Parser)]
@@ -27,9 +29,9 @@ pub struct DeleteCommand {
     #[arg(long)]
     pub force: bool,
 
-    /// Prints what the delete would do without doing it: move the page to
-    /// the trash, purge it or discard it, or refuse. Reads the page to name it
-    /// and check its status.
+    /// Prints what the delete would do without doing it: move the page (or,
+    /// with `--recursive`, the whole subtree) to the trash, purge it or
+    /// discard it, or refuse. Reads the page to name it and check its status.
     #[arg(long)]
     pub dry_run: bool,
 
@@ -43,6 +45,17 @@ pub struct DeleteCommand {
     /// permanently: it does not go to the trash.
     #[arg(long, conflicts_with = "purge")]
     pub draft: bool,
+
+    /// Moves the page and every page and folder under it to the trash, leaves
+    /// first (Confluence Cloud only). Cannot be combined with `--purge` or
+    /// `--draft`.
+    #[arg(long, conflicts_with_all = ["purge", "draft"])]
+    pub recursive: bool,
+
+    /// With `--recursive`, refuses to delete unless the subtree has N items
+    /// (root included), as `--dry-run` counts them.
+    #[arg(long, value_name = "N", requires = "recursive")]
+    pub expect_count: Option<usize>,
 }
 
 impl DeleteCommand {
@@ -70,6 +83,11 @@ impl DeleteCommand {
         reader: &mut (dyn BufRead + Send),
         writer: &mut (dyn Write + Send),
     ) -> Result<()> {
+        if self.recursive {
+            return self
+                .execute_recursive(api, instance_url, reader, writer)
+                .await;
+        }
         // What the question was asked about, when one was asked.
         let mut asked = None;
         api.ensure_removal_supported(self.draft)?;
@@ -170,6 +188,136 @@ impl DeleteCommand {
 
         Ok(())
     }
+
+    /// Walks, previews, confirms, rechecks and trashes a page subtree
+    /// (`--recursive`).
+    async fn execute_recursive(
+        self,
+        api: &ConfluenceApi,
+        instance_url: &str,
+        reader: &mut (dyn BufRead + Send),
+        writer: &mut (dyn Write + Send),
+    ) -> Result<()> {
+        if self.purge || self.draft {
+            anyhow::bail!("`--recursive` cannot be combined with `--purge` or `--draft`");
+        }
+        let mut plan = api
+            .plan_subtree_delete(&self.id, SUBTREE_CLI)
+            .await
+            .map_err(|e| {
+                if self.dry_run {
+                    e.context(format!(
+                        "Deleting the subtree of page {} would be refused",
+                        self.id
+                    ))
+                } else {
+                    e
+                }
+            })?;
+        if let Some(expected) = self.expect_count {
+            plan.expect_count(expected, SUBTREE_CLI)?;
+        }
+
+        if !self.force || self.dry_run {
+            let (prompt, dry_run_message) = subtree_messages(&plan);
+            safe_write!(writer, "{}\n", plan.format_tree())?;
+            let outcome = guard_destructive_with_io(
+                &GuardOptions {
+                    prompt: &prompt,
+                    dry_run_message: &dry_run_message,
+                    force: self.force,
+                    dry_run: self.dry_run,
+                },
+                reader,
+                writer,
+            )?;
+            if outcome != GuardOutcome::Proceed {
+                return Ok(());
+            }
+
+            let again = api.plan_subtree_delete(&self.id, SUBTREE_CLI).await?;
+            if let Some(expected) = self.expect_count {
+                again.expect_count(expected, SUBTREE_CLI)?;
+            }
+            if again != plan {
+                anyhow::bail!(
+                    "Refusing to delete the subtree of page {}: the page or what is under it \
+                     changed while you were asked, so nothing was deleted. Run the command again",
+                    self.id
+                );
+            }
+            plan = again;
+        }
+
+        let report = api
+            .apply_subtree_delete(&plan, self.expect_count, SUBTREE_CLI)
+            .await?;
+        if report.failure.is_some() {
+            write_subtree_failure_table(&report, writer)?;
+        }
+        if let Some(failure) = report.failure {
+            anyhow::bail!(failure);
+        }
+
+        let suffix = if plan.count() > 1 {
+            ""
+        } else {
+            " (nothing was under it)"
+        };
+        let note = plan
+            .restore_note(true)
+            .map(|note| format!(" {note}"))
+            .unwrap_or_default();
+        safe_writeln!(
+            writer,
+            "Moved {}{suffix} to the trash on {instance_url}.{note}",
+            plan.target_phrase()
+        )?;
+        Ok(())
+    }
+}
+
+/// Confirmation prompt and dry-run summary line for `plan` (printed beneath
+/// [`SubtreeDeletePlan::format_tree`]).
+fn subtree_messages(plan: &SubtreeDeletePlan) -> (String, String) {
+    let target = plan.target_phrase();
+    let how = if plan.count() > 1 {
+        ", leaves first"
+    } else {
+        " (nothing is under it)"
+    };
+    let note = plan
+        .restore_note(false)
+        .map(|note| format!(" {note}"))
+        .unwrap_or_default();
+    let prompt = format!("Move {target} to the trash{how}?{note} [y/N] ");
+    let dry_run = format!(
+        "Would move {target} to the trash{how}.{note} Pass --expect-count {} to hold a scripted \
+         run to this count.",
+        plan.count()
+    );
+    (prompt, dry_run)
+}
+
+/// Renders per-item outcomes when a subtree delete stops on a failure.
+fn write_subtree_failure_table(
+    report: &SubtreeDeleteReport,
+    writer: &mut (dyn Write + Send),
+) -> Result<()> {
+    let rows = report.results.iter().map(|item| {
+        vec![
+            Cell::new(&item.id),
+            Cell::new(item.kind.noun()),
+            Cell::new(item.outcome.label()),
+            Cell::new(&item.title),
+            Cell::new(item.detail.as_deref().unwrap_or_default()),
+        ]
+    });
+    Listing::new(Table::new(["ID", "TYPE", "OUTCOME", "TITLE", "DETAIL"]).rows(rows)).write(
+        Columnar::Table,
+        writer,
+        &mut io::sink(),
+    )
 }
 
 /// The confirmation question and the dry-run line for `removal` of
@@ -290,6 +438,8 @@ mod tests {
             dry_run: true,
             purge: true,
             draft: false,
+            recursive: false,
+            expect_count: None,
         };
         let mut input = Cursor::new(Vec::<u8>::new());
         let mut output = Vec::<u8>::new();
@@ -317,6 +467,8 @@ mod tests {
             dry_run: true,
             purge: false,
             draft: true,
+            recursive: false,
+            expect_count: None,
         };
         let mut input = Cursor::new(Vec::<u8>::new());
         let mut output = Vec::<u8>::new();
@@ -346,6 +498,8 @@ mod tests {
             dry_run: false,
             purge: false,
             draft: false,
+            recursive: false,
+            expect_count: None,
         };
         assert_eq!(cmd.id, "12345");
         assert!(!cmd.force);
@@ -361,6 +515,8 @@ mod tests {
             dry_run: false,
             purge: false,
             draft: false,
+            recursive: false,
+            expect_count: None,
         };
         assert!(cmd.force);
     }
@@ -373,6 +529,8 @@ mod tests {
             dry_run: true,
             purge: false,
             draft: false,
+            recursive: false,
+            expect_count: None,
         };
         assert!(cmd.dry_run);
     }
@@ -385,6 +543,8 @@ mod tests {
             dry_run: false,
             purge: true,
             draft: false,
+            recursive: false,
+            expect_count: None,
         };
         assert!(cmd.purge);
     }
@@ -405,6 +565,8 @@ mod tests {
             dry_run: false,
             purge: false,
             draft: false,
+            recursive: false,
+            expect_count: None,
         };
         let mut input = Cursor::new(Vec::<u8>::new());
         let mut output = Vec::<u8>::new();
@@ -431,6 +593,8 @@ mod tests {
             dry_run: true,
             purge: false,
             draft: false,
+            recursive: false,
+            expect_count: None,
         };
         let mut input = Cursor::new(Vec::<u8>::new());
         let mut output = Vec::<u8>::new();
@@ -463,6 +627,8 @@ mod tests {
             dry_run: true,
             purge: true,
             draft: false,
+            recursive: false,
+            expect_count: None,
         };
         let mut input = Cursor::new(Vec::<u8>::new());
         let mut output = Vec::<u8>::new();
@@ -500,6 +666,8 @@ mod tests {
             dry_run: false,
             purge: false,
             draft: false,
+            recursive: false,
+            expect_count: None,
         };
         let mut input = Cursor::new(b"y\n".to_vec());
         let mut output = Vec::<u8>::new();
@@ -531,6 +699,8 @@ mod tests {
             dry_run: false,
             purge: false,
             draft: false,
+            recursive: false,
+            expect_count: None,
         };
         let mut input = Cursor::new(b"n\n".to_vec());
         let mut output = Vec::<u8>::new();
@@ -588,6 +758,8 @@ mod tests {
                     dry_run: false,
                     purge: false,
                     draft: false,
+                    recursive: false,
+                    expect_count: None,
                 };
                 let (result, out) = run_with(&api, cmd, answer).await;
                 result.unwrap();
@@ -612,6 +784,8 @@ mod tests {
                 dry_run: true,
                 purge: false,
                 draft: false,
+                recursive: false,
+                expect_count: None,
             };
             let (result, out) = run_with(&api, dry_run, b"").await;
             result.unwrap();
@@ -631,6 +805,8 @@ mod tests {
                 dry_run: false,
                 purge: false,
                 draft: false,
+                recursive: false,
+                expect_count: None,
             };
             let (result, out) = run_with(&api, asked, b"n\n").await;
             result.unwrap();
@@ -665,6 +841,8 @@ mod tests {
             dry_run: true,
             purge: false,
             draft: false,
+            recursive: false,
+            expect_count: None,
         };
         let (result, out) = run_with(&api, cmd, b"").await;
         result.unwrap();
@@ -680,6 +858,8 @@ mod tests {
             dry_run: false,
             purge: true,
             draft: false,
+            recursive: false,
+            expect_count: None,
         };
         let (result, out) = run_with(&api, cmd, b"").await;
         result.unwrap();
@@ -716,6 +896,8 @@ mod tests {
             dry_run: false,
             purge: true,
             draft: false,
+            recursive: false,
+            expect_count: None,
         };
         let mut input = Cursor::new(Vec::<u8>::new());
         let mut output = Vec::<u8>::new();
@@ -745,6 +927,8 @@ mod tests {
             dry_run: false,
             purge: false,
             draft: false,
+            recursive: false,
+            expect_count: None,
         };
         let mut input = Cursor::new(Vec::<u8>::new());
         let mut output = Vec::<u8>::new();
@@ -778,6 +962,8 @@ mod tests {
             dry_run: false,
             purge: false,
             draft: false,
+            recursive: false,
+            expect_count: None,
         };
         let mut input = Cursor::new(Vec::<u8>::new());
         let mut output = Vec::<u8>::new();
@@ -810,6 +996,8 @@ mod tests {
             dry_run: false,
             purge: false,
             draft: false,
+            recursive: false,
+            expect_count: None,
         };
         let mut input = Cursor::new(Vec::<u8>::new());
         let mut writer = FailingWriter;
@@ -837,6 +1025,8 @@ mod tests {
             dry_run: true,
             purge: false,
             draft: false,
+            recursive: false,
+            expect_count: None,
         };
         let mut input = Cursor::new(Vec::<u8>::new());
         let mut writer = FailingWriter;
@@ -891,6 +1081,8 @@ mod tests {
             dry_run: false,
             purge,
             draft,
+            recursive: false,
+            expect_count: None,
         };
         let mut reader = Answer::reader("y\n", &asked);
         let result = cmd
@@ -1098,6 +1290,8 @@ mod tests {
             dry_run,
             purge: false,
             draft: true,
+            recursive: false,
+            expect_count: None,
         }
     }
 
@@ -1154,6 +1348,8 @@ mod tests {
                     dry_run,
                     purge: false,
                     draft,
+                    recursive: false,
+                    expect_count: None,
                 };
                 let (result, out) = run_as(asked, &api, cmd, b"y\n").await;
                 let err = result.unwrap_err();
@@ -1184,6 +1380,8 @@ mod tests {
                 dry_run,
                 purge: false,
                 draft,
+                recursive: false,
+                expect_count: None,
             };
             let (result, out) = run_as(ConfluenceContentType::Page, &api, cmd, b"y\n").await;
             let err = result.unwrap_err();
@@ -1484,6 +1682,8 @@ mod tests {
             dry_run: false,
             purge: false,
             draft: false,
+            recursive: false,
+            expect_count: None,
         };
         (server, api, cmd)
     }
@@ -1631,6 +1831,8 @@ mod tests {
             dry_run: false,
             purge: true,
             draft: false,
+            recursive: false,
+            expect_count: None,
         };
 
         let (result, out) = run_with(&api, cmd, b"y\n").await;
@@ -1761,6 +1963,8 @@ mod tests {
             dry_run: false,
             purge: false,
             draft: false,
+            recursive: false,
+            expect_count: None,
         };
         cmd.execute().await.unwrap();
     }
@@ -1802,6 +2006,8 @@ mod tests {
             dry_run: false,
             purge: false,
             draft: false,
+            recursive: false,
+            expect_count: None,
         };
         let mut input = Cursor::new(b"y\n".to_vec());
         let mut output = Vec::<u8>::new();
@@ -1869,5 +2075,338 @@ mod tests {
         result.unwrap();
         assert_eq!(sent, [None]);
         assert_eq!(body_reads, 0);
+    }
+
+    // ── Subtree delete (`--recursive`) ─────────────────────────────────
+
+    async fn setup_subtree_site() -> (MockServer, ConfluenceApi) {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/100"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "100",
+                "title": "Root",
+                "status": "current",
+                "spaceId": "98765",
+                "version": {"number": 1},
+                "parentId": "50",
+                "parentType": "page"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/spaces/98765"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "key": "ENG",
+                "homepageId": "1"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/100/direct-children"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": [
+                    {"id": "200", "type": "folder", "title": "Specs", "status": "current"},
+                    {"id": "400", "type": "page", "title": "Roadmap", "status": "current"}
+                ]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/folders/200/direct-children"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": [
+                    {"id": "300", "type": "page", "title": "API Design", "status": "current"}
+                ]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/300/direct-children"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"results": []})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/400/direct-children"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"results": []})),
+            )
+            .mount(&server)
+            .await;
+        let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
+        (server, ConfluenceApi::new(client))
+    }
+
+    async fn delete_request_paths(server: &MockServer) -> Vec<String> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.method.as_str() == "DELETE")
+            .map(|r| r.url.path().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn recursive_flag_constraints_are_enforced_by_clap() {
+        use clap::CommandFactory;
+        for bad in [
+            vec!["delete", "100", "--recursive", "--purge"],
+            vec!["delete", "100", "--recursive", "--draft"],
+            vec!["delete", "100", "--expect-count", "3"],
+        ] {
+            assert!(
+                DeleteCommand::command().try_get_matches_from(&bad).is_err(),
+                "{bad:?}"
+            );
+        }
+        assert!(DeleteCommand::command()
+            .try_get_matches_from(["delete", "100", "--recursive", "--expect-count", "4"])
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn recursive_dry_run_prints_tree_and_sends_no_delete() {
+        let (server, api) = setup_subtree_site().await;
+        let cmd = DeleteCommand {
+            id: "100".to_string(),
+            force: false,
+            dry_run: true,
+            purge: false,
+            draft: false,
+            recursive: true,
+            expect_count: None,
+        };
+        let (result, out) = run_with(&api, cmd, b"").await;
+        result.unwrap();
+        assert_eq!(
+            out,
+            "└── Root (100)\n    ├── Specs (200) [folder]\n    │   └── API Design (300)\n    └── Roadmap (400)\n\n\
+             Would move page 100 (Root) and 3 items under it (2 pages and 1 folder; 4 in all) to \
+             the trash, leaves first. Page 100 is under page 50; restoring from the trash puts \
+             each item under the space's home page on its own. Pass --expect-count 4 to hold a \
+             scripted run to this count.\n"
+        );
+        assert!(delete_request_paths(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn recursive_prompt_yes_trashes_leaves_first_and_no_cancels() {
+        let (server, api) = setup_subtree_site().await;
+        let cancelled_cmd = DeleteCommand {
+            id: "100".to_string(),
+            force: false,
+            dry_run: false,
+            purge: false,
+            draft: false,
+            recursive: true,
+            expect_count: None,
+        };
+        let (result, out) = run_with(&api, cancelled_cmd, b"n\n").await;
+        result.unwrap();
+        assert!(out.contains("└── Root (100)\n"), "{out}");
+        assert!(out.contains("Cancelled."), "{out}");
+        assert!(delete_request_paths(&server).await.is_empty());
+
+        Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        let yes_cmd = DeleteCommand {
+            id: "100".to_string(),
+            force: false,
+            dry_run: false,
+            purge: false,
+            draft: false,
+            recursive: true,
+            expect_count: Some(4),
+        };
+        let (result, out) = run_with(&api, yes_cmd, b"y\n").await;
+        result.unwrap();
+        assert!(
+            out.contains(
+                "Moved page 100 (Root) and 3 items under it (2 pages and 1 folder; 4 in all) to \
+                 the trash on https://example.atlassian.net. Page 100 was under page 50;"
+            ),
+            "{out}"
+        );
+        assert_eq!(
+            delete_request_paths(&server).await,
+            [
+                "/wiki/api/v2/pages/300",
+                "/wiki/api/v2/folders/200",
+                "/wiki/api/v2/pages/400",
+                "/wiki/api/v2/pages/100",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn recursive_recheck_refuses_when_child_added_while_prompt_waits() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/100"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "100", "title": "Root", "status": "current", "spaceId": "98765"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/spaces/98765"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"key": "ENG"})),
+            )
+            .mount(&server)
+            .await;
+        // First walk sees no children; second walk (after y) sees a newly added child.
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/100/direct-children"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"results": []})),
+            )
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/100/direct-children"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": [{"id": "200", "type": "page", "title": "Late Child", "status": "current"}]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/200/direct-children"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"results": []})),
+            )
+            .mount(&server)
+            .await;
+
+        let api =
+            ConfluenceApi::new(AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap());
+        let cmd = DeleteCommand {
+            id: "100".to_string(),
+            force: false,
+            dry_run: false,
+            purge: false,
+            draft: false,
+            recursive: true,
+            expect_count: None,
+        };
+        let (result, out) = run_with(&api, cmd, b"y\n").await;
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains("changed while you were asked, so nothing was deleted"),
+            "{err}"
+        );
+        assert!(
+            out.contains("Move page 100 (Root) to the trash (nothing is under it)?"),
+            "{out}"
+        );
+        assert!(delete_request_paths(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn recursive_leaf_page_and_partial_failure_and_refusals() {
+        // Leaf page under --recursive --force.
+        let (server, api) = setup_mock().await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/12345/direct-children"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"results": []})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/wiki/api/v2/pages/12345"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let leaf_cmd = DeleteCommand {
+            id: "12345".to_string(),
+            force: true,
+            dry_run: false,
+            purge: false,
+            draft: false,
+            recursive: true,
+            expect_count: Some(1),
+        };
+        let (result, out) = run_with(&api, leaf_cmd, b"").await;
+        result.unwrap();
+        assert_eq!(
+            out,
+            "Moved page 12345 (Architecture Overview) (nothing was under it) to the trash on \
+             https://example.atlassian.net.\n"
+        );
+
+        // Partial failure prints outcome table and exits non-zero.
+        let (server, api) = setup_subtree_site().await;
+        Mock::given(method("DELETE"))
+            .and(path("/wiki/api/v2/pages/300"))
+            .respond_with(ResponseTemplate::new(403).set_body_string("Forbidden"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let fail_cmd = DeleteCommand {
+            id: "100".to_string(),
+            force: true,
+            dry_run: false,
+            purge: false,
+            draft: false,
+            recursive: true,
+            expect_count: None,
+        };
+        let (result, out) = run_with(&api, fail_cmd, b"").await;
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains("Subtree delete of page 100 did not complete"),
+            "{err}"
+        );
+        assert!(
+            out.contains("300") && out.contains("failed") && out.contains("not tried"),
+            "{out}"
+        );
+        assert_eq!(
+            delete_request_paths(&server).await,
+            ["/wiki/api/v2/pages/300"]
+        );
+
+        // Dry run refusal wraps context cleanly; programmatic purge+recursive guard refuses too.
+        let (_server, trashed_api) = setup_page_in("trashed").await;
+        let dry_refused = DeleteCommand {
+            id: "12345".to_string(),
+            force: false,
+            dry_run: true,
+            purge: false,
+            draft: false,
+            recursive: true,
+            expect_count: None,
+        };
+        let (result, _) = run_with(&trashed_api, dry_refused, b"").await;
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(
+            err.contains("Deleting the subtree of page 12345 would be refused"),
+            "{err}"
+        );
+
+        let conflict_cmd = DeleteCommand {
+            id: "12345".to_string(),
+            force: true,
+            dry_run: false,
+            purge: true,
+            draft: false,
+            recursive: true,
+            expect_count: None,
+        };
+        let (result, _) = run_with(&trashed_api, conflict_cmd, b"").await;
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("cannot be combined"));
     }
 }

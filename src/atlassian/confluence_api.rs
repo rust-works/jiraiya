@@ -156,6 +156,7 @@ mod restrictions;
 mod server_dc;
 mod spaces;
 mod storage;
+mod subtree_delete;
 mod templates;
 mod watchers;
 
@@ -185,6 +186,10 @@ pub(crate) use restrictions::content_noun;
 pub use spaces::{
     NewSpace, SpaceDeletePlan, SpaceUpdateInput, SpaceUpdatePlan, CREATE_SPACE_PATH,
     MAX_SPACE_KEY_LENGTH, MAX_SPACE_NAME_LENGTH, SPACE_DELETE_CONSEQUENCES,
+};
+pub use subtree_delete::{
+    SubtreeDeletePlan, SubtreeDeleteReport, SubtreeIds, SubtreeItem, SubtreeKind, SubtreeNode,
+    SubtreeOutcome, SubtreeResult, SubtreeWording, MAX_SUBTREE_ITEMS, SUBTREE_CLI, SUBTREE_MCP,
 };
 pub use templates::{
     NewTemplate, TemplateDeletePlan, TemplatePage, TemplateUpdateInput, TemplateUpdatePlan,
@@ -1214,6 +1219,8 @@ pub struct RemovalSubject {
     pub status: String,
     /// The version number, when Confluence says.
     pub version: Option<u32>,
+    /// The ID of the space it belongs to, when Confluence says.
+    pub space_id: Option<String>,
     /// The page or folder it sits under, which is not read on Server and Data
     /// Center.
     pub parent: Option<ContentParent>,
@@ -4100,6 +4107,7 @@ impl ConfluenceApi {
             title: item.title.clone(),
             status: item.status.clone().unwrap_or_else(|| "current".to_string()),
             version: item.version.as_ref().map(|version| version.number),
+            space_id: item.space_id.clone(),
             live_doc: item.is_live_doc(),
             parent: item.parent(),
         })

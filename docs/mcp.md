@@ -586,13 +586,21 @@ space's home page, not under its former parent, which Confluence's API no longer
 reports. The result names the parent the page is under, and a dry run says where
 it will go, in `outcome`. `confluence_delete` names the page or folder the page
 was under when it moves it to the trash (not on Server or Data Center); pass
-that ID to `confluence_move` as `target_id` after a restore. Child pages that
-moved up when the page was deleted stay where they are. The `outcome` of a
-`confluence_delete` dry run says where the pages and folders under the page move
-up to (its parent, or the top level of the space), that they are not deleted, and
-that a restore would not move them back; the refusal without `confirm` says that
-they move up. A blog post, a purge of a trashed page, a draft and a delete under
-a Server or Data Center token have no such sentence.
+that ID to `confluence_move` as `target_id` after a restore. Without
+`recursive: true`, child pages and folders that moved up when the page was
+deleted stay where they are: the `outcome` of a `confluence_delete` dry run says
+where they move up to (its parent, or the top level of the space), that they are
+not deleted, and that a restore would not move them back, and the refusal
+without `confirm` says that they move up. A blog post, a purge of a trashed
+page, a draft and a delete under a Server or Data Center token have no such
+sentence. With `recursive: true` (Confluence Cloud only; cannot be combined with
+`purge` or `draft`), `confluence_delete` walks every page and folder under the
+page (at most 500 items; refused whole when any child is not current or is a
+type jiraiya cannot trash, or when the root or a descendant is the space's home
+page): call first with `dry_run: true` to list `items`, `requests` and `count`,
+then pass `confirm: true` and `expected_count` set to `count` to move them to
+the trash leaves first, returning `{root_id, space_key, count, former_parent,
+failure, ids, notes, results}`.
 
 `confluence_status_get`, `confluence_status_list`, `confluence_status_set` and
 `confluence_status_clear` take a page's or blog post's `id` (with `blog: true`,
@@ -657,7 +665,8 @@ edits: check it there before publishing from it (see
 
 With a Server or Data Center personal access token, the label tools, the
 children, space list/get/pages and history tools, `confluence_blog_list`,
-`confluence_delete` and `confluence_blog_delete` (not `draft: true`),
+`confluence_delete` (not `draft: true` or `recursive: true`) and
+`confluence_blog_delete` (not `draft: true`),
 `confluence_comment_delete`, the attachment tools, and
 `confluence_watcher_status`, `confluence_watcher_add` and
 `confluence_watcher_remove` (on a page or space, for yourself) call the v1 REST
@@ -817,6 +826,7 @@ which it waits for, so that what it did is known:
 | `confluence_label_add`                                                     | batches of 20 labels                |
 | `confluence_label_remove`                                                  | labels                              |
 | [`confluence_bulk_*`](#confluence-bulk-changes-confluence_bulk_)           | matches                             |
+| `confluence_delete` with `recursive: true`                                 | pages and folders in the subtree    |
 | `confluence_delete`, `confluence_blog_delete` with `purge: true`           | the move to the trash and the purge |
 | `confluence_attachment_delete` with `purge: true`                          | the move to the trash and the purge |
 
@@ -1499,7 +1509,7 @@ where that call would fail before writing. These read from the site:
 | `jira_bulk_unwatch`             | the issues `keys` names, or `jql` matches                                                                                                                                                                         |
 | `confluence_create`             | the space; the pages that may hold the title; the parent                                                                                                                                                          |
 | `confluence_write`              | the page; for a new title, the space's titles (see [Page Titles](specs/jfm.md#page-titles)); the inline comments, when a commented span changes; the editor's draft                                               |
-| `confluence_delete`             | the page's status                                                                                                                                                                                                 |
+| `confluence_delete`             | the page's status; with `recursive`, the space and every page and folder under the page                                                                                                                           |
 | `confluence_publish`            | the page                                                                                                                                                                                                          |
 | `confluence_set_owner`          | the page; the editor's draft                                                                                                                                                                                      |
 | `confluence_restore`            | the page; with `version`, that version's body, when the page has inline-comment spans, and the inline comments, when the restore changes one, and the editor's draft                                              |
@@ -1572,7 +1582,8 @@ a dry run. `jira_bulk_watch` and `jira_bulk_unwatch` do not: they change only
 the caller's own watch. The same holds of the
 [`confluence_bulk_*`](#confluence-bulk-changes-confluence_bulk_) tools: all but
 `confluence_bulk_watch` and `confluence_bulk_unwatch` require it, and all seven
-require `expected_count`.
+require `expected_count`, as `confluence_delete` with `recursive: true` requires
+`expected_count` (the dry run's `count`).
 
 `confirm` is optional and defaults to `false`, so leaving it out is the same as
 passing `confirm: false`. Without it they return an error such as ``Refusing to
@@ -2015,7 +2026,7 @@ than the cap by that much:
 | `jira_write`                                                                                                      | the first line, such as `Updated PROJ-1.`; the changes listed after it can be cut                         |
 | `jira_comment_edit`, `jira_sprint_create`, `jira_version_create`, `jira_component_create`                         | the first line, the `id`; the content echoed after it can be cut                                          |
 | `jira_worklog_add`, `jira_worklog_update`                                                                         | `status` and the worklog's `id`                                                                           |
-| the `confluence_bulk_*` tools                                                                                     | the report up to `results`: any `failure` and the `ids` by outcome                                        |
+| the `confluence_bulk_*` tools, `confluence_delete` with `recursive`                                               | the report up to `results`: any `failure` and the `ids` by outcome                                        |
 | `confluence_copy`                                                                                                 | all but the finished `task` of a tree copy: the new page, or `task_id` and `failure`                      |
 | `confluence_archive`                                                                                              | all but the finished `task`: `task_id`, `page_ids`, `archived` and any `failure`                          |
 | `jira_move`, `jira_bulk_transition`, `jira_bulk_edit`, `jira_bulk_delete`, `jira_bulk_watch`, `jira_bulk_unwatch` | the report up to `progress.failed_issues`: `task_id`, any `failure` and `processed_issue_ids`             |

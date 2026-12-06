@@ -28,9 +28,10 @@ use crate::atlassian::comment_body::{check_comment_body, render_comment_body_jfm
 use crate::atlassian::confluence_api::{
     former_parent_note, inactive_entry_note, label_names, owner_unchanged_message,
     partition_labels, request_path, version_restore_path, AttachmentDeleteTarget, ConfluenceApi,
-    ContentRemoval, OnReplies, RestrictionSubject, ATTACHMENTS_MCP, BLOG_FLAG_MCP, DELETE_MCP,
-    DOWNLOAD_MCP, LABELS_MCP, LONG_TASK_WAIT_INTERVAL, OWNER_MCP, PUBLISH_MCP, READ_MCP,
-    READ_TO_FILE_MCP, RESTORED_PAGE_PLACE, RESTORE_MCP, WRITE_MCP,
+    ContentRemoval, OnReplies, RestrictionSubject, SubtreeDeletePlan, SubtreeDeleteReport,
+    SubtreeItem, ATTACHMENTS_MCP, BLOG_FLAG_MCP, DELETE_MCP, DOWNLOAD_MCP, LABELS_MCP,
+    LONG_TASK_WAIT_INTERVAL, OWNER_MCP, PUBLISH_MCP, READ_MCP, READ_TO_FILE_MCP,
+    RESTORED_PAGE_PLACE, RESTORE_MCP, SUBTREE_MCP, WRITE_MCP,
 };
 use crate::atlassian::confluence_links::{body_warnings, check_body, LinkWrite};
 use crate::atlassian::confluence_media::{
@@ -330,7 +331,7 @@ pub struct ConfluenceWriteParams {
 }
 
 /// Parameters for the `confluence_delete` tool.
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 pub struct ConfluenceDeleteParams {
     /// Confluence page ID.
     pub id: String,
@@ -349,9 +350,24 @@ pub struct ConfluenceDeleteParams {
     /// `purge`.
     #[serde(default)]
     pub draft: Option<bool>,
-    /// Reads the page and returns what the delete would do, and the requests
-    /// it would send, without deleting anything; fails where the delete would
-    /// be refused. Does not need `confirm`. Defaults to `false`.
+    /// Moves the page and every page and folder under it to the space's trash,
+    /// leaves first, instead of moving its children up (Confluence Cloud
+    /// only). Cannot be combined with `purge` or `draft`. First call with
+    /// `dry_run: true` to list the subtree and obtain `count`, then pass
+    /// `confirm: true` and `expected_count` set to `count`. Defaults to
+    /// `false`.
+    #[serde(default)]
+    pub recursive: bool,
+    /// With `recursive: true`, the `count` returned by `dry_run: true` (root
+    /// page included). Required when `recursive: true` and `dry_run: false`, so
+    /// pages added beneath the root are never trashed unseen; rejected without
+    /// `recursive: true`.
+    #[serde(default)]
+    pub expected_count: Option<usize>,
+    /// Reads the page (and, with `recursive: true`, the whole subtree) and
+    /// returns what the delete would do, and the requests it would send,
+    /// without deleting anything; fails where the delete would be refused.
+    /// Does not need `confirm`. Defaults to `false`.
     #[serde(default)]
     pub dry_run: bool,
 }
@@ -3756,21 +3772,29 @@ impl JiraiyaServer {
 
     /// Tool: delete a Confluence page. Destructive — requires `confirm: true`.
     #[tool(
-        description = "Delete a Confluence page. By default the page is moved to the space's \
-                       trash, from which `confluence_restore` restores it, under the space's \
-                       home page; the result names the page or folder it was under, which the \
-                       trash does not keep. The pages and folders under it are not deleted: \
-                       they move up to its parent, and a restore does not move them back. Set \
-                       `purge: true` to \
-                       delete it permanently instead (requires space admin; a page already in \
-                       the trash can only be purged). A draft that has never been published is \
-                       not deleted but discarded, with `draft: true`: it is deleted permanently \
-                       and does not go to the trash. The unpublished changes of a published page \
-                       cannot be discarded. Requires `confirm: true` to prevent accidental \
-                       deletions. Set `dry_run: true` (no `confirm` needed) to read the page and \
-                       return what the delete would do (`outcome`) and the requests it would send, \
-                       or the reason it would be refused, without deleting anything. Mirrors \
-                       `jiraiya confluence delete --force` (and `--draft`, `--dry-run`).",
+        description = "Delete a Confluence page, alone or with its subtree. By default the \
+                       page is moved to the space's trash, from which `confluence_restore` \
+                       restores it, under the space's home page; the result names the page or \
+                       folder it was under, which the trash does not keep. Without `recursive: \
+                       true`, the pages and folders under it are not deleted: they move up to \
+                       its parent, and a restore does not move them back. With `recursive: true` \
+                       (Confluence Cloud only), every page and folder under the page is moved to \
+                       the trash leaves first (refused whole when the subtree exceeds 500 items \
+                       or holds non-current items such as drafts, or content types jiraiya \
+                       cannot trash; cannot be combined with `purge` or `draft`): first call \
+                       with `dry_run: true` to list every item and get `count`, then pass \
+                       `confirm: true` and `expected_count` set to `count`, returning YAML \
+                       `{root_id, space_key, count, former_parent, failure, ids, notes, results}`. \
+                       Set `purge: true` (single page only) to delete permanently instead \
+                       (requires space admin; a page already in the trash can only be purged). A \
+                       draft that has never been published is not deleted but discarded, with \
+                       `draft: true`: it is deleted permanently and does not go to the trash. \
+                       The unpublished changes of a published page cannot be discarded. Requires \
+                       `confirm: true` to prevent accidental deletions. Set `dry_run: true` (no \
+                       `confirm` needed) to read the page and return what the delete would do \
+                       (`outcome`) and the requests it would send, or the reason it would be \
+                       refused, without deleting anything. Mirrors `jiraiya confluence delete \
+                       --force` (and `--recursive`, `--draft`, `--dry-run`).",
         annotations(
             title = "Delete Confluence page",
             read_only_hint = false,
@@ -3786,7 +3810,12 @@ impl JiraiyaServer {
         let text = run_confluence_delete(&params)
             .await
             .map_err(tool_error_or_cancelled)?;
-        Ok(change_result(params.dry_run, text))
+        Ok(if params.recursive && !params.dry_run {
+            let record = 0..text.find("\nresults:").map_or(text.len(), |at| at + 1);
+            build_record_result(text, record)
+        } else {
+            change_result(params.dry_run, text)
+        })
     }
 
     /// Tool: publish a Confluence draft.
@@ -6566,17 +6595,170 @@ fn confluence_write_dry_run_preview(
 }
 
 async fn run_confluence_delete(params: &ConfluenceDeleteParams) -> Result<String> {
+    let purge = params.purge.unwrap_or(false);
+    let draft = params.draft.unwrap_or(false);
+    if params.recursive {
+        return run_confluence_subtree_delete(params, purge, draft).await;
+    }
+    if params.expected_count.is_some() {
+        anyhow::bail!("`expected_count` is only used with `recursive: true`");
+    }
     delete_or_discard(
         ConfluenceContentType::Page,
         &params.id,
         DeleteOptions {
             confirm: params.confirm,
-            purge: params.purge.unwrap_or(false),
-            draft: params.draft.unwrap_or(false),
+            purge,
+            draft,
             dry_run: params.dry_run,
         },
     )
     .await
+}
+
+/// Checks pre-credential guards, then plans and (unless `dry_run`) executes a
+/// recursive Confluence subtree delete.
+async fn run_confluence_subtree_delete(
+    params: &ConfluenceDeleteParams,
+    purge: bool,
+    draft: bool,
+) -> Result<String> {
+    if !params.confirm && !params.dry_run {
+        anyhow::bail!(
+            "confluence_delete with `recursive: true` moves a page and everything under it to \
+             the trash — pass `confirm: true` (and `expected_count` from `dry_run: true`) to \
+             proceed, or `dry_run: true` to preview the subtree."
+        );
+    }
+    if purge || draft {
+        anyhow::bail!(
+            "`recursive` moves a subtree to the trash and cannot be combined with `purge` or \
+             `draft`"
+        );
+    }
+    if !params.dry_run && params.expected_count.is_none() {
+        anyhow::bail!(
+            "Refusing to delete a subtree without `expected_count`: call `confluence_delete` \
+             with `recursive: true` and `dry_run: true` first, then pass the `count` it returns \
+             so pages added beneath it cannot be trashed unseen."
+        );
+    }
+    let (client, _instance_url) = create_client()?;
+    subtree_delete_yaml(
+        &ConfluenceApi::new(client),
+        &params.id,
+        params.expected_count,
+        params.dry_run,
+    )
+    .await
+}
+
+/// Plans (and, unless `dry_run`, applies) a recursive subtree delete via `api`
+/// and renders the YAML preview or report.
+async fn subtree_delete_yaml(
+    api: &ConfluenceApi,
+    id: &str,
+    expected_count: Option<usize>,
+    dry_run: bool,
+) -> Result<String> {
+    let task = TaskCall::current();
+    let plan = task
+        .read_before_submitting(Box::pin(api.plan_subtree_delete(id, SUBTREE_MCP)))
+        .await
+        .map_err(|err| {
+            if dry_run && err.downcast_ref::<Cancelled>().is_none() {
+                err.context(format!(
+                    "Deleting the subtree of page {id} would be refused"
+                ))
+            } else {
+                err
+            }
+        })?;
+    if dry_run {
+        if let Some(expected) = expected_count {
+            plan.expect_count(expected, SUBTREE_MCP)?;
+        }
+        return subtree_dry_run_yaml(&plan);
+    }
+    task.check_not_cancelled()?;
+    let mut report = Box::pin(api.apply_subtree_delete(&plan, expected_count, SUBTREE_MCP)).await?;
+    task.record(subtree_progress(&report));
+    for result in &mut report.results {
+        if let Some(detail) = &mut result.detail {
+            shorten_reason(detail);
+        }
+    }
+    serde_norway::to_string(&report)
+        .context("Failed to serialize the subtree delete report as YAML")
+}
+
+/// Renders a recursive subtree delete's dry-run preview as YAML.
+fn subtree_dry_run_yaml(plan: &SubtreeDeletePlan) -> Result<String> {
+    #[derive(Serialize)]
+    struct SubtreeDryRun {
+        dry_run: bool,
+        outcome: String,
+        count: usize,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        former_parent: Option<ContentParent>,
+        items: Vec<SubtreeItem>,
+        requests: Vec<DryRunDeleteRequest>,
+    }
+    #[derive(Serialize)]
+    struct DryRunDeleteRequest {
+        method: &'static str,
+        path: String,
+    }
+    let how = if plan.count() > 1 {
+        ", leaves first"
+    } else {
+        " (nothing is under it)"
+    };
+    let note = plan
+        .restore_note(false)
+        .map(|note| format!(" {note}"))
+        .unwrap_or_default();
+    let outcome = format!(
+        "{} would be moved to the trash{how}.{note}",
+        capitalised(&plan.target_phrase())
+    );
+    let requests = plan
+        .removal_paths()?
+        .into_iter()
+        .map(|path| DryRunDeleteRequest {
+            method: "DELETE",
+            path,
+        })
+        .collect();
+    serde_norway::to_string(&SubtreeDryRun {
+        dry_run: true,
+        outcome,
+        count: plan.count(),
+        former_parent: plan.parent.clone(),
+        items: plan.delete_order(),
+        requests,
+    })
+    .context("Failed to serialize dry-run preview as YAML")
+}
+
+/// Request-log note recorded for a recursive subtree delete.
+fn subtree_progress(report: &SubtreeDeleteReport) -> String {
+    let ids = &report.ids;
+    let listed = |ids: &[String]| {
+        if ids.is_empty() {
+            "none".to_string()
+        } else {
+            ids.join(", ")
+        }
+    };
+    format!(
+        "Subtree delete of page {} ({} items). Trashed: {}. Failed: {}. Not tried: {}",
+        report.root_id,
+        report.count,
+        listed(&ids.trashed),
+        listed(&ids.failed),
+        listed(&ids.not_tried)
+    )
 }
 
 /// The flags of a `confluence_delete` or `confluence_blog_delete` call.
@@ -8667,6 +8849,7 @@ mod tests {
             purge: None,
             draft: None,
             dry_run: false,
+            ..Default::default()
         };
         let err = run_confluence_delete(&params).await.unwrap_err();
         assert!(err.to_string().contains("confirm"));
@@ -8690,6 +8873,7 @@ mod tests {
             purge: None,
             draft: None,
             dry_run: false,
+            ..Default::default()
         };
         assert!(run_confluence_delete(&params).await.is_ok());
     }
@@ -8713,6 +8897,7 @@ mod tests {
             purge: Some(true),
             draft: None,
             dry_run: false,
+            ..Default::default()
         };
         assert!(run_confluence_delete(&params).await.is_ok());
     }
@@ -11638,6 +11823,7 @@ mod tests {
                 purge: None,
                 draft: None,
                 dry_run: false,
+                ..Default::default()
             }))
             .await
             .unwrap();
@@ -11654,6 +11840,7 @@ mod tests {
                 purge: None,
                 draft: None,
                 dry_run: false,
+                ..Default::default()
             }))
             .await;
         assert!(result.is_err());
@@ -18386,6 +18573,7 @@ mod tests {
             purge,
             draft: None,
             dry_run: false,
+            ..Default::default()
         };
 
         let text = run_confluence_delete(&params(None)).await.unwrap();
@@ -18421,6 +18609,7 @@ mod tests {
             purge: None,
             draft: Some(true),
             dry_run: false,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -18435,6 +18624,7 @@ mod tests {
             purge: Some(true),
             draft: Some(true),
             dry_run: false,
+            ..Default::default()
         })
         .await
         .unwrap_err();
@@ -18708,6 +18898,7 @@ mod tests {
                 purge: Some(true),
                 draft: None,
                 dry_run: true,
+                ..Default::default()
             }))
             .await
             .unwrap();
@@ -20979,5 +21170,283 @@ mod tests {
         let text = &result.content[0].as_text().unwrap().text;
         assert!(text.contains("message: Why"), "{text}");
         assert!(!text.contains("number:"), "{text}");
+    }
+
+    // ── Subtree delete (`recursive: true`) ─────────────────────────────
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_delete_recursive_guards_run_before_credentials() {
+        let guard = crate::atlassian::auth::test_util::EnvGuard::take();
+        let _home = guard.clear_credentials();
+
+        // Missing confirm: true (checked before credentials and before expected_count).
+        let err = run_confluence_delete(&ConfluenceDeleteParams {
+            id: "100".to_string(),
+            recursive: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("pass `confirm: true`"), "{err}");
+
+        // Conflict with purge / draft.
+        for (purge, draft) in [(Some(true), None), (None, Some(true))] {
+            let err = run_confluence_delete(&ConfluenceDeleteParams {
+                id: "100".to_string(),
+                confirm: true,
+                recursive: true,
+                purge,
+                draft,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("cannot be combined"), "{err}");
+        }
+
+        // Missing expected_count on confirmed call.
+        let err = run_confluence_delete(&ConfluenceDeleteParams {
+            id: "100".to_string(),
+            confirm: true,
+            recursive: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("without `expected_count`"), "{err}");
+
+        // expected_count without recursive: true.
+        let err = run_confluence_delete(&ConfluenceDeleteParams {
+            id: "100".to_string(),
+            confirm: true,
+            expected_count: Some(1),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("only used with `recursive: true`"), "{err}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_delete_recursive_dry_run_and_confirmed_preserve_record_under_cap() {
+        let _lock = env_lock();
+        let srv = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/100"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "100",
+                    "title": "Root",
+                    "status": "current",
+                    "spaceId": "98765",
+                    "parentId": "50",
+                    "parentType": "page"
+                })),
+            )
+            .mount(&srv)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/spaces/98765"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "key": "ENG",
+                    "homepageId": "1"
+                })),
+            )
+            .mount(&srv)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/wiki/api/v2/pages/100/direct-children",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [
+                        {"id": "200", "type": "folder", "title": "Specs", "status": "current"}
+                    ]
+                })),
+            )
+            .mount(&srv)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/wiki/api/v2/folders/200/direct-children",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [
+                        {"id": "300", "type": "page", "title": "Leaf", "status": "current"}
+                    ]
+                })),
+            )
+            .mount(&srv)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/wiki/api/v2/pages/300/direct-children",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": []})),
+            )
+            .mount(&srv)
+            .await;
+        let _env = EnvGuard::set(&srv.uri());
+        let server = make_server();
+
+        // Dry run returns count, items and requests without sending DELETE.
+        let preview = server
+            .confluence_delete(Parameters(ConfluenceDeleteParams {
+                id: "100".to_string(),
+                recursive: true,
+                dry_run: true,
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        let preview_yaml: serde_json::Value =
+            serde_norway::from_str(&result_text(&preview)).unwrap();
+        assert_eq!(preview_yaml["dry_run"], true);
+        assert_eq!(preview_yaml["count"], 3);
+        assert_eq!(preview_yaml["items"][0]["id"], "300");
+        assert_eq!(
+            preview_yaml["requests"][0]["path"],
+            "/wiki/api/v2/pages/300"
+        );
+        assert_eq!(
+            preview_yaml["requests"][1]["path"],
+            "/wiki/api/v2/folders/200"
+        );
+        assert_eq!(
+            preview_yaml["requests"][2]["path"],
+            "/wiki/api/v2/pages/100"
+        );
+        assert!(crate::test_support::writes_sent(&srv).await.is_empty());
+
+        // Dry run with mismatched expected_count fails.
+        let bad_preview = server
+            .confluence_delete(Parameters(ConfluenceDeleteParams {
+                id: "100".to_string(),
+                recursive: true,
+                expected_count: Some(9),
+                dry_run: true,
+                ..Default::default()
+            }))
+            .await;
+        assert!(bad_preview.is_err());
+
+        // Confirmed delete trashes bottom-up and preserves ids/count under a small response cap.
+        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .mount(&srv)
+            .await;
+        let _cap = crate::mcp::truncate::capping::cap_responses_at(20);
+        let done = server
+            .confluence_delete(Parameters(ConfluenceDeleteParams {
+                id: "100".to_string(),
+                confirm: true,
+                recursive: true,
+                expected_count: Some(3),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        let cut = crate::mcp::truncate::capping::cut_answer(&done);
+        assert!(cut.contains("root_id: '100'"), "{cut}");
+        assert!(cut.contains("count: 3"), "{cut}");
+        assert!(cut.contains("- '300'"), "{cut}");
+        assert!(!cut.contains("results:\n"), "{cut}");
+
+        let sent_deletes: Vec<String> = srv
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.method.as_str() == "DELETE")
+            .map(|r| r.url.path().to_string())
+            .collect();
+        assert_eq!(
+            sent_deletes,
+            [
+                "/wiki/api/v2/pages/300",
+                "/wiki/api/v2/folders/200",
+                "/wiki/api/v2/pages/100",
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_delete_recursive_shortens_error_and_handles_cancellation() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/100"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "100", "title": "Root", "status": "current", "spaceId": "98765"
+                })),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/spaces/98765"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"key": "ENG"})),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/wiki/api/v2/pages/100/direct-children",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": []})),
+            )
+            .mount(&server)
+            .await;
+        let long_body = "x".repeat(5000);
+        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/100"))
+            .respond_with(wiremock::ResponseTemplate::new(403).set_body_string(long_body))
+            .mount(&server)
+            .await;
+
+        let api =
+            ConfluenceApi::new(AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap());
+        let yaml = subtree_delete_yaml(&api, "100", Some(1), false)
+            .await
+            .unwrap();
+        let report: serde_json::Value = serde_norway::from_str(&yaml).unwrap();
+        assert_eq!(report["ids"]["failed"], serde_json::json!(["100"]));
+        assert!(report["results"][0]["detail"].as_str().unwrap().len() < 2100);
+
+        // Cancelled while reading drops before submitting.
+        let err = crate::mcp::cancel::with_task_call(
+            TaskCall::with_token(crate::atlassian::interrupt::test_support::cancelled()),
+            subtree_delete_yaml(&api, "100", Some(1), false),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("before anything was submitted"),
+            "{err}"
+        );
+
+        // Dry run refusal wraps context cleanly.
+        let trashed_srv = delete_dry_run_site("trashed").await;
+        let trashed_api =
+            ConfluenceApi::new(AtlassianClient::new(&trashed_srv.uri(), "u@t.com", "tok").unwrap());
+        let dry_err = subtree_delete_yaml(&trashed_api, "12345", None, true)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{dry_err:#}").contains("Deleting the subtree of page 12345 would be refused"),
+            "{dry_err:#}"
+        );
     }
 }

@@ -102,6 +102,7 @@ impl ConfluenceApi {
             title: found.title,
             status: found.status.unwrap_or_else(|| "current".to_string()),
             version: found.version.map(|version| version.number),
+            space_id: None,
             parent: None,
             live_doc: false,
         })
@@ -449,6 +450,7 @@ mod tests {
                 title: "A title".to_string(),
                 status: "current".to_string(),
                 version: Some(3),
+                space_id: None,
                 parent: None,
                 live_doc: false,
             }
