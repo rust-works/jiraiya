@@ -97,7 +97,7 @@ Formulas are not neutralised, so open `csv`, not `plain`, in a spreadsheet. Spli
 `read` merges the tabs around an empty field.
 
 Where the table view is not one table, the rows are as below. A single item is
-what `jira project read`, `jira project role`, `jira sprint read`, `jira version show`, `jira filter
+what `jira project read`, `jira project role`, `jira workflow show`, `jira screen show`, `jira sprint read`, `jira version show`, `jira filter
 show`, `jira bulk status`, `confluence space get`, `confluence space create`,
 `confluence space update`, `confluence folder get`, `confluence whiteboard get`,
 `confluence database get`, `confluence smart-link get`,
@@ -315,6 +315,7 @@ results left, the table ends with a line saying so, and YAML or JSON output has
 | `jira changelog` (entries per issue)                                                | 50                |
 | `jira filter list`, `jira dashboard list`, `jira epic progress`, `jira label list`  | 50                |
 | `jira group search`, `jira group members`                                           | 50                |
+| `jira workflow list`, `jira screen list`                                            | 50                |
 | `jira comment list`                                                                 | 0 (everything)    |
 | `jira user search`, `jira user assignable`                                          | 25                |
 | `confluence search`, `confluence user search`, `confluence group search`            | 25                |
@@ -1809,6 +1810,36 @@ jiraiya jira edit-meta PROJ-123 --search "severity"            # 1. see the issu
 jiraiya jira write PROJ-123 --set-field "Severity=High"        # 2. set it
 ```
 
+### Workflows and screens
+
+Inspect JIRA Cloud workflow graphs (statuses, transitions, transition screens,
+and transition rules) and screen layouts (tabs and ordered fields):
+
+```bash
+jiraiya jira workflow list                                          # list workflows (up to --limit)
+jiraiya jira workflow list --project PROJ --scope global --active
+jiraiya jira workflow list --query "Software" --transitions
+jiraiya jira workflow show "Software Simplified Workflow"           # by name or UUID
+jiraiya jira workflow show --project PROJ --issue-type Task         # mapped workflow for project + type
+
+jiraiya jira screen list                                            # list screens (up to --limit)
+jiraiya jira screen list --query "Default" --scope global
+jiraiya jira screen show 1                                          # all tabs and their fields
+jiraiya jira screen show 1 --project PROJ --tab "Field Tab"         # project-admin check + one tab
+```
+
+Both `workflow` and `screen` are Jira Cloud only and support `table`, `json`,
+`yaml`, `jsonl`, `csv`, and `plain` output. `workflow list` omits transitions
+by default (pass `--transitions` to include them, or use `workflow show` for a
+single workflow's full transition graph); the `TRANSITIONS` column is always
+present in `csv` and `plain` (empty unless `--transitions` is set) and shown in
+`table` only when populated. `workflow show` resolves status references to
+their display names, IDs, and categories and omits visual diagram coordinates.
+`screen show` passes `--project` as `projectKey` so callers with *Administer
+projects* (without global *Administer Jira*) can inspect tabs and fields on a
+project-associated screen; metadata lookup degrades gracefully on `403`.
+Global workflow and screen listings require *Administer Jira*.
+
 ### Boards and sprints
 
 ```bash
@@ -2450,7 +2481,8 @@ These are refused until each gets its Server/Data Center form:
   `field options`, `jql check`, `filter list` and
   `filter list --mine` (Server and Data Center list only favourite filters:
   use `--favourite`), `dashboard` (`list`, `show` and `gadgets`), `group`
-  (`search` and `members`), `project roles` and `project role`, `move` and every
+  (`search` and `members`), `project roles` and `project role`, `workflow`
+  (`list` and `show`), `screen` (`list` and `show`), `move` and every
   `bulk` command (the bulk endpoints are
   Cloud-only, even when the issues are picked with `--jql`).
 - **A field only Cloud lets an edit set**: `link parent`.

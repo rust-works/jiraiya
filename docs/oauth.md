@@ -349,13 +349,16 @@ default set includes these:
 - `manage:jira-configuration`: `GET /rest/api/3/priority/search` (`jira
   priority list`), `GET /rest/api/3/field/{fieldId}/context` with its
   `/option` listing (`jira field options`), `GET /rest/api/3/group/member`
-  (`jira group members`), and `GET /rest/api/3/role` (`jira project roles
-  --global`);
-- `manage:jira-project`: creating, changing, merging and deleting project
-  components and versions, and setting or deleting project entity properties
-  (`jira property set|delete --project`). These are writes, but a token with it
-  can also change
-  projects beyond them.
+  (`jira group members`), `GET /rest/api/3/role` (`jira project roles
+  --global`), and `GET /rest/api/3/workflows/search` with
+  `POST /rest/api/3/workflows` (`jira workflow list` and `jira workflow show`);
+- `manage:jira-project`: `GET /rest/api/3/screens`,
+  `GET /rest/api/3/screens/{screenId}/tabs` and
+  `GET /rest/api/3/screens/{screenId}/tabs/{tabId}/fields` (`jira screen list`
+  and `jira screen show`, read-only), plus creating, changing, merging and
+  deleting project components and versions, and setting or deleting project
+  entity properties (`jira property set|delete --project`). A token with it
+  can also change projects beyond them.
 
 So the token the default login asks for can do more than a read-only use needs.
 To narrow it, name the scopes you want with `--scope` (it replaces the default
