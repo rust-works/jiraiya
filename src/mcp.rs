@@ -13,6 +13,7 @@ pub mod config_tools;
 pub mod confluence_analytics_tools;
 pub mod confluence_blog_tools;
 pub mod confluence_bulk_tools;
+pub mod confluence_content_item_tools;
 pub mod confluence_property_tools;
 pub mod confluence_push_tools;
 pub mod confluence_space_tools;

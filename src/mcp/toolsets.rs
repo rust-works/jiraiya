@@ -355,6 +355,33 @@ pub const TOOLSETS: &[Toolset] = &[
         ],
     },
     Toolset {
+        name: "confluence-whiteboards",
+        description: "Whiteboards",
+        tools: &[
+            "confluence_whiteboard_create",
+            "confluence_whiteboard_get",
+            "confluence_whiteboard_delete",
+        ],
+    },
+    Toolset {
+        name: "confluence-databases",
+        description: "Databases",
+        tools: &[
+            "confluence_database_create",
+            "confluence_database_get",
+            "confluence_database_delete",
+        ],
+    },
+    Toolset {
+        name: "confluence-smart-links",
+        description: "Smart Links (embeds) in the content tree",
+        tools: &[
+            "confluence_smart_link_create",
+            "confluence_smart_link_get",
+            "confluence_smart_link_delete",
+        ],
+    },
+    Toolset {
         name: "confluence-spaces",
         description: "Spaces and their pages",
         tools: &[

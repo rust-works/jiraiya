@@ -337,6 +337,9 @@ Every tool is in at least one toolset.
 | `confluence-labels`       | 3     | Page and blog post labels                                                                                              |
 | `confluence-attachments`  | 5     | Page and blog post attachments                                                                                         |
 | `confluence-folders`      | 4     | Folders                                                                                                                |
+| `confluence-whiteboards`  | 3     | Whiteboards                                                                                                            |
+| `confluence-databases`    | 3     | Databases                                                                                                              |
+| `confluence-smart-links`  | 3     | Smart Links (embeds) in the content tree                                                                               |
 | `confluence-spaces`       | 6     | Spaces and their pages                                                                                                 |
 | `confluence-users`        | 3     | Find Confluence users and groups                                                                                       |
 | `confluence-tasks`        | 3     | Inline tasks                                                                                                           |
@@ -492,7 +495,7 @@ of `account_id` in their output. `jira_notify` calls v2 too, but refuses
 `users`, which it names by account ID. The user guide lists
 [what works on Jira Server and Data Center](user-guide.md#jira-server-and-data-center).
 
-### Confluence (98 tools)
+### Confluence (107 tools)
 
 | Family       | Tools                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 |--------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -505,6 +508,9 @@ of `account_id` in their output. `jira_notify` calls v2 too, but refuses
 | Labels       | `confluence_label_list`, `confluence_label_add`, `confluence_label_remove`                                                                                                                                                                                                                                                                                                                                                                                        |
 | Attachments  | `confluence_attachment_list`, `confluence_attachment_upload`, `confluence_attachment_update`, `confluence_attachment_download`, `confluence_attachment_delete`                                                                                                                                                                                                                                                                                                    |
 | Folders      | `confluence_folder_create`, `confluence_folder_get`, `confluence_folder_delete` (to the trash; children move up to its parent), `confluence_folder_restore` (back under the home page, empty)                                                                                                                                                                                                                                                                     |
+| Whiteboards  | `confluence_whiteboard_create` (`private`, `template_key`, `locale`), `confluence_whiteboard_get` (metadata and ancestors), `confluence_whiteboard_delete` (to the trash; never purges)                                                                                                                                                                                                                                                                           |
+| Databases    | `confluence_database_create` (`private`), `confluence_database_get` (metadata and ancestors), `confluence_database_delete` (to the trash; never purges)                                                                                                                                                                                                                                                                                                           |
+| Smart Links  | `confluence_smart_link_create` (`embed_url`), `confluence_smart_link_get` (metadata, `embed_url` and ancestors), `confluence_smart_link_delete` (to the trash; never purges)                                                                                                                                                                                                                                                                                      |
 | Spaces       | `confluence_space_list`, `confluence_space_get` (description, labels, and what you may do there), `confluence_space_pages`, `confluence_space_create` (`private` for a space only you can see), `confluence_space_update` (`name`, `description`, `homepage_id`; `""` clears description), `confluence_space_delete` (permanent, via long-running task)                                                                                                           |
 | Users        | `confluence_user_search`, `confluence_user_get`                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | Groups       | `confluence_group_search` (names and IDs; restriction tools take either)                                                                                                                                                                                                                                                                                                                                                                                          |
@@ -585,7 +591,8 @@ The same tools, given an `id` that is neither a page's nor a blog post's, name
 what it is: one more request, made only after both have failed to find it. For a
 folder the error points to `confluence_folder_get`, `confluence_folder_delete`,
 `confluence_folder_restore` or `confluence_children`, as the failed tool needs;
-for a whiteboard, database, embed or slide to `confluence_children`; and for an
+for a whiteboard, database or embed to its `get` or `delete` tool or
+`confluence_children`; for a slide to `confluence_children`; and for an
 attachment or comment to the tools that take its ID.
 `confluence_attachment_list`, `confluence_attachment_upload` and the
 `confluence://` resource do so too. See
@@ -1384,6 +1391,9 @@ These tools accept `dry_run`, mirroring the CLI's `--dry-run`: `jira_create`,
 `confluence_restriction_revoke`, `confluence_access_set`,
 `confluence_access_revoke`, `confluence_folder_create`,
 `confluence_folder_delete`, `confluence_folder_restore`,
+`confluence_whiteboard_create`, `confluence_whiteboard_delete`,
+`confluence_database_create`, `confluence_database_delete`,
+`confluence_smart_link_create`, `confluence_smart_link_delete`,
 `confluence_space_create`, `confluence_space_update`, `confluence_space_delete`,
 `confluence_template_create`, `confluence_template_update`,
 `confluence_template_delete`, `confluence_property_set`,
@@ -1402,9 +1412,10 @@ run never needs `confirm`, so the dry run of a delete, a removal, a revoke or a
 bulk change can leave it out.
 
 A delete can send two requests (a purge of a page not yet in the trash moves it
-there first), so the dry run of `confluence_delete`, `confluence_blog_delete`
-and `confluence_folder_delete` returns an `outcome` sentence and a list of
-`requests` instead:
+there first), so the dry run of `confluence_delete`, `confluence_blog_delete`,
+`confluence_folder_delete`, `confluence_whiteboard_delete`,
+`confluence_database_delete` and `confluence_smart_link_delete` returns an
+`outcome` sentence and a list of `requests` instead:
 
 ```yaml
 dry_run: true
@@ -1545,6 +1556,12 @@ where that call would fail before writing. These read from the site:
 | `confluence_folder_create`      | the space; the folders that may hold the title; the parent                                                                                                                                                        |
 | `confluence_folder_delete`      | the folder's status                                                                                                                                                                                               |
 | `confluence_folder_restore`     | the folder; the folders of its space that may hold its title, found by search and under the home page                                                                                                             |
+| `confluence_whiteboard_create`  | the space; the parent                                                                                                                                                                                             |
+| `confluence_whiteboard_delete`  | the whiteboard's status                                                                                                                                                                                           |
+| `confluence_database_create`    | the space; the parent                                                                                                                                                                                             |
+| `confluence_database_delete`    | the database's status                                                                                                                                                                                             |
+| `confluence_smart_link_create`  | the space; the parent                                                                                                                                                                                             |
+| `confluence_smart_link_delete`  | the Smart Link's status                                                                                                                                                                                           |
 | `confluence_space_create`       | spaces matching `key`, to refuse a visible duplicate                                                                                                                                                              |
 | `confluence_space_update`       | the space; any new `homepage_id` page                                                                                                                                                                             |
 | `confluence_space_delete`       | the space                                                                                                                                                                                                         |
@@ -1582,7 +1599,9 @@ which needs none:
   `jira_vote_remove`, `jira_label_remove`, `jira_link_remove`,
   `jira_link_remote_delete`, `jira_worklog_delete`
 - Confluence: `confluence_delete`, `confluence_blog_delete`,
-  `confluence_folder_delete`, `confluence_space_delete`,
+  `confluence_folder_delete`, `confluence_whiteboard_delete`,
+  `confluence_database_delete`, `confluence_smart_link_delete`,
+  `confluence_space_delete`,
   `confluence_template_delete`, `confluence_comment_delete`,
   `confluence_attachment_delete`, `confluence_label_remove`,
   `confluence_watcher_remove`, `confluence_restriction_revoke`,

@@ -2310,6 +2310,15 @@ async fn list_tools_includes_confluence_extensions() -> Result<()> {
         "confluence_folder_get",
         "confluence_folder_delete",
         "confluence_folder_restore",
+        "confluence_whiteboard_create",
+        "confluence_whiteboard_get",
+        "confluence_whiteboard_delete",
+        "confluence_database_create",
+        "confluence_database_get",
+        "confluence_database_delete",
+        "confluence_smart_link_create",
+        "confluence_smart_link_get",
+        "confluence_smart_link_delete",
         "confluence_watcher_list",
     ] {
         assert!(names.contains(&expected), "missing {expected}: {names:?}");
