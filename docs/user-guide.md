@@ -4048,14 +4048,21 @@ The rule is applied when a restriction is granted. Content already restricted fo
 viewing with no `update` restriction naming you is not repaired by another `read`
 grant: grant yourself `update`.
 
-Without `--force`, and with `--dry-run`, `restriction revoke` first reads what
-the content is and whether the restriction is in place on it. Its question and
-result name the content by that type (`folder 23456789`), and a restriction that
-is not in place is said so, with nothing revoked. A page, blog post or folder in
-the trash is refused as such: Confluence keeps its restrictions but does not
-give them, so restore it first. Other content in the trash is answered as
-content that does not exist or that you cannot see. `revoke --force` reads
-neither the content nor the restriction, and calls it `content`.
+Before asking or revoking, and with `--dry-run`, `restriction revoke` reads what
+the content is and its current restrictions (`--force` skips the prompt only).
+Its question and result name the content by that type (`folder 23456789`), and a
+restriction that is not in place is said so, with nothing revoked. A page, blog
+post or folder in the trash is refused as such: Confluence keeps its
+restrictions but does not give them, so restore it first. Other content in the
+trash is answered as content that does not exist or that you cannot see.
+
+On Confluence Cloud, a user or group holding `update` on view-restricted content
+also holds `read`: revoking `read` while `update` is still held either silently
+leaves `read` in place or fails with HTTP 400. When another user or group also
+holds `read` (so the content stays view-restricted), `restriction revoke
+--operation read` refuses and tells you to revoke `update` first (or use
+`confluence access revoke` to remove all access). Revoking `read` from the sole
+holder of `read` still proceeds and lifts the view restriction.
 
 `restriction get` lists the users and groups a page's restrictions name, one per
 row, all of them however long the list. `read` restricts viewing and `update`

@@ -1349,12 +1349,14 @@ These behave as the CLI does:
   `requests` it would send, in order, as `method` and `path`. If a grant fails
   after one to the caller was made, the error says that the caller's stays.
   Content that is missing or in the trash fails the call.
-- `confluence_restriction_revoke` reads what the content is and whether the
-  restriction is in place first. When it is not, nothing is sent, and the
-  result adds `changed: false` and a `message` to `status: ok`. A user is not
-  looked up, so an account ID that names nobody is answered the same way.
+- `confluence_restriction_revoke` reads what the content is and its current
+  restrictions first. When the restriction is not in place, nothing is sent, and
+  the result adds `changed: false` and a `message` to `status: ok`. A user is
+  not looked up, so an account ID that names nobody is answered the same way.
   Content that is missing fails the call, and so does content in the trash,
-  whose restrictions Confluence does not give.
+  whose restrictions Confluence does not give. Revoking `read` from a user or
+  group that also holds `update` on content that would stay view-restricted is
+  refused, telling the caller to revoke `update` first.
 - `confluence_copy` returns the title of the new page. Confluence renames a
   copy whose title is taken, and `requested_title` then gives the one asked for.
   It takes `parent_id` (a page or folder) or `space_key` (the top of a space).
