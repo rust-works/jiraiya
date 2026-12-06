@@ -156,7 +156,9 @@ pub struct ConfluenceSearchParams {
     pub space: Option<String>,
     /// Convenience filter: words in the page title, matched by Confluence's
     /// `title ~` text search — whole words, not parts of words. End a word
-    /// with `*` for a prefix (e.g. `chil*`). ANDed with the other filters
+    /// with `*` for a prefix (e.g. `chil*`). Hyphenated prefix terms (e.g.
+    /// `a-b*`) return nothing because Confluence splits on `-`; search the
+    /// leading word or separate words instead. ANDed with the other filters
     /// when `cql` is not provided.
     #[serde(default)]
     pub title: Option<String>,
@@ -283,8 +285,9 @@ pub struct ConfluenceWriteParams {
     #[serde(default)]
     pub format: Option<String>,
     /// Writes a document whose frontmatter describes another page, site or
-    /// content type, applying only its title and body. Without it such a
-    /// document is refused. Defaults to `false`.
+    /// content type, applying only its title and body. Warns if the body
+    /// carries borrowed `annotation` marks or attachment media from another
+    /// page. Without it such a document is refused. Defaults to `false`.
     #[serde(default)]
     pub allow_mismatch: bool,
     /// Overwrites the page even when it has changed since the `version` in the
@@ -5343,8 +5346,10 @@ impl JiraiyaServer {
                        `minor_edit` (default false) marks the upload as minor. \
                        Fails without uploading if the page already has an attachment with \
                        that name in any case: `confluence_attachment_update` adds a version. \
-                       Returns YAML describing the new attachment. Mirrors \
-                       `jiraiya confluence attachment upload`.",
+                       Returns YAML describing the new attachment (including its media `file_id` \
+                       UUID on Cloud; to embed an uploaded image in JFM, write \
+                       `![alt](){type=file id=<file_id> collection=contentId-<page_id>}`). \
+                       Mirrors `jiraiya confluence attachment upload`.",
         annotations(
             title = "Upload Confluence attachment",
             read_only_hint = false,
@@ -9567,6 +9572,46 @@ mod tests {
         assert!(result.unwrap().starts_with("warning: "));
         assert_eq!(sent[0]["id"], "12345");
         assert_eq!(sent[0]["title"], "New Title");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn run_confluence_write_allow_mismatch_warns_on_borrowed_references() {
+        let _lock = env_lock();
+        for dry_run in [false, true] {
+            let server = wiremock::MockServer::start().await;
+            crate::test_support::mount_title_lookup(&server, "98765", serde_json::json!([])).await;
+            mock_page(&server, "12345").await;
+            wiremock::Mock::given(wiremock::matchers::method("PUT"))
+                .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({})),
+                )
+                .mount(&server)
+                .await;
+            let _env = EnvGuard::set(&server.uri());
+
+            let other = OWN_PAGE.replace("'12345'", "'999'");
+            let content = format!(
+                "---\n{other}\n---\n\n\
+                 [note]{{annotation-id=\"borrowed-ann\" annotation-type=inlineComment}}\n\n\
+                 ![img](){{type=file id=borrowed-file collection=contentId-999}}\n"
+            )
+            .replace("INSTANCE", &server.uri());
+            let output =
+                run_confluence_write("12345", &content, ContentFormat::Jfm, true, false, dry_run)
+                    .await
+                    .unwrap();
+            assert!(
+                output.contains("borrowed-ann") && output.contains("annotation"),
+                "{output}"
+            );
+            assert!(
+                output.contains("borrowed-file")
+                    && output.contains("content 999")
+                    && output.contains("collection=contentId-12345"),
+                "{output}"
+            );
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

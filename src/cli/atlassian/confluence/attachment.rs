@@ -30,6 +30,11 @@ pub struct AttachmentCommand {
 #[derive(Subcommand)]
 pub enum AttachmentSubcommands {
     /// Uploads a file as an attachment to a Confluence page (mirrors the `confluence_attachment_upload` MCP tool).
+    ///
+    /// To embed an uploaded image or video in a page's JFM body, use its media
+    /// `file_id` (printed on Cloud, or from `attachment list <page-id> -o yaml`)
+    /// with `collection=contentId-<page-id>`:
+    /// `![alt](){type=file id=<file_id> collection=contentId-<page-id>}`.
     Upload(UploadCommand),
     /// Uploads a new binary version of an existing attachment (mirrors the `confluence_attachment_update` MCP tool).
     ///
@@ -174,14 +179,24 @@ async fn run_upload(
     Ok(())
 }
 
+/// Formats the confirmation line printed after a successful upload.
+///
+/// Includes `file_id=...` when Confluence returns the media UUID so users can
+/// embed the attachment in JFM without a separate `attachment list -o yaml`.
+fn format_upload_confirmation(attachment: &ConfluenceAttachment, page_id: &str) -> String {
+    let title = terminal::line(&attachment.title);
+    match attachment.file_id.as_deref().filter(|id| !id.is_empty()) {
+        Some(file_id) => format!(
+            "Uploaded {title} (id={}, file_id={file_id}) to page {page_id}.",
+            attachment.id,
+        ),
+        None => format!("Uploaded {title} (id={}) to page {page_id}.", attachment.id),
+    }
+}
+
 /// Prints confirmation after a successful upload.
 fn print_upload_confirmation(attachment: &ConfluenceAttachment, page_id: &str) {
-    safe_println!(
-        "Uploaded {} (id={}) to page {}.",
-        terminal::line(&attachment.title),
-        attachment.id,
-        page_id,
-    );
+    safe_println!("{}", format_upload_confirmation(attachment, page_id));
 }
 
 /// Lists attachments on a Confluence page.
@@ -1792,8 +1807,24 @@ mod tests {
 
     #[test]
     fn print_upload_confirmation_prints() {
-        let attachment = sample_attachment("att-1", "x.txt");
+        let mut attachment = sample_attachment("att-1", "diagram.png");
+        assert_eq!(
+            format_upload_confirmation(&attachment, "12345"),
+            "Uploaded diagram.png (id=att-1, file_id=f-1) to page 12345."
+        );
         print_upload_confirmation(&attachment, "12345");
+
+        attachment.file_id = None;
+        assert_eq!(
+            format_upload_confirmation(&attachment, "12345"),
+            "Uploaded diagram.png (id=att-1) to page 12345."
+        );
+
+        attachment.file_id = Some(String::new());
+        assert_eq!(
+            format_upload_confirmation(&attachment, "12345"),
+            "Uploaded diagram.png (id=att-1) to page 12345."
+        );
     }
 
     #[test]

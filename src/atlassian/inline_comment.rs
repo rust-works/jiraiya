@@ -841,7 +841,7 @@ fn anchor_changes(current: &AdfDocument, new: &AdfDocument) -> AnchorChanges {
 /// order. A line break's marks are left out: JFM has no syntax for them, so a
 /// document read as JFM and written back never keeps them. So is an empty ID,
 /// which anchors no comment.
-fn annotation_ids(doc: &AdfDocument) -> Vec<String> {
+pub(crate) fn annotation_ids(doc: &AdfDocument) -> Vec<String> {
     fn visit(node: &AdfNode, seen: &mut HashSet<String>, out: &mut Vec<String>) {
         let marks = if node.node_type == "hardBreak" {
             None

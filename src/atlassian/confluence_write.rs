@@ -11,7 +11,7 @@
 //! Only [`name_refused_target`] sends a request. Callers read the page, plan
 //! the write against it and send the result themselves.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use anyhow::{bail, Result};
 
@@ -20,6 +20,7 @@ use crate::atlassian::adf_compare::{held_digest, same_body};
 use crate::atlassian::api::{ContentItem, ContentMetadata};
 use crate::atlassian::confluence_api::{ConfluenceApi, ContentTypeHint};
 use crate::atlassian::confluence_links::{body_warnings, check_attributes, LinkWrite};
+use crate::atlassian::confluence_media::borrowed_media_warning;
 use crate::atlassian::confluence_types::{
     check_page_title, ConfluenceContentType, PageStatus, HISTORICAL_STATUS,
 };
@@ -27,6 +28,7 @@ use crate::atlassian::convert::markdown_to_adf;
 use crate::atlassian::document::{
     split_frontmatter, ConfluenceFrontmatter, JfmDocument, JfmFrontmatter,
 };
+use crate::atlassian::inline_comment::annotation_ids;
 
 /// Frontmatter keys a `type: confluence` document may carry.
 pub(crate) const FRONTMATTER_KEYS: [&str; 10] = [
@@ -471,6 +473,19 @@ pub fn plan_page_write(
              and body are applied",
             mismatches.join("; ")
         ));
+        let other_site = !frontmatter.instance().trim().is_empty()
+            && !same_site(frontmatter.instance(), instance_url);
+        let current_body = current
+            .body_adf
+            .as_ref()
+            .and_then(|value| serde_json::from_value::<AdfDocument>(value.clone()).ok());
+        plan.warnings.extend(borrowed_reference_warnings(
+            &content.adf,
+            current_body.as_ref(),
+            page_id,
+            target,
+            other_site,
+        ));
     } else if let JfmFrontmatter::Confluence(frontmatter) = frontmatter {
         check_metadata(frontmatter, &content.present, page_id, current)?;
         match check_version(frontmatter, target, page_id, base_version, on_stale)? {
@@ -509,6 +524,62 @@ pub fn plan_page_write(
     plan.unchanged = unchanged(&plan, content, current);
 
     Ok(plan)
+}
+
+/// Warnings for references in `body` that appear borrowed from another page or
+/// site when writing under `--allow-mismatch`: `annotation` marks (inline
+/// comment anchors) not present in `current_body`, and stored attachment media
+/// not belonging to `target` `page_id` (or any stored attachment media when
+/// `other_site` is true).
+///
+/// When `current_body` is `None` (as in an offline dry run), every `annotation`
+/// mark in `body` is reported.
+pub(crate) fn borrowed_reference_warnings(
+    body: &AdfDocument,
+    current_body: Option<&AdfDocument>,
+    page_id: &str,
+    target: ConfluenceContentType,
+    other_site: bool,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+
+    let current_annotations: HashSet<String> = current_body
+        .map(annotation_ids)
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    let borrowed_annotations: Vec<String> = annotation_ids(body)
+        .into_iter()
+        .filter(|id| !current_annotations.contains(id))
+        .collect();
+    if !borrowed_annotations.is_empty() {
+        let on_target = if current_body.is_some() {
+            format!(" not on {target} {page_id}")
+        } else {
+            String::new()
+        };
+        let warning = match borrowed_annotations.as_slice() {
+            [only] => format!(
+                "the body carries an `annotation` mark (id \"{only}\"){on_target}; it may belong \
+                 to another page's inline comment — remove its `annotation-id` span if it does \
+                 not belong here"
+            ),
+            [first, ..] => format!(
+                "the body carries {} `annotation` marks (first id \"{first}\"){on_target}; they \
+                 may belong to another page's inline comments — remove their `annotation-id` \
+                 spans if they do not belong here",
+                borrowed_annotations.len()
+            ),
+            [] => unreachable!(),
+        };
+        warnings.push(warning);
+    }
+
+    if let Some(media_warning) = borrowed_media_warning(body, target, page_id, other_site) {
+        warnings.push(media_warning);
+    }
+
+    warnings
 }
 
 /// Says that a write to the `content_type` `id` was skipped because it would
@@ -2117,5 +2188,143 @@ mod tests {
             plan.skipped_warnings.last().map(String::as_str),
             Some("draft warning")
         );
+    }
+
+    #[test]
+    fn allow_mismatch_warns_on_borrowed_annotations_and_media() {
+        let mut target = page();
+        target.body_adf = Some(
+            serde_json::to_value(
+                markdown_to_adf("[kept]{annotation-id=\"keep-1\" annotation-type=inlineComment}\n")
+                    .unwrap(),
+            )
+            .unwrap(),
+        );
+
+        let doc = PageContent::from_document(
+            "---\ntype: confluence\ninstance: https://org.atlassian.net\npage_id: '99999'\ntitle: Borrowed\nspace_key: ENG\n---\n\n\
+             [kept]{annotation-id=\"keep-1\" annotation-type=inlineComment} and \
+             [one]{annotation-id=\"from-other-1\" annotation-type=inlineComment} and \
+             [two]{annotation-id=\"from-other-2\" annotation-type=inlineComment}\n\n\
+             ![img](){type=file id=file-1 collection=contentId-99999}\n\n\
+             ![own](){type=file id=file-own collection=contentId-12345}\n",
+        )
+        .unwrap();
+
+        let plan = plan_page_write(
+            &doc,
+            "12345",
+            &target,
+            SITE,
+            OnMismatch::Allow,
+            OnStaleVersion::Refuse(None),
+        )
+        .unwrap();
+        assert_eq!(plan.warnings.len(), 3, "{:?}", plan.warnings);
+        assert!(plan.warnings[0].contains("does not describe page 12345"));
+        assert!(
+            plan.warnings[1]
+                .contains("2 `annotation` marks (first id \"from-other-1\") not on page 12345"),
+            "{}",
+            plan.warnings[1]
+        );
+        assert!(
+            plan.warnings[2].contains("file-1")
+                && plan.warnings[2].contains("content 99999")
+                && !plan.warnings[2].contains("file-own"),
+            "{}",
+            plan.warnings[2]
+        );
+        assert!(
+            plan.skipped_warnings.is_empty(),
+            "{:?}",
+            plan.skipped_warnings
+        );
+    }
+
+    #[test]
+    fn allow_mismatch_single_borrowed_annotation_and_offline_mode() {
+        let body = markdown_to_adf(
+            "[one]{annotation-id=\"ann-1\" annotation-type=inlineComment}\n\n\
+             ![img](){type=file id=file-1 collection=contentId-99999}\n",
+        )
+        .unwrap();
+
+        // Online (with current body lacking ann-1): mentions "not on page 12345".
+        let current = markdown_to_adf("Plain target body\n").unwrap();
+        let online = borrowed_reference_warnings(
+            &body,
+            Some(&current),
+            "12345",
+            ConfluenceContentType::Page,
+            false,
+        );
+        assert_eq!(online.len(), 2, "{online:?}");
+        assert!(
+            online[0].contains("an `annotation` mark (id \"ann-1\") not on page 12345"),
+            "{}",
+            online[0]
+        );
+
+        // Offline (no current body): omits "not on page 12345".
+        let offline =
+            borrowed_reference_warnings(&body, None, "12345", ConfluenceContentType::Page, false);
+        assert_eq!(offline.len(), 2, "{offline:?}");
+        assert!(
+            offline[0].contains("an `annotation` mark (id \"ann-1\"); it may belong"),
+            "{}",
+            offline[0]
+        );
+    }
+
+    #[test]
+    fn allow_mismatch_without_borrowed_references_adds_no_extra_warning() {
+        let mut target = page();
+        target.body_adf = Some(serde_json::to_value(markdown_to_adf("Plain\n").unwrap()).unwrap());
+
+        let doc = PageContent::from_document(
+            "---\ntype: confluence\ninstance: https://org.atlassian.net\npage_id: '99999'\ntitle: Clean\nspace_key: ENG\n---\n\n\
+             Just text and ![ext](https://example.com/pic.png)\n",
+        )
+        .unwrap();
+
+        let plan = plan_page_write(
+            &doc,
+            "12345",
+            &target,
+            SITE,
+            OnMismatch::Allow,
+            OnStaleVersion::Refuse(None),
+        )
+        .unwrap();
+        assert_eq!(plan.warnings.len(), 1, "{:?}", plan.warnings);
+        assert!(plan.warnings[0].contains("does not describe page 12345"));
+    }
+
+    #[test]
+    fn allow_mismatch_cross_site_warns_even_when_numeric_page_id_matches() {
+        let target = page();
+        let doc = PageContent::from_document(
+            "---\ntype: confluence\ninstance: https://other.atlassian.net\npage_id: '12345'\ntitle: Cross-site\nspace_key: ENG\n---\n\n\
+             ![img](){type=file id=file-1 collection=contentId-12345}\n",
+        )
+        .unwrap();
+
+        let plan = plan_page_write(
+            &doc,
+            "12345",
+            &target,
+            SITE,
+            OnMismatch::Allow,
+            OnStaleVersion::Refuse(None),
+        )
+        .unwrap();
+        assert_eq!(plan.warnings.len(), 2, "{:?}", plan.warnings);
+        assert!(
+            plan.warnings[1].contains("another site"),
+            "{}",
+            plan.warnings[1]
+        );
+        assert!(plan.warnings[1].contains("file-1"), "{}", plan.warnings[1]);
     }
 }

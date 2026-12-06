@@ -397,7 +397,7 @@ Options:
       --filename <FILENAME>  Override the filename used in Confluence (defaults to the local basename). A name the page already has, in any case, is refused: use `attachment update` to add a version
       --comment <COMMENT>    Optional version comment recorded with the upload
       --minor-edit           Marks the upload as a minor edit
-  -h, --help                 Print help
+  -h, --help                 Print help (see more with '--help')
 
 
 ================================================================================
@@ -606,7 +606,7 @@ Arguments:
 
 Options:
       --format <FORMAT>         Input format [default: jfm] [possible values: jfm, adf]
-      --allow-mismatch          Writes a document that describes a page, another blog post or another site, applying only its title and body
+      --allow-mismatch          Writes a document that describes a page, another blog post or another site, applying only its title and body. Warns if the body carries borrowed `annotation` marks or attachment media from other content
       --ignore-version          Overwrites the blog post even when it has changed since the version the document was read at
       --detach-comments         Writes a body that drops the highlight of open inline comments, detaching them from the text. Without it such a write is refused
       --unlink-media            Writes a body holding media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`) as `UNKNOWN_ATTACHMENT`, unlinking them. Unchanged media already on the blog post keeps its reference from storage format without this flag; any other unknown media is refused without it
@@ -1897,7 +1897,7 @@ Usage: search [OPTIONS]
 Options:
       --cql <CQL>          Raw CQL query string (e.g., "space = ENG AND title ~ 'architecture'"). Cannot be combined with the filter flags
       --space <SPACE>      Filter by space key. Also takes a URL in the space
-      --title <TITLE>      Filter by words in the title. Confluence's `title ~` text search matches whole words, not parts of words; end a word with `*` for a prefix (e.g. `chil*`)
+      --title <TITLE>      Filter by words in the title. Confluence's `title ~` text search matches whole words, not parts of words; end a word with `*` for a prefix (e.g. `chil*`). Hyphenated prefix terms (e.g. `a-b*`) return nothing because Confluence splits on `-`; search the leading word or separate words instead
       --text <TEXT>        Filter by words anywhere in the title, body or labels (Confluence's `text ~` full-text search)
       --type <TYPE>        Content types to find, comma-separated (e.g. `page,blogpost`; also `attachment`, `comment`, `folder`, `space`). Default: `page`
       --excerpt <EXCERPT>  Excerpt shown with each hit: the text around the match, the start of the indexed text, or none [default: highlight] [possible values: highlight, indexed, none]
@@ -2708,7 +2708,7 @@ Arguments:
 
 Options:
       --format <FORMAT>         Input format [default: jfm] [possible values: jfm, adf]
-      --allow-mismatch          Writes a document that describes another page, site or content type, applying only its title and body
+      --allow-mismatch          Writes a document that describes another page, site or content type, applying only its title and body. Warns if the body carries borrowed `annotation` marks or attachment media from another page
       --ignore-version          Overwrites the page even when it has changed since the document was read: it is at another version or, for a live doc, no longer has the content of the document's `digest`
       --detach-comments         Writes a body that drops the highlight of open inline comments, detaching them from the text. Without it such a write is refused
       --unlink-media            Writes a body holding media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`) as `UNKNOWN_ATTACHMENT`, unlinking them. Unchanged media already on the page keeps its reference from storage format without this flag; any other unknown media is refused without it

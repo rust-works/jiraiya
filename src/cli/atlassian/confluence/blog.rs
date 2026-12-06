@@ -420,7 +420,8 @@ pub struct WriteBlogCommand {
     pub format: ContentFormat,
 
     /// Writes a document that describes a page, another blog post or another
-    /// site, applying only its title and body.
+    /// site, applying only its title and body. Warns if the body carries
+    /// borrowed `annotation` marks or attachment media from other content.
     #[arg(long)]
     pub allow_mismatch: bool,
 

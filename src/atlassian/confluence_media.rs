@@ -375,6 +375,44 @@ fn list(items: &[String]) -> String {
     }
 }
 
+/// Warns when `body`, written to `target` `page_id` under `--allow-mismatch`,
+/// carries stored attachment media that does not belong to `page_id` (or any
+/// stored attachment media when `other_site` is true).
+///
+/// External media (`type=external`) and `UNKNOWN_MEDIA_ID` (handled separately
+/// by [`check_unknown_media`]) are ignored.
+pub(crate) fn borrowed_media_warning(
+    body: &AdfDocument,
+    target: ConfluenceContentType,
+    page_id: &str,
+    other_site: bool,
+) -> Option<String> {
+    let borrowed: Vec<String> = media_of(body)
+        .stored
+        .into_iter()
+        .filter(|file| other_site || file.content.as_deref() != Some(page_id))
+        .map(|file| file.describe())
+        .collect();
+    if borrowed.is_empty() {
+        return None;
+    }
+    let items = list(&borrowed);
+    if other_site {
+        Some(format!(
+            "the body references attachment media from another site ({items}); those file IDs \
+             will not resolve on this site — upload the files to {target} {page_id} and update \
+             their `id` and `collection=contentId-{page_id}`"
+        ))
+    } else {
+        Some(format!(
+            "the body references attachment media not attached to {target} {page_id} ({items}); \
+             Confluence links to them where they live (they vanish if removed there and require \
+             view access to that content) — upload copies to {target} {page_id} and update their \
+             `id` and `collection=contentId-{page_id}` to own them"
+        ))
+    }
+}
+
 /// Checks `body`, which `write` sends to Confluence, for media whose
 /// attachment Confluence cannot find and, for a create, media that names any
 /// stored file (see the [module docs](self)).
@@ -2875,5 +2913,46 @@ mod tests {
         )
         .await
         .is_err());
+    }
+
+    #[test]
+    fn borrowed_media_warning_reports_only_foreign_or_cross_site_media() {
+        let own_media = AdfDocument::from_json_str(
+            r#"{"version":1,"type":"doc","content":[{"type":"mediaSingle","attrs":{"layout":"center"},"content":[{"type":"media","attrs":{"type":"file","id":"uuid-own","collection":"contentId-22222"}}]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            borrowed_media_warning(&own_media, ConfluenceContentType::Page, "22222", false),
+            None
+        );
+
+        // Same numeric page_id on another site still warns.
+        let cross_site =
+            borrowed_media_warning(&own_media, ConfluenceContentType::Page, "22222", true).unwrap();
+        assert!(cross_site.contains("another site"), "{cross_site}");
+        assert!(cross_site.contains("uuid-own"), "{cross_site}");
+        assert!(
+            cross_site.contains("collection=contentId-22222"),
+            "{cross_site}"
+        );
+
+        // Media from another page on the same site warns with its source content ID.
+        let foreign = AdfDocument::from_json_str(
+            r#"{"version":1,"type":"doc","content":[
+                {"type":"mediaSingle","attrs":{"layout":"center"},"content":[{"type":"media","attrs":{"type":"file","id":"uuid-a","collection":"contentId-11111"}}]},
+                {"type":"paragraph","content":[{"type":"mediaInline","attrs":{"id":"uuid-b","collection":"contentId-11111"}}]},
+                {"type":"mediaSingle","attrs":{"layout":"center"},"content":[{"type":"media","attrs":{"type":"external","url":"https://example.com/pic.png"}}]},
+                {"type":"mediaSingle","attrs":{"layout":"center"},"content":[{"type":"media","attrs":{"type":"file","id":"UNKNOWN_MEDIA_ID","collection":""}}]}
+            ]}"#,
+        )
+        .unwrap();
+        let warning =
+            borrowed_media_warning(&foreign, ConfluenceContentType::Page, "22222", false).unwrap();
+        assert!(warning.contains("2 media"), "{warning}");
+        assert!(warning.contains("uuid-a"), "{warning}");
+        assert!(warning.contains("uuid-b"), "{warning}");
+        assert!(warning.contains("content 11111"), "{warning}");
+        assert!(warning.contains("collection=contentId-22222"), "{warning}");
+        assert!(!warning.contains("UNKNOWN_MEDIA_ID"), "{warning}");
     }
 }

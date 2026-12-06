@@ -191,7 +191,9 @@ pub struct ConfluenceBlogWriteParams {
     pub format: Option<String>,
     /// Writes a document whose frontmatter describes other content (a page,
     /// another blog post or another site), applying only its title and body.
-    /// Without it such a document is refused. Defaults to `false`.
+    /// Warns if the body carries borrowed `annotation` marks or attachment
+    /// media from other content. Without it such a document is refused.
+    /// Defaults to `false`.
     #[serde(default)]
     pub allow_mismatch: bool,
     /// Overwrites the blog post even when it has changed since the `version`
