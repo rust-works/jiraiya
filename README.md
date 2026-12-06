@@ -147,7 +147,7 @@ jiraiya --profile work jira read PROJ-1
 
 To target a different instance for one command without switching profile,
 pass `--instance <URL>` (or set `JIRAIYA_INSTANCE`). It is accepted by
-`jira`, `confluence`, `search` and `auth status`. With a profile selected by
+`jira`, `confluence`, `search`, `activity` and `auth status`. With a profile selected by
 `--profile` or `JIRAIYA_PROFILE`, the credentials and the site come from the
 profile alone: exported `ATLASSIAN_*` variables and `JIRAIYA_INSTANCE` are
 ignored, and `--instance` must be a site of the profile's credentials.
@@ -160,15 +160,16 @@ rules.
 The [user guide](docs/user-guide.md) covers each command; `jiraiya help-all`
 prints every flag.
 
-| Command      | Purpose                                                          |
-|--------------|------------------------------------------------------------------|
-| `jira`       | Issues, search, transitions, comments, links, agile, fields, ... |
-| `confluence` | Pages, search, comments, labels, attachments, spaces, ...        |
-| `search`     | Combined full-text search across Jira and Confluence in one call |
-| `convert`    | Offline JFM ↔ ADF conversion                                     |
-| `auth`       | `login`, `logout`, `status`                                      |
-| `log`        | Search the local request log; `log prune` trims it               |
-| `resources`  | Print embedded reference material, such as the JFM spec          |
+| Command      | Purpose                                                               |
+|--------------|-----------------------------------------------------------------------|
+| `jira`       | Issues, search, transitions, comments, links, agile, fields, ...      |
+| `confluence` | Pages, search, comments, labels, attachments, spaces, ...             |
+| `search`     | Combined full-text search across Jira and Confluence in one call      |
+| `activity`   | Standup / user activity report across Jira and Confluence (`standup`) |
+| `convert`    | Offline JFM ↔ ADF conversion                                          |
+| `auth`       | `login`, `logout`, `status`                                           |
+| `log`        | Search the local request log; `log prune` trims it                    |
+| `resources`  | Print embedded reference material, such as the JFM spec               |
 
 ### Jira
 
@@ -315,8 +316,9 @@ Claude Desktop (`~/Library/Application Support/Claude/claude_desktop_config.json
 on macOS, `%APPDATA%\Claude\claude_desktop_config.json` on Windows) takes the
 same `mcpServers` block.
 
-The server exposes `jira_*` and `confluence_*` tools, `atlassian_auth_status`,
-`atlassian_convert` and `log_search`, plus the resources
+The server exposes `jira_*` and `confluence_*` tools, `atlassian_search`,
+`atlassian_activity`, `atlassian_auth_status`, `atlassian_convert` and
+`log_search`, plus the resources
 `jira://issue/{key}`, `confluence://page/{id}` and `jiraiya://specs/jfm`.
 Destructive tools require `confirm: true`. See [docs/mcp.md](docs/mcp.md) for
 the tool catalogue, resources, settings and troubleshooting.
