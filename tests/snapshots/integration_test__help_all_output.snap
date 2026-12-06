@@ -302,6 +302,7 @@ Commands:
   list      Lists attachments on a Confluence page (mirrors the `confluence_attachment_list` MCP tool)
   download  Downloads an attachment binary by ID (mirrors the `confluence_attachment_download` MCP tool)
   delete    Deletes an attachment by ID (mirrors the `confluence_attachment_delete` MCP tool)
+  restore   Restores a trashed attachment by ID (mirrors the `confluence_attachment_restore` MCP tool)
   help      Print this message or the help of the given subcommand(s)
 
 Options:
@@ -359,6 +360,23 @@ Options:
       --limit <LIMIT>    Maximum number of attachments to return per page (1-250), 0 for every attachment [default: 25]
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya confluence attachment restore - Restores a trashed attachment by ID (mirrors the `confluence_attachment_restore` MCP tool)
+
+Restores a trashed attachment by ID (mirrors the `confluence_attachment_restore` MCP tool)
+
+Usage: restore [OPTIONS] <ATTACHMENT_ID>
+
+Arguments:
+  <ATTACHMENT_ID>  Attachment ID of an attachment in the trash
+
+Options:
+      --force    Skips the confirmation prompt
+      --dry-run  Shows what would be sent without restoring. Makes the restore's checks: reads the attachment and checks for a filename clash on its owning content
+  -h, --help     Print help (see more with '--help')
 
 
 ================================================================================

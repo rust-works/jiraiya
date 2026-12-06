@@ -31,6 +31,7 @@ use crate::atlassian::confluence_task::{
 use crate::atlassian::confluence_types::{
     check_page_title,
     parse_version_date,
+    AttachmentRestore,
     BlogPostSummary,
     BlogPostSummaryPage,
     ChildPage,
@@ -7335,6 +7336,97 @@ impl ConfluenceApi {
     /// needed by [`ConfluenceApi::download_attachment_bytes`].
     pub async fn get_attachment(&self, attachment_id: &str) -> Result<ConfluenceAttachment> {
         Ok(self.get_attachment_entry(attachment_id).await?.into())
+    }
+
+    /// Reads attachment `attachment_id` for a restore from the trash, and
+    /// returns the request. Anything but a trashed attachment is refused, and
+    /// so is one whose filename another current attachment on the same content
+    /// has taken since (ignoring case).
+    pub async fn plan_attachment_restore(&self, attachment_id: &str) -> Result<AttachmentRestore> {
+        self.require_cloud(
+            "Restoring a Confluence attachment from the trash",
+            Gap::V1Form,
+        )?;
+        let entry = self
+            .get_attachment_entry(attachment_id)
+            .await
+            .map_err(|err| {
+                if is_not_found(&err) {
+                    anyhow::anyhow!(
+                        "Attachment {attachment_id} does not exist, or you cannot see it"
+                    )
+                } else {
+                    err.context(format!("Failed to fetch attachment {attachment_id}"))
+                }
+            })?;
+        let status = entry.status.as_deref().unwrap_or("current");
+        if status != "trashed" {
+            anyhow::bail!(
+                "Attachment {attachment_id} ({}) is {status}, not in the trash: only a trashed \
+                 attachment can be restored from it",
+                entry.title
+            );
+        }
+        let owner = entry
+            .owner()
+            .map(|(collection, id)| (collection, id.to_string()));
+        let holder = owner.as_ref().map(|(collection, id)| match *collection {
+            "pages" => format!("page {id}"),
+            "blogposts" => format!("blog post {id}"),
+            _ => format!("custom content {id}"),
+        });
+        if let Some((collection, owner_id)) = &owner {
+            let wanted = entry.title.to_lowercase();
+            let existing = self.content_attachments(collection, owner_id).await?;
+            if let Some(other) = existing
+                .iter()
+                .find(|a| a.id != entry.id && a.title.to_lowercase() == wanted)
+            {
+                let where_text = holder.as_deref().unwrap_or(owner_id);
+                anyhow::bail!(
+                    "Attachment {attachment_id} was not restored from the trash: attachment {} \
+                     on {where_text} is already named {:?}. Confluence matches attachment names \
+                     without regard to case: rename or delete that attachment first",
+                    other.id,
+                    other.title
+                );
+            }
+        }
+        let version = entry.version.as_ref().map_or(1, |v| v.number);
+        Ok(AttachmentRestore {
+            attachment: entry.into(),
+            holder,
+            version: version.saturating_add(1),
+        })
+    }
+
+    /// Restores attachment `attachment_id` from the trash, and returns it as
+    /// it is afterwards.
+    ///
+    /// The attachment is read first, and the restore is refused as
+    /// [`Self::plan_attachment_restore`] refuses it, so one restored meanwhile
+    /// is not sent a second request.
+    pub async fn restore_attachment(&self, attachment_id: &str) -> Result<ConfluenceAttachment> {
+        self.require_cloud(
+            "Restoring a Confluence attachment from the trash",
+            Gap::V1Form,
+        )?;
+        let restore = self.plan_attachment_restore(attachment_id).await?;
+        let response = self
+            .client
+            .put_json(&self.content_url(attachment_id)?, &restore.body())
+            .await
+            .context("Failed to send Confluence attachment restore request")?;
+        AtlassianClient::ensure_success(response)
+            .await
+            .with_context(|| {
+                format!("Failed to restore attachment {attachment_id} from the trash")
+            })?;
+        self.get_attachment(attachment_id).await.with_context(|| {
+            format!(
+                "Attachment {attachment_id} was restored from the trash, but could not be read back"
+            )
+        })
     }
 
     /// The v2 attachment record behind [`Self::get_attachment`].
@@ -19658,6 +19750,362 @@ mod tests {
         }
         let err = ContentRemoval::plan_attachment("att-1", Some("trashed"), false).unwrap_err();
         assert!(err.to_string().contains("already in the trash"), "{err}");
+    }
+
+    // ── attachment restore (issue rust-works/jiraiya#510) ─────────────
+
+    fn trashed_attachment_json(id: &str, title: &str, version: Option<u32>) -> serde_json::Value {
+        let mut obj = serde_json::json!({
+            "id": id,
+            "title": title,
+            "status": "trashed",
+            "mediaType": "text/plain",
+            "fileSize": 12,
+            "downloadLink": format!("/download/attachments/12345/{title}"),
+            "pageId": "12345",
+        });
+        if let Some(n) = version {
+            obj["version"] = serde_json::json!({"number": n});
+        }
+        obj
+    }
+
+    #[tokio::test]
+    async fn a_trashed_attachment_is_restored_with_a_v1_update() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/attachments/att-1"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(trashed_attachment_json(
+                    "att-1",
+                    "diagram.png",
+                    Some(3),
+                )),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/attachments/att-1"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "att-1",
+                    "title": "diagram.png",
+                    "status": "current",
+                    "mediaType": "image/png",
+                    "fileSize": 12,
+                    "version": {"number": 4},
+                    "pageId": "12345"
+                })),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/wiki/api/v2/pages/12345/attachments",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": []})),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/wiki/rest/api/content/att-1"))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "id": "att-1",
+                "type": "attachment",
+                "status": "current",
+                "title": "diagram.png",
+                "version": {"number": 4},
+            })))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let api =
+            ConfluenceApi::new(AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap());
+        let restored = api.restore_attachment("att-1").await.unwrap();
+        assert_eq!(restored.id, "att-1");
+        assert_eq!(restored.title, "diagram.png");
+        assert_eq!(restored.version, Some(4));
+        assert_eq!(restored.page_id.as_deref(), Some("12345"));
+    }
+
+    #[tokio::test]
+    async fn an_attachment_that_is_not_trashed_is_never_sent_a_restore() {
+        for status in [Some("current"), None] {
+            let server = wiremock::MockServer::start().await;
+            let mut body = serde_json::json!({
+                "id": "att-1",
+                "title": "diagram.png",
+                "pageId": "12345"
+            });
+            if let Some(s) = status {
+                body["status"] = serde_json::json!(s);
+            }
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path("/wiki/api/v2/attachments/att-1"))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(body))
+                .mount(&server)
+                .await;
+
+            let api =
+                ConfluenceApi::new(AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap());
+            let err = api.restore_attachment("att-1").await.unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("Attachment att-1 (diagram.png) is current, not in the trash"),
+                "{err}"
+            );
+            let puts: Vec<_> = server
+                .received_requests()
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|r| r.method.as_str() == "PUT")
+                .collect();
+            assert!(puts.is_empty(), "expected no PUT for status={status:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_missing_attachment_restore_names_the_attachment() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/attachments/att-404"))
+            .respond_with(wiremock::ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+
+        let api =
+            ConfluenceApi::new(AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap());
+        let err = api.plan_attachment_restore("att-404").await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Attachment att-404 does not exist, or you cannot see it"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_attachment_read_during_restore_preserves_context() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/attachments/att-500"))
+            .respond_with(wiremock::ResponseTemplate::new(500).set_body_string("oops"))
+            .mount(&server)
+            .await;
+
+        let api =
+            ConfluenceApi::new(AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap());
+        let err = api.plan_attachment_restore("att-500").await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Failed to fetch attachment att-500"),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_attachment_whose_filename_is_taken_is_not_restored() {
+        for (owner_field, collection, label) in [
+            ("pageId", "pages", "page 12345"),
+            ("blogPostId", "blogposts", "blog post 12345"),
+            ("customContentId", "custom-content", "custom content 12345"),
+        ] {
+            let server = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path("/wiki/api/v2/attachments/att-1"))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({
+                        "id": "att-1",
+                        "title": "diagram.png",
+                        "status": "trashed",
+                        "version": {"number": 1},
+                        owner_field: "12345"
+                    }),
+                ))
+                .mount(&server)
+                .await;
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(format!(
+                    "/wiki/api/v2/{collection}/12345/attachments"
+                )))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({
+                        "results": [
+                            {"id": "att-2", "title": "DIAGRAM.PNG"}
+                        ]
+                    }),
+                ))
+                .mount(&server)
+                .await;
+
+            let api =
+                ConfluenceApi::new(AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap());
+            let err = api.restore_attachment("att-1").await.unwrap_err();
+            let msg = err.to_string();
+            assert!(msg.contains("attachment att-2"), "{msg}");
+            assert!(msg.contains(label), "{msg}");
+            assert!(msg.contains("\"DIAGRAM.PNG\""), "{msg}");
+            let puts: Vec<_> = server
+                .received_requests()
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|r| r.method.as_str() == "PUT")
+                .collect();
+            assert!(puts.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_attachment_without_owner_or_version_is_restored_at_version_two() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/attachments/att-9"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "att-9",
+                    "title": "notes.txt",
+                    "status": "trashed"
+                })),
+            )
+            .mount(&server)
+            .await;
+
+        let api =
+            ConfluenceApi::new(AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap());
+        let plan = api.plan_attachment_restore("att-9").await.unwrap();
+        assert_eq!(plan.version, 2);
+        assert_eq!(plan.holder, None);
+        assert_eq!(plan.path(), "/wiki/rest/api/content/att-9");
+        assert_eq!(
+            plan.body(),
+            serde_json::json!({
+                "id": "att-9",
+                "type": "attachment",
+                "status": "current",
+                "title": "notes.txt",
+                "version": {"number": 2}
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_attachment_restore_put_is_an_api_error() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/attachments/att-1"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(trashed_attachment_json(
+                    "att-1",
+                    "diagram.png",
+                    Some(1),
+                )),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/wiki/api/v2/pages/12345/attachments",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": []})),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/wiki/rest/api/content/att-1"))
+            .respond_with(wiremock::ResponseTemplate::new(500).set_body_string("boom"))
+            .mount(&server)
+            .await;
+
+        let api =
+            ConfluenceApi::new(AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap());
+        let err = api.restore_attachment("att-1").await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Failed to restore attachment att-1 from the trash"),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_restored_attachment_that_cannot_be_read_back_says_it_was_restored() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/attachments/att-1"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(trashed_attachment_json(
+                    "att-1",
+                    "diagram.png",
+                    Some(1),
+                )),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/attachments/att-1"))
+            .respond_with(wiremock::ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/wiki/api/v2/pages/12345/attachments",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": []})),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/wiki/rest/api/content/att-1"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&server)
+            .await;
+
+        let api =
+            ConfluenceApi::new(AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap());
+        let err = api.restore_attachment("att-1").await.unwrap_err();
+        assert!(
+            err.to_string().contains(
+                "Attachment att-1 was restored from the trash, but could not be read back"
+            ),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn attachment_restore_refuses_server_dc_pat_before_sending() {
+        let server = wiremock::MockServer::start().await;
+        let api = ConfluenceApi::new(
+            AtlassianClient::with_auth(
+                &server.uri(),
+                &crate::atlassian::auth::AtlassianAuth::Bearer {
+                    token: "pat-token".into(),
+                },
+            )
+            .unwrap(),
+        );
+        let err = api.plan_attachment_restore("att-1").await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("not supported on Confluence Server/Data Center yet"),
+            "{err}"
+        );
+        let err = api.restore_attachment("att-1").await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("not supported on Confluence Server/Data Center yet"),
+            "{err}"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     // ── resolve_attachment_download_url ────────────────────────────────

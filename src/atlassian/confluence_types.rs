@@ -2265,6 +2265,42 @@ impl From<ConfluenceAttachmentEntry> for ConfluenceAttachment {
     }
 }
 
+/// The checked request of an attachment restore from the trash.
+///
+/// The attachment is trashed and no other current attachment on its owning
+/// content holds its filename. Made by `ConfluenceApi::plan_attachment_restore`.
+///
+/// The v2 API has no attachment update or restore, so the restore is a v1
+/// content update that makes the attachment current.
+#[derive(Debug, Clone)]
+pub struct AttachmentRestore {
+    /// The attachment as it was read, in the trash.
+    pub attachment: ConfluenceAttachment,
+    /// Human-readable description of the owning content (e.g. `page 12345`),
+    /// when reported by the API.
+    pub holder: Option<String>,
+    /// The version the request carries: the attachment's own plus one.
+    pub version: u32,
+}
+
+impl AttachmentRestore {
+    /// The path the restore is sent to, relative to the instance URL.
+    pub fn path(&self) -> String {
+        format!("/wiki/rest/api/content/{}", self.attachment.id)
+    }
+
+    /// The body of the restore request.
+    pub fn body(&self) -> serde_json::Value {
+        serde_json::json!({
+            "id": self.attachment.id,
+            "type": "attachment",
+            "status": "current",
+            "title": self.attachment.title,
+            "version": {"number": self.version},
+        })
+    }
+}
+
 /// A page of attachments returned by [`ConfluenceApi::list_attachments`](crate::atlassian::confluence_api::ConfluenceApi::list_attachments).
 ///
 /// Pagination is *not* auto-drained: callers receive one page at a time and

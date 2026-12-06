@@ -349,6 +349,7 @@ pub const TOOLSETS: &[Toolset] = &[
             "confluence_attachment_upload",
             "confluence_attachment_update",
             "confluence_attachment_delete",
+            "confluence_attachment_restore",
         ],
     },
     Toolset {

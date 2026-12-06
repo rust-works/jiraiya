@@ -335,7 +335,7 @@ Every tool is in at least one toolset.
 | `confluence-blogs`        | 9     | Blog posts                                                                                                             |
 | `confluence-comments`     | 11    | Footer and inline comments                                                                                             |
 | `confluence-labels`       | 3     | Page and blog post labels                                                                                              |
-| `confluence-attachments`  | 5     | Page and blog post attachments                                                                                         |
+| `confluence-attachments`  | 6     | Page and blog post attachments                                                                                         |
 | `confluence-folders`      | 4     | Folders                                                                                                                |
 | `confluence-whiteboards`  | 3     | Whiteboards                                                                                                            |
 | `confluence-databases`    | 3     | Databases                                                                                                              |
@@ -516,7 +516,7 @@ of `account_id` in their output. `jira_notify` calls v2 too, but refuses
 | Statuses     | `confluence_status_get`, `confluence_status_list`, `confluence_status_set`, `confluence_status_clear` (the coloured label beside a title), `confluence_archive` (pages; jiraiya cannot unarchive)                                                                                                                                                                                                                                                                 |
 | Comments     | `confluence_comment_list` (`format: "jfm"` default or `"adf"`), `confluence_comment_replies` (`format: "jfm"` default or `"adf"`), `confluence_comment_add`, `confluence_comment_add_inline`, `confluence_comment_reply`, `confluence_comment_edit`, `confluence_comment_delete`, `confluence_comment_resolve`, `confluence_comment_reopen`, `confluence_comment_audit` (anchor drift), `confluence_comment_reanchor`                                             |
 | Labels       | `confluence_label_list`, `confluence_label_add`, `confluence_label_remove`                                                                                                                                                                                                                                                                                                                                                                                        |
-| Attachments  | `confluence_attachment_list`, `confluence_attachment_upload`, `confluence_attachment_update`, `confluence_attachment_download`, `confluence_attachment_delete`                                                                                                                                                                                                                                                                                                    |
+| Attachments  | `confluence_attachment_list`, `confluence_attachment_upload`, `confluence_attachment_update`, `confluence_attachment_download`, `confluence_attachment_delete`, `confluence_attachment_restore`                                                                                                                                                                                                                                                                   |
 | Folders      | `confluence_folder_create`, `confluence_folder_get`, `confluence_folder_delete` (to the trash; children move up to its parent), `confluence_folder_restore` (back under the home page, empty)                                                                                                                                                                                                                                                                     |
 | Whiteboards  | `confluence_whiteboard_create` (`private`, `template_key`, `locale`), `confluence_whiteboard_get` (metadata and ancestors), `confluence_whiteboard_delete` (to the trash; never purges)                                                                                                                                                                                                                                                                           |
 | Databases    | `confluence_database_create` (`private`), `confluence_database_get` (metadata and ancestors), `confluence_database_delete` (to the trash; never purges)                                                                                                                                                                                                                                                                                                           |
@@ -730,7 +730,7 @@ Each has a `title` (such as "Search Jira issues") and sets all four hints:
   transition. `confluence_restore` and `confluence_blog_restore` (whose
   `version` form replaces the body)
   and `confluence_attachment_update` count as overwrites
-  (`confluence_folder_restore`, which only brings a folder back, does not), and
+  (`confluence_folder_restore` and `confluence_attachment_restore`, which only bring a folder or attachment back, do not), and
   `jira_link_parent` counts as a removal, since `remove: true` takes an
   issue out of its parent. That includes every
   [`confirm: true`](#confirm-true) tool, `confluence_restriction_grant` (a
@@ -1403,7 +1403,7 @@ These tools accept `dry_run`, mirroring the CLI's `--dry-run`: `jira_create`,
 `confluence_blog_write`, `confluence_blog_patch`, `confluence_blog_delete`,
 `confluence_blog_publish`, `confluence_blog_restore`,
 `confluence_comment_delete`, `confluence_comment_reanchor`,
-`confluence_attachment_delete`, `confluence_label_remove`,
+`confluence_attachment_delete`, `confluence_attachment_restore`, `confluence_label_remove`,
 `confluence_watcher_remove`, `confluence_restriction_grant`,
 `confluence_restriction_revoke`, `confluence_access_set`,
 `confluence_access_revoke`, `confluence_folder_create`,
@@ -1564,6 +1564,7 @@ where that call would fail before writing. These read from the site:
 | `confluence_blog_restore`       | the blog post; the blog posts of its date that may hold the title; with `version`, as `confluence_restore`                                                                                                        |
 | `confluence_comment_delete`     | the comment and its replies                                                                                                                                                                                       |
 | `confluence_attachment_delete`  | the attachment                                                                                                                                                                                                    |
+| `confluence_attachment_restore` | the attachment; the current attachments of its owning content to check for a filename clash                                                                                                                       |
 | `confluence_label_remove`       | the page's or blog post's labels                                                                                                                                                                                  |
 | `confluence_watcher_remove`     | the watch                                                                                                                                                                                                         |
 | `confluence_restriction_grant`  | the group, when one is given; your account; the content's restrictions; a user you are to be granted ahead of; a page, blog post or folder that may be in the trash                                               |
@@ -1621,7 +1622,7 @@ which needs none:
   `confluence_database_delete`, `confluence_smart_link_delete`,
   `confluence_space_delete`,
   `confluence_template_delete`, `confluence_comment_delete`,
-  `confluence_attachment_delete`, `confluence_label_remove`,
+  `confluence_attachment_delete`, `confluence_attachment_restore`, `confluence_label_remove`,
   `confluence_watcher_remove`, `confluence_restriction_revoke`,
   `confluence_status_clear`, `confluence_access_revoke`,
   `confluence_property_delete`

@@ -1275,6 +1275,19 @@ pub struct ConfluenceAttachmentDeleteParams {
     pub dry_run: bool,
 }
 
+/// Parameters for the `confluence_attachment_restore` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ConfluenceAttachmentRestoreParams {
+    /// Attachment ID of an attachment in the trash.
+    pub attachment_id: String,
+    /// Makes the restore's checks (the attachment is trashed, and no other
+    /// current attachment on its owning content holds its filename) and
+    /// returns the request that would be sent (method, path, body) without
+    /// restoring anything. Defaults to `false`.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
 /// Parameters for the `confluence_space_list` tool.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ConfluenceSpaceListParams {
@@ -5726,6 +5739,38 @@ impl JiraiyaServer {
         Ok(write_result(params.dry_run, yaml))
     }
 
+    /// Tool: restore a Confluence attachment from the trash.
+    #[tool(
+        description = "Restore a Confluence attachment from the space's trash (one deleted with \
+                       `confluence_attachment_delete`). An attachment that is not in the trash \
+                       is refused, and so is one whose filename another current attachment on \
+                       its owning content has taken since (ignoring case). Returns the restored \
+                       attachment as YAML (`id`, `title`, `media_type`, `file_size`, \
+                       `download_url`, `version`, `page_id`, `file_id`). Set `dry_run: true` to \
+                       make the checks and return the request that would be sent (method, path, \
+                       body) without restoring anything. Mirrors `jiraiya confluence attachment \
+                       restore --force` (and `--dry-run`).",
+        annotations(
+            title = "Restore Confluence attachment",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    pub async fn confluence_attachment_restore(
+        &self,
+        Parameters(params): Parameters<ConfluenceAttachmentRestoreParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let yaml = (async {
+            let (client, _url) = create_client()?;
+            attachment_restore_text(&ConfluenceApi::new(client), &params).await
+        })
+        .await
+        .map_err(tool_error)?;
+        Ok(write_result(params.dry_run, yaml))
+    }
+
     /// Diffs two versions of a Confluence page.
     #[tool(
         description = "Compare two versions of a Confluence page, or a blog post with \
@@ -6018,6 +6063,23 @@ async fn folder_restore_text(
         return dry_run_request_yaml("PUT", restore.path(), Some(restore.body()));
     }
     to_yaml(&api.restore_folder(id).await?)
+}
+
+/// Restores attachment `params.attachment_id` from the trash, or with
+/// `dry_run` returns the request after the restore's checks.
+async fn attachment_restore_text(
+    api: &ConfluenceApi,
+    params: &ConfluenceAttachmentRestoreParams,
+) -> Result<String> {
+    let id = &params.attachment_id;
+    if params.dry_run {
+        let restore = api
+            .plan_attachment_restore(id)
+            .await
+            .with_context(|| format!("Restoring attachment {id} would be refused"))?;
+        return dry_run_request_yaml("PUT", restore.path(), Some(restore.body()));
+    }
+    to_yaml(&api.restore_attachment(id).await?)
 }
 
 async fn run_confluence_read(
@@ -12542,6 +12604,7 @@ mod tests {
             "confluence_attachment_list",
             "confluence_attachment_download",
             "confluence_attachment_delete",
+            "confluence_attachment_restore",
             "confluence_space_list",
             "confluence_space_pages",
             "confluence_compare",
@@ -19927,6 +19990,167 @@ mod tests {
         );
         assert!(message.contains("not in the trash"), "{message}");
         assert!(requests_of(&server, "PUT").await.is_empty());
+    }
+
+    // ── rust-works/jiraiya#510: attachment restore ────────────────────
+
+    fn attachment_restore_params(dry_run: bool) -> ConfluenceAttachmentRestoreParams {
+        ConfluenceAttachmentRestoreParams {
+            attachment_id: "att-1".to_string(),
+            dry_run,
+        }
+    }
+
+    async fn mount_trashed_attachment_restore(server: &wiremock::MockServer, id: &str) {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(format!(
+                "/wiki/api/v2/attachments/{id}"
+            )))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": id,
+                    "title": "diagram.png",
+                    "status": "trashed",
+                    "mediaType": "image/png",
+                    "fileSize": 12,
+                    "version": {"number": 2},
+                    "pageId": "12345"
+                })),
+            )
+            .up_to_n_times(1)
+            .mount(server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(format!(
+                "/wiki/api/v2/attachments/{id}"
+            )))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": id,
+                    "title": "diagram.png",
+                    "status": "current",
+                    "mediaType": "image/png",
+                    "fileSize": 12,
+                    "version": {"number": 3},
+                    "pageId": "12345"
+                })),
+            )
+            .mount(server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/wiki/api/v2/pages/12345/attachments",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": []})),
+            )
+            .mount(server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path(format!(
+                "/wiki/rest/api/content/{id}"
+            )))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_attachment_restore_restores_the_attachment_and_returns_it() {
+        let _lock = env_lock();
+        let server = wiremock::MockServer::start().await;
+        mount_trashed_attachment_restore(&server, "att-1").await;
+        let _env = EnvGuard::set(&server.uri());
+
+        let result = make_server()
+            .confluence_attachment_restore(Parameters(attachment_restore_params(false)))
+            .await
+            .unwrap();
+
+        let yaml = result_text(&result);
+        assert!(yaml.contains("id: att-1"), "{yaml}");
+        assert!(yaml.contains("title: diagram.png"), "{yaml}");
+        assert!(yaml.contains("version: 3"), "{yaml}");
+        let puts = requests_of(&server, "PUT").await;
+        assert_eq!(puts.len(), 1);
+        assert_eq!(puts[0].url.path(), "/wiki/rest/api/content/att-1");
+        assert_eq!(
+            puts[0].body_json::<serde_json::Value>().unwrap(),
+            serde_json::json!({
+                "id": "att-1",
+                "type": "attachment",
+                "status": "current",
+                "title": "diagram.png",
+                "version": {"number": 3},
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn confluence_attachment_restore_dry_run_returns_the_request_and_restores_nothing() {
+        let server = wiremock::MockServer::start().await;
+        mount_trashed_attachment_restore(&server, "att-1").await;
+        let api =
+            ConfluenceApi::new(AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap());
+
+        let yaml = attachment_restore_text(&api, &attachment_restore_params(true))
+            .await
+            .unwrap();
+
+        assert!(yaml.contains("dry_run: true"), "{yaml}");
+        assert!(yaml.contains("method: PUT"), "{yaml}");
+        assert!(
+            yaml.contains("path: /wiki/rest/api/content/att-1"),
+            "{yaml}"
+        );
+        assert!(yaml.contains("status: current"), "{yaml}");
+        assert!(yaml.contains("type: attachment"), "{yaml}");
+        assert!(requests_of(&server, "PUT").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn confluence_attachment_restore_dry_run_of_a_current_attachment_says_it_would_be_refused(
+    ) {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/attachments/att-1"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "att-1",
+                    "title": "diagram.png",
+                    "status": "current",
+                    "pageId": "12345"
+                })),
+            )
+            .mount(&server)
+            .await;
+        let api =
+            ConfluenceApi::new(AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap());
+
+        let err = attachment_restore_text(&api, &attachment_restore_params(true))
+            .await
+            .unwrap_err();
+
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("Restoring attachment att-1 would be refused"),
+            "{message}"
+        );
+        assert!(message.contains("not in the trash"), "{message}");
+        assert!(requests_of(&server, "PUT").await.is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_attachment_restore_reports_a_failure_as_a_tool_error() {
+        let _lock = env_lock();
+        let server = wiremock::MockServer::start().await;
+        let _env = EnvGuard::set(&server.uri());
+
+        let result = make_server()
+            .confluence_attachment_restore(Parameters(attachment_restore_params(false)))
+            .await;
+        assert!(result.is_err());
     }
 
     // ── The other content type's ID ─────────────────────────────────

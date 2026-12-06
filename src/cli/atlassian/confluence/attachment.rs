@@ -44,6 +44,12 @@ pub enum AttachmentSubcommands {
     Download(DownloadCommand),
     /// Deletes an attachment by ID (mirrors the `confluence_attachment_delete` MCP tool).
     Delete(DeleteCommand),
+    /// Restores a trashed attachment by ID (mirrors the `confluence_attachment_restore` MCP tool).
+    ///
+    /// An attachment that is not in the trash is refused, as is one whose
+    /// filename another current attachment on the same content has taken since
+    /// (ignoring case).
+    Restore(RestoreCommand),
 }
 
 impl AttachmentCommand {
@@ -55,6 +61,7 @@ impl AttachmentCommand {
             AttachmentSubcommands::List(cmd) => cmd.execute().await,
             AttachmentSubcommands::Download(cmd) => cmd.execute().await,
             AttachmentSubcommands::Delete(cmd) => cmd.execute().await,
+            AttachmentSubcommands::Restore(cmd) => cmd.execute().await,
         }
     }
 }
@@ -472,6 +479,89 @@ fn delete_messages(name: &str, removal: ContentRemoval) -> (String, String) {
         }
     };
     (format!("{question} [y/N] "), dry_run)
+}
+
+/// Restores a trashed attachment by ID.
+#[derive(Parser)]
+pub struct RestoreCommand {
+    /// Attachment ID of an attachment in the trash.
+    pub attachment_id: String,
+
+    /// Skips the confirmation prompt.
+    #[arg(long)]
+    pub force: bool,
+
+    /// Shows what would be sent without restoring. Makes the restore's checks:
+    /// reads the attachment and checks for a filename clash on its owning
+    /// content.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+impl RestoreCommand {
+    /// Executes the restore command.
+    pub async fn execute(self) -> Result<()> {
+        let (client, instance_url) = create_client()?;
+        let api = ConfluenceApi::new(client);
+        let mut reader = io::BufReader::new(io::stdin());
+        let mut writer = io::stdout();
+        self.execute_with_io(&api, &instance_url, &mut reader, &mut writer)
+            .await
+    }
+
+    /// Inner form taking explicit API, instance URL, and IO handles, for unit tests.
+    async fn execute_with_io(
+        self,
+        api: &ConfluenceApi,
+        instance_url: &str,
+        reader: &mut (dyn BufRead + Send),
+        writer: &mut (dyn Write + Send),
+    ) -> Result<()> {
+        let id = &self.attachment_id;
+        path_segment("attachment ID", id)?;
+        if !self.force || self.dry_run {
+            let restore = api.plan_attachment_restore(id).await.map_err(|e| {
+                if self.dry_run {
+                    e.context(format!("Restoring attachment {id} would be refused"))
+                } else {
+                    e
+                }
+            })?;
+            let title = terminal::line(&restore.attachment.title);
+            let on = restore
+                .holder
+                .as_deref()
+                .map(|holder| format!(" on {holder}"))
+                .unwrap_or_default();
+            let body = terminal::json(&serde_json::to_string_pretty(&restore.body())?);
+            let outcome = guard_destructive_with_io(
+                &GuardOptions {
+                    prompt: &format!("Restore attachment {id} ({title}{on}) from the trash? [y/N] "),
+                    dry_run_message: &format!(
+                        "Would restore attachment {id} ({title}{on}) from the trash.\n\nPUT {}\n{body}",
+                        restore.path()
+                    ),
+                    force: self.force,
+                    dry_run: self.dry_run,
+                },
+                reader,
+                writer,
+            )?;
+            if outcome != GuardOutcome::Proceed {
+                return Ok(());
+            }
+        }
+
+        // The attachment is read again just before the restore, so one restored
+        // while the question waited is not sent a second request.
+        let attachment = api.restore_attachment(id).await?;
+        let title = terminal::line(&attachment.title);
+        safe_writeln!(
+            writer,
+            "Restored attachment {id} ({title}) from the trash on {instance_url}."
+        )?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1786,6 +1876,300 @@ mod tests {
             }),
         };
         cmd.execute().await.unwrap();
+    }
+
+    // ── attachment restore (issue rust-works/jiraiya#510) ─────────────
+
+    async fn mount_trashed_attachment(server: &wiremock::MockServer, id: &str, reads: u64) {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(format!(
+                "/wiki/api/v2/attachments/{id}"
+            )))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": id,
+                    "title": "diagram.png",
+                    "status": "trashed",
+                    "version": {"number": 2},
+                    "pageId": "12345"
+                })),
+            )
+            .up_to_n_times(reads)
+            .mount(server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(format!(
+                "/wiki/api/v2/attachments/{id}"
+            )))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": id,
+                    "title": "diagram.png",
+                    "status": "current",
+                    "version": {"number": 3},
+                    "pageId": "12345"
+                })),
+            )
+            .mount(server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/wiki/api/v2/pages/12345/attachments",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": []})),
+            )
+            .mount(server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path(format!(
+                "/wiki/rest/api/content/{id}"
+            )))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn restore_with_dry_run_shows_put_request_without_sending() {
+        let server = wiremock::MockServer::start().await;
+        mount_trashed_attachment(&server, "att-1", 1).await;
+
+        let mut input = Cursor::new(b"" as &[u8]);
+        let mut output = Vec::new();
+        RestoreCommand {
+            attachment_id: "att-1".to_string(),
+            force: false,
+            dry_run: true,
+        }
+        .execute_with_io(
+            &delete_test_api(&server),
+            "https://example.atlassian.net",
+            &mut input,
+            &mut output,
+        )
+        .await
+        .unwrap();
+
+        let text = String::from_utf8(output).unwrap();
+        assert!(
+            text.contains(
+                "Would restore attachment att-1 (diagram.png on page 12345) from the trash."
+            ),
+            "{text}"
+        );
+        assert!(text.contains("PUT /wiki/rest/api/content/att-1"), "{text}");
+        assert!(text.contains("\"status\": \"current\""), "{text}");
+        let puts: Vec<_> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.method.as_str() == "PUT")
+            .collect();
+        assert!(puts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn restore_with_dry_run_of_current_attachment_says_would_be_refused() {
+        let server = wiremock::MockServer::start().await;
+        mount_attachment(&server).await;
+
+        let mut input = Cursor::new(b"" as &[u8]);
+        let mut output = Vec::new();
+        let err = RestoreCommand {
+            attachment_id: "att-1".to_string(),
+            force: false,
+            dry_run: true,
+        }
+        .execute_with_io(
+            &delete_test_api(&server),
+            "https://example.atlassian.net",
+            &mut input,
+            &mut output,
+        )
+        .await
+        .unwrap_err();
+
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("Restoring attachment att-1 would be refused"),
+            "{msg}"
+        );
+        assert!(msg.contains("not in the trash"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn restore_prompts_and_aborts_on_no() {
+        let server = wiremock::MockServer::start().await;
+        mount_trashed_attachment(&server, "att-1", 1).await;
+
+        let mut input = Cursor::new(b"n\n" as &[u8]);
+        let mut output = Vec::new();
+        RestoreCommand {
+            attachment_id: "att-1".to_string(),
+            force: false,
+            dry_run: false,
+        }
+        .execute_with_io(
+            &delete_test_api(&server),
+            "https://example.atlassian.net",
+            &mut input,
+            &mut output,
+        )
+        .await
+        .unwrap();
+
+        let text = String::from_utf8(output).unwrap();
+        assert!(
+            text.contains(
+                "Restore attachment att-1 (diagram.png on page 12345) from the trash? [y/N] "
+            ),
+            "{text}"
+        );
+        let puts: Vec<_> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.method.as_str() == "PUT")
+            .collect();
+        assert!(puts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn restore_prompts_and_restores_on_yes() {
+        let server = wiremock::MockServer::start().await;
+        mount_trashed_attachment(&server, "att-1", 2).await;
+
+        let mut input = Cursor::new(b"y\n" as &[u8]);
+        let mut output = Vec::new();
+        RestoreCommand {
+            attachment_id: "att-1".to_string(),
+            force: false,
+            dry_run: false,
+        }
+        .execute_with_io(
+            &delete_test_api(&server),
+            "https://example.atlassian.net",
+            &mut input,
+            &mut output,
+        )
+        .await
+        .unwrap();
+
+        let text = String::from_utf8(output).unwrap();
+        assert!(
+            text.contains(
+                "Restored attachment att-1 (diagram.png) from the trash on https://example.atlassian.net."
+            ),
+            "{text}"
+        );
+        let puts: Vec<_> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.method.as_str() == "PUT")
+            .collect();
+        assert_eq!(puts.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn restore_with_force_skips_prompt_and_restores() {
+        let server = wiremock::MockServer::start().await;
+        mount_trashed_attachment(&server, "att-1", 1).await;
+
+        let mut input = Cursor::new(b"" as &[u8]);
+        let mut output = Vec::new();
+        RestoreCommand {
+            attachment_id: "att-1".to_string(),
+            force: true,
+            dry_run: false,
+        }
+        .execute_with_io(
+            &delete_test_api(&server),
+            "https://example.atlassian.net",
+            &mut input,
+            &mut output,
+        )
+        .await
+        .unwrap();
+
+        let text = String::from_utf8(output).unwrap();
+        assert!(!text.contains("[y/N]"), "{text}");
+        assert!(
+            text.contains(
+                "Restored attachment att-1 (diagram.png) from the trash on https://example.atlassian.net."
+            ),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_execute_with_force_drives_create_client_and_calls_restore() {
+        use crate::test_support::atlassian_env::AtlassianEnvGuard;
+        let server = wiremock::MockServer::start().await;
+        mount_trashed_attachment(&server, "att-1", 1).await;
+
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        let cmd = AttachmentCommand {
+            command: AttachmentSubcommands::Restore(RestoreCommand {
+                attachment_id: "att-1".to_string(),
+                force: true,
+                dry_run: false,
+            }),
+        };
+        cmd.execute().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn restore_refuses_current_attachment_without_dry_run_context() {
+        let server = wiremock::MockServer::start().await;
+        mount_attachment(&server).await;
+
+        let mut input = Cursor::new(b"" as &[u8]);
+        let mut output = Vec::new();
+        let err = RestoreCommand {
+            attachment_id: "att-1".to_string(),
+            force: false,
+            dry_run: false,
+        }
+        .execute_with_io(
+            &delete_test_api(&server),
+            "https://example.atlassian.net",
+            &mut input,
+            &mut output,
+        )
+        .await
+        .unwrap_err();
+
+        let msg = format!("{err:#}");
+        assert!(!msg.contains("would be refused"), "{msg}");
+        assert!(msg.contains("not in the trash"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn restore_rejects_invalid_attachment_id_before_sending() {
+        let server = wiremock::MockServer::start().await;
+        let mut input = Cursor::new(b"" as &[u8]);
+        let mut output = Vec::new();
+        let err = RestoreCommand {
+            attachment_id: "../bad".to_string(),
+            force: true,
+            dry_run: false,
+        }
+        .execute_with_io(
+            &delete_test_api(&server),
+            "https://example.atlassian.net",
+            &mut input,
+            &mut output,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("attachment ID"), "{err}");
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     // ── extra coverage for print_upload ────────────────────────────
