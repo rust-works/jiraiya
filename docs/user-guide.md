@@ -700,9 +700,28 @@ check; `jira write`, which is refused there anyway, checks `--assignee` and
   takes several, comma-separated or as a list, and replaces the field's users.
   A display name is refused, never looked up; `jira user search` finds the ID.
   See [setting user fields](specs/jfm.md#setting-user-fields).
-- **Other types.** The assignee and reporter, sprints, attachments and other
+- **Time tracking.** Time tracking takes a mapping with `originalEstimate` and/or
+  `remainingEstimate` (or `original_estimate` / `remaining_estimate`):
+  `'Time tracking={originalEstimate: 2h, remainingEstimate: 1h}'`. An empty
+  value clears both estimates, and `null` or `""` for one key clears that
+  estimate alone. Read-only keys returned on read (`timeSpent`, `*Seconds`) are
+  ignored alongside an estimate.
+- **Cascading selects.** A cascading select takes a parent option string
+  (`'Region=Europe'`), a mapping with `value` and optional `child`
+  (`'Region={value: Europe, child: France}'` or
+  `'Region={value: Europe, child: {value: France}}'`), or option IDs
+  (`'Region={id: "10100", child: {id: "10101"}}'`). Omitting `child` (or
+  `child: null`) keeps the parent with no child; an empty value clears the
+  field. Values and IDs are checked against the screen's allowed options and
+  children before the request.
+- **Sprints.** The Sprint field takes a positive numeric sprint ID
+  (`'Sprint=42'`), or a sprint object / read sprint list with an active or
+  future sprint, and sends it as an integer; an empty value (or `[]`) sends
+  `null` to clear it. Use `jira sprint list` to find sprint IDs, or
+  [`jira sprint add`](#boards-and-sprints) to move multiple issues at once.
+- **Other types.** The assignee and reporter, attachments and other
   structured fields cannot be set this way, and are refused before the request;
-  use `--assignee`, `--reporter` or [`jira sprint add`](#boards-and-sprints).
+  use `--assignee`, `--reporter` or `jira attachment upload`.
 
 `--set-field` overrides a document's value for the same field (a
 `custom_fields:` entry, body section or frontmatter key such as `labels`),
@@ -1036,9 +1055,12 @@ labels, priority, assignee, reporter (when the create screen has it, which
 needs the Modify Reporter permission), the parent, and the custom fields. A
 field the original has a value in, and that people set (it is on the
 original's edit screen), but that the create screen lacks or that cannot be
-set from a value (time tracking, a sprint, a cascading select), is named in a
+set from a value (such as an app's custom field), is named in a
 warning on standard error. Jira's own fields (created, updated, status, rank and
-the like) are not copied and not reported.
+the like) are not copied and not reported. Time tracking estimates, cascading
+selects and an active or future sprint are copied when the create screen has
+them; closed-only sprint history is skipped with a warning, and logged
+`timeSpent` without estimates is omitted.
 
 - **Summary.** The original's, after `CLONE - ` (as in Jira's own clone).
   `--summary-prefix TEXT` changes the prefix, and `--summary-prefix ""` keeps
