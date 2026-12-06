@@ -375,6 +375,18 @@ pub struct JiraEditParams {
     pub dry_run: bool,
 }
 
+/// Parameters for the `jira_edit_meta` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct JiraEditMetaParams {
+    /// JIRA issue key (e.g., `PROJ-123`).
+    pub key: String,
+    /// Optional case-insensitive substring filter matched against each field's
+    /// display name or field ID (e.g., `priority` or `customfield_10042`).
+    /// Omitting or passing a blank string returns all editable fields.
+    #[serde(default)]
+    pub search: Option<String>,
+}
+
 /// Parameters for the `jira_transition` tool.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct JiraTransitionParams {
@@ -1650,6 +1662,16 @@ async fn run_jira_transition(
     Ok(text)
 }
 
+/// Introspects the edit screen for an issue and returns YAML.
+async fn run_jira_edit_meta(
+    client: &AtlassianClient,
+    key: &str,
+    search: Option<&str>,
+) -> Result<String> {
+    let meta = client.get_issue_edit_meta(key).await?.filter_search(search);
+    yaml_result(&meta)
+}
+
 /// Lists available transitions for an issue and returns them as YAML.
 async fn run_jira_transition_list(client: &AtlassianClient, key: &str) -> Result<String> {
     let transitions = client.get_transitions(key).await?;
@@ -2340,6 +2362,36 @@ impl JiraiyaServer {
         .await
         .map_err(tool_error)?;
         Ok(write_result(params.dry_run, text))
+    }
+
+    /// Tool: show the editable fields and allowed values of a JIRA issue.
+    #[tool(
+        description = "List the fields a JIRA issue's edit screen accepts (e.g. `key: \"PROJ-123\"`), \
+                       sorted required-first then by name. For each field, returns YAML with \
+                       `field_id`, `name`, `required`, `schema_type`, `items`, `custom`, \
+                       `operations` (`set`, `add`, `remove`), `allowed_values` (with option IDs \
+                       and cascading `children`), and any `default_value`. Pass `search` to filter \
+                       by display name or field ID. Use this before `jira_edit` or `jira_write` \
+                       on an existing issue; use `jira_project_create_meta` before `jira_create`, \
+                       `jira_field_options` for a custom field's global context options, and \
+                       `jira_bulk_fields` before `jira_bulk_edit`. Mirrors `jiraiya jira edit-meta`.",
+        annotations(
+            title = "Show Jira edit fields",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    pub async fn jira_edit_meta(
+        &self,
+        Parameters(params): Parameters<JiraEditMetaParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let (client, _instance_url) = create_client().map_err(tool_error)?;
+        let text = run_jira_edit_meta(&client, &params.key, params.search.as_deref())
+            .await
+            .map_err(tool_error)?;
+        ok_text(text)
     }
 
     /// Tool: list or execute a transition on a JIRA issue.
@@ -11925,5 +11977,96 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn run_jira_edit_meta_returns_yaml_and_filters_by_search() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-42/editmeta"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "fields": {
+                    "summary": {
+                        "name": "Summary",
+                        "required": true,
+                        "schema": { "type": "string" },
+                        "operations": ["set"]
+                    },
+                    "priority": {
+                        "name": "Priority",
+                        "required": false,
+                        "schema": { "type": "priority" },
+                        "operations": ["set"],
+                        "allowedValues": [
+                            { "id": "1", "name": "High" },
+                            { "id": "3", "name": "Medium" }
+                        ]
+                    }
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        let client = mock_client(&server.uri());
+        let all = run_jira_edit_meta(&client, "PROJ-42", None).await.unwrap();
+        assert!(all.contains("key: PROJ-42"), "{all}");
+        assert!(all.contains("field_id: summary"), "{all}");
+        assert!(all.contains("field_id: priority"), "{all}");
+        assert!(all.contains("value: High"), "{all}");
+
+        let filtered = run_jira_edit_meta(&client, "PROJ-42", Some("prio"))
+            .await
+            .unwrap();
+        assert!(filtered.contains("field_id: priority"), "{filtered}");
+        assert!(!filtered.contains("field_id: summary"), "{filtered}");
+
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/NOPE-1/editmeta"))
+            .respond_with(ResponseTemplate::new(404).set_body_string("Not Found"))
+            .mount(&server)
+            .await;
+        let err = run_jira_edit_meta(&client, "NOPE-1", None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("404"), "{err}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn jira_edit_meta_handler_runs_end_to_end() {
+        use crate::test_support::atlassian_env::AtlassianEnvGuard;
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-7/editmeta"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "fields": {
+                    "summary": {
+                        "name": "Summary",
+                        "required": true,
+                        "schema": { "type": "string" },
+                        "operations": ["set"]
+                    }
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        let tools = JiraiyaServer::new();
+        let result = tools
+            .jira_edit_meta(Parameters(JiraEditMetaParams {
+                key: "PROJ-7".to_string(),
+                search: None,
+            }))
+            .await
+            .unwrap();
+        let text = result
+            .content
+            .first()
+            .and_then(|c| c.as_text())
+            .map_or("", |t| t.text.as_str());
+        assert!(text.contains("key: PROJ-7"), "{text}");
+        assert!(text.contains("field_id: summary"), "{text}");
     }
 }

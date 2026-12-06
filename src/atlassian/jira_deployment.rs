@@ -438,6 +438,12 @@ mod tests {
         );
         routes!(
             s,
+            |c| c.get_issue_edit_meta("PROJ-1"),
+            "GET",
+            "issue/PROJ-1/editmeta"
+        );
+        routes!(
+            s,
             |c| c.get_issue_id("PROJ-1"),
             "GET",
             "issue/PROJ-1?fields="

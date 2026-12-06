@@ -51,8 +51,8 @@ use crate::atlassian::confluence_types::{
 use crate::atlassian::jira_property::JiraEntityProperty;
 use crate::atlassian::jira_types::{
     AgileBoardConfig, AgileBoardList, AgileEpicList, AgileIssueResults, AgileSprint,
-    AgileSprintList, CreateMeta, JiraDevStatus, JiraDevStatusSummary, JiraIssueCount,
-    JiraProjectDetails, JiraProjectList, JiraProjectVersionList, JiraSearchResult,
+    AgileSprintList, CreateMeta, IssueEditMeta, JiraDevStatus, JiraDevStatusSummary,
+    JiraIssueCount, JiraProjectDetails, JiraProjectList, JiraProjectVersionList, JiraSearchResult,
     JiraUserGetResults, JiraUserSearchResults, JiraVersionDetails, JiraVotes, JiraWatcherList,
     JiraWorklogList,
 };
@@ -675,6 +675,12 @@ impl JsonlSerialize for JiraProjectDetails {
 }
 
 impl JsonlSerialize for CreateMeta {
+    fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
+        write_items_jsonl(self.fields.iter(), out)
+    }
+}
+
+impl JsonlSerialize for IssueEditMeta {
     fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
         write_items_jsonl(self.fields.iter(), out)
     }

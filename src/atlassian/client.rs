@@ -40,21 +40,22 @@ use crate::atlassian::jira_types::{
     AgileIssueResults, AgileIssueStatusEntry, AgileIssueStatusResponse, AgileSprint,
     AgileSprintEntry, AgileSprintList, AgileSprintListResponse, AssignableScope, CreateMeta,
     CreateMetaField, CreateScreen, DevStatusCommit, DevStatusResponse, DevStatusSummaryCategory,
-    DevStatusSummaryResponse, EditMeta, EditMetaField, FieldSelection, JiraAllowedValueRaw,
-    JiraAttachment, JiraAttachmentEntry, JiraAttachmentIssueResponse, JiraAuthoredComment,
-    JiraChangelogEntry, JiraChangelogEntryResponse, JiraChangelogItem, JiraChangelogResponse,
-    JiraComment, JiraCommentAuthor, JiraCommentEntry, JiraCommentsResponse, JiraComponent,
-    JiraComponentEntry, JiraCreateMetaFieldRaw, JiraCreateMetaFieldsPage,
-    JiraCreateMetaIssueTypesPage, JiraCreateMetaSchemaRaw, JiraCreateResponse, JiraCreatedIssue,
-    JiraCustomField, JiraDevBranch, JiraDevCommit, JiraDevProvider, JiraDevPullRequest,
-    JiraDevRepository, JiraDevStatus, JiraDevStatusCount, JiraDevStatusSummary, JiraEditMetaField,
-    JiraEditMetaResponse, JiraExpandedChangelogIssue, JiraField, JiraFieldContextEntry,
-    JiraFieldEntry, JiraFieldOption, JiraFieldOptionEntry, JiraIssue, JiraIssueCount,
-    JiraIssueEnvelope, JiraIssueIdResponse, JiraIssueLink, JiraIssueLinksResponse, JiraIssuePlace,
-    JiraIssuePlaceResponse, JiraIssueSubtasks, JiraIssueSubtasksResponse, JiraIssueType,
-    JiraIssueTypeEntry, JiraIssueTypeStatuses, JiraLinkType, JiraLinkTypesResponse, JiraListPage,
-    JiraListValueEntry, JiraListValuesPage, JiraOffsetPage, JiraOffsetSearchResponse, JiraPriority,
-    JiraProject, JiraProjectDetails, JiraProjectDetailsEntry, JiraProjectEntry, JiraProjectList,
+    DevStatusSummaryResponse, EditMeta, EditMetaField, EditMetaSchema, FieldSelection,
+    IssueEditMeta, IssueEditMetaField, JiraAllowedValueRaw, JiraAttachment, JiraAttachmentEntry,
+    JiraAttachmentIssueResponse, JiraAuthoredComment, JiraChangelogEntry,
+    JiraChangelogEntryResponse, JiraChangelogItem, JiraChangelogResponse, JiraComment,
+    JiraCommentAuthor, JiraCommentEntry, JiraCommentsResponse, JiraComponent, JiraComponentEntry,
+    JiraCreateMetaFieldRaw, JiraCreateMetaFieldsPage, JiraCreateMetaIssueTypesPage,
+    JiraCreateMetaSchemaRaw, JiraCreateResponse, JiraCreatedIssue, JiraCustomField, JiraDevBranch,
+    JiraDevCommit, JiraDevProvider, JiraDevPullRequest, JiraDevRepository, JiraDevStatus,
+    JiraDevStatusCount, JiraDevStatusSummary, JiraEditMetaField, JiraEditMetaResponse,
+    JiraExpandedChangelogIssue, JiraField, JiraFieldContextEntry, JiraFieldEntry, JiraFieldOption,
+    JiraFieldOptionEntry, JiraIssue, JiraIssueCount, JiraIssueEnvelope, JiraIssueIdResponse,
+    JiraIssueLink, JiraIssueLinksResponse, JiraIssuePlace, JiraIssuePlaceResponse,
+    JiraIssueSubtasks, JiraIssueSubtasksResponse, JiraIssueType, JiraIssueTypeEntry,
+    JiraIssueTypeStatuses, JiraLinkType, JiraLinkTypesResponse, JiraListPage, JiraListValueEntry,
+    JiraListValuesPage, JiraOffsetPage, JiraOffsetSearchResponse, JiraPriority, JiraProject,
+    JiraProjectDetails, JiraProjectDetailsEntry, JiraProjectEntry, JiraProjectList,
     JiraProjectSearchResponse, JiraProjectStatusesEntry, JiraProjectVersion,
     JiraProjectVersionEntry, JiraProjectVersionList, JiraRemoteIssueLink, JiraRemoteIssueLinkEntry,
     JiraRemoteIssueLinkIcon, JiraRemoteIssueLinkObject, JiraRemoteLinkCreateResponse,
@@ -3486,6 +3487,157 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("403"));
+    }
+
+    #[tokio::test]
+    async fn get_issue_edit_meta_parses_required_operations_allowed_and_default() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-42/editmeta"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "fields": {
+                    "summary": {
+                        "name": "Summary",
+                        "required": true,
+                        "schema": { "type": "string", "system": "summary" },
+                        "operations": ["set"]
+                    },
+                    "priority": {
+                        "name": "Priority",
+                        "required": true,
+                        "schema": { "type": "priority", "system": "priority" },
+                        "operations": ["set"],
+                        "defaultValue": { "id": "3", "name": "Medium" },
+                        "allowedValues": [
+                            { "id": "1", "name": "High" },
+                            { "id": "3", "name": "Medium" }
+                        ]
+                    },
+                    "labels": {
+                        "name": "Labels",
+                        "required": false,
+                        "schema": { "type": "array", "items": "string", "system": "labels" },
+                        "operations": ["add", "set", "remove"]
+                    },
+                    "customfield_10002": {
+                        "name": "Region",
+                        "required": false,
+                        "schema": {
+                            "type": "option-with-child",
+                            "custom": "com.atlassian.jira.plugin.system.customfieldtypes:cascadingselect"
+                        },
+                        "operations": ["set"],
+                        "allowedValues": [
+                            {
+                                "id": "20000",
+                                "value": "APAC",
+                                "children": [
+                                    { "id": "20001", "value": "AU" },
+                                    { "id": "20002", "value": "NZ" }
+                                ]
+                            }
+                        ]
+                    },
+                    "customfield_10001": {
+                        "name": "Region",
+                        "required": false
+                    }
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let meta = client.get_issue_edit_meta("PROJ-42").await.unwrap();
+
+        assert_eq!(meta.key, "PROJ-42");
+        assert_eq!(meta.fields.len(), 5);
+
+        // Required fields first (Priority before Summary by name).
+        assert_eq!(meta.fields[0].field_id, "priority");
+        assert!(meta.fields[0].required);
+        assert_eq!(meta.fields[0].operations, ["set"]);
+        assert_eq!(meta.fields[0].allowed_values.len(), 2);
+        assert_eq!(meta.fields[0].allowed_values[0].id.as_deref(), Some("1"));
+        assert_eq!(
+            meta.fields[0].allowed_values[0].value.as_deref(),
+            Some("High")
+        );
+        assert!(meta.fields[0].default_value.is_some());
+
+        assert_eq!(meta.fields[1].field_id, "summary");
+        assert!(meta.fields[1].required);
+
+        // Optional fields follow by name, then by field_id for ties.
+        assert_eq!(meta.fields[2].field_id, "labels");
+        assert_eq!(meta.fields[2].schema_type, "array");
+        assert_eq!(meta.fields[2].items.as_deref(), Some("string"));
+        assert_eq!(meta.fields[2].operations, ["add", "set", "remove"]);
+
+        // Same display name ("Region"): customfield_10001 sorts before customfield_10002.
+        assert_eq!(meta.fields[3].field_id, "customfield_10001");
+        assert_eq!(meta.fields[3].schema_type, "");
+        assert!(meta.fields[3].operations.is_empty());
+
+        let region = &meta.fields[4];
+        assert_eq!(region.field_id, "customfield_10002");
+        assert_eq!(
+            region.custom.as_deref(),
+            Some("com.atlassian.jira.plugin.system.customfieldtypes:cascadingselect")
+        );
+        assert_eq!(region.allowed_values.len(), 1);
+        assert_eq!(region.allowed_values[0].value.as_deref(), Some("APAC"));
+        assert_eq!(region.allowed_values[0].children.len(), 2);
+        assert_eq!(
+            region.allowed_values[0].children[0].value.as_deref(),
+            Some("AU")
+        );
+    }
+
+    #[tokio::test]
+    async fn get_issue_edit_meta_no_fields_returns_empty_fields() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-42/editmeta",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "fields": {} })),
+            )
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let meta = client.get_issue_edit_meta("PROJ-42").await.unwrap();
+        assert_eq!(meta.key, "PROJ-42");
+        assert!(meta.fields.is_empty());
+    }
+
+    #[tokio::test]
+    async fn get_issue_edit_meta_api_error_surfaces_status() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-999/editmeta",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(404).set_body_string("Not Found"))
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let err = client.get_issue_edit_meta("PROJ-999").await.unwrap_err();
+        assert!(err.to_string().contains("404"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn get_issue_edit_meta_rejects_an_issue_key_with_a_slash() {
+        let client = AtlassianClient::new("https://example.atlassian.net", "u", "t").unwrap();
+        let err = client
+            .get_issue_edit_meta("PROJ-1/extra")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("issue key"), "{err}");
     }
 
     #[tokio::test]
@@ -15792,12 +15944,8 @@ impl AtlassianClient {
         Ok(())
     }
 
-    /// Fetches editable field metadata scoped to an issue's edit screen.
-    ///
-    /// `GET /rest/api/3/issue/{key}/editmeta` returns only fields on the
-    /// issue's screen, so field names are unambiguous even when multiple
-    /// custom fields share a display name globally.
-    pub async fn get_editmeta(&self, key: &str) -> Result<EditMeta> {
+    /// Fetches the raw editmeta response for an issue.
+    async fn fetch_raw_editmeta(&self, key: &str) -> Result<JiraEditMetaResponse> {
         let url = format!("{}/editmeta", self.issue_url(key)?);
 
         let response = self
@@ -15805,13 +15953,67 @@ impl AtlassianClient {
             .await
             .context("Failed to send editmeta request to JIRA API")?;
 
-        let raw: JiraEditMetaResponse = Self::parse_json(
+        Self::parse_json(
             Self::ensure_success(response).await?,
             "Failed to parse JIRA editmeta response",
         )
-        .await?;
+        .await
+    }
 
+    /// Fetches editable field metadata scoped to an issue's edit screen.
+    ///
+    /// `GET /rest/api/3/issue/{key}/editmeta` returns only fields on the
+    /// issue's screen, so field names are unambiguous even when multiple
+    /// custom fields share a display name globally.
+    pub async fn get_editmeta(&self, key: &str) -> Result<EditMeta> {
+        let raw = self.fetch_raw_editmeta(key).await?;
         Ok(edit_meta_from_raw_fields(raw.fields))
+    }
+
+    /// Introspects an issue's edit screen, returning each editable field with
+    /// its `required` flag, schema type, supported `operations`, allowed
+    /// values (including cascading children), and default value.
+    ///
+    /// Reads `GET /rest/api/3/issue/{key}/editmeta` on Jira Cloud and
+    /// `GET /rest/api/2/issue/{key}/editmeta` on Jira Server and Data Center.
+    pub async fn get_issue_edit_meta(&self, key: &str) -> Result<IssueEditMeta> {
+        let raw = self.fetch_raw_editmeta(key).await?;
+
+        let mut fields: Vec<IssueEditMetaField> = raw
+            .fields
+            .into_iter()
+            .map(|(field_id, field)| {
+                let schema = EditMetaSchema::from(field.schema);
+                IssueEditMetaField {
+                    field_id,
+                    name: field.name.unwrap_or_default(),
+                    required: field.required,
+                    schema_type: schema.kind,
+                    items: schema.items,
+                    custom: schema.custom,
+                    operations: field.operations,
+                    allowed_values: field
+                        .allowed_values
+                        .into_iter()
+                        .map(JiraAllowedValueRaw::into_allowed_value)
+                        .collect(),
+                    default_value: field.default_value,
+                }
+            })
+            .collect();
+
+        // Required fields first, then alphabetically by name, then by field ID.
+        fields.sort_by(|a, b| {
+            b.required
+                .cmp(&a.required)
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.field_id.cmp(&b.field_id))
+        });
+
+        Ok(IssueEditMeta {
+            key: key.to_string(),
+            fields,
+        })
     }
 
     /// Creates a new JIRA issue.

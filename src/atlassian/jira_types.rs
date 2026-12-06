@@ -266,6 +266,78 @@ pub struct CreateMetaAllowedValue {
     pub children: Vec<Self>,
 }
 
+/// Introspection of the edit screen for a single issue, returned by
+/// [`AtlassianClient::get_issue_edit_meta`](crate::atlassian::client::AtlassianClient::get_issue_edit_meta).
+///
+/// Unlike [`EditMeta`] (the internal map used for write-time field resolution),
+/// this preserves every editable field's `required` flag, supported
+/// `operations`, full `allowed_values` (including IDs and cascading children),
+/// and `default_value` in a stable display order.
+#[derive(Debug, Clone, Serialize)]
+pub struct IssueEditMeta {
+    /// Issue key the metadata was requested for (e.g., `PROJ-123`).
+    pub key: String,
+
+    /// Fields on the edit screen, sorted required-first then by name and ID.
+    pub fields: Vec<IssueEditMetaField>,
+}
+
+impl IssueEditMeta {
+    /// Keeps only fields whose display `name` or `field_id` contains `search`
+    /// (case-insensitive substring match). A `None` or blank query returns all
+    /// fields unchanged.
+    #[must_use]
+    pub fn filter_search(mut self, search: Option<&str>) -> Self {
+        let Some(query) = search.map(str::trim).filter(|q| !q.is_empty()) else {
+            return self;
+        };
+        let query_lower = query.to_lowercase();
+        self.fields.retain(|f| {
+            f.name.to_lowercase().contains(&query_lower)
+                || f.field_id.to_lowercase().contains(&query_lower)
+        });
+        self
+    }
+}
+
+/// A single editable field on an issue's edit screen.
+#[derive(Debug, Clone, Serialize)]
+pub struct IssueEditMetaField {
+    /// Field ID (e.g., `summary` or `customfield_10001`).
+    pub field_id: String,
+
+    /// Human-readable field name.
+    pub name: String,
+
+    /// Whether the field is required on the edit screen.
+    pub required: bool,
+
+    /// Base schema type: `string`, `option`, `array`, `user`, `date`, etc.
+    pub schema_type: String,
+
+    /// For `array` fields: the element type (`schema.items`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub items: Option<String>,
+
+    /// For custom fields: the plugin type URI, e.g.
+    /// `com.atlassian.jira.plugin.system.customfieldtypes:select`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub custom: Option<String>,
+
+    /// Update operations the edit screen permits (e.g., `set`, `add`, `remove`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub operations: Vec<String>,
+
+    /// Allowed values for option/select/cascading-select/priority/component/version
+    /// fields (empty for free-form fields).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub allowed_values: Vec<CreateMetaAllowedValue>,
+
+    /// The field's default value, if the edit screen defines one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_value: Option<serde_json::Value>,
+}
+
 /// A JIRA user, returned by `GET /rest/api/3/myself` and embedded in
 /// [`JiraWatcherList::watchers`].
 ///
@@ -2439,6 +2511,8 @@ pub(crate) struct JiraEditMetaField {
     pub(crate) allowed_values: Vec<JiraAllowedValueRaw>,
     #[serde(default)]
     pub(crate) required: bool,
+    #[serde(default)]
+    pub(crate) operations: Vec<String>,
     #[serde(rename = "hasDefaultValue", default)]
     pub(crate) has_default_value: bool,
     #[serde(rename = "defaultValue", default)]
@@ -4126,5 +4200,64 @@ mod worklog_option_tests {
             moved(None).move_clause(false).as_deref(),
             Some(", moving unresolved issues to version 10001 (1.1)")
         );
+    }
+
+    #[test]
+    fn issue_edit_meta_filter_search_matches_name_or_field_id_and_ignores_blank() {
+        let meta = || IssueEditMeta {
+            key: "PROJ-1".to_string(),
+            fields: vec![
+                IssueEditMetaField {
+                    field_id: "summary".to_string(),
+                    name: "Summary".to_string(),
+                    required: true,
+                    schema_type: "string".to_string(),
+                    items: None,
+                    custom: None,
+                    operations: vec!["set".to_string()],
+                    allowed_values: vec![],
+                    default_value: None,
+                },
+                IssueEditMetaField {
+                    field_id: "customfield_10042".to_string(),
+                    name: "Severity".to_string(),
+                    required: false,
+                    schema_type: "option".to_string(),
+                    items: None,
+                    custom: Some(
+                        "com.atlassian.jira.plugin.system.customfieldtypes:select".to_string(),
+                    ),
+                    operations: vec![],
+                    allowed_values: vec![],
+                    default_value: None,
+                },
+            ],
+        };
+
+        assert_eq!(meta().filter_search(None).fields.len(), 2);
+        assert_eq!(meta().filter_search(Some("")).fields.len(), 2);
+        assert_eq!(meta().filter_search(Some("   ")).fields.len(), 2);
+
+        let by_name = meta().filter_search(Some("  SEV "));
+        assert_eq!(by_name.fields.len(), 1);
+        assert_eq!(by_name.fields[0].field_id, "customfield_10042");
+
+        let by_id = meta().filter_search(Some("10042"));
+        assert_eq!(by_id.fields.len(), 1);
+        assert_eq!(by_id.fields[0].name, "Severity");
+
+        let none = meta().filter_search(Some("nonexistent"));
+        assert!(none.fields.is_empty());
+
+        // Optional/empty fields are omitted when serialized.
+        let json = serde_json::to_value(&meta().fields[0]).unwrap();
+        assert_eq!(json["operations"], serde_json::json!(["set"]));
+        assert!(json.get("items").is_none());
+        assert!(json.get("custom").is_none());
+        assert!(json.get("allowed_values").is_none());
+        assert!(json.get("default_value").is_none());
+
+        let json_empty_ops = serde_json::to_value(&meta().fields[1]).unwrap();
+        assert!(json_empty_ops.get("operations").is_none());
     }
 }
