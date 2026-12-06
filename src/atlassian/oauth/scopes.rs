@@ -854,4 +854,32 @@ mod tests {
             assert!(hint.contains("only when `--scope` names it"), "{hint}");
         }
     }
+
+    /// rust-works/jiraiya#459: Jira permission checks and Confluence permitted
+    /// operations reuse existing scopes; whiteboard, database and embed
+    /// operations remain opt-in.
+    #[test]
+    fn permission_check_endpoints_are_listed_with_expected_scopes() {
+        assert_eq!(
+            scopes_of("GET", "/rest/api/3/mypermissions"),
+            ["read:jira-work"]
+        );
+        for (collection, scope, in_default) in [
+            ("pages", "read:page:confluence", true),
+            ("blogposts", "read:page:confluence", true),
+            ("folders", "read:folder:confluence", true),
+            ("spaces", "read:space:confluence", true),
+            ("whiteboards", "read:whiteboard:confluence", false),
+            ("databases", "read:database:confluence", false),
+            ("embeds", "read:embed:confluence", false),
+        ] {
+            let path = format!("/wiki/api/v2/{collection}/123/operations");
+            assert_eq!(scopes_of("GET", &path), [scope], "{path}");
+            assert_eq!(
+                default_scopes().iter().any(|s| s == scope),
+                in_default,
+                "{scope}"
+            );
+        }
+    }
 }

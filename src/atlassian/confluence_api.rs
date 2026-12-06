@@ -152,6 +152,7 @@ mod comment_kind;
 mod content_state;
 mod delete_target;
 mod owner;
+mod permissions;
 mod properties;
 mod rendered;
 mod restriction_grant;
@@ -184,6 +185,10 @@ pub use delete_target::{
     RestrictionRemovalTarget,
 };
 pub use owner::{owner_unchanged_message, OwnerChange};
+pub use permissions::{
+    ConfluenceOperationCheck, ConfluenceOperationQuery, ConfluencePermissionTarget,
+    ConfluencePermissionsCheck,
+};
 pub use properties::{
     ConfluenceProperty, ConfluencePropertyDeletePlan, ConfluencePropertyEntity,
     ConfluencePropertyListPage, ConfluencePropertySetPlan, ConfluencePropertyVersion,

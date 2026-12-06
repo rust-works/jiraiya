@@ -802,6 +802,16 @@ mod tests {
         );
         refused!(s, |c| c.grant_access(&target, &user, "read"), CloudOnly);
         refused!(s, |c| c.revoke_access(&target, &user), CloudOnly);
+        refused!(
+            s,
+            |c| c.get_permissions(
+                &crate::atlassian::confluence_api::ConfluencePermissionTarget::Content(
+                    "12345".to_string()
+                ),
+                &[]
+            ),
+            CloudOnly
+        );
     }
 
     #[tokio::test]

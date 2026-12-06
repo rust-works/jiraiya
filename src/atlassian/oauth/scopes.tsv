@@ -100,6 +100,7 @@ jira-platform	GET	/rest/api/3/jql/autocompletedata	read:jira-work	spec
 jira-platform	GET	/rest/api/3/jql/autocompletedata/suggestions	read:jira-work	spec
 jira-platform	POST	/rest/api/3/jql/parse	read:jira-work	spec
 jira-platform	GET	/rest/api/3/myself	read:jira-user	spec
+jira-platform	GET	/rest/api/3/mypermissions	read:jira-work	spec
 jira-platform	GET	/rest/api/3/priority/search	manage:jira-configuration	spec
 jira-platform	GET	/rest/api/3/project/search	read:jira-work	spec
 jira-platform	GET	/rest/api/3/project/{projectIdOrKey}	read:jira-work	spec
@@ -223,6 +224,7 @@ confluence-v2	GET	/wiki/api/v2/blogposts/{id}/attachments	read:attachment:conflu
 confluence-v2	GET	/wiki/api/v2/blogposts/{id}/footer-comments	read:comment:confluence	spec
 confluence-v2	GET	/wiki/api/v2/blogposts/{id}/inline-comments	read:comment:confluence	spec
 confluence-v2	GET	/wiki/api/v2/blogposts/{id}/labels	read:page:confluence	spec
+confluence-v2	GET	/wiki/api/v2/blogposts/{id}/operations	read:page:confluence	spec
 confluence-v2	GET	/wiki/api/v2/blogposts/{id}/permissions	read:page:confluence	spec
 confluence-v2	POST	/wiki/api/v2/blogposts/{id}/permissions	write:page:confluence	spec
 confluence-v2	DELETE	/wiki/api/v2/blogposts/{id}/permissions	write:page:confluence	spec
@@ -243,6 +245,7 @@ confluence-v2	GET	/wiki/api/v2/custom-content/{id}/attachments	read:attachment:c
 confluence-v2	GET	/wiki/api/v2/databases/{id}	read:database:confluence	spec
 confluence-v2	GET	/wiki/api/v2/databases/{id}/ancestors	read:content.metadata:confluence	spec
 confluence-v2	GET	/wiki/api/v2/databases/{id}/direct-children	read:hierarchical-content:confluence	spec
+confluence-v2	GET	/wiki/api/v2/databases/{id}/operations	read:database:confluence	spec
 confluence-v2	GET	/wiki/api/v2/databases/{id}/permissions	read:database:confluence	spec
 confluence-v2	POST	/wiki/api/v2/databases/{id}/permissions	write:database:confluence	spec
 confluence-v2	DELETE	/wiki/api/v2/databases/{id}/permissions	write:database:confluence	spec
@@ -251,11 +254,13 @@ confluence-v2	PUT	/wiki/api/v2/databases/{id}/restriction-state	write:database:c
 confluence-v2	GET	/wiki/api/v2/embeds/{id}	read:embed:confluence	spec
 confluence-v2	GET	/wiki/api/v2/embeds/{id}/ancestors	read:content.metadata:confluence	spec
 confluence-v2	GET	/wiki/api/v2/embeds/{id}/direct-children	read:hierarchical-content:confluence	spec
+confluence-v2	GET	/wiki/api/v2/embeds/{id}/operations	read:embed:confluence	spec
 confluence-v2	POST	/wiki/api/v2/folders	write:folder:confluence	spec
 confluence-v2	GET	/wiki/api/v2/folders/{id}	read:folder:confluence	spec
 confluence-v2	DELETE	/wiki/api/v2/folders/{id}	delete:folder:confluence	spec
 confluence-v2	GET	/wiki/api/v2/folders/{id}/ancestors	read:content.metadata:confluence	spec
 confluence-v2	GET	/wiki/api/v2/folders/{id}/direct-children	read:hierarchical-content:confluence	spec
+confluence-v2	GET	/wiki/api/v2/folders/{id}/operations	read:folder:confluence	spec
 confluence-v2	GET	/wiki/api/v2/folders/{id}/permissions	read:folder:confluence	spec
 confluence-v2	POST	/wiki/api/v2/folders/{id}/permissions	write:folder:confluence	spec
 confluence-v2	DELETE	/wiki/api/v2/folders/{id}/permissions	write:folder:confluence	spec
@@ -283,6 +288,7 @@ confluence-v2	GET	/wiki/api/v2/pages/{id}/direct-children	read:hierarchical-cont
 confluence-v2	GET	/wiki/api/v2/pages/{id}/footer-comments	read:comment:confluence	spec
 confluence-v2	GET	/wiki/api/v2/pages/{id}/inline-comments	read:comment:confluence	spec
 confluence-v2	GET	/wiki/api/v2/pages/{id}/labels	read:page:confluence	spec
+confluence-v2	GET	/wiki/api/v2/pages/{id}/operations	read:page:confluence	spec
 confluence-v2	GET	/wiki/api/v2/pages/{id}/permissions	read:page:confluence	spec
 confluence-v2	POST	/wiki/api/v2/pages/{id}/permissions	write:page:confluence	spec
 confluence-v2	DELETE	/wiki/api/v2/pages/{id}/permissions	write:page:confluence	spec
@@ -314,6 +320,7 @@ confluence-v2	PUT	/wiki/api/v2/tasks/{id}	write:task:confluence	spec
 confluence-v2	GET	/wiki/api/v2/whiteboards/{id}	read:whiteboard:confluence	spec
 confluence-v2	GET	/wiki/api/v2/whiteboards/{id}/ancestors	read:content.metadata:confluence	spec
 confluence-v2	GET	/wiki/api/v2/whiteboards/{id}/direct-children	read:hierarchical-content:confluence	spec
+confluence-v2	GET	/wiki/api/v2/whiteboards/{id}/operations	read:whiteboard:confluence	spec
 confluence-v2	GET	/wiki/api/v2/whiteboards/{id}/permissions	read:whiteboard:confluence	spec
 confluence-v2	POST	/wiki/api/v2/whiteboards/{id}/permissions	write:whiteboard:confluence	spec
 confluence-v2	DELETE	/wiki/api/v2/whiteboards/{id}/permissions	write:whiteboard:confluence	spec

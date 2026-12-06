@@ -94,7 +94,7 @@ fn item_definition<'a>(schema: &'a JsonObject, param: &str) -> Option<&'a str> {
 pub fn kind_of(tool: &str, param: &str) -> Option<RefKind> {
     if tool.starts_with("jira_") {
         return match param {
-            "key" | "keys" | "issue_keys" | "parent" | "child" | "inward" | "outward"
+            "key" | "keys" | "issue" | "issue_keys" | "parent" | "child" | "inward" | "outward"
             | "before" | "after" => Some(RefKind::Issue),
             "board_id" => Some(RefKind::Board),
             "sprint_id" => Some(RefKind::Sprint),

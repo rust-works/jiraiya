@@ -26,6 +26,7 @@ pub(crate) mod move_issue;
 pub(crate) mod notify;
 pub(crate) mod open;
 pub(crate) mod patch;
+pub(crate) mod permissions;
 pub(crate) mod priority;
 pub(crate) mod project;
 pub(crate) mod property;
@@ -248,6 +249,16 @@ pub enum JiraSubcommands {
     Filter(filter::FilterCommand),
     /// Lists, searches and inspects JIRA Cloud dashboards and their gadgets.
     Dashboard(dashboard::DashboardCommand),
+    /// Checks the authenticated user's JIRA permissions globally, on a project, or on an issue (mirrors the `jira_permissions` MCP tool).
+    ///
+    /// Pass `--project` or `--issue` (keys, numeric IDs, or URLs) to scope the
+    /// check, or omit both to check global permissions. Pass `--permission`
+    /// (repeatable or comma-separated, e.g. `EDIT_ISSUES,DELETE_ISSUES`) to
+    /// check specific keys; omit it to check a curated set of standard
+    /// permissions for the chosen scope.
+    ///
+    /// Jira Cloud only.
+    Permissions(permissions::PermissionsCommand),
 }
 
 impl JiraCommand {
@@ -295,6 +306,7 @@ impl JiraCommand {
             JiraSubcommands::Component(cmd) => cmd.execute().await,
             JiraSubcommands::Filter(cmd) => cmd.execute().await,
             JiraSubcommands::Dashboard(cmd) => cmd.execute().await,
+            JiraSubcommands::Permissions(cmd) => cmd.execute().await,
         }
     }
 }

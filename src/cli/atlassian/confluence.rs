@@ -21,6 +21,7 @@ pub(crate) mod long_task;
 pub(crate) mod move_page;
 pub(crate) mod open;
 pub(crate) mod patch;
+pub(crate) mod permissions;
 pub(crate) mod property;
 pub(crate) mod publish;
 pub(crate) mod push;
@@ -333,6 +334,17 @@ pub enum ConfluenceSubcommands {
     ///
     /// Confluence Cloud only. Content restrictions need Confluence Standard or higher.
     Access(access::AccessCommand),
+    /// Checks the operations the authenticated user may perform on Confluence content or a space (mirrors the `confluence_permissions` MCP tool).
+    ///
+    /// Give a content ID (page, blog post, folder, whiteboard, database, or
+    /// Smart Link; also takes a page or blog post URL) or `--space` (space key,
+    /// numeric ID, or URL). Pass `--operation` (repeatable or comma-separated,
+    /// as `<operation>` or `<operation>:<target_type>`, e.g. `update` or
+    /// `create:page`) to test specific actions against Confluence's permitted
+    /// operations.
+    ///
+    /// Confluence Cloud only.
+    Permissions(permissions::PermissionsCommand),
     /// Lists, completes and reopens Confluence tasks (action items).
     Task(task::TaskCommand),
     /// Lists, reads, creates, updates and deletes Confluence page templates; `create --template` creates a page from one.
@@ -421,6 +433,7 @@ impl ConfluenceCommand {
             ConfluenceSubcommands::Watcher(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Restriction(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Access(cmd) => cmd.execute().await,
+            ConfluenceSubcommands::Permissions(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Task(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Template(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Views(cmd) => cmd.execute().await,

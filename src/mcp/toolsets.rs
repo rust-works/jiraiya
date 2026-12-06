@@ -81,6 +81,7 @@ pub const TOOLSETS: &[Toolset] = &[
             "jira_label_remove",
             "jira_notify",
             "jira_assign",
+            "jira_permissions",
         ],
     },
     Toolset {
@@ -395,7 +396,7 @@ pub const TOOLSETS: &[Toolset] = &[
     },
     Toolset {
         name: "confluence-restrictions",
-        description: "Page view and edit restrictions, general access and specific access",
+        description: "Page view and edit restrictions, general access, specific access and permitted operations",
         tools: &[
             "confluence_restriction_get",
             "confluence_restriction_grant",
@@ -404,6 +405,7 @@ pub const TOOLSETS: &[Toolset] = &[
             "confluence_access_set",
             "confluence_access_grant",
             "confluence_access_revoke",
+            "confluence_permissions",
         ],
     },
     Toolset {

@@ -393,6 +393,24 @@ pub struct JiraEditMetaParams {
     pub search: Option<String>,
 }
 
+/// Parameters for the `jira_permissions` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct JiraPermissionsParams {
+    /// Project key or numeric ID to scope the check to (e.g., `PROJ`).
+    /// Mutually exclusive with `issue`; omit both for a global check.
+    #[serde(default)]
+    pub project: Option<String>,
+    /// Issue key or numeric ID to scope the check to (e.g., `PROJ-123`).
+    /// Mutually exclusive with `project`; omit both for a global check.
+    #[serde(default)]
+    pub issue: Option<String>,
+    /// Optional list of Jira permission keys to check (e.g.,
+    /// `["EDIT_ISSUES", "DELETE_ISSUES"]`). Omit to check the curated standard
+    /// set for the chosen scope.
+    #[serde(default)]
+    pub permissions: Option<Vec<String>>,
+}
+
 /// Parameters for the `jira_transition` tool.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct JiraTransitionParams {
@@ -1680,6 +1698,22 @@ async fn run_jira_edit_meta(
     yaml_result(&meta)
 }
 
+/// Checks the authenticated user's Jira permissions and returns YAML.
+async fn run_jira_permissions(
+    client: &AtlassianClient,
+    project: Option<&str>,
+    issue: Option<&str>,
+    permissions: &[String],
+) -> Result<String> {
+    use crate::atlassian::jira_permissions::JiraPermissionTarget;
+
+    let project = project.map(str::trim).filter(|s| !s.is_empty());
+    let issue = issue.map(str::trim).filter(|s| !s.is_empty());
+    let target = JiraPermissionTarget::from_options(project, issue)?;
+    let check = client.get_my_permissions(&target, permissions).await?;
+    yaml_result(&check)
+}
+
 /// Lists available transitions for an issue and returns them as YAML.
 async fn run_jira_transition_list(client: &AtlassianClient, key: &str) -> Result<String> {
     let transitions = client.get_transitions(key).await?;
@@ -2399,6 +2433,42 @@ impl JiraiyaServer {
         let text = run_jira_edit_meta(&client, &params.key, params.search.as_deref())
             .await
             .map_err(tool_error)?;
+        ok_text(text)
+    }
+
+    /// Tool: check the authenticated user's JIRA permissions.
+    #[tool(
+        description = "Check whether the authenticated user holds specific JIRA permissions \
+                       globally, on a project (`project`), or on an issue (`issue`). Pass \
+                       either `project` or `issue` (keys, numeric IDs, or URLs), or omit both \
+                       for a global check. Pass `permissions` (e.g. `[\"EDIT_ISSUES\", \
+                       \"DELETE_ISSUES\"]`) to test specific keys; omit it to check a curated \
+                       set of standard Jira Cloud permissions for the chosen scope. Returns \
+                       YAML with `all_allowed` and `permissions` (each with `key`, `name`, \
+                       `type`, optional `description`, and `have_permission`). Jira Cloud \
+                       only. Mirrors `jiraiya jira permissions`.",
+        annotations(
+            title = "Check Jira permissions",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    pub async fn jira_permissions(
+        &self,
+        Parameters(params): Parameters<JiraPermissionsParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let (client, _instance_url) = create_client().map_err(tool_error)?;
+        let perms = params.permissions.unwrap_or_default();
+        let text = run_jira_permissions(
+            &client,
+            params.project.as_deref(),
+            params.issue.as_deref(),
+            &perms,
+        )
+        .await
+        .map_err(tool_error)?;
         ok_text(text)
     }
 
@@ -12155,5 +12225,92 @@ mod tests {
         assert_eq!(sent["timetracking"]["remainingEstimate"], "");
         assert!(sent["customfield_10055"].is_null());
         assert!(sent["customfield_10020"].is_null());
+    }
+
+    #[tokio::test]
+    async fn run_jira_permissions_returns_yaml_and_rejects_both_project_and_issue() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/mypermissions"))
+            .and(query_param("permissions", "EDIT_ISSUES,DELETE_ISSUES"))
+            .and(query_param("issueKey", "PROJ-9"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "permissions": {
+                    "EDIT_ISSUES": {
+                        "key": "EDIT_ISSUES",
+                        "name": "Edit Issues",
+                        "type": "PROJECT",
+                        "havePermission": true
+                    },
+                    "DELETE_ISSUES": {
+                        "key": "DELETE_ISSUES",
+                        "name": "Delete Issues",
+                        "type": "PROJECT",
+                        "havePermission": false
+                    }
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
+        let yaml = run_jira_permissions(
+            &client,
+            Some("  "),
+            Some("PROJ-9"),
+            &["edit_issues".to_string(), "DELETE_ISSUES".to_string()],
+        )
+        .await
+        .unwrap();
+        assert!(yaml.contains("issue: PROJ-9"), "{yaml}");
+        assert!(yaml.contains("all_allowed: false"), "{yaml}");
+        assert!(yaml.contains("key: EDIT_ISSUES"), "{yaml}");
+
+        let err = run_jira_permissions(&client, Some("PROJ"), Some("PROJ-9"), &[])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not both"), "{err}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn jira_permissions_handler_runs_end_to_end() {
+        use crate::test_support::atlassian_env::AtlassianEnvGuard;
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/mypermissions"))
+            .and(query_param("permissions", "BROWSE_PROJECTS"))
+            .and(query_param("projectKey", "PROJ"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "permissions": {
+                    "BROWSE_PROJECTS": {
+                        "key": "BROWSE_PROJECTS",
+                        "name": "Browse Projects",
+                        "type": "PROJECT",
+                        "havePermission": true
+                    }
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        let tools = JiraiyaServer::new();
+        let result = tools
+            .jira_permissions(Parameters(JiraPermissionsParams {
+                project: Some("PROJ".to_string()),
+                issue: None,
+                permissions: Some(vec!["BROWSE_PROJECTS".to_string()]),
+            }))
+            .await
+            .unwrap();
+        let text = result
+            .content
+            .first()
+            .and_then(|c| c.as_text())
+            .map_or("", |t| t.text.as_str());
+        assert!(text.contains("project: PROJ"), "{text}");
+        assert!(text.contains("all_allowed: true"), "{text}");
     }
 }
