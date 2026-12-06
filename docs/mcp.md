@@ -327,7 +327,7 @@ Every tool is in at least one toolset.
 | `jira-worklogs`           | 4     | Work logged on issues                                                                                                  |
 | `jira-watchers`           | 6     | Issue watchers and votes                                                                                               |
 | `jira-projects`           | 9     | Projects, issue types, statuses, fields, priorities and resolutions                                                    |
-| `jira-admin`              | 14    | Project versions and components                                                                                        |
+| `jira-admin`              | 15    | Project versions and components                                                                                        |
 | `jira-filters`            | 10    | Saved filters and their sharing                                                                                        |
 | `jira-bulk`               | 10    | Create, move, transition, edit, watch and delete many issues at once                                                   |
 | `confluence-pages`        | 23    | Read, search, create, write, move, copy, publish, archive, restore and delete pages, their statuses and their versions |
@@ -387,33 +387,33 @@ the query with Jira's JQL parser first, so a query that names an unknown field,
 project or value is an error with Jira's message (`Jira rejected the JQL query:
 ...`), not an empty result. See [Searching](user-guide.md#searching).
 
-### Jira: everything else (94 tools)
+### Jira: everything else (95 tools)
 
-| Family      | Tools                                                                                                                                                                                                                                                 |
-|-------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| Delete      | `jira_delete`                                                                                                                                                                                                                                         |
-| Projects    | `jira_project_list` (`total`, `has_more`), `jira_project_read`, `jira_project_issue_types` (the types you may create), `jira_project_statuses` (by issue type), `jira_project_create_meta` (required and allowed fields for a project and issue type) |
-| Priorities  | `jira_priority_list` (all, or one `project`'s)                                                                                                                                                                                                        |
-| Resolutions | `jira_resolution_list`                                                                                                                                                                                                                                |
-| Fields      | `jira_field_list`, `jira_field_options` (each option's `disabled`, and a cascading child's `parent_id`/`parent_value`)                                                                                                                                |
-| JQL         | `jira_jql_check` (`valid`, `errors`, `warnings`), `jira_jql_fields` (`search`; `total`, `has_more`), `jira_jql_functions`, `jira_jql_suggest`. See [Writing JQL](user-guide.md#writing-jql)                                                           |
-| Properties  | `jira_property_list`, `jira_property_get`, `jira_property_set` (`dry_run`), `jira_property_delete` (`confirm`, `dry_run`) on `issue`, `project`, `comment` and `user` (`me` on Cloud). See [Entity properties](user-guide.md#entity-properties)         |
-| Boards      | `jira_board_list` (`total`, `has_more`), `jira_board_issues` (`fields` adds issue fields), `jira_board_backlog` (rank order), `jira_board_config` (columns, filter, estimation, rank field), `jira_board_epics`, `jira_board_add` (backlog to board)  |
-| Sprints     | `jira_sprint_list` (`total`, `has_more`), `jira_sprint_read`, `jira_sprint_issues` (`fields` as for boards), `jira_sprint_add`, `jira_sprint_create`, `jira_sprint_update`, `jira_sprint_delete`                                                      |
-| Backlog     | `jira_backlog_add` (out of sprints, or to a board's backlog), `jira_issue_rank` (before or after an issue)                                                                                                                                            |
-| Links       | `jira_link_list`, `jira_link_types`, `jira_link_create`, `jira_link_parent`, `jira_link_remove`, `jira_link_remote_list`, `jira_link_remote_create`, `jira_link_remote_delete`                                                                        |
-| Labels      | `jira_label_add`, `jira_label_remove` (incremental; report what changed and what was already so)                                                                                                                                                      |
-| History     | `jira_changelog` (one issue), `jira_changelog_many` (several: `{key, entries}` or `{key, error}` each; Jira Cloud's bulk changelog read, times in UTC)                                                                                                |
-| Attachments | `jira_attachment_list`, `jira_attachment_upload`, `jira_attachment_download`, `jira_attachment_images`, `jira_attachment_delete`                                                                                                                      |
-| Watchers    | `jira_watcher_list`, `jira_watcher_add`, `jira_watcher_remove`                                                                                                                                                                                        |
-| Votes       | `jira_vote_list` (count, `has_voted`, the voters you may see), `jira_vote_add`, `jira_vote_remove` (your own vote; report whether it changed)                                                                                                         |
-| Notify      | `jira_notify` (email the issue's `reporter`, `assignee`, `watchers` or `voters`, `users` by account ID and `groups` by name; JFM `body`; `dry_run`)                                                                                                   |
-| Worklogs    | `jira_worklog_list`, `jira_worklog_add`, `jira_worklog_update`, `jira_worklog_delete` (`adjust_estimate`, `notify_users`; `visibility` on add and update, which return the worklog; `clear_visibility` on update); worklogs carry `author_account_id` |
-| Versions    | `jira_version_list`, `jira_version_get` (issue counts), `jira_version_create`, `jira_version_edit`, `jira_version_release`, `jira_version_unrelease`, `jira_version_archive`, `jira_version_unarchive`, `jira_version_rename`, `jira_version_delete`  |
-| Components  | `jira_component_list`, `jira_component_create`, `jira_component_update`, `jira_component_delete`                                                                                                                                                      |
-| Bulk        | `jira_move`, `jira_bulk_transition`, `jira_bulk_transition_list`, `jira_bulk_edit`, `jira_bulk_fields`, `jira_bulk_delete`, `jira_bulk_watch`, `jira_bulk_unwatch`, `jira_bulk_status`. See [Bulk changes](#bulk-changes-jira_move-jira_bulk_).       |
-| Filters     | `jira_filter_list`, `jira_filter_get`, `jira_filter_create` and `jira_filter_update` (both take `share` and `editors`), `jira_filter_delete`, `jira_filter_favourite` (`favourite: false` removes)                                                    |
-| Sharing     | `jira_filter_share_list`, `jira_filter_share_add` (`project` with an optional `role`, `group`, `group_id`, `account_id`, `authenticated` or `global`), `jira_filter_share_remove`, `jira_filter_share_default`; `edit: true` for editors              |
+| Family      | Tools                                                                                                                                                                                                                                                                      |
+|-------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| Delete      | `jira_delete`                                                                                                                                                                                                                                                              |
+| Projects    | `jira_project_list` (`total`, `has_more`), `jira_project_read`, `jira_project_issue_types` (the types you may create), `jira_project_statuses` (by issue type), `jira_project_create_meta` (required and allowed fields for a project and issue type)                      |
+| Priorities  | `jira_priority_list` (all, or one `project`'s)                                                                                                                                                                                                                             |
+| Resolutions | `jira_resolution_list`                                                                                                                                                                                                                                                     |
+| Fields      | `jira_field_list`, `jira_field_options` (each option's `disabled`, and a cascading child's `parent_id`/`parent_value`)                                                                                                                                                     |
+| JQL         | `jira_jql_check` (`valid`, `errors`, `warnings`), `jira_jql_fields` (`search`; `total`, `has_more`), `jira_jql_functions`, `jira_jql_suggest`. See [Writing JQL](user-guide.md#writing-jql)                                                                                |
+| Properties  | `jira_property_list`, `jira_property_get`, `jira_property_set` (`dry_run`), `jira_property_delete` (`confirm`, `dry_run`) on `issue`, `project`, `comment` and `user` (`me` on Cloud). See [Entity properties](user-guide.md#entity-properties)                            |
+| Boards      | `jira_board_list` (`total`, `has_more`), `jira_board_issues` (`fields` adds issue fields), `jira_board_backlog` (rank order), `jira_board_config` (columns, filter, estimation, rank field), `jira_board_epics`, `jira_board_add` (backlog to board)                       |
+| Sprints     | `jira_sprint_list` (`total`, `has_more`), `jira_sprint_read`, `jira_sprint_issues` (`fields` as for boards), `jira_sprint_add`, `jira_sprint_create`, `jira_sprint_update`, `jira_sprint_delete`                                                                           |
+| Backlog     | `jira_backlog_add` (out of sprints, or to a board's backlog), `jira_issue_rank` (before or after an issue)                                                                                                                                                                 |
+| Links       | `jira_link_list`, `jira_link_types`, `jira_link_create`, `jira_link_parent`, `jira_link_remove`, `jira_link_remote_list`, `jira_link_remote_create`, `jira_link_remote_delete`                                                                                             |
+| Labels      | `jira_label_add`, `jira_label_remove` (incremental; report what changed and what was already so)                                                                                                                                                                           |
+| History     | `jira_changelog` (one issue), `jira_changelog_many` (several: `{key, entries}` or `{key, error}` each; Jira Cloud's bulk changelog read, times in UTC)                                                                                                                     |
+| Attachments | `jira_attachment_list`, `jira_attachment_upload`, `jira_attachment_download`, `jira_attachment_images`, `jira_attachment_delete`                                                                                                                                           |
+| Watchers    | `jira_watcher_list`, `jira_watcher_add`, `jira_watcher_remove`                                                                                                                                                                                                             |
+| Votes       | `jira_vote_list` (count, `has_voted`, the voters you may see), `jira_vote_add`, `jira_vote_remove` (your own vote; report whether it changed)                                                                                                                              |
+| Notify      | `jira_notify` (email the issue's `reporter`, `assignee`, `watchers` or `voters`, `users` by account ID and `groups` by name; JFM `body`; `dry_run`)                                                                                                                        |
+| Worklogs    | `jira_worklog_list`, `jira_worklog_add`, `jira_worklog_update`, `jira_worklog_delete` (`adjust_estimate`, `notify_users`; `visibility` on add and update, which return the worklog; `clear_visibility` on update); worklogs carry `author_account_id`                      |
+| Versions    | `jira_version_list`, `jira_version_get` (issue counts), `jira_version_create`, `jira_version_edit`, `jira_version_release`, `jira_version_unrelease`, `jira_version_archive`, `jira_version_unarchive`, `jira_version_rename`, `jira_version_merge`, `jira_version_delete` |
+| Components  | `jira_component_list`, `jira_component_create`, `jira_component_update`, `jira_component_delete`                                                                                                                                                                           |
+| Bulk        | `jira_move`, `jira_bulk_transition`, `jira_bulk_transition_list`, `jira_bulk_edit`, `jira_bulk_fields`, `jira_bulk_delete`, `jira_bulk_watch`, `jira_bulk_unwatch`, `jira_bulk_status`. See [Bulk changes](#bulk-changes-jira_move-jira_bulk_).                            |
+| Filters     | `jira_filter_list`, `jira_filter_get`, `jira_filter_create` and `jira_filter_update` (both take `share` and `editors`), `jira_filter_delete`, `jira_filter_favourite` (`favourite: false` removes)                                                                         |
+| Sharing     | `jira_filter_share_list`, `jira_filter_share_add` (`project` with an optional `role`, `group`, `group_id`, `account_id`, `authenticated` or `global`), `jira_filter_share_remove`, `jira_filter_share_default`; `edit: true` for editors                                   |
 
 `jira_board_list` filters as `jiraiya jira board list` does. `project` (a key or
 an ID) lists the boards relevant to the project, which Jira decides: those whose
@@ -453,11 +453,16 @@ lead. An update fails if Jira's answer does not show the change. An assignee typ
 such as `COMPONENT_LEAD` with no lead, is kept and returned as a warning;
 `jira_component_list` gives the type applied as `real_assignee_type`.
 
-`jira_version_release` counts the version's unresolved issues first and
-replies `{status: ok, unresolved_issues, warning}`; `require_resolved: true`
-refuses the release while any remain. `jira_version_delete` takes
-`move_custom_fields` (`{customfield_10010: "10001"}`) to move version-picker
-custom fields as well as fix and affected versions; that needs Jira Cloud.
+`jira_version_release` counts the version's unresolved issues first:
+`move_unfixed_issues_to` moves them to another version and reports
+`moved_unresolved_issues` and `moved_to`, `require_resolved: true` refuses the
+release while any remain, and without either the reply `{status: ok,
+unresolved_issues, warning}` names any left; `dry_run: true` previews the
+request. `jira_version_merge` merges `version_id` into `move_issues_to`,
+permanently deleting `version_id` and replacing it in `fixVersion` (clearing
+`affectedVersion`). `jira_version_delete` takes `move_custom_fields`
+(`{customfield_10010: "10001"}`) to move version-picker custom fields as well
+as fix and affected versions; custom-field moves need Jira Cloud.
 
 With a Server or Data Center personal access token, the Jira tools call REST
 API v2 where it serves the same call as Cloud's v3, and a tool that needs
@@ -1327,7 +1332,8 @@ These tools accept `dry_run`, mirroring the CLI's `--dry-run`: `jira_create`,
 `jira_link_create`, `jira_link_parent`, `jira_link_remove`,
 `jira_link_remote_create`, `jira_link_remote_delete`, `jira_delete`,
 `jira_comment` (add), `jira_comment_delete`, `jira_attachment_delete`,
-`jira_sprint_delete`, `jira_version_delete`, `jira_component_delete`,
+`jira_sprint_delete`, `jira_version_release`, `jira_version_merge`,
+`jira_version_delete`, `jira_component_delete`,
 `jira_filter_delete`, `jira_filter_share_remove`, `jira_label_remove`,
 `jira_worklog_delete`, `jira_watcher_remove`, `jira_vote_remove`, `jira_move`,
 `jira_bulk_transition`, `jira_bulk_edit`, `jira_bulk_delete`, `jira_bulk_watch`,
@@ -1378,10 +1384,10 @@ the dry run fails with `Deleting page 12345 would be refused` and the reason.
 
 The dry runs of the other deletes and removals read their target too. Those of
 `jira_delete`, `jira_comment_delete`, `jira_attachment_delete`,
-`jira_sprint_delete`, `jira_version_delete`, `jira_component_delete`,
-`jira_filter_delete`, `jira_filter_share_remove`, `jira_worklog_delete` and
-`confluence_comment_delete` return the request with an `outcome` that names the
-target, and fail when it does not exist:
+`jira_sprint_delete`, `jira_version_merge`, `jira_version_delete`,
+`jira_component_delete`, `jira_filter_delete`, `jira_filter_share_remove`,
+`jira_worklog_delete` and `confluence_comment_delete` return the request with
+an `outcome` that names the target, and fail when it does not exist:
 
 ```yaml
 dry_run: true
@@ -1396,6 +1402,8 @@ body:
   the delete would when there are some and `delete_subtasks` is not set.
 - `confluence_comment_delete` fails for a comment with replies unless
   `orphan_replies` is set, and then its `outcome` lists them.
+- `jira_version_merge` refuses a bad target before reading anything, and reads
+  both versions.
 - `jira_version_delete` refuses a bad move before reading anything.
 - `jira_worklog_delete` says in the `outcome` what `adjust_estimate` and
   `notify_users` would do.
@@ -1465,6 +1473,8 @@ where that call would fail before writing. These read from the site:
 | `jira_comment_delete`           | the comment                                                                                                                                                                                                       |
 | `jira_attachment_delete`        | the attachment                                                                                                                                                                                                    |
 | `jira_sprint_delete`            | the sprint                                                                                                                                                                                                        |
+| `jira_version_release`          | the version, any `move_unfixed_issues_to` target, and the unresolved issue count                                                                                                                                  |
+| `jira_version_merge`            | both versions                                                                                                                                                                                                     |
 | `jira_version_delete`           | the version                                                                                                                                                                                                       |
 | `jira_component_delete`         | the component                                                                                                                                                                                                     |
 | `jira_filter_delete`            | the filter                                                                                                                                                                                                        |
@@ -1525,7 +1535,8 @@ caller passes `confirm: true`, and each accepts [`dry_run: true`](#dry_run-true)
 which needs none:
 
 - Jira: `jira_delete`, `jira_comment_delete`, `jira_attachment_delete`,
-  `jira_sprint_delete`, `jira_version_delete`, `jira_component_delete`,
+  `jira_sprint_delete`, `jira_version_merge`, `jira_version_delete`,
+  `jira_component_delete`,
   `jira_filter_delete`, `jira_filter_share_remove`, `jira_watcher_remove`,
   `jira_vote_remove`, `jira_label_remove`, `jira_link_remove`,
   `jira_link_remote_delete`, `jira_worklog_delete`
