@@ -237,7 +237,8 @@ as a follow-up.
   `jiraiya login` for another site, a client still running says the login
   changed. A refresh token that has expired (Atlassian's documentation gives 90 days of
   disuse) or been revoked is answered `invalid_grant` or `403`
-  `unauthorized_client: refresh_token is invalid`: log in again.
+  `unauthorized_client: refresh_token is invalid`, both of which jiraiya reports
+  as an unaccepted refresh token: log in again.
 - A login is for one site. `--instance` and the MCP `instance` parameter must name
   that site; unlike an API token it does not reach the other sites of an account.
   Log in to another site in another profile.
@@ -593,6 +594,6 @@ With an app registered as above and a test site:
 | Page says `Request too large`                                         | Delete the browser's cookies for `localhost` and reload.                                                                        |
 | `the OAuth login in settings.json changed`                            | `jiraiya login` chose another site while this client ran. Run the command again.                                                |
 | `the OAuth login records no site`                                     | A cloud ID is set without `ATLASSIAN_INSTANCE_URL` beside it ([where the login lives](#where-the-login-lives)).                 |
-| `invalid_grant`, `refresh_token is invalid`, or `log in again`        | The refresh token expired or was revoked. Run `jiraiya login`.                                                                  |
+| `Atlassian does not accept the refresh token` or `sign in again`      | The refresh token expired, was revoked, or was already used. Run `jiraiya login`.                                                |
 | `is set in the process environment, which outranks settings.json`    | Unset the exported variable (or use a profile; exported credentials are ignored there).                                        |
 | `an OAuth login ... conflicts with ATLASSIAN_API_TOKEN or ATLASSIAN_PAT` | Both kinds are configured in one place; `jiraiya login` or `jiraiya auth login` replaces the other.                         |
