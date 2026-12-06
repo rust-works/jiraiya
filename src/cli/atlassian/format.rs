@@ -56,6 +56,7 @@ use crate::atlassian::jira_label::JiraLabelList;
 use crate::atlassian::jira_permissions::JiraPermissionsCheck;
 use crate::atlassian::jira_picker::IssuePickerResult;
 use crate::atlassian::jira_property::JiraEntityProperty;
+use crate::atlassian::jira_release_notes::JiraVersionRelatedWorkList;
 use crate::atlassian::jira_timesheet::JiraTimesheet;
 use crate::atlassian::jira_types::{
     AgileBoardConfig, AgileBoardList, AgileEpicList, AgileIssueResults, AgileSprint,
@@ -743,6 +744,12 @@ impl JsonlSerialize for IssuePickerResult {
             })
             .collect();
         write_items_jsonl(rows.iter(), out)
+    }
+}
+
+impl JsonlSerialize for JiraVersionRelatedWorkList {
+    fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
+        write_items_jsonl(self.items.iter(), out)
     }
 }
 

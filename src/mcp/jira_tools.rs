@@ -45,6 +45,7 @@ use crate::atlassian::jira_label::{
 use crate::atlassian::jira_marks::check_marks;
 use crate::atlassian::jira_notify::{JiraNotification, NotifyRecipients, NotifyRole, NotifySent};
 use crate::atlassian::jira_picker::IssuePickerOptions;
+use crate::atlassian::jira_release_notes::{ReleaseNotesGroupBy, ReleaseNotesOptions};
 use crate::atlassian::jira_types::{
     AgileBoard, AgileIssueResults, JiraAttachment, JiraComponentAssigneeType, JiraComponentEdit,
     JiraComponentLeadChange, JiraNewComponent, JiraProject, JiraRemoteIssueLinkApplication,
@@ -973,6 +974,39 @@ pub struct VersionGetParams {
     pub version_id: String,
 }
 
+/// Parameters for the `jira_version_related_work` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct VersionRelatedWorkParams {
+    /// Version ID (from `jira_version_list`).
+    pub version_id: String,
+}
+
+/// Parameters for the `jira_version_release_notes` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct VersionReleaseNotesParams {
+    /// Version ID (from `jira_version_list`).
+    pub version_id: String,
+    /// How to group issues: `"type"` (default, issue type), `"status"`,
+    /// `"priority"`, or `"none"` (single flat list).
+    #[serde(default)]
+    pub group_by: Option<String>,
+    /// Include only issues with a resolution set (`resolution IS NOT EMPTY`).
+    /// Defaults to `false`.
+    #[serde(default)]
+    pub resolved_only: bool,
+    /// Whether to fetch and include related work links. Defaults to `true`.
+    #[serde(default)]
+    pub include_related_work: Option<bool>,
+    /// Maximum number of issues to include (`0` for all). Defaults to `0`.
+    #[serde(default)]
+    pub limit: Option<u32>,
+    /// Output format: `"jfm"` (default: ready-to-publish JFM markdown) or
+    /// `"yaml"` (structured version metadata, grouped issues, related work and
+    /// `markdown`).
+    #[serde(default)]
+    pub format: Option<String>,
+}
+
 /// Parameters for the `jira_version_edit` tool.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct VersionEditParams {
@@ -1146,6 +1180,48 @@ pub(crate) async fn version_release_yaml(
 pub(crate) async fn version_get_yaml(client: &AtlassianClient, version_id: &str) -> Result<String> {
     let details = client.get_project_version_details(version_id).await?;
     serde_norway::to_string(&details).context("Failed to serialize project version as YAML")
+}
+
+pub(crate) async fn version_related_work_yaml(
+    client: &AtlassianClient,
+    version_id: &str,
+) -> Result<String> {
+    let list = client.get_version_related_work(version_id).await?;
+    serde_norway::to_string(&list).context("Failed to serialize version related work as YAML")
+}
+
+pub(crate) async fn version_release_notes_text(
+    client: &AtlassianClient,
+    params: &VersionReleaseNotesParams,
+) -> Result<String> {
+    let group_by = match params.group_by.as_deref() {
+        Some(raw) => ReleaseNotesGroupBy::parse(raw)?,
+        None => ReleaseNotesGroupBy::Type,
+    };
+    let as_yaml = match params.format.as_deref().map(str::trim) {
+        None | Some("") => false,
+        Some(f) if f.eq_ignore_ascii_case("jfm") => false,
+        Some(f) if f.eq_ignore_ascii_case("yaml") => true,
+        Some(other) => {
+            return Err(anyhow!(
+                "Invalid format {other:?}: expected `jfm` or `yaml`."
+            ));
+        }
+    };
+    let options = ReleaseNotesOptions {
+        group_by,
+        resolved_only: params.resolved_only,
+        include_related_work: params.include_related_work.unwrap_or(true),
+        limit: params.limit.unwrap_or(0),
+    };
+    let notes = client
+        .get_version_release_notes(&params.version_id, options)
+        .await?;
+    if as_yaml {
+        serde_norway::to_string(&notes).context("Failed to serialize release notes as YAML")
+    } else {
+        Ok(notes.markdown)
+    }
 }
 
 pub(crate) async fn version_edit_yaml(
@@ -3921,6 +3997,64 @@ impl JiraiyaServer {
         .await
         .map_err(tool_error)?;
         Ok(build_truncated_result(yaml))
+    }
+
+    /// Tool: list related work linked to a JIRA Cloud project version.
+    #[tool(
+        description = "List related work items (links, documentation, designs, issues) attached \
+                       to a JIRA Cloud project version (by `version_id` from `jira_version_list`). \
+                       Returns YAML (`version_id`, `items`, `total`). Jira Cloud only. Mirrors \
+                       `jiraiya jira version related-work`.",
+        annotations(
+            title = "List Jira version related work",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    pub async fn jira_version_related_work(
+        &self,
+        Parameters(params): Parameters<VersionRelatedWorkParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let yaml = (async {
+            let (client, _) = create_client()?;
+            version_related_work_yaml(&client, &params.version_id).await
+        })
+        .await
+        .map_err(tool_error)?;
+        Ok(build_truncated_result(yaml))
+    }
+
+    /// Tool: generate JFM release notes from a JIRA Cloud project version.
+    #[tool(
+        description = "Generate JFM release notes from a JIRA Cloud project version's issues \
+                       (`fixVersion = version_id`) and related work links. Group issues by \
+                       `group_by` (`type` default, `status`, `priority` or `none`), filter with \
+                       `resolved_only: true`, skip related work with `include_related_work: false`, \
+                       and cap issue count with `limit` (`0` for all). Returns frontmatter-free \
+                       JFM markdown by default (ready to pass as `body` to `confluence_create`), \
+                       or structured YAML with `format: \"yaml\"`. Jira Cloud only. Mirrors \
+                       `jiraiya jira version release-notes`.",
+        annotations(
+            title = "Generate Jira version release notes",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    pub async fn jira_version_release_notes(
+        &self,
+        Parameters(params): Parameters<VersionReleaseNotesParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let text = (async {
+            let (client, _) = create_client()?;
+            version_release_notes_text(&client, &params).await
+        })
+        .await
+        .map_err(tool_error)?;
+        Ok(build_truncated_result(text))
     }
 
     /// Tool: edit a project version's name, description or dates.
@@ -11945,6 +12079,147 @@ mod tests {
             .await
             .unwrap();
         assert!(!r.is_error.unwrap_or(false));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn jira_version_related_work_and_release_notes_handlers_success() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/version/10000"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "10000",
+                "name": "1.0.0",
+                "released": true,
+                "archived": false
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/version/10000/relatedwork"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {
+                    "relatedWorkId": "rw-1",
+                    "category": "Documentation",
+                    "title": "Release Guide",
+                    "url": "https://example.atlassian.net/wiki/spaces/DOCS/pages/1"
+                }
+            ])))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/jql"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "issues": [
+                    {
+                        "key": "PROJ-1",
+                        "fields": {
+                            "summary": "Initial release",
+                            "status": {"name": "Done"},
+                            "issuetype": {"name": "Story"}
+                        }
+                    }
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        let (_g, _home) = handler_env(&server);
+        let handle = JiraiyaServer::new();
+
+        let rw = handle
+            .jira_version_related_work(Parameters(VersionRelatedWorkParams {
+                version_id: "10000".to_string(),
+            }))
+            .await
+            .unwrap();
+        assert!(!rw.is_error.unwrap_or(false));
+        let rw_text = rw.content[0].as_text().unwrap().text.as_str();
+        assert!(rw_text.contains("related_work_id: rw-1"), "{rw_text}");
+
+        // Default JFM output.
+        let jfm = handle
+            .jira_version_release_notes(Parameters(VersionReleaseNotesParams {
+                version_id: "10000".to_string(),
+                group_by: None,
+                resolved_only: false,
+                include_related_work: None,
+                limit: None,
+                format: None,
+            }))
+            .await
+            .unwrap();
+        assert!(!jfm.is_error.unwrap_or(false));
+        let jfm_text = jfm.content[0].as_text().unwrap().text.as_str();
+        assert!(jfm_text.contains("# Release notes: 1.0.0"), "{jfm_text}");
+        assert!(jfm_text.contains("Release Guide"), "{jfm_text}");
+
+        // Structured YAML output with explicit options.
+        let yaml = handle
+            .jira_version_release_notes(Parameters(VersionReleaseNotesParams {
+                version_id: "10000".to_string(),
+                group_by: Some("status".to_string()),
+                resolved_only: true,
+                include_related_work: Some(false),
+                limit: Some(10),
+                format: Some("yaml".to_string()),
+            }))
+            .await
+            .unwrap();
+        assert!(!yaml.is_error.unwrap_or(false));
+        let yaml_text = yaml.content[0].as_text().unwrap().text.as_str();
+        assert!(yaml_text.contains("group_by: status"), "{yaml_text}");
+        assert!(yaml_text.contains("markdown:"), "{yaml_text}");
+
+        // Explicit `format: "jfm"` and blank format both succeed.
+        let explicit_jfm = handle
+            .jira_version_release_notes(Parameters(VersionReleaseNotesParams {
+                version_id: "10000".to_string(),
+                group_by: Some("none".to_string()),
+                resolved_only: false,
+                include_related_work: Some(false),
+                limit: Some(0),
+                format: Some("jfm".to_string()),
+            }))
+            .await
+            .unwrap();
+        assert!(explicit_jfm.content[0]
+            .as_text()
+            .unwrap()
+            .text
+            .contains("## Issues"));
+
+        // Invalid group_by and invalid format return errors.
+        let bad_group = handle
+            .jira_version_release_notes(Parameters(VersionReleaseNotesParams {
+                version_id: "10000".to_string(),
+                group_by: Some("unknown".to_string()),
+                resolved_only: false,
+                include_related_work: None,
+                limit: None,
+                format: None,
+            }))
+            .await
+            .unwrap_err();
+        assert!(
+            bad_group.message.contains("Invalid group_by"),
+            "{bad_group:?}"
+        );
+
+        let bad_format = handle
+            .jira_version_release_notes(Parameters(VersionReleaseNotesParams {
+                version_id: "10000".to_string(),
+                group_by: None,
+                resolved_only: false,
+                include_related_work: None,
+                limit: None,
+                format: Some("html".to_string()),
+            }))
+            .await
+            .unwrap_err();
+        assert!(
+            bad_format.message.contains("Invalid format"),
+            "{bad_format:?}"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

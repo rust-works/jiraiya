@@ -937,4 +937,13 @@ mod tests {
             );
         }
     }
+
+    /// rust-works/jiraiya#467: listing a version's related work uses
+    /// `read:jira-work`, already in the default login set.
+    #[test]
+    fn version_related_work_uses_default_read_scope() {
+        let scopes = scopes_of("GET", "/rest/api/3/version/10000/relatedwork");
+        assert_eq!(scopes, ["read:jira-work"]);
+        assert!(default_scopes().iter().any(|s| s == "read:jira-work"));
+    }
 }

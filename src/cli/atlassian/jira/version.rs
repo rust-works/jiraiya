@@ -6,6 +6,10 @@ use anyhow::{Context, Result};
 use clap::{ArgGroup, Parser, Subcommand};
 
 use crate::atlassian::client::AtlassianClient;
+use crate::atlassian::jira_release_notes::{
+    JiraVersionRelatedWorkList, JiraVersionReleaseNotes, ReleaseNotesFormat, ReleaseNotesGroupBy,
+    ReleaseNotesOptions,
+};
 use crate::atlassian::jira_types::{
     JiraProjectVersionList, JiraVersionDateChange, JiraVersionDetails, JiraVersionEdit,
 };
@@ -13,10 +17,10 @@ use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::format::{
     print_listing, write_listing, Cell, Column, Listing, OutputFormat, Table,
 };
-use crate::cli::atlassian::helpers::create_client;
+use crate::cli::atlassian::helpers::{create_client, output_text};
 use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
-use crate::utils::terminal::{self, safe_println, safe_writeln};
+use crate::utils::terminal::{self, safe_eprintln, safe_println, safe_writeln, Document};
 
 /// Manages JIRA project versions (release versions).
 #[derive(Parser)]
@@ -34,6 +38,22 @@ pub enum VersionSubcommands {
     /// Shows a version and how many issues it holds (mirrors the
     /// `jira_version_get` MCP tool).
     Show(ShowCommand),
+    /// Lists related work linked to a version (mirrors the
+    /// `jira_version_related_work` MCP tool).
+    ///
+    /// Jira Cloud only.
+    RelatedWork(RelatedWorkCommand),
+    /// Generates JFM release notes from a version's issues and related work
+    /// (mirrors the `jira_version_release_notes` MCP tool).
+    ///
+    /// Queries issues whose `fixVersion` matches the version (`ORDER BY key
+    /// ASC`) and groups them by issue type by default (`--group-by` also takes
+    /// `status`, `priority` or `none`). Default JFM output has no frontmatter
+    /// and can be piped directly into `jiraiya confluence create --space SPACE
+    /// --title "Release NAME"`.
+    ///
+    /// Jira Cloud only.
+    ReleaseNotes(ReleaseNotesCommand),
     /// Creates a new project version (mirrors the `jira_version_create` MCP tool).
     Create(CreateCommand),
     /// Changes a version's name, description or dates, or removes a date
@@ -72,6 +92,8 @@ impl VersionCommand {
         match self.command {
             VersionSubcommands::List(cmd) => cmd.execute().await,
             VersionSubcommands::Show(cmd) => cmd.execute().await,
+            VersionSubcommands::RelatedWork(cmd) => cmd.execute().await,
+            VersionSubcommands::ReleaseNotes(cmd) => cmd.execute().await,
             VersionSubcommands::Create(cmd) => cmd.execute().await,
             VersionSubcommands::Edit(cmd) => cmd.execute().await,
             VersionSubcommands::Release(cmd) => cmd.execute().await,
@@ -92,6 +114,8 @@ impl VersionCommand {
         match self.command {
             VersionSubcommands::List(cmd) => cmd.execute_with(client).await,
             VersionSubcommands::Show(cmd) => cmd.execute_with(client).await,
+            VersionSubcommands::RelatedWork(cmd) => cmd.execute_with(client).await,
+            VersionSubcommands::ReleaseNotes(cmd) => cmd.execute_with(client).await,
             VersionSubcommands::Create(cmd) => cmd.execute_with(client).await,
             VersionSubcommands::Edit(cmd) => cmd.execute_with(client).await,
             VersionSubcommands::Release(cmd) => cmd.execute_with(client).await,
@@ -183,6 +207,92 @@ impl ShowCommand {
             &self.version_id,
             &self.output,
             &mut std::io::stdout(),
+        )
+        .await
+    }
+}
+
+/// Lists related work items linked to a JIRA Cloud project version.
+#[derive(Parser)]
+pub struct RelatedWorkCommand {
+    /// Version ID (from `version list`).
+    pub version_id: String,
+
+    /// Output format.
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table)]
+    pub output: OutputFormat,
+}
+
+impl RelatedWorkCommand {
+    /// Fetches and displays the version's related work.
+    pub async fn execute(self) -> Result<()> {
+        self.execute_with(create_client()).await
+    }
+
+    /// Runs against an injected client result (issue #950 DI seam).
+    async fn execute_with(self, client: Result<(AtlassianClient, String)>) -> Result<()> {
+        let (client, _instance_url) = client?;
+        run_related_work(
+            &client,
+            &self.version_id,
+            &self.output,
+            &mut std::io::stdout(),
+        )
+        .await
+    }
+}
+
+/// Generates JFM release notes from a JIRA Cloud project version.
+#[derive(Parser)]
+pub struct ReleaseNotesCommand {
+    /// Version ID (from `version list`).
+    pub version_id: String,
+
+    /// How to group issues into sections.
+    #[arg(long, value_enum, default_value_t = ReleaseNotesGroupBy::Type)]
+    pub group_by: ReleaseNotesGroupBy,
+
+    /// Include only issues with a resolution set (`resolution IS NOT EMPTY`).
+    #[arg(long)]
+    pub resolved_only: bool,
+
+    /// Omit the version's related work links (skips the `/relatedwork` request).
+    #[arg(long)]
+    pub no_related_work: bool,
+
+    /// Maximum number of issues to include (`0` for all).
+    #[arg(long, default_value_t = 0)]
+    pub limit: u32,
+
+    /// Output format.
+    #[arg(long, value_enum, default_value_t = ReleaseNotesFormat::Jfm)]
+    pub format: ReleaseNotesFormat,
+
+    /// Output file (writes to stdout if omitted).
+    #[arg(long = "out-file", value_name = "PATH")]
+    pub out_file: Option<String>,
+}
+
+impl ReleaseNotesCommand {
+    /// Fetches the version, issues and related work and outputs release notes.
+    pub async fn execute(self) -> Result<()> {
+        self.execute_with(create_client()).await
+    }
+
+    /// Runs against an injected client result (issue #950 DI seam).
+    async fn execute_with(self, client: Result<(AtlassianClient, String)>) -> Result<()> {
+        let (client, _instance_url) = client?;
+        run_release_notes(
+            &client,
+            &self.version_id,
+            ReleaseNotesOptions {
+                group_by: self.group_by,
+                resolved_only: self.resolved_only,
+                include_related_work: !self.no_related_work,
+                limit: self.limit,
+            },
+            self.format,
+            self.out_file.as_deref(),
         )
         .await
     }
@@ -732,6 +842,57 @@ async fn run_show_version(
     write_listing(&details, output, out, || version_listing(&details))
 }
 
+/// Fetches a version's related work items and writes them to `out`.
+async fn run_related_work(
+    client: &AtlassianClient,
+    version_id: &str,
+    output: &OutputFormat,
+    out: &mut (dyn Write + Send),
+) -> Result<()> {
+    let list = client.get_version_related_work(version_id).await?;
+    write_listing(&list, output, out, || related_work_listing(&list))
+}
+
+/// Generates release notes for a version and writes them to `out_file` or stdout.
+async fn run_release_notes(
+    client: &AtlassianClient,
+    version_id: &str,
+    options: ReleaseNotesOptions,
+    format: ReleaseNotesFormat,
+    out_file: Option<&str>,
+) -> Result<()> {
+    let notes = client
+        .get_version_release_notes(version_id, options)
+        .await?;
+    let (rendered, document) = format_release_notes(&notes, format)?;
+    output_text(&rendered, document, out_file)?;
+    if let Some(path) = out_file {
+        safe_eprintln!("Saved to: {path}");
+    }
+    Ok(())
+}
+
+/// Renders [`JiraVersionReleaseNotes`] according to `format`.
+fn format_release_notes(
+    notes: &JiraVersionReleaseNotes,
+    format: ReleaseNotesFormat,
+) -> Result<(String, Document)> {
+    match format {
+        ReleaseNotesFormat::Jfm => Ok((notes.markdown.clone(), Document::Text)),
+        ReleaseNotesFormat::Yaml => {
+            let yaml = serde_norway::to_string(notes)
+                .context("Failed to serialize release notes as YAML")?;
+            Ok((yaml, Document::Text))
+        }
+        ReleaseNotesFormat::Json => {
+            let mut json = serde_json::to_string_pretty(notes)
+                .context("Failed to serialize release notes as JSON")?;
+            json.push('\n');
+            Ok((json, Document::Json))
+        }
+    }
+}
+
 /// Releases a version (or previews the release with `dry_run`), writing the
 /// confirmation or preview to `out` and any warning about unresolved issues to
 /// `err`.
@@ -901,6 +1062,28 @@ fn versions_listing(result: &JiraProjectVersionList) -> Listing {
         ]
     });
     Listing::new(Table::new(columns).rows(rows)).empty_text("No versions found.")
+}
+
+/// A version's related work items as a listing.
+fn related_work_listing(list: &JiraVersionRelatedWorkList) -> Listing {
+    let columns = [
+        Column::new("ID"),
+        Column::new("CATEGORY"),
+        Column::new("TITLE"),
+        Column::new("URL"),
+        Column::new("ISSUE ID").when_filled(),
+    ];
+    let rows = list.items.iter().map(|item| {
+        let issue_id = item.issue_id.map(|id| id.to_string());
+        vec![
+            Cell::new(&item.related_work_id),
+            Cell::new(&item.category),
+            Cell::optional(item.title.as_deref()),
+            Cell::optional(item.url.as_deref()),
+            Cell::optional(issue_id.as_deref()),
+        ]
+    });
+    Listing::new(Table::new(columns).rows(rows)).empty_text("No related work found.")
 }
 
 /// A date: whole in `csv` and `plain`, its first ten characters in `table`.
@@ -2689,6 +2872,193 @@ mod tests {
             dry_run: false,
         }
         .execute_with_io(&client, &mut input, &mut FailingWriter)
+        .await
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn related_work_subcommand_lists_items_and_handles_empty() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/version/10000/relatedwork",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                    {
+                        "relatedWorkId": "rw-1",
+                        "category": "Documentation",
+                        "title": "Release Guide",
+                        "url": "https://example.atlassian.net/wiki/spaces/DOCS/pages/1",
+                        "issueId": 10055
+                    }
+                ])),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/version/10001/relatedwork",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .mount(&server)
+            .await;
+
+        let client = mock_client(&server.uri());
+        let mut out = Vec::new();
+        run_related_work(&client, "10000", &OutputFormat::Table, &mut out)
+            .await
+            .unwrap();
+        let table = String::from_utf8(out).unwrap();
+        assert!(table.contains("rw-1"), "{table}");
+        assert!(table.contains("Documentation"), "{table}");
+        assert!(table.contains("Release Guide"), "{table}");
+        assert!(table.contains("10055"), "{table}");
+
+        let mut jsonl = Vec::new();
+        run_related_work(&client, "10000", &OutputFormat::Jsonl, &mut jsonl)
+            .await
+            .unwrap();
+        let jsonl = String::from_utf8(jsonl).unwrap();
+        assert!(jsonl.contains("\"related_work_id\":\"rw-1\""), "{jsonl}");
+
+        let mut empty_out = Vec::new();
+        run_related_work(&client, "10001", &OutputFormat::Table, &mut empty_out)
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(empty_out).unwrap(),
+            "No related work found.\n"
+        );
+
+        // Full VersionCommand::execute_with dispatch and client error propagation.
+        VersionCommand {
+            command: VersionSubcommands::RelatedWork(RelatedWorkCommand {
+                version_id: "10000".to_string(),
+                output: OutputFormat::Yaml,
+            }),
+        }
+        .execute_with(Ok((mock_client(&server.uri()), server.uri())))
+        .await
+        .unwrap();
+
+        assert!(RelatedWorkCommand {
+            version_id: "10000".to_string(),
+            output: OutputFormat::Table,
+        }
+        .execute_with(Err(anyhow::anyhow!("no credentials")))
+        .await
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn release_notes_subcommand_formats_and_writes_file() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/version/10000"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "10000",
+                    "name": "2.0.0",
+                    "description": "Major release",
+                    "released": true,
+                    "archived": false,
+                    "releaseDate": "2026-04-01"
+                })),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/search/jql"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "issues": [
+                        {
+                            "key": "PROJ-7",
+                            "fields": {
+                                "summary": "Ship release notes",
+                                "status": {"name": "Done"},
+                                "issuetype": {"name": "Story"}
+                            }
+                        }
+                    ]
+                })),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/version/10000/relatedwork",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let jfm_path = dir.path().join("notes.md");
+        let yaml_path = dir.path().join("notes.yaml");
+        let json_path = dir.path().join("notes.json");
+
+        for (format, path) in [
+            (ReleaseNotesFormat::Jfm, &jfm_path),
+            (ReleaseNotesFormat::Yaml, &yaml_path),
+            (ReleaseNotesFormat::Json, &json_path),
+        ] {
+            VersionCommand {
+                command: VersionSubcommands::ReleaseNotes(ReleaseNotesCommand {
+                    version_id: "10000".to_string(),
+                    group_by: ReleaseNotesGroupBy::Type,
+                    resolved_only: false,
+                    no_related_work: false,
+                    limit: 0,
+                    format,
+                    out_file: Some(path.to_string_lossy().into_owned()),
+                }),
+            }
+            .execute_with(Ok((mock_client(&server.uri()), server.uri())))
+            .await
+            .unwrap();
+        }
+
+        let jfm = std::fs::read_to_string(&jfm_path).unwrap();
+        assert!(jfm.contains("# Release notes: 2.0.0"), "{jfm}");
+        assert!(jfm.contains("PROJ-7"), "{jfm}");
+
+        let yaml = std::fs::read_to_string(&yaml_path).unwrap();
+        assert!(yaml.contains("name: 2.0.0"), "{yaml}");
+        assert!(yaml.contains("markdown:"), "{yaml}");
+
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
+        assert_eq!(json["version"]["name"], "2.0.0");
+        assert_eq!(json["issue_count"], 1);
+
+        // Stdout path and error propagation.
+        VersionCommand {
+            command: VersionSubcommands::ReleaseNotes(ReleaseNotesCommand {
+                version_id: "10000".to_string(),
+                group_by: ReleaseNotesGroupBy::Status,
+                resolved_only: false,
+                no_related_work: true,
+                limit: 10,
+                format: ReleaseNotesFormat::Jfm,
+                out_file: None,
+            }),
+        }
+        .execute_with(Ok((mock_client(&server.uri()), server.uri())))
+        .await
+        .unwrap();
+
+        assert!(ReleaseNotesCommand {
+            version_id: "10000".to_string(),
+            group_by: ReleaseNotesGroupBy::Type,
+            resolved_only: false,
+            no_related_work: false,
+            limit: 0,
+            format: ReleaseNotesFormat::Jfm,
+            out_file: None,
+        }
+        .execute_with(Err(anyhow::anyhow!("no credentials")))
         .await
         .is_err());
     }

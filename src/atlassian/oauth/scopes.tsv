@@ -136,6 +136,7 @@ jira-platform	GET	/rest/api/3/version/{id}	read:jira-work	spec
 jira-platform	PUT	/rest/api/3/version/{id}	manage:jira-project	spec
 jira-platform	PUT	/rest/api/3/version/{id}/mergeto/{moveIssuesTo}	manage:jira-project	spec
 jira-platform	GET	/rest/api/3/version/{id}/relatedIssueCounts	read:jira-work	spec
+jira-platform	GET	/rest/api/3/version/{id}/relatedwork	read:jira-work	spec
 jira-platform	POST	/rest/api/3/version/{id}/removeAndSwap	manage:jira-project	spec
 jira-platform	GET	/rest/api/3/version/{id}/unresolvedIssueCount	read:jira-work	spec
 jira-platform	POST	/rest/api/3/workflows	manage:jira-configuration	spec

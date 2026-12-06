@@ -5381,18 +5381,20 @@ Manages JIRA project versions (release versions)
 Usage: version <COMMAND>
 
 Commands:
-  list       Lists versions for a project (mirrors the `jira_version_list` MCP tool)
-  show       Shows a version and how many issues it holds (mirrors the `jira_version_get` MCP tool)
-  create     Creates a new project version (mirrors the `jira_version_create` MCP tool)
-  edit       Changes a version's name, description or dates, or removes a date (mirrors the `jira_version_edit` MCP tool)
-  release    Marks a version as released (mirrors the `jira_version_release` MCP tool)
-  unrelease  Marks a released version as unreleased (mirrors the `jira_version_unrelease` MCP tool)
-  archive    Archives a version (mirrors the `jira_version_archive` MCP tool)
-  unarchive  Restores an archived version (mirrors the `jira_version_unarchive` MCP tool)
-  rename     Renames a version (mirrors the `jira_version_rename` MCP tool)
-  merge      Merges a version into another version (mirrors the `jira_version_merge` MCP tool)
-  delete     Deletes a version (mirrors the `jira_version_delete` MCP tool)
-  help       Print this message or the help of the given subcommand(s)
+  list           Lists versions for a project (mirrors the `jira_version_list` MCP tool)
+  show           Shows a version and how many issues it holds (mirrors the `jira_version_get` MCP tool)
+  related-work   Lists related work linked to a version (mirrors the `jira_version_related_work` MCP tool)
+  release-notes  Generates JFM release notes from a version's issues and related work (mirrors the `jira_version_release_notes` MCP tool)
+  create         Creates a new project version (mirrors the `jira_version_create` MCP tool)
+  edit           Changes a version's name, description or dates, or removes a date (mirrors the `jira_version_edit` MCP tool)
+  release        Marks a version as released (mirrors the `jira_version_release` MCP tool)
+  unrelease      Marks a released version as unreleased (mirrors the `jira_version_unrelease` MCP tool)
+  archive        Archives a version (mirrors the `jira_version_archive` MCP tool)
+  unarchive      Restores an archived version (mirrors the `jira_version_unarchive` MCP tool)
+  rename         Renames a version (mirrors the `jira_version_rename` MCP tool)
+  merge          Merges a version into another version (mirrors the `jira_version_merge` MCP tool)
+  delete         Deletes a version (mirrors the `jira_version_delete` MCP tool)
+  help           Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help  Print help
@@ -5517,6 +5519,22 @@ Options:
 
 ================================================================================
 
+jiraiya jira version related-work - Lists related work linked to a version (mirrors the `jira_version_related_work` MCP tool)
+
+Lists related work linked to a version (mirrors the `jira_version_related_work` MCP tool)
+
+Usage: related-work [OPTIONS] <VERSION_ID>
+
+Arguments:
+  <VERSION_ID>  Version ID (from `version list`)
+
+Options:
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
 jiraiya jira version release - Marks a version as released (mirrors the `jira_version_release` MCP tool)
 
 Marks a version as released (mirrors the `jira_version_release` MCP tool)
@@ -5537,6 +5555,27 @@ Options:
           Shows the release and the request it would send without releasing the version. Reads the version (and any target version) and its unresolved count first
   -h, --help
           Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira version release-notes - Generates JFM release notes from a version's issues and related work (mirrors the `jira_version_release_notes` MCP tool)
+
+Generates JFM release notes from a version's issues and related work (mirrors the `jira_version_release_notes` MCP tool)
+
+Usage: release-notes [OPTIONS] <VERSION_ID>
+
+Arguments:
+  <VERSION_ID>  Version ID (from `version list`)
+
+Options:
+      --group-by <GROUP_BY>  How to group issues into sections [default: type] [possible values: type, status, priority, none]
+      --resolved-only        Include only issues with a resolution set (`resolution IS NOT EMPTY`)
+      --no-related-work      Omit the version's related work links (skips the `/relatedwork` request)
+      --limit <LIMIT>        Maximum number of issues to include (`0` for all) [default: 0]
+      --format <FORMAT>      Output format [default: jfm] [possible values: jfm, yaml, json]
+      --out-file <PATH>      Output file (writes to stdout if omitted)
+  -h, --help                 Print help (see more with '--help')
 
 
 ================================================================================
