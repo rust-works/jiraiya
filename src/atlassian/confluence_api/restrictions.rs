@@ -11,7 +11,7 @@
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
-use super::{ConfluenceApi, Gap, TREE_COLLECTIONS, TREE_READS};
+use super::{ConfluenceApi, Gap, RestrictionSubject, TREE_COLLECTIONS, TREE_READS};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_types::{
     ConfluenceContentType, ConfluenceGroup, ConfluenceInheritedRestriction,
@@ -174,6 +174,30 @@ impl ConfluenceRestrictions {
             .as_deref()
             .is_none_or(|content_type| tree_collection(content_type).is_some())
     }
+    /// Whether `operation` names `subject`.
+    pub(super) fn names(&self, operation: &str, subject: &RestrictionSubject) -> bool {
+        self.restrictions
+            .iter()
+            .filter(|entry| entry.operation == operation)
+            .any(|entry| match subject {
+                RestrictionSubject::User(id) => entry
+                    .users
+                    .iter()
+                    .any(|user| user.account_id.as_deref() == Some(id.as_str())),
+                RestrictionSubject::Group(group) => {
+                    entry.groups.iter().any(|named| named.id == group.id)
+                }
+            })
+    }
+
+    /// How many users and groups `operation` names.
+    pub(super) fn subject_count(&self, operation: &str) -> usize {
+        self.restrictions
+            .iter()
+            .filter(|entry| entry.operation == operation)
+            .map(|entry| entry.users.len() + entry.groups.len())
+            .sum()
+    }
 }
 
 /// What messages call content of the type Confluence names `content_type`:
@@ -186,19 +210,6 @@ pub(crate) fn content_noun(content_type: Option<&str>) -> &str {
         Some(content_type) => content_type,
         None => "content",
     }
-}
-
-/// A response of `GET /wiki/rest/api/content/{id}/restriction?expand=content`,
-/// read for what is restricted alone.
-#[derive(Deserialize)]
-struct RestrictedContentPage {
-    results: Vec<RestrictedContentEntry>,
-}
-
-#[derive(Deserialize)]
-struct RestrictedContentEntry {
-    #[serde(default)]
-    content: Option<RawContent>,
 }
 
 /// The v2 collection serving `content_type`, for content of the page tree.
@@ -263,31 +274,6 @@ impl ConfluenceApi {
             restrictions: read.restrictions,
             inherited,
         })
-    }
-
-    /// The type of content `content_id`, as the read of its restrictions
-    /// gives it, or `None` when that does not say. The read answers for every
-    /// type of content that has restrictions, and 404 for content that is not
-    /// there or is in the trash.
-    pub(super) async fn restricted_content_type(&self, content_id: &str) -> Result<Option<String>> {
-        let url = format!(
-            "{}/restriction?expand=content",
-            self.content_url(content_id)?
-        );
-        let response = self
-            .client
-            .get_json(&url)
-            .await
-            .context("Failed to fetch Confluence content restrictions")?;
-        let page: RestrictedContentPage = AtlassianClient::parse_json(
-            AtlassianClient::ensure_success(response).await?,
-            "Failed to parse Confluence content restrictions",
-        )
-        .await?;
-        Ok(page
-            .results
-            .into_iter()
-            .find_map(|entry| entry.content?.content_type))
     }
 
     /// The restrictions of one content, following each full list of users or

@@ -42,7 +42,7 @@ pub enum RestrictionSubcommands {
     Grant(GrantCommand),
     /// Revokes a user's or group's restriction for an operation (mirrors the `confluence_restriction_revoke` MCP tool).
     ///
-    /// Prompts for confirmation unless `--force`. Before asking, and for `--dry-run`, reads what the content is and whether the restriction is in place: one that is not is said so, with nothing revoked. Content in the trash is refused, as Confluence does not give its restrictions.
+    /// Prompts for confirmation unless `--force`. Before asking or revoking, and for `--dry-run`, reads what the content is and its current restrictions: one that is not in place is said so, with nothing revoked. Content in the trash is refused, as Confluence does not give its restrictions. Revoking `read` from a user or group that also holds `update` on content that would stay view-restricted is refused: revoke `update` first.
     Revoke(RevokeCommand),
 }
 
@@ -345,31 +345,25 @@ impl RevokeCommand {
         // before asking.
         let restriction = subject.resolve(api).await?;
         let who = terminal::line(&restriction.subject.label());
-        // A question or a dry run reads what the content is. With `--force`
-        // nothing is read, so it is only called content.
-        let content = if !self.force || self.dry_run {
-            let target = api
-                .restriction_removal_target(&subject.id, &restriction)
-                .await?;
-            if !target.in_place {
-                // Not there to revoke: say so rather than ask
-                // (rust-works/jiraiya#490).
-                safe_writeln!(
-                    writer,
-                    "{} has no {op} restriction for {who}; nothing {}.",
-                    capitalised(&target.name),
-                    if self.dry_run {
-                        "would be revoked"
-                    } else {
-                        "was revoked"
-                    }
-                )?;
-                return Ok(());
-            }
-            target.name
-        } else {
-            format!("content {}", subject.id)
-        };
+        let target = api
+            .restriction_removal_target(&subject.id, &restriction)
+            .await?;
+        if !target.in_place {
+            // Not there to revoke: say so rather than ask
+            // (rust-works/jiraiya#490).
+            safe_writeln!(
+                writer,
+                "{} has no {op} restriction for {who}; nothing {}.",
+                capitalised(&target.name),
+                if self.dry_run {
+                    "would be revoked"
+                } else {
+                    "was revoked"
+                }
+            )?;
+            return Ok(());
+        }
+        let content = target.name;
         let what = format!("{op} restriction on {content} from {who}");
         let outcome = guard_destructive_with_io(
             &GuardOptions {
@@ -949,6 +943,14 @@ mod tests {
         use crate::test_support::atlassian_env::AtlassianEnvGuard;
         let server = wiremock::MockServer::start().await;
         mount_devs_group(&server).await;
+        crate::test_support::mount_content_restrictions(
+            &server,
+            "12345",
+            "page",
+            (&[], &[(DEVS_ID, "devs")]),
+            (&[], &[]),
+        )
+        .await;
         wiremock::Mock::given(wiremock::matchers::method("DELETE"))
             .and(wiremock::matchers::path(format!(
                 "/wiki/rest/api/content/12345/restriction/byOperation/read/byGroupId/{DEVS_ID}"
@@ -989,15 +991,15 @@ mod tests {
     ) -> (Result<()>, String, Vec<wiremock::Request>) {
         let server = wiremock::MockServer::start().await;
         mount_devs_group(&server).await;
-        crate::test_support::mount_restricted_content(&server, "12345", "page").await;
         // The group holds the restriction (rust-works/jiraiya#490).
-        wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path(format!(
-                "/wiki/rest/api/content/12345/restriction/byOperation/read/byGroupId/{DEVS_ID}"
-            )))
-            .respond_with(wiremock::ResponseTemplate::new(200))
-            .mount(&server)
-            .await;
+        crate::test_support::mount_content_restrictions(
+            &server,
+            "12345",
+            "page",
+            (&[], &[(DEVS_ID, "devs")]),
+            (&[], &[]),
+        )
+        .await;
         wiremock::Mock::given(wiremock::matchers::method("DELETE"))
             .respond_with(wiremock::ResponseTemplate::new(204))
             .mount(&server)
@@ -1053,17 +1055,51 @@ mod tests {
         assert!(writes.is_empty());
     }
 
-    /// `--force` reads neither the content nor the restriction, so the
-    /// content is not named by a type (rust-works/jiraiya#796).
+    /// `--force` skips the confirmation prompt while still reading the
+    /// content's restrictions (rust-works/jiraiya#814).
     #[tokio::test]
-    async fn a_forced_revoke_reads_nothing_and_names_no_type() {
+    async fn a_forced_revoke_skips_the_prompt_and_names_the_content_type() {
         let (result, out, writes) = run_revoke(revoke_command(true, false), b"").await;
         result.unwrap();
         assert_eq!(
             out,
-            format!("Revoked read restriction on content 12345 from group devs ({DEVS_ID}).\n")
+            format!("Revoked read restriction on page 12345 from group devs ({DEVS_ID}).\n")
         );
         assert_eq!(writes.len(), 1);
+    }
+
+    /// rust-works/jiraiya#814: revoking `read` from a group that also holds
+    /// `update` on view-restricted content is refused in interactive,
+    /// `--dry-run`, and `--force` modes without sending `DELETE`.
+    #[tokio::test]
+    async fn revoke_refuses_read_when_subject_holds_update_on_view_restricted_content() {
+        for (force, dry_run) in [(false, false), (false, true), (true, false)] {
+            let server = wiremock::MockServer::start().await;
+            mount_devs_group(&server).await;
+            crate::test_support::mount_content_restrictions(
+                &server,
+                "12345",
+                "page",
+                (&[ME], &[(DEVS_ID, "devs")]),
+                (&[ME], &[(DEVS_ID, "devs")]),
+            )
+            .await;
+            let client =
+                crate::atlassian::client::AtlassianClient::new(&server.uri(), "u@t.com", "tok")
+                    .unwrap();
+            let api = ConfluenceApi::new(client);
+            let mut writer = Vec::<u8>::new();
+            let err = revoke_command(force, dry_run)
+                .execute_with_io(&api, &mut io::Cursor::new(b"y\n".to_vec()), &mut writer)
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("Revoke update first"),
+                "force={force} dry_run={dry_run}: {err}"
+            );
+            assert!(writer.is_empty());
+            assert!(crate::test_support::writes_sent(&server).await.is_empty());
+        }
     }
 
     #[tokio::test]
@@ -1086,19 +1122,14 @@ mod tests {
     #[tokio::test]
     async fn revoke_dry_run_for_a_user_sends_nothing() {
         let server = wiremock::MockServer::start().await;
-        crate::test_support::mount_restricted_content(&server, "12345", "folder").await;
-        wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path(
-                "/wiki/rest/api/content/12345/restriction/byOperation/read/user",
-            ))
-            .and(wiremock::matchers::query_param(
-                "accountId",
-                "0000000000000000000acc01",
-            ))
-            .respond_with(wiremock::ResponseTemplate::new(200))
-            .expect(1)
-            .mount(&server)
-            .await;
+        crate::test_support::mount_content_restrictions(
+            &server,
+            "12345",
+            "folder",
+            (&["0000000000000000000acc01"], &[]),
+            (&[], &[]),
+        )
+        .await;
         let client =
             crate::atlassian::client::AtlassianClient::new(&server.uri(), "u@t.com", "tok")
                 .unwrap();
