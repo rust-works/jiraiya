@@ -2330,11 +2330,15 @@ the page first:
   reworded text only warns. The comments are checked again after you agree, and
   `edit` checks them when it applies your document, so one added in the meantime
   is not detached unnoticed.
-- A body holding media whose attachment Confluence cannot find, read as
-  `id=UNKNOWN_MEDIA_ID` (an attachment in the trash, say), is refused: Confluence
-  would store each as `UNKNOWN_ATTACHMENT`, and restoring the attachment would
-  no longer bring it back. Restore the attachment and read the page again, or
-  remove the media. `--unlink-media` writes it anyway.
+- Unchanged media already on the page whose attachment Confluence cannot find,
+  read as `id=UNKNOWN_MEDIA_ID` (an attachment in the trash, say), keeps its
+  original `ri:attachment` reference (cross-page references included) by
+  rebuilding it from the page's storage format, so you can save other edits and
+  still restore the attachment later. Any `id=UNKNOWN_MEDIA_ID` media that
+  cannot be matched to the page's storage format (one copied from elsewhere,
+  edited, or left ambiguous after deleting one of two identical placeholders for
+  different files) is refused, since Confluence would store it as
+  `UNKNOWN_ATTACHMENT`. `--unlink-media` writes it anyway.
 - A published page whose draft in the Confluence editor differs from it, and so
   may hold unpublished changes, is refused: Confluence overwrites the draft with
   what is written (see
