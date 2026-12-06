@@ -556,7 +556,12 @@ or `confluence_blog_write` without it removes the mark.
 `confluence_comment_reply` and `confluence_comment_edit` refuse a body holding
 media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`, as for one
 in the trash), before any request, unless `unlink_media: true`: Confluence would
-store it as `UNKNOWN_ATTACHMENT`. With it, the result warns of the media (see
+store it as `UNKNOWN_ATTACHMENT`. With it, the result warns of the media. On an
+existing page or blog post, `confluence_write`, `confluence_blog_write`,
+`confluence_patch`, `confluence_blog_patch` and `confluence_comment_reanchor`
+keep unchanged `id=UNKNOWN_MEDIA_ID` media by rebuilding their `<ri:attachment>`
+references from storage format, refusing only unknown media that cannot be
+matched unless `unlink_media: true` (see
 [Media Confluence Cannot Find](specs/jfm.md#media-confluence-cannot-find)).
 
 `confluence_read`, `confluence_read_to_file`, `confluence_write`,

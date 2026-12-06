@@ -688,24 +688,46 @@ See :media-inline[]{id=UNKNOWN_MEDIA_ID collection=} here.
 ![](){type=file id=UNKNOWN_MEDIA_ID collection=}
 ```
 
-Nothing in that says which attachment it was, and writing it back makes
+Nothing in that says which attachment it was, and writing it back as ADF makes
 Confluence store the media as `<ri:attachment ri:filename="UNKNOWN_ATTACHMENT">`:
 the reference is lost, so restoring the attachment no longer brings the media
-back. A write whose body holds such media (as JFM or ADF) is therefore refused,
-dry run included, before any request, naming the media. Restore the
-attachment (from the space's trash) and read the page again, or remove the
-media from the document. `--unlink-media` (`unlink_media: true` over MCP)
-writes it anyway, with a warning. `confluence edit` has no such flag: quit,
-and write the kept document with `confluence write --unlink-media`.
-`confluence comment reanchor` refuses such a page too, as it writes its body
-back. So do publishing a draft (`confluence publish`, `confluence blog publish`
-and their MCP tools), which sends the draft's body as read, and `confluence
-set-owner` (`confluence_set_owner`), which sends a page's body back. Neither a
-publish nor an owner change has a flag to send it anyway: restore the
+back.
+
+On an update of an existing page or blog post (`confluence write`, `confluence
+blog write`, `confluence edit`, `confluence blog edit`, `confluence patch`,
+`confluence blog patch`, `confluence comment reanchor`, and their MCP tools),
+jiraiya therefore reads the content's XHTML storage format
+(`?body-format=storage`) when the body to be written holds `id=UNKNOWN_MEDIA_ID`,
+pairs the current ADF's stored-file media in document order with the
+`<ri:attachment>` elements in storage (verifying `__fileName` where present),
+and matches the written body's `id=UNKNOWN_MEDIA_ID` nodes as a unique
+order-preserving subsequence of the content's unresolved media. When every
+unknown node matches, an unchanged write is skipped as usual, an online dry run
+validates the match without writing, and a write that sends converts the new ADF
+to storage format (`POST /wiki/rest/api/contentbody/convert/async/storage`),
+splices each original `<ri:attachment>` back in — same-page and cross-page
+(`<ri:page>`, `<ri:blog-post>`, `<ri:content-entity>`) alike — and updates the
+page or blog post as `storage`, so restoring the attachment later brings the
+media back.
+
+Any `id=UNKNOWN_MEDIA_ID` node that cannot be matched this way — one copied from
+another page, duplicated, edited in its media attributes or `__fileName`, paired
+with a stored `UNKNOWN_ATTACHMENT`, kept as an ambiguous subset of two or more
+unresolved media that read alike in JFM while naming different attachments in
+storage, or checked in an offline `--dry-run` without credentials — is refused,
+dry run included, naming the media. Restore the attachment (from the space's
+trash) and read the page again, or remove the media from the document.
+`--unlink-media` (`unlink_media: true` over MCP) writes the ADF body anyway,
+with a warning, storing unmatched media as `UNKNOWN_ATTACHMENT`. `confluence
+edit` has no such flag: quit, and write the kept document with `confluence write
+--unlink-media`. Publishing a draft (`confluence publish`, `confluence blog
+publish` and their MCP tools), which sends the draft's body as read, and
+`confluence set-owner` (`confluence_set_owner`), which sends a page's body back,
+still refuse unknown media, with no flag to send it anyway: restore the
 attachment, or write the draft or page with the media removed from the document,
 which keeps a draft a draft. Writing it with `--unlink-media` does not help: the
 draft or page still reads as unknown media, so it would still be refused, and
-the write can lose the reference that restoring the attachment needs. A draft
+the write loses the reference that restoring the attachment needs. A draft
 created with `--unlink-media` from another page's media instead shows it once
 files of those names are uploaded to the draft (see
 [Media on a New Page or Blog Post](#media-on-a-new-page-or-blog-post)).
@@ -731,12 +753,16 @@ or `comment replies` for a reply), or remove the media. `--unlink-media`
 (`unlink_media: true` over MCP) sends the body anyway, with a warning. `confluence comment resolve` and `reopen` change only the status
 and send no body, so a comment's media stay as they are.
 
-A raw ADF body (`--format adf`) is checked the same way. Confluence's ADF gives
-an inline file whose attachment it cannot find a `__fileName`, and Confluence
-keeps that name when the node is written back, but as an attachment of the page
-written or created (for a comment, the page commented on): the ADF does not say
-which page the attachment is on, so a reference to another page's attachment
-would point at this page instead. Such a node is refused too. A `__fileName` of
+A raw ADF body (`--format adf`) is checked the same way: on a write to an
+existing page or blog post, each `id=UNKNOWN_MEDIA_ID` node's `__fileName` (when
+present) must match its paired `<ri:attachment>` in storage format, and the
+original `<ri:attachment>` is rebuilt on send. When `--unlink-media` sends a raw
+ADF node that carries `__fileName` directly as ADF instead, Confluence keeps
+that name by itself as an attachment of the page written or created (for a
+comment, the page commented on) — dropping any cross-page `<ri:page>` or
+`<ri:blog-post>` target and creating an empty (0-byte) attachment of that name
+on the page (`attachment upload` then refuses the taken name, while `attachment
+update` on that empty attachment replaces its binary). A `__fileName` of
 `UNKNOWN_ATTACHMENT`, which a comment can read back once the reference is lost,
 names no file, and the refusal does not give it as a name.
 
@@ -2499,8 +2525,10 @@ See :media-inline[]{type=file id=UUID collection=NAME} for details.
   `external`, needs an `id`, which must not be empty, and a `collection`, which
   may be (Jira's is). Without them Confluence stores the media as
   `UNKNOWN_MEDIA_ID` and Jira refuses the write. Media read as
-  `id=UNKNOWN_MEDIA_ID` name an attachment Confluence cannot find, and a write
-  or create of a page or blog post, or a comment, holding them is refused (see
+  `id=UNKNOWN_MEDIA_ID` name an attachment Confluence cannot find: on an update
+  of an existing page or blog post, unchanged nodes keep their original
+  `ri:attachment` from storage format, while any unmatchable node — and any
+  such node in a create or comment — is refused (see
   [Media Confluence Cannot Find](#media-confluence-cannot-find)). A create also
   refuses media of a stored file (see
   [Media on a New Page or Blog Post](#media-on-a-new-page-or-blog-post))
