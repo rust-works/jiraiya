@@ -428,6 +428,16 @@ pub const TOOLSETS: &[Toolset] = &[
         ],
     },
     Toolset {
+        name: "confluence-properties",
+        description: "Content and space properties on pages, blog posts, comments and spaces",
+        tools: &[
+            "confluence_property_list",
+            "confluence_property_get",
+            "confluence_property_set",
+            "confluence_property_delete",
+        ],
+    },
+    Toolset {
         name: "atlassian",
         description: "Cross-product search, offline JFM and ADF conversion, and the credential status",
         tools: &[

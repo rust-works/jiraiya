@@ -345,6 +345,7 @@ Every tool is in at least one toolset.
 | `confluence-bulk`         | 7     | One change to every page a CQL query matches                                                                           |
 | `confluence-analytics`    | 2     | Page view counts, and finding stale pages                                                                              |
 | `confluence-templates`    | 5     | Page templates                                                                                                         |
+| `confluence-properties`   | 4     | Content and space properties on pages, blog posts, comments and spaces                                                 |
 | `atlassian`               | 3     | Cross-product search, offline JFM and ADF conversion, and the credential status                                        |
 | `log`                     | 1     | Search the local request log                                                                                           |
 
@@ -489,7 +490,7 @@ of `account_id` in their output. `jira_notify` calls v2 too, but refuses
 `users`, which it names by account ID. The user guide lists
 [what works on Jira Server and Data Center](user-guide.md#jira-server-and-data-center).
 
-### Confluence (93 tools)
+### Confluence (97 tools)
 
 | Family       | Tools                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 |--------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -512,6 +513,7 @@ of `account_id` in their output. `jira_notify` calls v2 too, but refuses
 | Templates    | `confluence_template_list` (global, a space's, or blueprints), `confluence_template_read` (JFM, ADF or storage), `confluence_template_create`, `confluence_template_update` (read-modify-write), `confluence_template_delete` (permanent); `confluence_create` with `template_id` creates a page from one                                                                                                                                                         |
 | Bulk         | `confluence_bulk_label_add`, `confluence_bulk_label_remove`, `confluence_bulk_move`, `confluence_bulk_delete` (to the trash), `confluence_bulk_restrict`, `confluence_bulk_watch`, `confluence_bulk_unwatch`. See [Confluence bulk changes](#confluence-bulk-changes-confluence_bulk_)                                                                                                                                                                            |
 | Analytics    | `confluence_views` (views and distinct viewers of pages and blog posts, as counts), `confluence_stale_pages` (pages unchanged in `days` days, with views; `max_views` filters); both only read                                                                                                                                                                                                                                                                    |
+| Properties   | `confluence_property_list`, `confluence_property_get`, `confluence_property_set` (`dry_run`), `confluence_property_delete` (`confirm`, `dry_run`) on `page`, `blog`, `comment` and `space`. See [Content and space properties](user-guide.md#content-and-space-properties)                                                                                                                                                                                        |
 
 `confluence_history`, `confluence_compare`, `confluence_comment_list`,
 `confluence_comment_add`, `confluence_comment_add_inline`,
@@ -1381,7 +1383,8 @@ These tools accept `dry_run`, mirroring the CLI's `--dry-run`: `jira_create`,
 `confluence_folder_delete`, `confluence_folder_restore`,
 `confluence_space_create`, `confluence_space_update`, `confluence_space_delete`,
 `confluence_template_create`, `confluence_template_update`,
-`confluence_template_delete`, `confluence_status_set`, `confluence_status_clear`,
+`confluence_template_delete`, `confluence_property_set`,
+`confluence_property_delete`, `confluence_status_set`, `confluence_status_clear`,
 `confluence_archive` and the
 seven [`confluence_bulk_*`](#confluence-bulk-changes-confluence_bulk_) tools,
 whose dry run returns a report of every match rather than a request. The
@@ -1544,6 +1547,8 @@ where that call would fail before writing. These read from the site:
 | `confluence_space_delete`       | the space                                                                                                                                                                                                         |
 | `confluence_template_update`    | the template, and its storage body when no body is given                                                                                                                                                          |
 | `confluence_template_delete`    | the template                                                                                                                                                                                                      |
+| `confluence_property_set`       | the space (when given by key); any existing property with `property_key` to choose `POST` vs `PUT` and the next version number                                                                                    |
+| `confluence_property_delete`    | the space (when given by key); the existing property with `property_key` to resolve its property ID                                                                                                               |
 | `confluence_status_set`         | the page or blog post and its status; the statuses available on it; the editor's draft                                                                                                                            |
 | `confluence_status_clear`       | the page or blog post and its status; the editor's draft                                                                                                                                                          |
 | `confluence_archive`            | each page, and the pages and folders directly under it                                                                                                                                                            |
@@ -1578,7 +1583,8 @@ which needs none:
   `confluence_template_delete`, `confluence_comment_delete`,
   `confluence_attachment_delete`, `confluence_label_remove`,
   `confluence_watcher_remove`, `confluence_restriction_revoke`,
-  `confluence_status_clear`, `confluence_access_revoke`
+  `confluence_status_clear`, `confluence_access_revoke`,
+  `confluence_property_delete`
 
 `confluence_archive` requires it too, as jiraiya cannot unarchive a page, and so
 does `confluence_access_set`, which changes who may reach a piece of content.

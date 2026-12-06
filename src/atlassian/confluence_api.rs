@@ -152,6 +152,7 @@ mod comment_kind;
 mod content_state;
 mod delete_target;
 mod owner;
+mod properties;
 mod rendered;
 mod restriction_grant;
 mod restrictions;
@@ -183,6 +184,11 @@ pub use delete_target::{
     RestrictionRemovalTarget,
 };
 pub use owner::{owner_unchanged_message, OwnerChange};
+pub use properties::{
+    ConfluenceProperty, ConfluencePropertyDeletePlan, ConfluencePropertyEntity,
+    ConfluencePropertyListPage, ConfluencePropertySetPlan, ConfluencePropertyVersion,
+    ConfluencePropertyWriteOutcome, DEFAULT_PROPERTY_LIST_LIMIT,
+};
 pub use restriction_grant::RestrictionGrantPlan;
 pub(crate) use restrictions::content_noun;
 pub use spaces::{

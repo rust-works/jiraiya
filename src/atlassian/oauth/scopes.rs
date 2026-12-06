@@ -58,7 +58,8 @@ pub(crate) const OFFLINE_ACCESS: &str = "offline_access";
 ///   list --space`); a page's listing, with `--include-space`, needs neither
 ///   (rust-works/jiraiya#768).
 /// - `write:space:confluence` and `write:confluence-space`: creating, updating
-///   and deleting Confluence spaces (rust-works/jiraiya#464).
+///   and deleting Confluence spaces (rust-works/jiraiya#464) and writing or
+///   deleting Confluence space properties (rust-works/jiraiya#466).
 /// - `write:servicedesk-request`: the Jira Service Management scope of an
 ///   internal comment. An app must have that API added to it as well
 ///   (rust-works/jiraiya#757).

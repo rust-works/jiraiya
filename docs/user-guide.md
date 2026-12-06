@@ -4186,6 +4186,33 @@ Error: Deleting attachment att98765 (diagram.png on page 12345678) would be refu
   Caused by: Attachment att98765 is already in the trash; pass --purge (MCP: `purge`) to delete it permanently
 ```
 
+### Content and space properties
+
+```bash
+jiraiya confluence property list --page 12345678
+jiraiya confluence property get --page 12345678 my.app.meta
+jiraiya confluence property set --space ENG my.app.config --value '{"enabled":true}'
+jiraiya confluence property set --blog 12345678 my.app.tag --file value.json --message "update tag" --dry-run
+jiraiya confluence property delete --comment 98765432 my.app.note --force
+```
+
+`confluence property` lists, reads, sets, and deletes Confluence Cloud REST API
+v2 properties on a page (`--page`), blog post (`--blog`), comment (`--comment`),
+or space (`--space`). `--page`, `--blog`, and `--space` also accept a pasted
+Confluence URL; `--space` accepts either a space key (such as `ENG`) or a
+numeric space ID.
+
+- `set` creates the property when the key does not exist yet (`POST`) or updates
+  it with an automatically incremented `version.number` (`PUT`) when it already
+  exists; `--message` records a version message on update. Pass JSON via
+  `--value <JSON>` or `--file <PATH>` (`-` for standard input).
+- `--dry-run` on `set` and `delete` resolves the target and any existing
+  property and prints the exact request that would be sent without modifying
+  anything.
+- `delete` prompts for confirmation unless `--force` is passed.
+- Confluence Cloud only: Server/Data Center PAT clients are refused before
+  anything is sent.
+
 ### Endpoints Atlassian does not publish
 
 A few calls to Confluence Cloud use endpoints that Atlassian's published API

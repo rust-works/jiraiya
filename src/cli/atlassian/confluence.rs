@@ -21,6 +21,7 @@ pub(crate) mod long_task;
 pub(crate) mod move_page;
 pub(crate) mod open;
 pub(crate) mod patch;
+pub(crate) mod property;
 pub(crate) mod publish;
 pub(crate) mod push;
 pub(crate) mod read;
@@ -376,6 +377,11 @@ pub enum ConfluenceSubcommands {
     ///
     /// Confluence Cloud only.
     Bulk(bulk::BulkCommand),
+    /// Lists, reads, sets and deletes Confluence content and space properties.
+    ///
+    /// Manages JSON properties on a page (`--page`), blog post (`--blog`),
+    /// comment (`--comment`) or space (`--space`). Confluence Cloud only.
+    Property(property::PropertyCommand),
 }
 
 impl ConfluenceCommand {
@@ -420,6 +426,7 @@ impl ConfluenceCommand {
             ConfluenceSubcommands::Views(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Stale(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Bulk(cmd) => cmd.execute().await,
+            ConfluenceSubcommands::Property(cmd) => cmd.execute().await,
         }
     }
 }

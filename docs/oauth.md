@@ -404,13 +404,18 @@ set need not have them:
   no classic scope. Listing a page's watchers, `--include-space` too, uses
   `read:confluence-content.summary`, which the default set has. No OAuth login
   has tried either.
-- `write:space:confluence` and `write:confluence-space`, used only to create,
+- `write:space:confluence` and `write:confluence-space`, used to create,
   update and delete Confluence spaces (`confluence space create`, `update` and
   `delete`; MCP: `confluence_space_create`, `confluence_space_update` and
-  `confluence_space_delete`): `POST /wiki/api/v2/spaces` needs
+  `confluence_space_delete`) and to write or delete Confluence space properties
+  (`confluence property set` and `delete` with `--space`; MCP:
+  `confluence_property_set` and `confluence_property_delete` with
+  `entity_type: space`): `POST /wiki/api/v2/spaces` and space property writes
+  (`POST`/`PUT`/`DELETE /wiki/api/v2/spaces/{id}/properties...`) need
   `write:space:confluence`, and `PUT` and `DELETE /wiki/rest/api/space/{spaceKey}`
-  need `write:confluence-space`. Reading spaces and their pages needs only
-  `read:space:confluence` and `read:page:confluence`, which the default set has.
+  need `write:confluence-space`. Reading spaces, their pages and their
+  properties needs only `read:space:confluence` and `read:page:confluence`,
+  which the default set has.
 - `write:servicedesk-request`, used only by `jira comment add --internal`. It
   also needs the Jira Service Management API added to the app: see [Jira Service
   Management: internal comments](#jira-service-management-internal-comments).

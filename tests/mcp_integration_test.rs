@@ -552,7 +552,15 @@ fn placeholder_argument(name: &str, schema: &serde_json::Value) -> serde_json::V
         "key" => return serde_json::json!("PROJ-1"),
         "account_id" => return serde_json::json!("0123456789abcdef01234567"),
         "kind" => return serde_json::json!("footer"),
-        "entity_type" => return serde_json::json!("issue"),
+        "entity_type" => {
+            if schema["$ref"]
+                .as_str()
+                .is_some_and(|r| r.contains("Confluence"))
+            {
+                return serde_json::json!("page");
+            }
+            return serde_json::json!("issue");
+        }
         "operation" => return serde_json::json!("read"),
         "jql" => return serde_json::json!("project = PROJ"),
         _ => {}
