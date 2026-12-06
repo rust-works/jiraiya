@@ -458,7 +458,10 @@ impl AtlassianClient {
             }
         }
 
-        members.truncate(effective_limit as usize);
+        if members.len() > effective_limit as usize {
+            has_more = true;
+            members.truncate(effective_limit as usize);
+        }
         let total = members.len() as u32;
         Ok(JiraGroupMemberList {
             group_name,
@@ -473,6 +476,7 @@ impl AtlassianClient {
     /// `GET /rest/api/3/project/{projectIdOrKey}/role`.
     pub async fn list_project_roles(&self, project: &str) -> Result<JiraProjectRoleList> {
         self.require_jira_cloud("Listing Jira project roles", ServerDcGap::CloudOnly)?;
+        let project = project.trim();
         let encoded_project = path_segment("project", project)?;
         let url = format!(
             "{}/rest/api/3/project/{encoded_project}/role",
@@ -497,7 +501,7 @@ impl AtlassianClient {
         });
         let total = roles.len() as u32;
         Ok(JiraProjectRoleList {
-            project: project.trim().to_string(),
+            project: project.to_string(),
             roles,
             total,
         })
@@ -512,6 +516,7 @@ impl AtlassianClient {
         exclude_inactive: bool,
     ) -> Result<JiraProjectRole> {
         self.require_jira_cloud("Reading a Jira project role", ServerDcGap::CloudOnly)?;
+        let project = project.trim();
         let encoded_project = path_segment("project", project)?;
         let mut url = format!(
             "{}/rest/api/3/project/{encoded_project}/role/{role_id}",
@@ -759,6 +764,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn get_jira_group_members_marks_has_more_when_last_page_exceeds_limit() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/group/member"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "startAt": 0,
+                "maxResults": 1,
+                "total": 2,
+                "isLast": true,
+                "values": [
+                    { "accountId": "acc-1", "active": true },
+                    { "accountId": "acc-2", "active": true }
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        let res = cloud_client(&server.uri())
+            .get_jira_group_members(&GroupSelector::Name("devs".to_string()), false, 1)
+            .await
+            .unwrap();
+        assert_eq!(res.total, 1);
+        assert!(res.has_more);
+    }
+
+    #[tokio::test]
     async fn get_jira_group_members_rejects_blank_selector() {
         let client = cloud_client("https://example.atlassian.net");
         let err = client
@@ -787,7 +818,7 @@ mod tests {
             .await;
 
         let res = cloud_client(&server.uri())
-            .list_project_roles("PROJ")
+            .list_project_roles(" PROJ ")
             .await
             .unwrap();
         assert_eq!(res.project, "PROJ");
@@ -877,9 +908,9 @@ mod tests {
         assert_eq!(role.actors[0].group_id.as_deref(), Some("grp-1"));
         assert_eq!(role.actors[1].account_id.as_deref(), Some("acc-1"));
 
-        // By numeric ID directly
+        // By numeric ID directly (also trims surrounding whitespace on project)
         let role2 = client
-            .resolve_project_role("PROJ", "10002", true)
+            .resolve_project_role(" PROJ ", "10002", true)
             .await
             .unwrap();
         assert_eq!(role2.id, 10002);
