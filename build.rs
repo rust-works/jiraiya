@@ -86,4 +86,11 @@ fn main() {
         println!("cargo:rerun-if-changed={packed}");
     }
     println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
+
+    // Windows MSVC defaults to a 1 MiB main-thread stack (vs. 8 MiB on macOS
+    // and Linux), which unoptimized debug builds of deep async CLI subcommands
+    // can exhaust. Match Unix's 8 MiB stack size for binaries and test runners.
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-arg=/STACK:8388608");
+    }
 }

@@ -218,6 +218,21 @@ impl Cli {
     }
 }
 
+/// Boxes a subcommand's execution future in a non-inlined frame so
+/// [`Commands::dispatch`] does not reserve stack space for every top-level
+/// subcommand's future at once in unoptimized debug builds (which otherwise
+/// exceeds Windows' 1 MiB default main-thread stack).
+#[inline(never)]
+fn box_exec<C, F>(
+    cmd: C,
+    run: fn(C) -> F,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>
+where
+    F: std::future::Future<Output = Result<()>> + Send + 'static,
+{
+    Box::pin(run(cmd))
+}
+
 impl Commands {
     /// The `--instance` flag of the commands that take one (`jira`,
     /// `confluence`, `search`, `activity` and `auth status`), if it was given.
@@ -238,15 +253,21 @@ impl Commands {
     /// Runs the selected command. Split from [`Cli::execute`] so dispatch can
     /// be tested without the process-global profile check in front of it.
     async fn dispatch(self) -> Result<()> {
+        use atlassian::activity::ActivityCommand;
+        use atlassian::auth::{AuthCommand, LogoutCommand};
+        use atlassian::confluence::ConfluenceCommand;
+        use atlassian::jira::JiraCommand;
+        use atlassian::login::LoginCommand;
+        use atlassian::search::SearchCommand;
         match self {
-            Self::Jira(cmd) => cmd.execute().await, // patchcov: coverage ignore-line reason="process-bound: the command opens a real network connection, or reads the real stdin and credentials, so a test cannot dispatch it; each command is covered through its own run_* seams"
-            Self::Confluence(cmd) => cmd.execute().await, // patchcov: coverage ignore-line reason="process-bound: the command opens a real network connection, or reads the real stdin and credentials, so a test cannot dispatch it; each command is covered through its own run_* seams"
-            Self::Search(cmd) => cmd.execute().await, // patchcov: coverage ignore-line reason="process-bound: the command opens a real network connection, or reads the real stdin and credentials, so a test cannot dispatch it; each command is covered through its own run_* seams"
-            Self::Activity(cmd) => cmd.execute().await, // patchcov: coverage ignore-line reason="process-bound: the command opens a real network connection, or reads the real stdin and credentials, so a test cannot dispatch it; each command is covered through its own run_* seams"
+            Self::Jira(cmd) => box_exec(cmd, JiraCommand::execute).await, // patchcov: coverage ignore-line reason="process-bound: the command opens a real network connection, or reads the real stdin and credentials, so a test cannot dispatch it; each command is covered through its own run_* seams"
+            Self::Confluence(cmd) => box_exec(cmd, ConfluenceCommand::execute).await, // patchcov: coverage ignore-line reason="process-bound: the command opens a real network connection, or reads the real stdin and credentials, so a test cannot dispatch it; each command is covered through its own run_* seams"
+            Self::Search(cmd) => box_exec(cmd, SearchCommand::execute).await, // patchcov: coverage ignore-line reason="process-bound: the command opens a real network connection, or reads the real stdin and credentials, so a test cannot dispatch it; each command is covered through its own run_* seams"
+            Self::Activity(cmd) => box_exec(cmd, ActivityCommand::execute).await, // patchcov: coverage ignore-line reason="process-bound: the command opens a real network connection, or reads the real stdin and credentials, so a test cannot dispatch it; each command is covered through its own run_* seams"
             Self::Convert(cmd) => cmd.execute(),
-            Self::Login(cmd) => cmd.execute().await, // patchcov: coverage ignore-line reason="process-bound: the command opens a real network connection, or reads the real stdin and credentials, so a test cannot dispatch it; each command is covered through its own run_* seams"
-            Self::Logout(cmd) => cmd.run().await, // patchcov: coverage ignore-line reason="process-bound: the command opens a real network connection, or reads the real stdin and credentials, so a test cannot dispatch it; each command is covered through its own run_* seams"
-            Self::Auth(cmd) => cmd.execute().await, // patchcov: coverage ignore-line reason="process-bound: the command opens a real network connection, or reads the real stdin and credentials, so a test cannot dispatch it; each command is covered through its own run_* seams"
+            Self::Login(cmd) => box_exec(cmd, LoginCommand::execute).await, // patchcov: coverage ignore-line reason="process-bound: the command opens a real network connection, or reads the real stdin and credentials, so a test cannot dispatch it; each command is covered through its own run_* seams"
+            Self::Logout(cmd) => box_exec(cmd, LogoutCommand::run).await, // patchcov: coverage ignore-line reason="process-bound: the command opens a real network connection, or reads the real stdin and credentials, so a test cannot dispatch it; each command is covered through its own run_* seams"
+            Self::Auth(cmd) => box_exec(cmd, AuthCommand::execute).await, // patchcov: coverage ignore-line reason="process-bound: the command opens a real network connection, or reads the real stdin and credentials, so a test cannot dispatch it; each command is covered through its own run_* seams"
             Self::Log(log_cmd) => log_cmd.execute(),
             Self::Resources(resources_cmd) => resources_cmd.execute(),
             Self::Completions(completions_cmd) => completions_cmd.execute(),
@@ -1377,5 +1398,25 @@ mod tests {
         // `~/.jiraiya/settings.json` is absent or unreadable. Exercises the
         // production loader directly, no process env or fixture required.
         let _settings = Cli::load_settings_or_default();
+    }
+
+    #[tokio::test]
+    async fn dispatch_future_stays_small_via_box_exec() {
+        async fn trivial(ok: bool) -> Result<()> {
+            if ok {
+                Ok(())
+            } else {
+                anyhow::bail!("failed")
+            }
+        }
+        box_exec(true, trivial).await.unwrap();
+        assert!(box_exec(false, trivial).await.is_err());
+
+        let cli = Cli::try_parse_from(["jiraiya", "resources", "list"]).unwrap();
+        let dispatch_size = std::mem::size_of_val(&cli.command.dispatch());
+        assert!(
+            dispatch_size < 4096,
+            "Commands::dispatch future grew to {dispatch_size} bytes; keep subcommand dispatch boxed"
+        );
     }
 }
