@@ -1,7 +1,7 @@
-//! MCP tool handlers for Confluence page analytics.
+//! MCP tool handlers for Confluence page analytics and likes.
 //!
-//! `confluence_views` and `confluence_stale_pages` mirror
-//! `jiraiya confluence views` and `stale`. Both only read.
+//! `confluence_views`, `confluence_likes` and `confluence_stale_pages` mirror
+//! `jiraiya confluence views`, `likes` and `stale`. All three only read.
 
 use anyhow::Result;
 use clap::ValueEnum;
@@ -13,8 +13,8 @@ use rmcp::{
 use serde::Deserialize;
 
 use crate::atlassian::confluence_api::{
-    parse_views_date, ConfluenceApi, StaleQuery, StaleType, DEFAULT_SCAN_LIMIT, DEFAULT_STALE_DAYS,
-    DEFAULT_STALE_LIMIT,
+    parse_views_date, ConfluenceApi, ConfluenceLikeTargetKind, StaleQuery, StaleType,
+    DEFAULT_LIKES_LIMIT, DEFAULT_SCAN_LIMIT, DEFAULT_STALE_DAYS, DEFAULT_STALE_LIMIT,
 };
 use crate::cli::atlassian::helpers::create_client;
 use crate::data::yaml::to_yaml;
@@ -32,6 +32,25 @@ pub struct ConfluenceViewsParams {
     /// every view Confluence holds.
     #[serde(default)]
     pub from: Option<String>,
+}
+
+/// Parameters for the `confluence_likes` tool.
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+pub struct ConfluenceLikesParams {
+    /// Page, blog post, footer comment, or inline comment ID.
+    pub id: String,
+    /// Target content type: `page` (default), `blogpost`, `footer-comment`, or
+    /// `inline-comment`.
+    #[serde(default, rename = "type")]
+    pub target_type: Option<ConfluenceLikeTargetKind>,
+    /// When `true`, fetch only the like count without listing users. Defaults
+    /// to `false`.
+    #[serde(default)]
+    pub count_only: bool,
+    /// Maximum number of liker account IDs to return (default 25; 0 for
+    /// unlimited). Ignored when `count_only` is `true`.
+    #[serde(default)]
+    pub limit: Option<usize>,
 }
 
 /// Parameters for the `confluence_stale_pages` tool.
@@ -115,6 +134,21 @@ async fn views_yaml(ids: &[String], from: Option<Date>) -> Result<String> {
     to_yaml(&ConfluenceApi::new(client).content_views(ids, from).await?)
 }
 
+/// Builds the YAML output of the `confluence_likes` tool.
+async fn likes_yaml(
+    kind: ConfluenceLikeTargetKind,
+    id: &str,
+    include_users: bool,
+    limit: usize,
+) -> Result<String> {
+    let (client, _url) = create_client()?;
+    to_yaml(
+        &ConfluenceApi::new(client)
+            .get_likes(kind, id, include_users, limit)
+            .await?,
+    )
+}
+
 /// Builds the YAML output of the `confluence_stale_pages` tool.
 async fn stale_yaml(query: &StaleQuery) -> Result<String> {
     let (client, _url) = create_client()?;
@@ -155,6 +189,42 @@ impl JiraiyaServer {
         }
         let from = date_param("from", params.from.as_deref())?;
         let yaml = views_yaml(&params.ids, from).await.map_err(tool_error)?;
+        Ok(build_truncated_result(yaml))
+    }
+
+    /// Tool: read the like count and users who liked Confluence content.
+    #[tool(
+        description = "Read the like count and Atlassian account IDs of users who liked a \
+                       Confluence page, blog post, footer comment, or inline comment. `type` \
+                       defaults to `page` (also `blogpost`, `footer-comment`, `inline-comment`). \
+                       Set `count_only: true` to fetch only the count without listing users; \
+                       otherwise up to `limit` account IDs are returned (default 25, 0 for \
+                       unlimited), and `/likes/users` is skipped when `count` is 0. Returns YAML \
+                       with `id`, `type`, `count`, `users` (when requested), and `has_more` \
+                       (when truncated). Resolve account IDs with `confluence_user_get`. \
+                       Read-only: Confluence Cloud has no public API to like or unlike content. \
+                       Confluence Cloud only. Mirrors `jiraiya confluence likes`.",
+        annotations(
+            title = "Read Confluence likes",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    pub async fn confluence_likes(
+        &self,
+        Parameters(params): Parameters<ConfluenceLikesParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let id = params.id.trim();
+        if id.is_empty() {
+            return Err(McpError::invalid_params("`id` must not be empty", None));
+        }
+        let kind = params.target_type.unwrap_or_default();
+        let limit = params.limit.unwrap_or(DEFAULT_LIKES_LIMIT);
+        let yaml = likes_yaml(kind, id, !params.count_only, limit)
+            .await
+            .map_err(tool_error)?;
         Ok(build_truncated_result(yaml))
     }
 
@@ -308,6 +378,70 @@ mod tests {
                 .unwrap_err();
         }
         assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn likes_returns_count_and_users_as_yaml() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/blogposts/55/likes/count"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"count": 2})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/blogposts/55/likes/users"))
+            .and(query_param("limit", "10"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "results": [{"accountId": "acc-1"}, {"accountId": "acc-2"}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let guard = EnvGuard::take();
+        let _home = guard.set_credentials(&server.uri());
+        let result = JiraiyaServer::new()
+            .confluence_likes(Parameters(ConfluenceLikesParams {
+                id: "55".to_string(),
+                target_type: Some(ConfluenceLikeTargetKind::BlogPost),
+                count_only: false,
+                limit: Some(10),
+            }))
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_norway::from_str(&text(&result)).unwrap();
+        assert_eq!(
+            value,
+            json!({
+                "id": "55",
+                "type": "blogpost",
+                "count": 2,
+                "users": ["acc-1", "acc-2"]
+            })
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn likes_refuses_blank_id_and_maps_api_errors() {
+        let server = MockServer::start().await;
+        let guard = EnvGuard::take();
+        let _home = guard.set_credentials(&server.uri());
+        let mcp = JiraiyaServer::new();
+        mcp.confluence_likes(Parameters(ConfluenceLikesParams {
+            id: "   ".to_string(),
+            ..ConfluenceLikesParams::default()
+        }))
+        .await
+        .unwrap_err();
+        assert!(server.received_requests().await.unwrap().is_empty());
+
+        mcp.confluence_likes(Parameters(ConfluenceLikesParams {
+            id: "1".to_string(),
+            count_only: true,
+            ..ConfluenceLikesParams::default()
+        }))
+        .await
+        .unwrap_err();
     }
 
     #[tokio::test(flavor = "current_thread")]

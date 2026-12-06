@@ -152,6 +152,7 @@ mod comment_kind;
 mod content_items;
 mod content_state;
 mod delete_target;
+mod likes;
 mod owner;
 mod permissions;
 mod properties;
@@ -186,6 +187,7 @@ pub use delete_target::{
     partition_labels, AttachmentDeleteTarget, CommentDeleteTarget, OnReplies,
     RestrictionRemovalTarget,
 };
+pub use likes::{ConfluenceLikeTargetKind, ConfluenceLikes, DEFAULT_LIKES_LIMIT};
 pub use owner::{owner_unchanged_message, OwnerChange};
 pub use permissions::{
     ConfluenceOperationCheck, ConfluenceOperationQuery, ConfluencePermissionTarget,

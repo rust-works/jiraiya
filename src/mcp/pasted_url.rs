@@ -31,7 +31,7 @@ use url::Url;
 use crate::atlassian::pasted_url::{resolve, RefKind};
 
 /// Confluence tools whose `id` is a page or a blog post (with `blog: true`).
-const CONTENT_ID_TOOLS: [&str; 15] = [
+const CONTENT_ID_TOOLS: [&str; 16] = [
     "confluence_comment_add",
     "confluence_comment_add_inline",
     "confluence_comment_audit",
@@ -43,6 +43,7 @@ const CONTENT_ID_TOOLS: [&str; 15] = [
     "confluence_label_add",
     "confluence_label_list",
     "confluence_label_remove",
+    "confluence_likes",
     "confluence_status_clear",
     "confluence_status_get",
     "confluence_status_list",

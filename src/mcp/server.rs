@@ -1321,6 +1321,7 @@ mod tests {
             "confluence_template_update",
             "confluence_template_delete",
             "confluence_views",
+            "confluence_likes",
             "confluence_stale_pages",
             "atlassian_convert",
             "atlassian_search",

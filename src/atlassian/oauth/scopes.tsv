@@ -226,6 +226,8 @@ confluence-v2	GET	/wiki/api/v2/blogposts/{id}/attachments	read:attachment:conflu
 confluence-v2	GET	/wiki/api/v2/blogposts/{id}/footer-comments	read:comment:confluence	spec
 confluence-v2	GET	/wiki/api/v2/blogposts/{id}/inline-comments	read:comment:confluence	spec
 confluence-v2	GET	/wiki/api/v2/blogposts/{id}/labels	read:page:confluence	spec
+confluence-v2	GET	/wiki/api/v2/blogposts/{id}/likes/count	read:page:confluence	spec
+confluence-v2	GET	/wiki/api/v2/blogposts/{id}/likes/users	read:page:confluence	spec
 confluence-v2	GET	/wiki/api/v2/blogposts/{id}/operations	read:page:confluence	spec
 confluence-v2	GET	/wiki/api/v2/blogposts/{id}/permissions	read:page:confluence	spec
 confluence-v2	POST	/wiki/api/v2/blogposts/{id}/permissions	write:page:confluence	spec
@@ -277,12 +279,16 @@ confluence-v2	GET	/wiki/api/v2/footer-comments/{comment-id}	read:comment:conflue
 confluence-v2	PUT	/wiki/api/v2/footer-comments/{comment-id}	write:comment:confluence	spec
 confluence-v2	DELETE	/wiki/api/v2/footer-comments/{comment-id}	delete:comment:confluence	spec
 confluence-v2	GET	/wiki/api/v2/footer-comments/{id}/children	read:comment:confluence	spec
+confluence-v2	GET	/wiki/api/v2/footer-comments/{id}/likes/count	read:comment:confluence	spec
+confluence-v2	GET	/wiki/api/v2/footer-comments/{id}/likes/users	read:comment:confluence	spec
 confluence-v2	GET	/wiki/api/v2/footer-comments/{id}/versions/{version-number}	read:comment:confluence	spec
 confluence-v2	POST	/wiki/api/v2/inline-comments	write:comment:confluence	spec
 confluence-v2	GET	/wiki/api/v2/inline-comments/{comment-id}	read:comment:confluence	spec
 confluence-v2	PUT	/wiki/api/v2/inline-comments/{comment-id}	write:comment:confluence	spec
 confluence-v2	DELETE	/wiki/api/v2/inline-comments/{comment-id}	delete:comment:confluence	spec
 confluence-v2	GET	/wiki/api/v2/inline-comments/{id}/children	read:comment:confluence	spec
+confluence-v2	GET	/wiki/api/v2/inline-comments/{id}/likes/count	read:comment:confluence	spec
+confluence-v2	GET	/wiki/api/v2/inline-comments/{id}/likes/users	read:comment:confluence	spec
 confluence-v2	GET	/wiki/api/v2/inline-comments/{id}/versions/{version-number}	read:comment:confluence	spec
 confluence-v2	POST	/wiki/api/v2/pages	write:page:confluence	spec
 confluence-v2	GET	/wiki/api/v2/pages/{id}	read:page:confluence	spec
@@ -294,6 +300,8 @@ confluence-v2	GET	/wiki/api/v2/pages/{id}/direct-children	read:hierarchical-cont
 confluence-v2	GET	/wiki/api/v2/pages/{id}/footer-comments	read:comment:confluence	spec
 confluence-v2	GET	/wiki/api/v2/pages/{id}/inline-comments	read:comment:confluence	spec
 confluence-v2	GET	/wiki/api/v2/pages/{id}/labels	read:page:confluence	spec
+confluence-v2	GET	/wiki/api/v2/pages/{id}/likes/count	read:page:confluence	spec
+confluence-v2	GET	/wiki/api/v2/pages/{id}/likes/users	read:page:confluence	spec
 confluence-v2	GET	/wiki/api/v2/pages/{id}/operations	read:page:confluence	spec
 confluence-v2	GET	/wiki/api/v2/pages/{id}/permissions	read:page:confluence	spec
 confluence-v2	POST	/wiki/api/v2/pages/{id}/permissions	write:page:confluence	spec
