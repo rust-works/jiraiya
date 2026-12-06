@@ -505,7 +505,7 @@ of `account_id` in their output. `jira_notify` calls v2 too, but refuses
 `users`, which it names by account ID. The user guide lists
 [what works on Jira Server and Data Center](user-guide.md#jira-server-and-data-center).
 
-### Confluence (108 tools)
+### Confluence (109 tools)
 
 | Family       | Tools                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 |--------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -1622,7 +1622,7 @@ which needs none:
   `confluence_database_delete`, `confluence_smart_link_delete`,
   `confluence_space_delete`,
   `confluence_template_delete`, `confluence_comment_delete`,
-  `confluence_attachment_delete`, `confluence_attachment_restore`, `confluence_label_remove`,
+  `confluence_attachment_delete`, `confluence_label_remove`,
   `confluence_watcher_remove`, `confluence_restriction_revoke`,
   `confluence_status_clear`, `confluence_access_revoke`,
   `confluence_property_delete`
