@@ -4591,12 +4591,13 @@ impl JiraiyaServer {
     #[tool(
         description = "Add a remote (external URL) link to a JIRA issue — pointing out to a \
                        non-JIRA resource. `url` and `title` are required; `summary`, \
-                       `relationship`, and `global_id` are optional (reusing an existing \
-                       `global_id` updates that link instead of duplicating it, and the update \
-                       replaces every field: a `summary` or `relationship` left out is removed). \
-                       Returns YAML `{status: ok, id, updated}`; `updated: true` means an \
-                       existing link was replaced. Set `dry_run: true` to preview the request \
-                       without creating it. Mirrors `jiraiya jira link remote create`.",
+                       `relationship`, `global_id`, `application_type`, and `application_name` \
+                       are optional (reusing an existing `global_id` updates that link instead of \
+                       duplicating it, and the update replaces every field: a `summary` or \
+                       `relationship` left out is removed). Returns YAML \
+                       `{status: ok, id, updated}`; `updated: true` means an existing link was \
+                       replaced. Set `dry_run: true` to preview the request without creating it. \
+                       Mirrors `jiraiya jira link remote create`.",
         annotations(
             title = "Add Jira remote link",
             read_only_hint = false,

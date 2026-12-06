@@ -2444,8 +2444,10 @@ These are refused until each gets its Server/Data Center form:
   `transition execute`, `worklog add` or `worklog edit`.
 - **Cloud-only endpoints**: `read` with several keys (MCP `jira_read_many`),
   `activity` / `standup` (MCP `atlassian_activity`), `epic progress` (MCP
-  `jira_epic_progress`), `permissions`, `pick` (MCP `jira_pick`), `label list`
-  (MCP `jira_label_list`), `field options`, `jql check`, `filter list` and
+  `jira_epic_progress`), `link confluence` (MCP `jira_link_confluence`;
+  `link remote create --application-type ...` works with a PAT), `permissions`,
+  `pick` (MCP `jira_pick`), `label list` (MCP `jira_label_list`),
+  `field options`, `jql check`, `filter list` and
   `filter list --mine` (Server and Data Center list only favourite filters:
   use `--favourite`), `dashboard` (`list`, `show` and `gadgets`), `group`
   (`search` and `members`), `project roles` and `project role`, `move` and every

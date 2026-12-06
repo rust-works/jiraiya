@@ -1040,10 +1040,11 @@ pub(crate) fn confluence_remote_link_application(
 }
 
 /// Formats the `globalId` for a Confluence remote link:
-/// `appId=<app_id>&pageId=<page_id>` when `app_id` is given and non-empty,
-/// otherwise `pageId=<page_id>`.
+/// `appId=<app_id>&pageId=<page_id>` when `app_id` is given and non-empty
+/// (after trimming), otherwise `pageId=<page_id>`.
 pub fn confluence_remote_link_global_id(page_id: &str, app_id: Option<&str>) -> String {
-    match app_id.filter(|id| !id.is_empty()) {
+    let page_id = page_id.trim();
+    match app_id.map(str::trim).filter(|id| !id.is_empty()) {
         Some(id) => format!("appId={id}&pageId={page_id}"),
         None => format!("pageId={page_id}"),
     }
@@ -11639,13 +11640,61 @@ mod tests {
             "pageId=12345"
         );
         assert_eq!(
-            confluence_remote_link_global_id("12345", Some("")),
+            confluence_remote_link_global_id(" 12345 ", Some("")),
             "pageId=12345"
         );
         assert_eq!(
-            confluence_remote_link_global_id("12345", Some("uuid-1")),
+            confluence_remote_link_global_id("12345", Some("   ")),
+            "pageId=12345"
+        );
+        assert_eq!(
+            confluence_remote_link_global_id(" 12345 ", Some(" uuid-1 ")),
             "appId=uuid-1&pageId=12345"
         );
+    }
+
+    #[tokio::test]
+    async fn resolve_confluence_page_link_refuses_pat_before_any_http_request() {
+        let server = wiremock::MockServer::start().await;
+        let client = crate::test_support::pat_client(&server.uri());
+        let err = client
+            .resolve_confluence_page_link("42")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("Linking a Confluence page to a Jira issue"),
+            "{err}"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn resolve_confluence_page_link_trims_and_rejects_blank_page_id() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/42"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "42",
+                    "title": "Trimmed Spec",
+                    "_links": { "webui": "/spaces/ENG/pages/42/Trimmed+Spec" }
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let target = client.resolve_confluence_page_link(" 42 ").await.unwrap();
+        assert_eq!(target.page_id, "42");
+
+        let err = client
+            .resolve_confluence_page_link("   ")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("page ID"), "{err}");
     }
 
     #[tokio::test]
@@ -20447,10 +20496,14 @@ impl AtlassianClient {
         &self,
         page_id: &str,
     ) -> Result<ConfluenceRemoteLinkTarget> {
+        self.require_confluence_cloud(
+            "Linking a Confluence page to a Jira issue",
+            ConfluenceServerDcGap::V1Form,
+        )?;
         let url = format!(
             "{}/wiki/api/v2/pages/{}",
             self.instance_url(),
-            path_segment("page ID", page_id)?
+            path_segment("page ID", page_id.trim())?
         );
         let response = self
             .get_json(&url)
