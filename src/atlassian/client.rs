@@ -17009,7 +17009,7 @@ impl AtlassianClient {
     /// A comment that cannot be rendered as JFM is left out of `comment`,
     /// marked in `comment_unrendered`, and reported through
     /// [`warnings::report`], so the worklog does not read as having none.
-    fn worklog_from_entry(key: &str, w: JiraWorklogEntry) -> JiraWorklog {
+    pub(crate) fn worklog_from_entry(key: &str, w: JiraWorklogEntry) -> JiraWorklog {
         let (comment, comment_unrendered) = match Self::extract_worklog_comment(w.comment.as_ref())
         {
             Ok(comment) => (comment, None),
