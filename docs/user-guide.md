@@ -3423,6 +3423,31 @@ needs a paid Confluence plan: the Free plan has none (jiraiya has been tried on
 Standard only). With an [OAuth login](oauth.md) they need no scope beyond the
 default set.
 
+### Likes
+
+```bash
+jiraiya confluence likes 12345678                              # count and liker account IDs
+jiraiya confluence likes 12345678 --count-only                 # count only (skips /likes/users)
+jiraiya confluence likes 87654321 --blog                       # blog post likes
+jiraiya confluence likes 55555555 --footer-comment --limit 0   # all likers of a footer comment
+jiraiya confluence likes 66666666 --inline-comment -o json     # inline comment likes as JSON
+```
+
+`likes` shows the total like count and the Atlassian account IDs of users who
+liked a Confluence page, blog post (`--blog`), footer comment
+(`--footer-comment`) or inline comment (`--inline-comment`). The `ID` argument
+also takes a page or blog post URL.
+
+`--count-only` fetches only the total count without calling `/likes/users`, and
+`/likes/users` is also skipped automatically when the count is `0`. `--limit`
+caps how many account IDs are fetched (default `25`; `0` for unlimited).
+Resolve account IDs to display names with `jiraiya confluence user get`.
+
+This command is read-only (Atlassian's Confluence Cloud REST API has no public
+endpoint to like or unlike content) and is for Confluence Cloud only. With an
+[OAuth login](oauth.md) it uses `read:page:confluence` (pages and blog posts)
+and `read:comment:confluence` (comments), both already in the default set.
+
 ### Children and spaces
 
 ```bash
@@ -4518,7 +4543,7 @@ These are refused until each gets its Server/Data Center form:
   `comment list/replies/add/add-inline/edit/reply/audit/reanchor`.
 - **Discarding a draft**: `delete --draft` and `blog delete --draft`.
 - **Cloud-only endpoints**: `delete --recursive`, `move`, `copy`,
-  `restore --version`, `archive`, `views`, `stale`, every `folder`,
+  `restore --version`, `archive`, `views`, `likes`, `stale`, every `folder`,
   `whiteboard`, `database`, `smart-link`, `status` and `task` command,
   `comment resolve/reopen`, `restriction get/grant/revoke`,
   `access get/set/grant/revoke`, `permissions`, `group search`, `user search`,
