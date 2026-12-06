@@ -32,8 +32,10 @@ const RELEASE_NOTES_FEATURE: &str = "Generating Jira version release notes";
 /// (`GET /rest/api/3/version/{id}/relatedwork`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct JiraVersionRelatedWork {
-    /// Unique identifier of the related work entry.
-    pub related_work_id: String,
+    /// Unique identifier of the related work entry; absent for Jira's native
+    /// release note item, where Jira returns `null`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub related_work_id: Option<String>,
     /// Category label (e.g., `"Documentation"`, `"Design"`, `"Communication"`).
     pub category: String,
     /// Display title of the related work item, when set.
@@ -51,9 +53,9 @@ pub struct JiraVersionRelatedWork {
 #[derive(Deserialize)]
 struct JiraVersionRelatedWorkEntry {
     #[serde(rename = "relatedWorkId", default)]
-    related_work_id: String,
+    related_work_id: Option<String>,
     #[serde(default)]
-    category: String,
+    category: Option<String>,
     #[serde(default)]
     title: Option<String>,
     #[serde(default)]
@@ -499,13 +501,15 @@ fn write_related_work_bullet(out: &mut String, item: &JiraVersionRelatedWork) {
         (None, None) => {
             if let Some(id) = item.issue_id {
                 format!("Issue #{id}")
+            } else if let Some(id) = item
+                .related_work_id
+                .as_deref()
+                .map(single_line)
+                .filter(|s| !s.is_empty())
+            {
+                escape_trailing_backslash(&id)
             } else {
-                let id = single_line(&item.related_work_id);
-                if id.is_empty() {
-                    "Untitled".to_string()
-                } else {
-                    escape_trailing_backslash(&id)
-                }
+                "Untitled".to_string()
             }
         }
     };
@@ -595,6 +599,7 @@ impl AtlassianClient {
         version_id: &str,
     ) -> Result<JiraVersionRelatedWorkList> {
         self.require_jira_cloud(RELATED_WORK_FEATURE, ServerDcGap::CloudOnly)?;
+        let version_id = version_id.trim();
         let segment = path_segment("version ID", version_id)?;
         let url = self.jira_api_url(&format!("version/{segment}/relatedwork"));
 
@@ -608,8 +613,8 @@ impl AtlassianClient {
         let items: Vec<JiraVersionRelatedWork> = entries
             .into_iter()
             .map(|entry| JiraVersionRelatedWork {
-                related_work_id: entry.related_work_id,
-                category: entry.category,
+                related_work_id: non_blank(entry.related_work_id),
+                category: non_blank(entry.category).unwrap_or_default(),
                 title: non_blank(entry.title),
                 url: non_blank(entry.url),
                 issue_id: entry.issue_id,
@@ -618,7 +623,7 @@ impl AtlassianClient {
         let total = items.len() as u32;
 
         Ok(JiraVersionRelatedWorkList {
-            version_id: version_id.trim().to_string(),
+            version_id: version_id.to_string(),
             items,
             total,
         })
@@ -639,6 +644,7 @@ impl AtlassianClient {
         options: ReleaseNotesOptions,
     ) -> Result<JiraVersionReleaseNotes> {
         self.require_jira_cloud(RELEASE_NOTES_FEATURE, ServerDcGap::CloudOnly)?;
+        let version_id = version_id.trim();
         let segment = path_segment("version ID", version_id)?;
         let version_url = self.jira_api_url(&format!("version/{segment}"));
 
@@ -896,63 +902,63 @@ mod tests {
         }];
         let related = vec![
             JiraVersionRelatedWork {
-                related_work_id: "rw-1".to_string(),
+                related_work_id: Some("rw-1".to_string()),
                 category: "Documentation".to_string(),
                 title: Some("Release [Plan]".to_string()),
                 url: Some("https://example.atlassian.net/wiki/page (1)".to_string()),
                 issue_id: None,
             },
             JiraVersionRelatedWork {
-                related_work_id: "rw-2".to_string(),
+                related_work_id: Some("rw-2".to_string()),
                 category: "Design".to_string(),
                 title: None,
                 url: Some("https://example.com/design<v1>".to_string()),
                 issue_id: None,
             },
             JiraVersionRelatedWork {
-                related_work_id: "rw-3".to_string(),
+                related_work_id: Some("rw-3".to_string()),
                 category: "External".to_string(),
                 title: Some("Custom scheme".to_string()),
                 url: Some("ftp://files.example/spec".to_string()),
                 issue_id: None,
             },
             JiraVersionRelatedWork {
-                related_work_id: "rw-4".to_string(),
+                related_work_id: Some("rw-4".to_string()),
                 category: String::new(),
                 title: None,
                 url: Some("javascript:alert(1)".to_string()),
                 issue_id: None,
             },
             JiraVersionRelatedWork {
-                related_work_id: "rw-5".to_string(),
+                related_work_id: Some("rw-5".to_string()),
                 category: "Issue".to_string(),
                 title: Some("Release tracker".to_string()),
                 url: None,
                 issue_id: Some(10042),
             },
             JiraVersionRelatedWork {
-                related_work_id: "rw-6".to_string(),
+                related_work_id: Some("rw-6".to_string()),
                 category: "Issue".to_string(),
                 title: Some("Title only".to_string()),
                 url: None,
                 issue_id: None,
             },
             JiraVersionRelatedWork {
-                related_work_id: "rw-7".to_string(),
+                related_work_id: Some("rw-7".to_string()),
                 category: "Issue".to_string(),
                 title: None,
                 url: None,
                 issue_id: Some(10043),
             },
             JiraVersionRelatedWork {
-                related_work_id: "rw-8".to_string(),
+                related_work_id: Some("rw-8".to_string()),
                 category: "Other".to_string(),
                 title: None,
                 url: None,
                 issue_id: None,
             },
             JiraVersionRelatedWork {
-                related_work_id: String::new(),
+                related_work_id: None,
                 category: String::new(),
                 title: None,
                 url: None,
@@ -1110,20 +1116,32 @@ mod tests {
                     "title": "   ",
                     "url": "",
                     "issueId": 10055
+                },
+                {
+                    "relatedWorkId": null,
+                    "category": "Communication",
+                    "title": "Release notes",
+                    "url": null
                 }
             ])))
             .mount(&server)
             .await;
 
         let client = cloud_client(&server.uri());
-        let list = client.get_version_related_work("10000").await.unwrap();
+        // Surrounding whitespace is trimmed before building the request URL.
+        let list = client.get_version_related_work(" 10000 ").await.unwrap();
         assert_eq!(list.version_id, "10000");
-        assert_eq!(list.total, 2);
+        assert_eq!(list.total, 3);
+        assert_eq!(list.items[0].related_work_id.as_deref(), Some("rw-1"));
         assert_eq!(list.items[0].category, "Documentation");
         assert_eq!(list.items[0].title.as_deref(), Some("Release Guide"));
         assert_eq!(list.items[1].title, None);
         assert_eq!(list.items[1].url, None);
         assert_eq!(list.items[1].issue_id, Some(10055));
+        assert_eq!(list.items[2].related_work_id, None);
+        assert_eq!(list.items[2].category, "Communication");
+        assert_eq!(list.items[2].title.as_deref(), Some("Release notes"));
+        assert_eq!(list.items[2].url, None);
 
         // 404 version
         Mock::given(method("GET"))
@@ -1133,8 +1151,15 @@ mod tests {
             .await;
         assert!(client.get_version_related_work("99999").await.is_err());
 
-        // Path traversal rejected before request.
+        // Blank and path-traversal IDs rejected before any request.
+        let before = server.received_requests().await.unwrap().len();
+        assert!(client.get_version_related_work("   ").await.is_err());
         assert!(client.get_version_related_work("../bad").await.is_err());
+        assert!(client
+            .get_version_release_notes("   ", ReleaseNotesOptions::default())
+            .await
+            .is_err());
+        assert_eq!(server.received_requests().await.unwrap().len(), before);
     }
 
     #[tokio::test]
@@ -1216,6 +1241,12 @@ mod tests {
                     "category": "Documentation",
                     "title": "Migration guide",
                     "url": "https://example.atlassian.net/wiki/spaces/DOCS/pages/10"
+                },
+                {
+                    "relatedWorkId": null,
+                    "category": "Communication",
+                    "title": "Release notes",
+                    "url": null
                 }
             ])))
             .mount(&server)
@@ -1223,7 +1254,7 @@ mod tests {
 
         let client = cloud_client(&server.uri());
         let notes = client
-            .get_version_release_notes("10000", ReleaseNotesOptions::default())
+            .get_version_release_notes(" 10000 ", ReleaseNotesOptions::default())
             .await
             .unwrap();
 
@@ -1234,11 +1265,15 @@ mod tests {
         assert_eq!(notes.groups.len(), 2);
         assert_eq!(notes.groups[0].name, "Bug");
         assert_eq!(notes.groups[1].name, "Story");
-        assert_eq!(notes.related_work.len(), 1);
+        assert_eq!(notes.related_work.len(), 2);
+        assert_eq!(notes.related_work[1].related_work_id, None);
         assert!(notes.markdown.contains("# Release notes: 1.2.0"));
         assert!(notes.markdown.contains("## Bug"));
         assert!(notes.markdown.contains("## Story"));
         assert!(notes.markdown.contains("## Related work"));
+        assert!(notes
+            .markdown
+            .contains("- **Communication:** Release notes"));
         markdown_to_validated_adf(&notes.markdown).expect("valid ADF");
     }
 
