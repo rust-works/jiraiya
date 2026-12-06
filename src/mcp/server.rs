@@ -1238,6 +1238,7 @@ mod tests {
             "jira_version_release",
             "jira_version_archive",
             "jira_version_rename",
+            "jira_version_merge",
             "jira_version_delete",
             "jira_version_get",
             "jira_version_edit",

@@ -1395,6 +1395,9 @@ pub struct JiraVersionEdit<'a> {
     pub start_date: JiraVersionDateChange<'a>,
     /// What to do with the release date.
     pub release_date: JiraVersionDateChange<'a>,
+    /// Self-link URI of the version to move unresolved issues to when
+    /// releasing (`moveUnfixedIssuesTo`).
+    pub move_unfixed_issues_to: Option<&'a str>,
 }
 
 /// A JIRA project version (release version), returned by
@@ -1503,15 +1506,68 @@ pub struct JiraVersionUnresolvedCount {
 }
 
 /// What releasing a version found about its unresolved issues.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct JiraVersionRelease {
     /// Unresolved issues left in the version, when Jira could count them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unresolved_issues: Option<u64>,
+    /// Unresolved issues moved to [`moved_to`](Self::moved_to), when
+    /// `move_unfixed_issues_to` was given and Jira could count them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moved_unresolved_issues: Option<u64>,
+    /// Target version ID that unresolved issues were moved to, when
+    /// `move_unfixed_issues_to` was given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moved_to: Option<String>,
+    /// Display name of the target version (`version 10001 (1.1)`), when
+    /// `move_unfixed_issues_to` was given; omitted in serialized YAML.
+    #[serde(skip_serializing)]
+    pub moved_to_name: Option<String>,
     /// A warning for the caller: unresolved issues remain, or they could not
     /// be counted.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
+}
+
+impl JiraVersionRelease {
+    /// Clause describing what happened (`past = true`) or would happen
+    /// (`past = false`) to unresolved issues when [`moved_to_name`](Self::moved_to_name)
+    /// is set; `None` when no move target was given.
+    #[must_use]
+    pub fn move_clause(&self, past: bool) -> Option<String> {
+        let target = self.moved_to_name.as_deref()?;
+        Some(match self.moved_unresolved_issues {
+            Some(0) => format!(" (no unresolved issues to move to {target})"),
+            Some(n) => {
+                let noun = if n == 1 { "issue" } else { "issues" };
+                if past {
+                    format!(" (moved {n} unresolved {noun} to {target})")
+                } else {
+                    format!(", moving {n} unresolved {noun} to {target}")
+                }
+            }
+            None => {
+                if past {
+                    format!(" (moving unresolved issues to {target})")
+                } else {
+                    format!(", moving unresolved issues to {target}")
+                }
+            }
+        })
+    }
+}
+
+/// What a dry run of releasing a version read and would send.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JiraVersionReleasePreview {
+    /// Display name of the version to release (`version 10000 (1.0)`).
+    pub version: String,
+    /// What the dry run found about unresolved issues and any move target.
+    pub release: JiraVersionRelease,
+    /// API path of the `PUT` request (e.g. `/rest/api/3/version/10000`).
+    pub path: String,
+    /// JSON body that would be sent in the `PUT` request.
+    pub body: serde_json::Value,
 }
 
 /// A project component (`GET /rest/api/3/project/{key}/components`,
@@ -2935,6 +2991,8 @@ pub(crate) struct AgileIssueStatusEntry {
 pub(crate) struct JiraProjectVersionEntry {
     pub(crate) id: String,
     pub(crate) name: String,
+    #[serde(rename = "self", default)]
+    pub(crate) self_url: Option<String>,
     #[serde(default)]
     pub(crate) description: Option<String>,
     #[serde(default)]
@@ -4023,5 +4081,50 @@ mod worklog_option_tests {
         assert!(with(Some(WorklogEstimate::New("1d".to_string())), None).changes_something_alone());
         assert!(with(None, Some(restrict(role("Developers")))).changes_something_alone());
         assert!(with(None, Some(JiraVisibilityChange::Remove)).changes_something_alone());
+    }
+
+    #[test]
+    fn version_release_move_clause_covers_past_and_future_tenses() {
+        assert_eq!(JiraVersionRelease::default().move_clause(true), None);
+        assert_eq!(JiraVersionRelease::default().move_clause(false), None);
+
+        let moved = |count: Option<u64>| JiraVersionRelease {
+            moved_unresolved_issues: count,
+            moved_to: Some("10001".to_string()),
+            moved_to_name: Some("version 10001 (1.1)".to_string()),
+            ..JiraVersionRelease::default()
+        };
+        assert_eq!(
+            moved(Some(0)).move_clause(true).as_deref(),
+            Some(" (no unresolved issues to move to version 10001 (1.1))")
+        );
+        assert_eq!(
+            moved(Some(0)).move_clause(false).as_deref(),
+            Some(" (no unresolved issues to move to version 10001 (1.1))")
+        );
+        assert_eq!(
+            moved(Some(1)).move_clause(true).as_deref(),
+            Some(" (moved 1 unresolved issue to version 10001 (1.1))")
+        );
+        assert_eq!(
+            moved(Some(1)).move_clause(false).as_deref(),
+            Some(", moving 1 unresolved issue to version 10001 (1.1)")
+        );
+        assert_eq!(
+            moved(Some(3)).move_clause(true).as_deref(),
+            Some(" (moved 3 unresolved issues to version 10001 (1.1))")
+        );
+        assert_eq!(
+            moved(Some(3)).move_clause(false).as_deref(),
+            Some(", moving 3 unresolved issues to version 10001 (1.1)")
+        );
+        assert_eq!(
+            moved(None).move_clause(true).as_deref(),
+            Some(" (moving unresolved issues to version 10001 (1.1))")
+        );
+        assert_eq!(
+            moved(None).move_clause(false).as_deref(),
+            Some(", moving unresolved issues to version 10001 (1.1)")
+        );
     }
 }

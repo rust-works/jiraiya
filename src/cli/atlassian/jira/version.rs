@@ -41,7 +41,9 @@ pub enum VersionSubcommands {
     Edit(EditCommand),
     /// Marks a version as released (mirrors the `jira_version_release` MCP tool).
     ///
-    /// Counts the version's unresolved issues first, and warns when any remain.
+    /// Counts the version's unresolved issues first: `--move-unfixed-issues-to`
+    /// moves them to another version, `--require-resolved` refuses the release
+    /// while any remain, and without either the command warns on stderr.
     Release(ReleaseCommand),
     /// Marks a released version as unreleased (mirrors the
     /// `jira_version_unrelease` MCP tool).
@@ -53,6 +55,13 @@ pub enum VersionSubcommands {
     Unarchive(UnarchiveCommand),
     /// Renames a version (mirrors the `jira_version_rename` MCP tool).
     Rename(RenameCommand),
+    /// Merges a version into another version (mirrors the `jira_version_merge`
+    /// MCP tool).
+    ///
+    /// Jira merges by permanently deleting the source version and replacing it in
+    /// `fixVersion` with `--into`; `affectedVersion` references are cleared. To
+    /// also reassign `affectedVersion` or custom fields, use `version delete`.
+    Merge(MergeCommand),
     /// Deletes a version (mirrors the `jira_version_delete` MCP tool).
     Delete(DeleteCommand),
 }
@@ -70,6 +79,7 @@ impl VersionCommand {
             VersionSubcommands::Archive(cmd) => cmd.execute().await,
             VersionSubcommands::Unarchive(cmd) => cmd.execute().await,
             VersionSubcommands::Rename(cmd) => cmd.execute().await,
+            VersionSubcommands::Merge(cmd) => cmd.execute().await,
             VersionSubcommands::Delete(cmd) => cmd.execute().await,
         }
     }
@@ -89,6 +99,7 @@ impl VersionCommand {
             VersionSubcommands::Archive(cmd) => cmd.execute_with(client).await,
             VersionSubcommands::Unarchive(cmd) => cmd.execute_with(client).await,
             VersionSubcommands::Rename(cmd) => cmd.execute_with(client).await,
+            VersionSubcommands::Merge(cmd) => cmd.execute_with(client).await,
             VersionSubcommands::Delete(cmd) => cmd.execute_with(client).await,
         }
     }
@@ -341,6 +352,16 @@ pub struct ReleaseCommand {
     /// are unresolved (or when they cannot be counted).
     #[arg(long)]
     pub require_resolved: bool,
+
+    /// Move the version's unresolved issues to this version ID when releasing.
+    #[arg(long, value_name = "VERSION_ID", conflicts_with = "require_resolved")]
+    pub move_unfixed_issues_to: Option<String>,
+
+    /// Shows the release and the request it would send without releasing the
+    /// version. Reads the version (and any target version) and its unresolved
+    /// count first.
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 impl ReleaseCommand {
@@ -357,6 +378,8 @@ impl ReleaseCommand {
             &self.version_id,
             self.release_date.as_deref(),
             self.require_resolved,
+            self.move_unfixed_issues_to.as_deref(),
+            self.dry_run,
             &mut std::io::stdout(),
             &mut std::io::stderr(),
         )
@@ -471,6 +494,91 @@ impl RenameCommand {
             )
             .await?;
         safe_println!("Renamed version {} to {}.", self.version_id, self.name);
+        Ok(())
+    }
+}
+
+/// Merges a project version into another version.
+#[derive(Parser)]
+pub struct MergeCommand {
+    /// Version ID to merge and delete (from `version list`).
+    pub version_id: String,
+
+    /// Destination version ID to merge into and keep; occurrences of
+    /// `VERSION_ID` in `fixVersion` are replaced with this version ID.
+    #[arg(long = "into", value_name = "VERSION_ID")]
+    pub move_issues_to: String,
+
+    /// Skips the confirmation prompt.
+    #[arg(long)]
+    pub force: bool,
+
+    /// Prints what would be merged without merging it. Reads both versions
+    /// to name them.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+impl MergeCommand {
+    /// Merges the version.
+    pub async fn execute(self) -> Result<()> {
+        self.execute_with(create_client()).await
+    }
+
+    /// Runs against an injected client result (issue #950 DI seam), with the
+    /// default stdin/stdout for the confirmation prompt.
+    async fn execute_with(self, client: Result<(AtlassianClient, String)>) -> Result<()> {
+        let (client, _instance_url) = client?;
+        let mut reader = std::io::BufReader::new(std::io::stdin());
+        let mut writer = std::io::stdout();
+        self.execute_with_io(&client, &mut reader, &mut writer)
+            .await
+    }
+
+    /// Inner form taking explicit client and IO handles, for unit tests.
+    async fn execute_with_io(
+        self,
+        client: &AtlassianClient,
+        reader: &mut (dyn std::io::BufRead + Send),
+        writer: &mut (dyn std::io::Write + Send),
+    ) -> Result<()> {
+        let (source_id, target_num) =
+            client.check_version_merge(&self.version_id, &self.move_issues_to)?;
+        let target_id = target_num.to_string();
+        if !self.force || self.dry_run {
+            let source = client.version_merge_target(source_id).await?;
+            let into = client.version_merge_target(&target_id).await?;
+            let prompt =
+                format!("Merge {source} into {into}, deleting version {source_id}? [y/N] ");
+            let dry_run_message =
+                format!("Would merge {source} into {into}, deleting version {source_id}.");
+
+            let outcome = guard_destructive_with_io(
+                &GuardOptions {
+                    prompt: &prompt,
+                    dry_run_message: &dry_run_message,
+                    force: self.force,
+                    dry_run: self.dry_run,
+                },
+                reader,
+                writer,
+            )?;
+
+            match outcome {
+                GuardOutcome::Cancelled | GuardOutcome::DryRun => return Ok(()),
+                GuardOutcome::Proceed => {}
+            }
+            // Nothing is merged if either version changed while the question waited.
+            source.recheck_merge(client.version_merge_target(source_id).await)?;
+            into.recheck_merge(client.version_merge_target(&target_id).await)?;
+        }
+
+        client.merge_project_version(source_id, &target_id).await?;
+        safe_writeln!(
+            writer,
+            "Merged version {source_id} into version {target_id}."
+        )?;
+
         Ok(())
     }
 }
@@ -626,20 +734,54 @@ async fn run_show_version(
     write_listing(&details, output, out, || version_listing(&details))
 }
 
-/// Releases a version, writing the confirmation to `out` and any warning
-/// about unresolved issues to `err`.
+/// Releases a version (or previews the release with `dry_run`), writing the
+/// confirmation or preview to `out` and any warning about unresolved issues to
+/// `err`.
+#[allow(clippy::too_many_arguments)]
 async fn run_release_version(
     client: &AtlassianClient,
     version_id: &str,
     release_date: Option<&str>,
     require_resolved: bool,
+    move_unfixed_issues_to: Option<&str>,
+    dry_run: bool,
     out: &mut (dyn Write + Send),
     err: &mut (dyn Write + Send),
 ) -> Result<()> {
+    if dry_run {
+        let preview = client
+            .preview_release_project_version(
+                version_id,
+                release_date,
+                require_resolved,
+                move_unfixed_issues_to,
+            )
+            .await?;
+        let clause = preview.release.move_clause(false).unwrap_or_default();
+        let body =
+            serde_json::to_string_pretty(&preview.body).context("Failed to render the request")?;
+        let body = terminal::json(&body);
+        safe_writeln!(
+            out,
+            "Would release {}{clause}.\n\nPUT {}\n{body}",
+            preview.version,
+            preview.path
+        )?;
+        if let Some(warning) = preview.release.warning {
+            safe_writeln!(err, "Warning: {warning}")?;
+        }
+        return Ok(());
+    }
     let outcome = client
-        .release_project_version(version_id, release_date, require_resolved)
+        .release_project_version(
+            version_id,
+            release_date,
+            require_resolved,
+            move_unfixed_issues_to,
+        )
         .await?;
-    safe_writeln!(out, "Released version {version_id}.")?;
+    let clause = outcome.move_clause(true).unwrap_or_default();
+    safe_writeln!(out, "Released version {version_id}{clause}.")?;
     if let Some(warning) = outcome.warning {
         safe_writeln!(err, "Warning: {warning}")?;
     }
@@ -952,6 +1094,8 @@ mod tests {
                 version_id: "100".to_string(),
                 release_date: None,
                 require_resolved: false,
+                move_unfixed_issues_to: None,
+                dry_run: false,
             }),
         };
         assert!(matches!(cmd.command, VersionSubcommands::Release(_)));
@@ -1289,6 +1433,8 @@ mod tests {
                 version_id: "100".to_string(),
                 release_date: Some("2026-04-16".to_string()),
                 require_resolved: false,
+                move_unfixed_issues_to: None,
+                dry_run: false,
             }),
         };
         let client = create_client_from(mock_credentials(&server.uri()));
@@ -1344,6 +1490,8 @@ mod tests {
                 version_id: "10000".to_string(),
                 release_date: Some("2026-06-01".to_string()),
                 require_resolved: false,
+                move_unfixed_issues_to: None,
+                dry_run: false,
             }),
         }
         .execute()
@@ -1768,9 +1916,11 @@ mod tests {
         version_put_mock().expect(1).mount(&server).await;
         let client = mock_client(&server.uri());
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        run_release_version(&client, "10000", None, false, &mut out, &mut err)
-            .await
-            .unwrap();
+        run_release_version(
+            &client, "10000", None, false, None, false, &mut out, &mut err,
+        )
+        .await
+        .unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), "Released version 10000.\n");
         assert_eq!(
             String::from_utf8(err).unwrap(),
@@ -1785,9 +1935,11 @@ mod tests {
         version_put_mock().expect(1).mount(&server).await;
         let client = mock_client(&server.uri());
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        run_release_version(&client, "10000", None, true, &mut out, &mut err)
-            .await
-            .unwrap();
+        run_release_version(
+            &client, "10000", None, true, None, false, &mut out, &mut err,
+        )
+        .await
+        .unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), "Released version 10000.\n");
         assert!(err.is_empty());
     }
@@ -1802,6 +1954,8 @@ mod tests {
                 version_id: "10000".to_string(),
                 release_date: None,
                 require_resolved: true,
+                move_unfixed_issues_to: None,
+                dry_run: false,
             }),
         };
         let client = create_client_from(mock_credentials(&server.uri()));
@@ -2147,6 +2301,352 @@ mod tests {
             .to_string();
         assert!(
             err.starts_with("Version 10000 was not deleted: its name changed"),
+            "{err}"
+        );
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    // ── release --move-unfixed-issues-to & --dry-run, and merge (#765) ──
+
+    #[test]
+    fn release_and_merge_cli_parse_and_reject_conflicting_flags() {
+        let release = ReleaseCommand::try_parse_from([
+            "release",
+            "10000",
+            "--move-unfixed-issues-to",
+            "10001",
+            "--dry-run",
+        ])
+        .unwrap();
+        assert_eq!(release.move_unfixed_issues_to.as_deref(), Some("10001"));
+        assert!(release.dry_run);
+        assert!(ReleaseCommand::try_parse_from([
+            "release",
+            "10000",
+            "--require-resolved",
+            "--move-unfixed-issues-to",
+            "10001",
+        ])
+        .is_err());
+
+        let merge = MergeCommand::try_parse_from([
+            "merge",
+            "10000",
+            "--into",
+            "10001",
+            "--force",
+            "--dry-run",
+        ])
+        .unwrap();
+        assert_eq!(merge.version_id, "10000");
+        assert_eq!(merge.move_issues_to, "10001");
+        assert!(merge.force);
+        assert!(merge.dry_run);
+        assert!(MergeCommand::try_parse_from(["merge", "10000"]).is_err());
+    }
+
+    #[tokio::test]
+    async fn run_release_version_moves_unfixed_issues_and_supports_dry_run() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/version/10000"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "10000", "name": "1.0"})),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/version/10001"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "10001", "name": "1.1"})),
+            )
+            .mount(&server)
+            .await;
+        unresolved_mock(2).mount(&server).await;
+
+        let client = mock_client(&server.uri());
+        // Dry run moving unresolved issues prints preview and sends no PUT.
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        run_release_version(
+            &client,
+            "10000",
+            Some("2027-02-01"),
+            false,
+            Some("10001"),
+            true,
+            &mut out,
+            &mut err,
+        )
+        .await
+        .unwrap();
+        let preview_out = String::from_utf8(out).unwrap();
+        assert!(
+            preview_out.starts_with(
+                "Would release version 10000 (1.0), moving 2 unresolved issues to version 10001 (1.1).\n\n\
+                 PUT /rest/api/3/version/10000\n"
+            ),
+            "{preview_out}"
+        );
+        assert!(
+            preview_out.contains("\"moveUnfixedIssuesTo\""),
+            "{preview_out}"
+        );
+        assert!(err.is_empty());
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+
+        // Dry run without move target prints warning to stderr when unresolved remain.
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        run_release_version(
+            &client, "10000", None, false, None, true, &mut out, &mut err,
+        )
+        .await
+        .unwrap();
+        assert!(String::from_utf8(out)
+            .unwrap()
+            .starts_with("Would release version 10000 (1.0).\n\nPUT /rest/api/3/version/10000\n"));
+        assert_eq!(
+            String::from_utf8(err).unwrap(),
+            "Warning: Version 10000 still has 2 unresolved issues.\n"
+        );
+
+        // Real release with move target sends PUT and prints moved count.
+        put_with_body(serde_json::json!({
+            "released": true,
+            "moveUnfixedIssuesTo": format!("{}/rest/api/3/version/10001", server.uri()),
+        }))
+        .mount(&server)
+        .await;
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        run_release_version(
+            &client,
+            "10000",
+            None,
+            false,
+            Some("10001"),
+            false,
+            &mut out,
+            &mut err,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "Released version 10000 (moved 2 unresolved issues to version 10001 (1.1)).\n"
+        );
+        assert!(err.is_empty());
+    }
+
+    async fn server_with_two_versions() -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        for (id, name) in [("10000", "1.0"), ("10001", "1.1")] {
+            crate::test_support::mount_delete_target(
+                &server,
+                &format!("/rest/api/3/version/{id}"),
+                serde_json::json!({"id": id, "name": name}),
+            )
+            .await;
+        }
+        server
+    }
+
+    #[tokio::test]
+    async fn merge_version_force_and_dispatch_paths() {
+        use crate::test_support::atlassian_env::AtlassianEnvGuard;
+
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/version/10000/mergeto/10001",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        // DI-seam dispatch.
+        let client = create_client_from(mock_credentials(&server.uri()));
+        VersionCommand {
+            command: VersionSubcommands::Merge(MergeCommand {
+                version_id: "10000".to_string(),
+                move_issues_to: "10001".to_string(),
+                force: true,
+                dry_run: false,
+            }),
+        }
+        .execute_with(client)
+        .await
+        .unwrap();
+
+        // Production execute() dispatch.
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        VersionCommand {
+            command: VersionSubcommands::Merge(MergeCommand {
+                version_id: "10000".to_string(),
+                move_issues_to: "10001".to_string(),
+                force: true,
+                dry_run: false,
+            }),
+        }
+        .execute()
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[allow(clippy::await_holding_lock)]
+    async fn merge_command_execute_propagates_create_client_error() {
+        let guard = EnvGuard::take();
+        let _home = guard.clear_credentials();
+
+        let cmd = VersionCommand {
+            command: VersionSubcommands::Merge(MergeCommand {
+                version_id: "10000".to_string(),
+                move_issues_to: "10001".to_string(),
+                force: true,
+                dry_run: false,
+            }),
+        };
+        assert!(cmd.execute().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn merge_version_dry_run_and_prompt_flows() {
+        let server = server_with_two_versions().await;
+        let (client, _) = create_client_from(mock_credentials(&server.uri())).unwrap();
+
+        // Dry run wins over force, names both versions, and sends no PUT.
+        let mut input = std::io::Cursor::new(Vec::<u8>::new());
+        let mut output = Vec::<u8>::new();
+        MergeCommand {
+            version_id: "10000".to_string(),
+            move_issues_to: "10001".to_string(),
+            force: true,
+            dry_run: true,
+        }
+        .execute_with_io(&client, &mut input, &mut output)
+        .await
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            "Would merge version 10000 (1.0) into version 10001 (1.1), deleting version 10000.\n"
+        );
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+
+        // Declining the prompt makes no merge.
+        let mut input = std::io::Cursor::new(b"n\n".to_vec());
+        let mut output = Vec::<u8>::new();
+        MergeCommand {
+            version_id: "10000".to_string(),
+            move_issues_to: "10001".to_string(),
+            force: false,
+            dry_run: false,
+        }
+        .execute_with_io(&client, &mut input, &mut output)
+        .await
+        .unwrap();
+        assert!(!String::from_utf8(output)
+            .unwrap()
+            .contains("Merged version"));
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+
+        // Answering "y" rechecks both versions and sends PUT.
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/version/10000/mergeto/10001",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut input = std::io::Cursor::new(b"y\n".to_vec());
+        let mut output = Vec::<u8>::new();
+        MergeCommand {
+            version_id: "10000".to_string(),
+            move_issues_to: "10001".to_string(),
+            force: false,
+            dry_run: false,
+        }
+        .execute_with_io(&client, &mut input, &mut output)
+        .await
+        .unwrap();
+        let out = String::from_utf8(output).unwrap();
+        assert!(out.contains(
+            "Merge version 10000 (1.0) into version 10001 (1.1), deleting version 10000? [y/N] "
+        ));
+        assert!(out.contains("Merged version 10000 into version 10001."));
+    }
+
+    #[tokio::test]
+    async fn merge_version_refuses_bad_input_missing_versions_and_changed_targets() {
+        let (offline, _) = create_client_from(mock_credentials("http://127.0.0.1:1")).unwrap();
+        for (source, into) in [("10000", "1.1"), ("10000", "10000"), ("../x", "10001")] {
+            let mut input = std::io::Cursor::new(Vec::<u8>::new());
+            let mut output = Vec::<u8>::new();
+            assert!(MergeCommand {
+                version_id: source.to_string(),
+                move_issues_to: into.to_string(),
+                force: false,
+                dry_run: true,
+            }
+            .execute_with_io(&offline, &mut input, &mut output)
+            .await
+            .is_err());
+        }
+
+        // Missing target version fails dry run with `nothing was merged`.
+        let server = server_with_version("10000").await;
+        let (client, _) = create_client_from(mock_credentials(&server.uri())).unwrap();
+        let mut input = std::io::Cursor::new(Vec::<u8>::new());
+        let mut output = Vec::<u8>::new();
+        let err = MergeCommand {
+            version_id: "10000".to_string(),
+            move_issues_to: "99999".to_string(),
+            force: false,
+            dry_run: true,
+        }
+        .execute_with_io(&client, &mut input, &mut output)
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.starts_with(
+                "Version 99999 does not exist, or you cannot see it, so nothing was merged"
+            ),
+            "{err}"
+        );
+
+        // Destination version changing while asked stops the merge.
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_delete_target(
+            &server,
+            "/rest/api/3/version/10000",
+            serde_json::json!({"id": "10000", "name": "1.0"}),
+        )
+        .await;
+        crate::test_support::mount_changed_target(
+            &server,
+            "/rest/api/3/version/10001",
+            serde_json::json!({"id": "10001", "name": "1.1"}),
+            serde_json::json!({"id": "10001", "name": "2.0"}),
+        )
+        .await;
+        let (client, _) = create_client_from(mock_credentials(&server.uri())).unwrap();
+        let mut input = std::io::Cursor::new(b"y\n".to_vec());
+        let mut output = Vec::<u8>::new();
+        let err = MergeCommand {
+            version_id: "10000".to_string(),
+            move_issues_to: "10001".to_string(),
+            force: false,
+            dry_run: false,
+        }
+        .execute_with_io(&client, &mut input, &mut output)
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.starts_with("Version 10001 was not merged: its name changed"),
             "{err}"
         );
         assert!(crate::test_support::writes_sent(&server).await.is_empty());

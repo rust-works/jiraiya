@@ -3745,3 +3745,140 @@ async fn atlassian_search_tool_merges_results_and_resolves_urls() -> Result<()> 
     assert_eq!(parsed["results"][1]["id"].as_str(), Some("PROJ-9"));
     Ok(())
 }
+
+/// rust-works/jiraiya#765: `jira_version_release` moves unresolved issues via
+/// `moveUnfixedIssuesTo` (and previews via `dry_run`), and `jira_version_merge`
+/// enforces `confirm: true`, previews via `dry_run`, and calls `PUT .../mergeto/...`.
+#[tokio::test]
+async fn jira_version_release_move_and_merge_over_mcp() -> Result<()> {
+    use wiremock::matchers::{body_json, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let mock = MockServer::start().await;
+    let uri = mock.uri();
+    for (id, name) in [("10000", "1.0"), ("10001", "1.1")] {
+        Mock::given(method("GET"))
+            .and(path(format!("/rest/api/3/version/{id}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": id,
+                "name": name,
+                "self": format!("{uri}/rest/api/3/version/{id}"),
+            })))
+            .mount(&mock)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/rest/api/3/version/10000/unresolvedIssueCount"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "issuesCount": 2,
+            "issuesUnresolvedCount": 1,
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/rest/api/3/version/10000"))
+        .and(body_json(serde_json::json!({
+            "released": true,
+            "moveUnfixedIssuesTo": format!("{uri}/rest/api/3/version/10001"),
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": "10000"})))
+        .expect(1)
+        .mount(&mock)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/rest/api/3/version/10000/mergeto/10001"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    let calls = [
+        (
+            "jira_version_release",
+            serde_json::json!({
+                "version_id": "10000",
+                "move_unfixed_issues_to": "10001",
+                "dry_run": true
+            }),
+        ),
+        (
+            "jira_version_release",
+            serde_json::json!({
+                "version_id": "10000",
+                "move_unfixed_issues_to": "10001"
+            }),
+        ),
+        (
+            "jira_version_merge",
+            serde_json::json!({
+                "version_id": "10000",
+                "move_issues_to": "10001"
+            }),
+        ),
+        (
+            "jira_version_merge",
+            serde_json::json!({
+                "version_id": "10000",
+                "move_issues_to": "10001",
+                "dry_run": true
+            }),
+        ),
+        (
+            "jira_version_merge",
+            serde_json::json!({
+                "version_id": "10000",
+                "move_issues_to": "10001",
+                "confirm": true
+            }),
+        ),
+    ];
+    let (results, _stderr) = run_mcp(
+        None,
+        None,
+        &[
+            ("ATLASSIAN_INSTANCE_URL", &uri),
+            ("ATLASSIAN_EMAIL", "user@example.com"),
+            ("ATLASSIAN_API_TOKEN", "test-token"),
+        ],
+        &calls,
+    )
+    .await?;
+
+    // 0: release dry_run
+    assert_ne!(results[0]["isError"], true, "{:?}", results[0]);
+    let r0: serde_norway::Value =
+        serde_norway::from_str(results[0]["content"][0]["text"].as_str().unwrap())?;
+    assert_eq!(r0["dry_run"], true);
+    assert_eq!(r0["method"].as_str(), Some("PUT"));
+
+    // 1: release with move_unfixed_issues_to
+    assert_ne!(results[1]["isError"], true, "{:?}", results[1]);
+    let r1: serde_norway::Value =
+        serde_norway::from_str(results[1]["content"][0]["text"].as_str().unwrap())?;
+    assert_eq!(r1["moved_unresolved_issues"].as_u64(), Some(1));
+    assert_eq!(r1["moved_to"].as_str(), Some("10001"));
+
+    // 2: merge without confirm -> tool error
+    assert_eq!(results[2]["isError"], true, "{:?}", results[2]);
+    assert!(results[2]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("pass `confirm: true`"));
+
+    // 3: merge dry_run -> preview
+    assert_ne!(results[3]["isError"], true, "{:?}", results[3]);
+    let r3: serde_norway::Value =
+        serde_norway::from_str(results[3]["content"][0]["text"].as_str().unwrap())?;
+    assert_eq!(r3["dry_run"], true);
+    assert_eq!(
+        r3["path"].as_str(),
+        Some("/rest/api/3/version/10000/mergeto/10001")
+    );
+
+    // 4: merge with confirm: true -> ok
+    assert_ne!(results[4]["isError"], true, "{:?}", results[4]);
+    let r4: serde_norway::Value =
+        serde_norway::from_str(results[4]["content"][0]["text"].as_str().unwrap())?;
+    assert_eq!(r4["status"].as_str(), Some("ok"));
+    Ok(())
+}

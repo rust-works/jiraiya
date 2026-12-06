@@ -792,7 +792,13 @@ mod builder_tests {
             rejects!(s, bad, c.delete_project_version(bad, None, None, &[]));
             rejects!(s, bad, c.get_project_version_details(bad));
             rejects!(s, bad, c.get_version_unresolved_count(bad));
-            rejects!(s, bad, c.release_project_version(bad, None, false));
+            rejects!(s, bad, c.release_project_version(bad, None, false, None));
+            rejects!(
+                s,
+                bad,
+                c.preview_release_project_version(bad, None, false, None)
+            );
+            rejects!(s, bad, c.merge_project_version(bad, "10001"));
             rejects!(s, bad, c.get_project_components(bad));
             rejects!(s, bad, c.update_component(bad, Some("n"), None));
             rejects!(s, bad, c.delete_component(bad, None));

@@ -63,10 +63,10 @@ use crate::atlassian::jira_types::{
     JiraTransitionsResponse, JiraUser, JiraUserGetResults, JiraUserRecord, JiraUserSearchEntry,
     JiraUserSearchResult, JiraUserSearchResults, JiraVersionCustomFieldCount,
     JiraVersionDateChange, JiraVersionDetails, JiraVersionEdit, JiraVersionIssueCounts,
-    JiraVersionRelatedCountsResponse, JiraVersionRelease, JiraVersionUnresolvedCount,
-    JiraVisibility, JiraVisibilityChange, JiraVotes, JiraWatcherList, JiraWorklog,
-    JiraWorklogEntry, JiraWorklogList, JiraWorklogResponse, RankPosition, SoftwareIssuePage,
-    TEXTAREA_CUSTOM_TYPE,
+    JiraVersionRelatedCountsResponse, JiraVersionRelease, JiraVersionReleasePreview,
+    JiraVersionUnresolvedCount, JiraVisibility, JiraVisibilityChange, JiraVotes, JiraWatcherList,
+    JiraWorklog, JiraWorklogEntry, JiraWorklogList, JiraWorklogResponse, RankPosition,
+    SoftwareIssuePage, TEXTAREA_CUSTOM_TYPE,
 };
 use crate::atlassian::jira_types::{JiraProfileTimeZone, WorklogWrite, WorklogWriteOptions};
 use crate::atlassian::oauth::transport::{OAuthResponse, OAuthTransport};
@@ -701,6 +701,42 @@ fn version_date_value(
             Some(date.into())
         }
     })
+}
+
+/// Builds the JSON object body for [`AtlassianClient::edit_project_version`],
+/// validating dates and rejecting an empty version name.
+fn version_edit_body(
+    edit: &JiraVersionEdit<'_>,
+) -> Result<serde_json::Map<String, serde_json::Value>> {
+    let release_date = version_date_value(edit.release_date, "release_date")?;
+    let start_date = version_date_value(edit.start_date, "start_date")?;
+    if edit.name.is_some_and(|n| n.trim().is_empty()) {
+        anyhow::bail!("A version name cannot be empty");
+    }
+
+    let mut body = serde_json::Map::new();
+    if let Some(n) = edit.name {
+        body.insert("name".to_string(), n.into());
+    }
+    if let Some(d) = edit.description {
+        body.insert("description".to_string(), d.into());
+    }
+    if let Some(r) = edit.released {
+        body.insert("released".to_string(), r.into());
+    }
+    if let Some(rd) = release_date {
+        body.insert("releaseDate".to_string(), rd);
+    }
+    if let Some(a) = edit.archived {
+        body.insert("archived".to_string(), a.into());
+    }
+    if let Some(sd) = start_date {
+        body.insert("startDate".to_string(), sd);
+    }
+    if let Some(uri) = edit.move_unfixed_issues_to {
+        body.insert("moveUnfixedIssuesTo".to_string(), uri.into());
+    }
+    Ok(body)
 }
 
 /// Checks that the version Jira answered an edit with no longer has the dates
@@ -10399,7 +10435,7 @@ mod tests {
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let outcome = client
-            .release_project_version("10000", Some("2027-02-01"), false)
+            .release_project_version("10000", Some("2027-02-01"), false, None)
             .await
             .unwrap();
         assert_eq!(outcome.unresolved_issues, Some(3));
@@ -10417,7 +10453,7 @@ mod tests {
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let outcome = client
-            .release_project_version("10000", Some("2027-02-01"), false)
+            .release_project_version("10000", Some("2027-02-01"), false, None)
             .await
             .unwrap();
         assert_eq!(
@@ -10434,14 +10470,14 @@ mod tests {
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let outcome = client
-            .release_project_version("10000", Some("2027-02-01"), true)
+            .release_project_version("10000", Some("2027-02-01"), true, None)
             .await
             .unwrap();
         assert_eq!(
             outcome,
             JiraVersionRelease {
                 unresolved_issues: Some(0),
-                warning: None,
+                ..JiraVersionRelease::default()
             }
         );
     }
@@ -10454,7 +10490,7 @@ mod tests {
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let message = client
-            .release_project_version("10000", Some("2027-02-01"), true)
+            .release_project_version("10000", Some("2027-02-01"), true, None)
             .await
             .unwrap_err()
             .to_string();
@@ -10475,7 +10511,7 @@ mod tests {
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let outcome = client
-            .release_project_version("10000", Some("2027-02-01"), false)
+            .release_project_version("10000", Some("2027-02-01"), false, None)
             .await
             .unwrap();
         assert_eq!(outcome.unresolved_issues, None);
@@ -10500,7 +10536,7 @@ mod tests {
         let message = format!(
             "{:#}",
             client
-                .release_project_version("10000", Some("2027-02-01"), true)
+                .release_project_version("10000", Some("2027-02-01"), true, None)
                 .await
                 .unwrap_err()
         );
@@ -10523,14 +10559,280 @@ mod tests {
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let bad_date = client
-            .release_project_version("10000", Some("1 Feb"), false)
+            .release_project_version("10000", Some("1 Feb"), false, None)
             .await
             .unwrap_err();
         assert!(bad_date.to_string().contains("YYYY-MM-DD"), "{bad_date}");
         assert!(client
-            .release_project_version("../10000", None, false)
+            .release_project_version("../10000", None, false, None)
             .await
             .is_err());
+        // Cannot combine require_resolved and move_unfixed_issues_to.
+        let conflict = client
+            .release_project_version("10000", None, true, Some("10001"))
+            .await
+            .unwrap_err();
+        assert!(conflict.to_string().contains("not both"), "{conflict}");
+        // Non-numeric target ID and self-move are refused before any request.
+        let bad_target = client
+            .release_project_version("10000", None, false, Some("1.1"))
+            .await
+            .unwrap_err();
+        assert!(
+            bad_target.to_string().contains("numeric version ID"),
+            "{bad_target}"
+        );
+        for same in ["10000", "010000"] {
+            let self_move = client
+                .release_project_version("10000", None, false, Some(same))
+                .await
+                .unwrap_err();
+            assert!(
+                self_move.to_string().contains("to itself"),
+                "{same}: {self_move}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn release_project_version_moves_unfixed_issues_using_target_self_link() {
+        let server = wiremock::MockServer::start().await;
+        let custom_self = format!("{}/custom/rest/api/3/version/10001", server.uri());
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/version/10001"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "10001",
+                    "name": "1.1",
+                    "self": custom_self,
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        unresolved_count_mock(3).mount(&server).await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/rest/api/3/version/10000"))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "released": true,
+                "releaseDate": "2027-02-01",
+                "moveUnfixedIssuesTo": custom_self,
+            })))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "10000"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let outcome = client
+            .release_project_version("10000", Some("2027-02-01"), false, Some("10001"))
+            .await
+            .unwrap();
+        assert_eq!(outcome.unresolved_issues, Some(0));
+        assert_eq!(outcome.moved_unresolved_issues, Some(3));
+        assert_eq!(outcome.moved_to.as_deref(), Some("10001"));
+        assert_eq!(
+            outcome.moved_to_name.as_deref(),
+            Some("version 10001 (1.1)")
+        );
+        assert_eq!(outcome.warning, None);
+    }
+
+    #[tokio::test]
+    async fn release_project_version_falls_back_to_version_url_and_warns_when_count_fails() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/version/10001"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "10001", "name": "1.1", "self": ""})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/version/10000/unresolvedIssueCount",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(500).set_body_string("down"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/rest/api/3/version/10000"))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "released": true,
+                "moveUnfixedIssuesTo": format!("{}/rest/api/3/version/10001", server.uri()),
+            })))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "10000"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let outcome = client
+            .release_project_version("10000", None, false, Some("10001"))
+            .await
+            .unwrap();
+        assert_eq!(outcome.unresolved_issues, None);
+        assert_eq!(outcome.moved_unresolved_issues, None);
+        assert_eq!(outcome.moved_to.as_deref(), Some("10001"));
+        assert!(outcome
+            .warning
+            .as_deref()
+            .unwrap()
+            .starts_with("Could not count the unresolved issues of version 10000:"));
+    }
+
+    #[tokio::test]
+    async fn release_project_version_refuses_missing_move_target_before_put() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/version/99999"))
+            .respond_with(wiremock::ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
+        release_put_mock(0).mount(&server).await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let err = format!(
+            "{:#}",
+            client
+                .release_project_version("10000", None, false, Some("99999"))
+                .await
+                .unwrap_err()
+        );
+        assert!(
+            err.starts_with(
+                "Version 99999 does not exist, or you cannot see it, so nothing was released"
+            ),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn preview_release_project_version_reads_versions_and_sends_no_put() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/version/10000"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "10000", "name": "1.0"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/version/10001"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "10001", "name": "1.1"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        unresolved_count_mock(2).mount(&server).await;
+        release_put_mock(0).mount(&server).await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let preview = client
+            .preview_release_project_version("10000", Some("2027-02-01"), false, Some("10001"))
+            .await
+            .unwrap();
+        assert_eq!(preview.version, "version 10000 (1.0)");
+        assert_eq!(preview.path, "/rest/api/3/version/10000");
+        assert_eq!(preview.release.moved_unresolved_issues, Some(2));
+        assert_eq!(
+            preview.body,
+            serde_json::json!({
+                "released": true,
+                "releaseDate": "2027-02-01",
+                "moveUnfixedIssuesTo": format!("{}/rest/api/3/version/10001", server.uri()),
+            })
+        );
+
+        // Missing source version fails the dry run.
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/version/99999"))
+            .respond_with(wiremock::ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        let missing = client
+            .preview_release_project_version("99999", None, false, None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            missing.starts_with(
+                "Version 99999 does not exist, or you cannot see it, so nothing was released"
+            ),
+            "{missing}"
+        );
+    }
+
+    #[tokio::test]
+    async fn merge_project_version_sends_bodyless_put_and_validates_ids() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/version/10000/mergeto/10001",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        client
+            .merge_project_version("10000", "10001")
+            .await
+            .unwrap();
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert!(reqs[0].body.is_empty());
+        assert!(!reqs[0].headers.contains_key("content-type"));
+
+        // Invalid target and self-merge short-circuit before HTTP.
+        let bad_target = client
+            .merge_project_version("10000", "1.1")
+            .await
+            .unwrap_err();
+        assert!(
+            bad_target.to_string().contains("numeric version ID"),
+            "{bad_target}"
+        );
+        for same in ["10000", "010000"] {
+            let self_merge = client
+                .merge_project_version("10000", same)
+                .await
+                .unwrap_err();
+            assert!(
+                self_merge.to_string().contains("into itself"),
+                "{same}: {self_merge}"
+            );
+        }
+
+        // API error propagates.
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/version/10002/mergeto/10003",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(404).set_body_string("Not found"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let err = client
+            .merge_project_version("10002", "10003")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("404"), "{err}");
     }
 
     #[tokio::test]
@@ -15006,6 +15308,15 @@ impl AtlassianClient {
         .await
     }
 
+    /// Sends an authenticated PUT request with no body (`Accept: application/json`)
+    /// and returns the raw response.
+    pub async fn put_empty(&self, url: &str) -> Result<reqwest::Response> {
+        self.send_shaped(Method::PUT, url, "PUT", |request| {
+            request.header("Accept", "application/json")
+        })
+        .await
+    }
+
     /// Sends an authenticated PUT request with a JSON body and returns the raw response.
     ///
     /// Shared transport method used by both JIRA and Confluence API
@@ -18572,6 +18883,7 @@ impl AtlassianClient {
                 archived,
                 start_date: start_date.into(),
                 release_date: release_date.into(),
+                move_unfixed_issues_to: None,
             },
         )
         .await
@@ -18591,33 +18903,8 @@ impl AtlassianClient {
         version_id: &str,
         edit: &JiraVersionEdit<'_>,
     ) -> Result<()> {
-        let release_date = version_date_value(edit.release_date, "release_date")?;
-        let start_date = version_date_value(edit.start_date, "start_date")?;
-        if edit.name.is_some_and(|n| n.trim().is_empty()) {
-            anyhow::bail!("A version name cannot be empty");
-        }
-
+        let body = version_edit_body(edit)?;
         let url = self.version_url(version_id)?;
-
-        let mut body = serde_json::Map::new();
-        if let Some(n) = edit.name {
-            body.insert("name".to_string(), n.into());
-        }
-        if let Some(d) = edit.description {
-            body.insert("description".to_string(), d.into());
-        }
-        if let Some(r) = edit.released {
-            body.insert("released".to_string(), r.into());
-        }
-        if let Some(rd) = release_date {
-            body.insert("releaseDate".to_string(), rd);
-        }
-        if let Some(a) = edit.archived {
-            body.insert("archived".to_string(), a.into());
-        }
-        if let Some(sd) = start_date {
-            body.insert("startDate".to_string(), sd);
-        }
 
         let response = self
             .put_json(&url, &serde_json::Value::Object(body))
@@ -18701,61 +18988,258 @@ impl AtlassianClient {
         .await
     }
 
-    /// Marks a version released (optionally on `release_date`), after
-    /// counting its unresolved issues.
+    /// Reads one project version (`GET /rest/api/{2|3}/version/{id}`),
+    /// explaining a 404 as a missing version so `nothing was {done}`.
+    async fn get_version_entry(
+        &self,
+        version_id: &str,
+        done: &str,
+    ) -> Result<JiraProjectVersionEntry> {
+        let target = format!("version {version_id}");
+        let url = self.version_url(version_id)?;
+        let response = self.get_json(&url).await?;
+        let response = Self::ensure_success(response).await.map_err(|err| {
+            crate::atlassian::delete_target::missing_target_of(err, &target, done)
+        })?;
+        Self::parse_json(response, "Failed to parse version response").await
+    }
+
+    /// Marks a version released (optionally on `release_date` and/or moving
+    /// unresolved issues to `move_unfixed_issues_to`), after counting its
+    /// unresolved issues.
     ///
     /// With `require_resolved`, a version that still has unresolved issues,
     /// or whose issues cannot be counted, is refused and nothing is changed.
-    /// Without it the version is released either way, and the outcome
-    /// carries a warning naming the count, or saying it could not be read.
+    /// With `move_unfixed_issues_to` (a numeric target version ID), the target
+    /// version is read first so its `self` URI can be sent as
+    /// `moveUnfixedIssuesTo` in `PUT /rest/api/{2|3}/version/{id}`, and the
+    /// outcome records `moved_unresolved_issues` and `moved_to`. Without
+    /// either, the version is released and the outcome warns when unresolved
+    /// issues remain or could not be counted.
     pub async fn release_project_version(
         &self,
         version_id: &str,
         release_date: Option<&str>,
         require_resolved: bool,
+        move_unfixed_issues_to: Option<&str>,
     ) -> Result<JiraVersionRelease> {
-        validate_iso_date(release_date, "release_date")?;
-        path_segment("version ID", version_id)?;
-        let outcome = match self.get_version_unresolved_count(version_id).await {
-            Ok(count) if count.unresolved > 0 => {
-                if require_resolved {
-                    anyhow::bail!(
-                        "Refusing to release version {version_id}: {} of its {} issues are \
-                         unresolved. Resolve them or move them to another version first, or \
-                         release without requiring resolved issues.",
-                        count.unresolved,
-                        count.issues
-                    );
-                }
-                JiraVersionRelease {
-                    unresolved_issues: Some(count.unresolved),
-                    warning: Some(format!(
-                        "Version {version_id} still has {} unresolved issue{}.",
-                        count.unresolved,
-                        if count.unresolved == 1 { "" } else { "s" }
-                    )),
-                }
-            }
-            Ok(_) => JiraVersionRelease {
-                unresolved_issues: Some(0),
-                warning: None,
-            },
-            Err(err) if require_resolved => {
-                return Err(err.context(format!(
-                    "Could not count the unresolved issues of version {version_id}, so it was \
-                     not released"
-                )));
-            }
-            Err(err) => JiraVersionRelease {
-                unresolved_issues: None,
-                warning: Some(format!(
-                    "Could not count the unresolved issues of version {version_id}: {err:#}"
-                )),
-            },
-        };
-        self.update_project_version(version_id, None, None, Some(true), release_date, None, None)
+        let (_, outcome, url, body) = self
+            .prepare_release_project_version(
+                version_id,
+                release_date,
+                require_resolved,
+                move_unfixed_issues_to,
+                false,
+            )
             .await?;
+        let response = self.put_json(&url, &body).await?;
+        Self::ensure_success(response).await?;
         Ok(outcome)
+    }
+
+    /// Dry-run counterpart of [`Self::release_project_version`]: validates
+    /// inputs, reads `version_id` (so a missing version fails the dry run and
+    /// an existing one is named), reads any `move_unfixed_issues_to` target,
+    /// counts unresolved issues, and returns the `PUT` request that would be
+    /// sent without mutating anything.
+    pub async fn preview_release_project_version(
+        &self,
+        version_id: &str,
+        release_date: Option<&str>,
+        require_resolved: bool,
+        move_unfixed_issues_to: Option<&str>,
+    ) -> Result<JiraVersionReleasePreview> {
+        let (version, release, url, body) = self
+            .prepare_release_project_version(
+                version_id,
+                release_date,
+                require_resolved,
+                move_unfixed_issues_to,
+                true,
+            )
+            .await?;
+        Ok(JiraVersionReleasePreview {
+            version: version.unwrap_or_else(|| format!("version {version_id}")),
+            release,
+            path: self.path_of(&url),
+            body,
+        })
+    }
+
+    async fn prepare_release_project_version(
+        &self,
+        version_id: &str,
+        release_date: Option<&str>,
+        require_resolved: bool,
+        move_unfixed_issues_to: Option<&str>,
+        read_source: bool,
+    ) -> Result<(
+        Option<String>,
+        JiraVersionRelease,
+        String,
+        serde_json::Value,
+    )> {
+        validate_iso_date(release_date, "release_date")?;
+        let url = self.version_url(version_id)?;
+        if require_resolved && move_unfixed_issues_to.is_some() {
+            anyhow::bail!(
+                "Pass --require-resolved or --move-unfixed-issues-to (MCP: `require_resolved` \
+                 or `move_unfixed_issues_to`), not both"
+            );
+        }
+        let move_target_id = match move_unfixed_issues_to {
+            Some(to) => {
+                let num = numeric_version_id(to, "unfixed issues")?;
+                let id = version_id.trim();
+                if id == num.to_string() || id.parse::<u64>().ok() == Some(num) {
+                    anyhow::bail!("Cannot move unfixed issues of version {id} to itself");
+                }
+                Some(num.to_string())
+            }
+            None => None,
+        };
+
+        let source_name = if read_source {
+            let source = self.get_version_entry(version_id, "released").await?;
+            Some(crate::atlassian::delete_target::named_version(
+                &source.id,
+                &source.name,
+            ))
+        } else {
+            None
+        };
+
+        let move_target = match move_target_id {
+            Some(to_id) => {
+                let target = self.get_version_entry(&to_id, "released").await?;
+                let self_uri = target
+                    .self_url
+                    .filter(|u| !u.trim().is_empty())
+                    .map_or_else(|| self.version_url(&to_id), Ok)?;
+                let target_name =
+                    crate::atlassian::delete_target::named_version(&target.id, &target.name);
+                Some((to_id, target_name, self_uri))
+            }
+            None => None,
+        };
+
+        let count_result = self.get_version_unresolved_count(version_id).await;
+        let (outcome, move_self_uri) = if let Some((to_id, target_name, self_uri)) = move_target {
+            let outcome = match count_result {
+                Ok(count) => JiraVersionRelease {
+                    unresolved_issues: Some(0),
+                    moved_unresolved_issues: Some(count.unresolved),
+                    moved_to: Some(to_id),
+                    moved_to_name: Some(target_name),
+                    warning: None,
+                },
+                Err(err) => JiraVersionRelease {
+                    unresolved_issues: None,
+                    moved_unresolved_issues: None,
+                    moved_to: Some(to_id),
+                    moved_to_name: Some(target_name),
+                    warning: Some(format!(
+                        "Could not count the unresolved issues of version {version_id}: {err:#}"
+                    )),
+                },
+            };
+            (outcome, Some(self_uri))
+        } else {
+            let outcome = match count_result {
+                Ok(count) if count.unresolved > 0 => {
+                    if require_resolved {
+                        anyhow::bail!(
+                            "Refusing to release version {version_id}: {} of its {} issues are \
+                             unresolved. Resolve them or move them to another version first, or \
+                             release without requiring resolved issues.",
+                            count.unresolved,
+                            count.issues
+                        );
+                    }
+                    JiraVersionRelease {
+                        unresolved_issues: Some(count.unresolved),
+                        warning: Some(format!(
+                            "Version {version_id} still has {} unresolved issue{}.",
+                            count.unresolved,
+                            if count.unresolved == 1 { "" } else { "s" }
+                        )),
+                        ..JiraVersionRelease::default()
+                    }
+                }
+                Ok(_) => JiraVersionRelease {
+                    unresolved_issues: Some(0),
+                    ..JiraVersionRelease::default()
+                },
+                Err(err) if require_resolved => {
+                    return Err(err.context(format!(
+                        "Could not count the unresolved issues of version {version_id}, so it was \
+                         not released"
+                    )));
+                }
+                Err(err) => JiraVersionRelease {
+                    warning: Some(format!(
+                        "Could not count the unresolved issues of version {version_id}: {err:#}"
+                    )),
+                    ..JiraVersionRelease::default()
+                },
+            };
+            (outcome, None)
+        };
+
+        let edit = JiraVersionEdit {
+            released: Some(true),
+            release_date: release_date.into(),
+            move_unfixed_issues_to: move_self_uri.as_deref(),
+            ..JiraVersionEdit::default()
+        };
+        let body = serde_json::Value::Object(version_edit_body(&edit)?);
+        Ok((source_name, outcome, url, body))
+    }
+
+    /// Checks the version IDs for [`Self::merge_project_version`] without
+    /// sending anything, returning `(version_id, move_issues_to)` ready for
+    /// the URL path: `version_id` must be a valid path segment, `move_issues_to`
+    /// must be a numeric version ID, and a version cannot be merged into itself.
+    pub fn check_version_merge<'a>(
+        &self,
+        version_id: &'a str,
+        move_issues_to: &str,
+    ) -> Result<(&'a str, u64)> {
+        let id = version_id.trim();
+        path_segment("version ID", id)?;
+        let target = numeric_version_id(move_issues_to, "issues")?;
+        if id == target.to_string() || id.parse::<u64>().ok() == Some(target) {
+            anyhow::bail!("Cannot merge version {id} into itself");
+        }
+        Ok((id, target))
+    }
+
+    /// The URL of [`Self::merge_project_version`], with both IDs checked.
+    pub(crate) fn version_merge_url(
+        &self,
+        version_id: &str,
+        move_issues_to: &str,
+    ) -> Result<String> {
+        let (id, target) = self.check_version_merge(version_id, move_issues_to)?;
+        Ok(self.jira_api_url(&format!("version/{id}/mergeto/{target}")))
+    }
+
+    /// Merges `version_id` into `move_issues_to`
+    /// (`PUT /rest/api/3/version/{id}/mergeto/{moveIssuesTo}`, or
+    /// `/rest/api/2/...` on Server and Data Center).
+    ///
+    /// Jira completes the merge by permanently deleting `version_id` and
+    /// replacing occurrences of it in `fixVersion` with `move_issues_to`;
+    /// occurrences in `affectedVersion` are cleared.
+    pub async fn merge_project_version(
+        &self,
+        version_id: &str,
+        move_issues_to: &str,
+    ) -> Result<()> {
+        let url = self.version_merge_url(version_id, move_issues_to)?;
+        let response = self.put_empty(&url).await?;
+        Self::ensure_success(response).await?;
+        Ok(())
     }
 
     /// Checks the moves for [`Self::delete_project_version`] without

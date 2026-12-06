@@ -203,6 +203,7 @@ pub const TOOLSETS: &[Toolset] = &[
             "jira_version_unrelease",
             "jira_version_archive",
             "jira_version_unarchive",
+            "jira_version_merge",
             "jira_version_delete",
             "jira_component_list",
             "jira_component_create",

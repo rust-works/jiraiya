@@ -4551,6 +4551,7 @@ Commands:
   archive    Archives a version (mirrors the `jira_version_archive` MCP tool)
   unarchive  Restores an archived version (mirrors the `jira_version_unarchive` MCP tool)
   rename     Renames a version (mirrors the `jira_version_rename` MCP tool)
+  merge      Merges a version into another version (mirrors the `jira_version_merge` MCP tool)
   delete     Deletes a version (mirrors the `jira_version_delete` MCP tool)
   help       Print this message or the help of the given subcommand(s)
 
@@ -4659,6 +4660,24 @@ Options:
 
 ================================================================================
 
+jiraiya jira version merge - Merges a version into another version (mirrors the `jira_version_merge` MCP tool)
+
+Merges a version into another version (mirrors the `jira_version_merge` MCP tool)
+
+Usage: merge [OPTIONS] --into <VERSION_ID> <VERSION_ID>
+
+Arguments:
+  <VERSION_ID>  Version ID to merge and delete (from `version list`)
+
+Options:
+      --into <VERSION_ID>  Destination version ID to merge into and keep; occurrences of `VERSION_ID` in `fixVersion` are replaced with this version ID
+      --force              Skips the confirmation prompt
+      --dry-run            Prints what would be merged without merging it. Reads both versions to name them
+  -h, --help               Print help (see more with '--help')
+
+
+================================================================================
+
 jiraiya jira version release - Marks a version as released (mirrors the `jira_version_release` MCP tool)
 
 Marks a version as released (mirrors the `jira_version_release` MCP tool)
@@ -4669,9 +4688,16 @@ Arguments:
   <VERSION_ID>  Version ID (from `version list`)
 
 Options:
-      --release-date <RELEASE_DATE>  Release date (ISO 8601, "YYYY-MM-DD"). Without it the version keeps the release date it has, if any
-      --require-resolved             Refuse to release, changing nothing, while any of the version's issues are unresolved (or when they cannot be counted)
-  -h, --help                         Print help (see more with '--help')
+      --release-date <RELEASE_DATE>
+          Release date (ISO 8601, "YYYY-MM-DD"). Without it the version keeps the release date it has, if any
+      --require-resolved
+          Refuse to release, changing nothing, while any of the version's issues are unresolved (or when they cannot be counted)
+      --move-unfixed-issues-to <VERSION_ID>
+          Move the version's unresolved issues to this version ID when releasing
+      --dry-run
+          Shows the release and the request it would send without releasing the version. Reads the version (and any target version) and its unresolved count first
+  -h, --help
+          Print help (see more with '--help')
 
 
 ================================================================================
