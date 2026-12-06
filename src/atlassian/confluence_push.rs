@@ -1,0 +1,4562 @@
+//! Publishing a local folder of JFM/Markdown files as a Confluence Cloud page
+//! tree (`jiraiya confluence push` and the `confluence_push` MCP tool).
+//!
+//! `confluence push` is the counterpart to `confluence download`: it walks a
+//! local directory of `.md` files in deterministic parent-before-child order,
+//! maps directory structure (`index.md`, sibling `.md` files, and nested
+//! `<sub/>/index.md` or `<sub/>.md` pairs) onto a Confluence page hierarchy,
+//! uploads local block-level images as attachments on their owning page,
+//! rewrites relative `.md` links between pages in the tree to their Confluence
+//! URLs, and records page IDs, versions and attachment SHA-256 digests in
+//! `manifest.json` using `/`-separated portable paths.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Component, Path, PathBuf};
+
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use crate::atlassian::adf::{AdfDocument, AdfMark, AdfNode};
+use crate::atlassian::adf_compare::{held_digest, same_body};
+use crate::atlassian::adf_patch::jfm_diff;
+use crate::atlassian::adf_schema::drift::hex_encode;
+use crate::atlassian::adf_validated::{fill_missing_local_ids, ValidatedAdfDocument};
+use crate::atlassian::api::{AtlassianApi, ContentItem, ContentMetadata};
+use crate::atlassian::confluence_api::{
+    title_taken, ConfluenceApi, ContentTypeHint, WRITE_CLI, WRITE_MCP,
+};
+use crate::atlassian::confluence_links::{body_warnings, check_attributes, LinkWrite};
+use crate::atlassian::confluence_media::{check_unknown_media, BodyWrite, OnUnknownMedia};
+use crate::atlassian::confluence_types::{
+    check_page_title, ConfluenceAttachment, ConfluenceContentType, NewContentOptions, PageStatus,
+    HISTORICAL_STATUS,
+};
+use crate::atlassian::confluence_write::{
+    check_frontmatter_keys, check_version_message, draft_message_warning, same_site,
+};
+use crate::atlassian::convert::markdown_to_adf;
+use crate::atlassian::create::{Creates, DocumentSite};
+use crate::atlassian::document::{split_frontmatter, strip_bom, ConfluenceFrontmatter};
+use crate::atlassian::editor_draft::{check_write_draft, OnEditorDraft};
+use crate::atlassian::inline_comment::{check_write_anchors, OnDetach};
+use crate::atlassian::interrupt::{self, Cancelled};
+use crate::utils::download::replace_file;
+
+/// File name of the push/download manifest in the root directory.
+pub const MANIFEST_FILE: &str = "manifest.json";
+
+/// Placeholder `fileId` used when validating a body before an attachment has
+/// been uploaded (for example during `--dry-run`).
+const PREVIEW_FILE_ID: &str = "00000000-0000-0000-0000-000000000000";
+
+/// Directory names skipped during `.md` page discovery (attachment binaries
+/// saved by `confluence download` live under `attachments/`).
+const ATTACHMENTS_DIR_NAME: &str = "attachments";
+
+/// Metadata files created by `confluence download` or `confluence push` that
+/// are never treated as content files.
+const IGNORED_FILES: [&str; 3] = [MANIFEST_FILE, "meta.json", "download.log"];
+
+/// Surface-specific override hints for refusal messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PushHints {
+    /// How to bypass a stale-version check.
+    pub ignore_version: &'static str,
+    /// How to allow detaching open inline comments.
+    pub detach_comments: &'static str,
+    /// How to allow overwriting unpublished editor drafts.
+    pub overwrite_editor_draft: &'static str,
+    /// How to allow unknown or cross-page stored media.
+    pub unlink_media: &'static str,
+    /// Content-type hint for wrong-type remote IDs.
+    pub content_type: ContentTypeHint,
+}
+
+/// CLI hints for [`PushOptions`].
+pub const PUSH_CLI: PushHints = PushHints {
+    ignore_version: "pass --ignore-version",
+    detach_comments: "pass --detach-comments",
+    overwrite_editor_draft: "pass --overwrite-editor-draft",
+    unlink_media: "pass --unlink-media",
+    content_type: WRITE_CLI,
+};
+
+/// MCP hints for [`PushOptions`].
+pub const PUSH_MCP: PushHints = PushHints {
+    ignore_version: "set `ignore_version: true`",
+    detach_comments: "set `detach_comments: true`",
+    overwrite_editor_draft: "set `overwrite_editor_draft: true`",
+    unlink_media: "set `unlink_media: true`",
+    content_type: WRITE_MCP,
+};
+
+/// Attachment record stored per page in `manifest.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestAttachment {
+    /// Confluence attachment ID (e.g. `att12345`).
+    pub id: String,
+    /// Underlying media `fileId` used in ADF `media` nodes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_id: Option<String>,
+    /// `sha256:<hex>` of the local file when last uploaded.
+    pub sha256: String,
+}
+
+/// Per-page record in `manifest.json`, backward-compatible with
+/// `confluence download`'s `ManifestEntry`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushManifestEntry {
+    /// Page title at last sync.
+    pub title: String,
+    /// `/`-separated path relative to the root directory.
+    pub path: String,
+    /// Confluence parent page or folder ID, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    /// Preserves `confluence download`'s `root` metadata verbatim when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<Value>,
+    /// Space key of the page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_key: Option<String>,
+    /// Confluence page version number after last sync.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<u32>,
+    /// Uploaded attachments keyed by lowercase filename.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub attachments: BTreeMap<String, ManifestAttachment>,
+}
+
+/// Options controlling `plan_push` and `apply_push`.
+#[derive(Debug, Clone)]
+pub struct PushOptions {
+    /// Root local directory containing `.md` files.
+    pub input_dir: PathBuf,
+    /// Explicit target Confluence space key (overrides frontmatter/manifest).
+    pub space_key: Option<String>,
+    /// Explicit parent page or folder ID for top-level pages in `input_dir`.
+    pub parent_id: Option<String>,
+    /// Optional prefix prepended to every resolved page title.
+    pub title_prefix: Option<String>,
+    /// Optional version message stored on updated pages.
+    pub version_message: Option<String>,
+    /// Overwrite remote pages whose version moved past the recorded version.
+    pub ignore_version: bool,
+    /// Allow updates that drop open inline-comment highlights.
+    pub detach_comments: bool,
+    /// Allow updates that overwrite unpublished Confluence editor drafts.
+    pub overwrite_editor_draft: bool,
+    /// Allow bodies with `UNKNOWN_MEDIA_ID` or cross-page stored file media.
+    pub unlink_media: bool,
+    /// Surface-specific hints used in refusal messages.
+    pub hints: PushHints,
+}
+
+impl PushOptions {
+    fn on_detach(&self) -> OnDetach {
+        if self.detach_comments {
+            OnDetach::Allow
+        } else {
+            OnDetach::Refuse(Some(self.hints.detach_comments))
+        }
+    }
+
+    fn on_editor_draft(&self) -> OnEditorDraft {
+        if self.overwrite_editor_draft {
+            OnEditorDraft::Overwrite
+        } else {
+            OnEditorDraft::Refuse(Some(self.hints.overwrite_editor_draft))
+        }
+    }
+
+    fn on_unknown_media(&self) -> OnUnknownMedia {
+        if self.unlink_media {
+            OnUnknownMedia::Unlink
+        } else {
+            OnUnknownMedia::Refuse(Some(self.hints.unlink_media))
+        }
+    }
+}
+
+/// How a planned page's parent is determined.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PlannedParent {
+    /// Space top level (no explicit parent).
+    SpaceTop,
+    /// Existing Confluence page or folder ID.
+    Existing {
+        /// Confluence page or folder ID.
+        id: String,
+    },
+    /// Another page in this push that has not been created yet.
+    NewPage {
+        /// `/`-separated relative path of the parent `.md` file.
+        path: String,
+    },
+}
+
+/// Planned operation for a single page in the tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum PlannedPageAction {
+    /// Create a brand-new Confluence page.
+    Create {
+        /// Attachment filenames that will be uploaded to the new page.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        attachments_to_upload: Vec<String>,
+    },
+    /// Update an existing Confluence page.
+    Update {
+        /// Existing Confluence page ID.
+        page_id: String,
+        /// Current version on Confluence before the update.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        base_version: Option<u32>,
+        /// Previous title when the update renames the page.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        title_from: Option<String>,
+        /// Whether the body (or its attachments/links) changes.
+        body_changed: bool,
+        /// Unified JFM diff when the body changes.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        diff: Option<String>,
+        /// New attachment filenames to upload.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        attachments_to_upload: Vec<String>,
+        /// Existing attachment filenames whose binary changed and will gain a new version.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        attachments_to_update: Vec<String>,
+    },
+    /// Existing Confluence page already matches title, body and attachments.
+    Unchanged {
+        /// Existing Confluence page ID.
+        page_id: String,
+        /// Current Confluence page version.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        version: Option<u32>,
+    },
+}
+
+/// Public summary of one page in a [`PushPlan`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PlannedPage {
+    /// `/`-separated path relative to `input_dir`.
+    pub path: String,
+    /// Resolved Confluence page title.
+    pub title: String,
+    /// Page status (`current` or `draft`).
+    pub status: String,
+    /// Resolved parent relationship.
+    pub parent: PlannedParent,
+    /// Planned action (`create`, `update`, or `unchanged`).
+    #[serde(flatten)]
+    pub action: PlannedPageAction,
+}
+
+/// Aggregate counts for a push plan or completed push.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct PushCounts {
+    /// Total `.md` pages discovered in the folder.
+    pub total: usize,
+    /// Pages to create (or created).
+    pub created: usize,
+    /// Existing pages to update (or updated).
+    pub updated: usize,
+    /// Existing pages skipped as unchanged.
+    pub unchanged: usize,
+    /// New attachments to upload (or uploaded).
+    pub attachments_uploaded: usize,
+    /// Existing attachments to update with a new version (or updated).
+    pub attachments_updated: usize,
+}
+
+/// Complete validated plan for pushing a local Markdown folder.
+#[derive(Debug)]
+pub struct PushPlan {
+    /// Canonical or caller-supplied root directory.
+    pub input_dir: PathBuf,
+    /// Path to `manifest.json` inside `input_dir`.
+    pub manifest_path: PathBuf,
+    /// Target Confluence space key.
+    pub space_key: String,
+    /// Target Confluence space ID (`None` only on an offline dry run).
+    pub space_id: Option<String>,
+    /// Warnings collected during planning (without a `warning: ` prefix).
+    pub warnings: Vec<String>,
+    /// Planned pages in deterministic parent-before-child order.
+    pub pages: Vec<PlannedPage>,
+    /// Aggregate counts across `pages`.
+    pub counts: PushCounts,
+    /// Internal execution data used by [`apply_push`].
+    internal: Vec<InternalPage>,
+    /// Loaded `manifest.json` prior to mutations.
+    loaded_manifest: BTreeMap<String, PushManifestEntry>,
+    /// Options the plan was built with.
+    options: PushOptions,
+}
+
+impl PushPlan {
+    /// Whether applying this plan would create or update at least one page.
+    #[must_use]
+    pub fn has_changes(&self) -> bool {
+        self.counts.created > 0 || self.counts.updated > 0
+    }
+}
+
+/// Outcome of a single page after [`apply_push`] completes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AppliedPage {
+    /// `/`-separated path relative to `input_dir`.
+    pub path: String,
+    /// Confluence page ID.
+    pub page_id: String,
+    /// Confluence page title.
+    pub title: String,
+    /// Outcome: `"created"`, `"updated"`, or `"unchanged"`.
+    pub outcome: &'static str,
+    /// Resulting Confluence page version, when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<u32>,
+    /// Attachment filenames uploaded as new attachments on this page.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub attachments_uploaded: Vec<String>,
+    /// Attachment filenames updated to a new binary version on this page.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub attachments_updated: Vec<String>,
+}
+
+/// Report returned by [`apply_push`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PushReport {
+    /// Target Confluence space key.
+    pub space_key: String,
+    /// Target Confluence space ID.
+    pub space_id: String,
+    /// Root local directory pushed.
+    pub input_dir: String,
+    /// Path to the written `manifest.json`.
+    pub manifest_path: String,
+    /// Aggregate counts.
+    pub counts: PushCounts,
+    /// IDs of newly created pages, in creation order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub created_ids: Vec<String>,
+    /// IDs of updated existing pages, in tree order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub updated_ids: Vec<String>,
+    /// Per-page results in tree order.
+    pub pages: Vec<AppliedPage>,
+    /// Warnings collected during planning and execution.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+// ── Internal structures ─────────────────────────────────────────────────────
+
+#[derive(Debug, Clone)]
+struct LocalImage {
+    /// Filename used on Confluence (basename of `local_path`).
+    filename: String,
+    /// Lowercase key for case-insensitive matching.
+    key_lower: String,
+    /// Verified path on disk inside `input_dir`.
+    local_path: PathBuf,
+    /// `sha256:<hex>` of the local file.
+    sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ImagePlan {
+    Unchanged {
+        attachment_id: String,
+        file_id: String,
+    },
+    Upload,
+    Update {
+        attachment_id: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct PlannedImage {
+    image: LocalImage,
+    plan: ImagePlan,
+}
+
+#[derive(Debug, Clone)]
+struct InternalLink {
+    /// Raw `href` string as parsed in the `link` mark.
+    raw_href: String,
+    /// Index in `internal` of the target `.md` page.
+    target_idx: usize,
+    /// Optional `#fragment` (without leading `#`).
+    fragment: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct DiscoveredFile {
+    abs_path: PathBuf,
+    rel_path: String,
+    parent_idx: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+struct ParsedPage {
+    discovered: DiscoveredFile,
+    frontmatter: ConfluenceFrontmatter,
+    title: String,
+    status: PageStatus,
+    raw_adf: AdfDocument,
+    source_body: String,
+    local_images: Vec<LocalImage>,
+    /// Map from raw `url` written in Markdown `media` attrs -> lowercase filename key.
+    image_url_to_key: BTreeMap<String, String>,
+    md_links: Vec<InternalLink>,
+    site: DocumentSite,
+}
+
+#[derive(Debug, Clone)]
+struct InternalPage {
+    parsed: ParsedPage,
+    existing_id: Option<String>,
+    explicit_parent_id: Option<String>,
+    base_version: Option<u32>,
+    title_changed: bool,
+    body_changed: bool,
+    stored_body: Option<Value>,
+    images: Vec<PlannedImage>,
+}
+
+// ── Portable paths & manifest I/O ───────────────────────────────────────────
+
+/// Converts a relative path string to `/`-separated portable form.
+#[must_use]
+pub fn portable_path(path: &str) -> String {
+    path.replace('\\', "/")
+}
+
+/// Reads `manifest.json` from `input_dir`, returning an empty map when no
+/// manifest exists yet. Fails when `manifest.json` is a symbolic link, cannot
+/// be read or parsed, or maps two page IDs to the same path.
+pub fn read_manifest(input_dir: &Path) -> Result<BTreeMap<String, PushManifestEntry>> {
+    let path = input_dir.join(MANIFEST_FILE);
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(err) => {
+            return Err(err).with_context(|| format!("Failed to inspect {}", path.display()));
+        }
+    };
+    if meta.file_type().is_symlink() {
+        bail!(
+            "Refusing to read {}: symbolic links are not allowed",
+            path.display()
+        );
+    }
+    let text = std::fs::read_to_string(&path)
+        .with_context(|| format!("Failed to read {}", path.display()))?;
+    let mut manifest: BTreeMap<String, PushManifestEntry> = serde_json::from_str(&text)
+        .with_context(|| format!("Failed to parse {}", path.display()))?;
+    let mut seen_paths: BTreeMap<String, String> = BTreeMap::new();
+    for (id, entry) in &mut manifest {
+        entry.path = portable_path(&entry.path);
+        let normalised: BTreeMap<String, ManifestAttachment> =
+            std::mem::take(&mut entry.attachments)
+                .into_iter()
+                .map(|(k, v)| (k.to_lowercase(), v))
+                .collect();
+        entry.attachments = normalised;
+        if let Some(other_id) = seen_paths.insert(entry.path.clone(), id.clone()) {
+            bail!(
+                "{} maps both page {other_id} and page {id} to {:?}",
+                path.display(),
+                entry.path
+            );
+        }
+    }
+    Ok(manifest)
+}
+
+/// Writes `manifest.json` atomically inside `input_dir`.
+pub fn write_manifest(
+    input_dir: &Path,
+    manifest: &BTreeMap<String, PushManifestEntry>,
+) -> Result<()> {
+    let path = input_dir.join(MANIFEST_FILE);
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() {
+            bail!(
+                "Refusing to overwrite {}: symbolic links are not allowed",
+                path.display()
+            );
+        }
+    }
+    let json = serde_json::to_string_pretty(manifest).context("Failed to serialize manifest")?;
+    replace_file(&path, json.as_bytes())
+        .with_context(|| format!("Failed to write {}", path.display()))
+}
+
+// ── Tree discovery ──────────────────────────────────────────────────────────
+
+/// Checks whether `dir` (or any non-ignored descendant directory) contains at
+/// least one `.md` file, refusing any symbolic links encountered on the way.
+fn dir_contains_markdown(dir: &Path) -> Result<bool> {
+    let mut entries = sorted_dir_entries(dir)?;
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, path, file_type) in entries {
+        if is_ignored_entry(&name, file_type.is_dir()) {
+            continue;
+        }
+        if file_type.is_symlink() {
+            bail!(
+                "Refusing to follow symbolic link {} inside the pushed directory",
+                path.display()
+            );
+        }
+        if file_type.is_file() && has_md_extension(&name) {
+            return Ok(true);
+        }
+        if file_type.is_dir() && dir_contains_markdown(&path)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn sorted_dir_entries(dir: &Path) -> Result<Vec<(String, PathBuf, std::fs::FileType)>> {
+    let read_dir = std::fs::read_dir(dir)
+        .with_context(|| format!("Failed to read directory {}", dir.display()))?;
+    let mut out = Vec::new();
+    for entry in read_dir {
+        let entry = entry.with_context(|| format!("Failed to read entry in {}", dir.display()))?;
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path)
+            .with_context(|| format!("Failed to inspect {}", path.display()))?;
+        let file_type = meta.file_type();
+        let os_name = entry.file_name();
+        let Some(name) = os_name.to_str() else {
+            if file_type.is_symlink() {
+                bail!(
+                    "Refusing to follow symbolic link {} inside the pushed directory",
+                    path.display()
+                );
+            }
+            continue;
+        };
+        out.push((name.to_string(), path, file_type));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
+
+fn is_ignored_entry(name: &str, is_dir: bool) -> bool {
+    if name.starts_with('.') {
+        return true;
+    }
+    if is_dir {
+        return name.eq_ignore_ascii_case(ATTACHMENTS_DIR_NAME);
+    }
+    IGNORED_FILES
+        .iter()
+        .any(|ignored| name.eq_ignore_ascii_case(ignored))
+}
+
+fn has_md_extension(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+}
+
+fn is_index_md(name: &str) -> bool {
+    name.eq_ignore_ascii_case("index.md")
+}
+
+fn relative_portable(root: &Path, path: &Path) -> Result<String> {
+    let rel = path
+        .strip_prefix(root)
+        .with_context(|| format!("{} is outside {}", path.display(), root.display()))?;
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        let Component::Normal(seg) = comp else {
+            bail!("Invalid relative path {}", rel.display());
+        };
+        let seg = seg
+            .to_str()
+            .with_context(|| format!("Non-UTF-8 path {}", path.display()))?;
+        parts.push(seg);
+    }
+    Ok(parts.join("/"))
+}
+
+/// Discovers `.md` files under `input_dir` in deterministic parent-before-child
+/// preorder.
+fn discover_tree(input_dir: &Path, canonical_root: &Path) -> Result<Vec<DiscoveredFile>> {
+    let mut out = Vec::new();
+    walk_directory(input_dir, input_dir, canonical_root, None, true, &mut out)?;
+    if out.is_empty() {
+        bail!("No Markdown (.md) files found in {}", input_dir.display());
+    }
+    Ok(out)
+}
+
+fn walk_directory(
+    root: &Path,
+    dir: &Path,
+    canonical_root: &Path,
+    enclosing_parent_idx: Option<usize>,
+    is_root: bool,
+    out: &mut Vec<DiscoveredFile>,
+) -> Result<()> {
+    let entries = sorted_dir_entries(dir)?;
+    let mut md_files: Vec<(String, PathBuf)> = Vec::new();
+    let mut subdirs: Vec<(String, PathBuf)> = Vec::new();
+
+    for (name, path, file_type) in entries {
+        if is_ignored_entry(&name, file_type.is_dir()) {
+            continue;
+        }
+        if file_type.is_symlink() {
+            bail!(
+                "Refusing to follow symbolic link {} inside the pushed directory",
+                path.display()
+            );
+        }
+        let canonical = std::fs::canonicalize(&path)
+            .with_context(|| format!("Failed to resolve {}", path.display()))?;
+        if !canonical.starts_with(canonical_root) {
+            bail!(
+                "Refusing path {} because it resolves outside {}",
+                path.display(),
+                root.display()
+            );
+        }
+        if file_type.is_file() && has_md_extension(&name) {
+            md_files.push((name, path));
+        } else if file_type.is_dir() {
+            subdirs.push((name, path));
+        }
+    }
+
+    // If this directory has its own `index.md` (and wasn't already registered by
+    // the parent directory), register it first so siblings and subdirectories
+    // attach below it.
+    let container_idx = if is_root {
+        if let Some(pos) = md_files.iter().position(|(name, _)| is_index_md(name)) {
+            let (_, index_path) = md_files.remove(pos);
+            let idx = out.len();
+            out.push(DiscoveredFile {
+                rel_path: relative_portable(root, &index_path)?,
+                abs_path: index_path,
+                parent_idx: enclosing_parent_idx,
+            });
+            Some(idx)
+        } else {
+            enclosing_parent_idx
+        }
+    } else {
+        // Non-root directories passed to `walk_directory` already had their
+        // container page (`sub/index.md` or `sub.md`) registered by the caller,
+        // so strip `index.md` if present to avoid registering it twice.
+        md_files.retain(|(name, _)| !is_index_md(name));
+        enclosing_parent_idx
+    };
+
+    // Register non-index `.md` files in lexicographical order, keeping a lookup
+    // by lowercase stem so `foo.md` can serve as the container page of `foo/`.
+    let mut stem_to_idx: BTreeMap<String, (usize, String)> = BTreeMap::new();
+    for (name, path) in md_files {
+        let rel_path = relative_portable(root, &path)?;
+        let idx = out.len();
+        if let Some(stem) = Path::new(&name).file_stem().and_then(|s| s.to_str()) {
+            stem_to_idx.insert(stem.to_lowercase(), (idx, rel_path.clone()));
+        }
+        out.push(DiscoveredFile {
+            abs_path: path,
+            rel_path,
+            parent_idx: container_idx,
+        });
+    }
+
+    // Process subdirectories in lexicographical order.
+    for (sub_name, sub_path) in subdirs {
+        if !dir_contains_markdown(&sub_path)? {
+            continue;
+        }
+        let sub_index = sub_path.join("index.md");
+        let has_sub_index = match std::fs::symlink_metadata(&sub_index) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    bail!(
+                        "Refusing to follow symbolic link {} inside the pushed directory",
+                        sub_index.display()
+                    );
+                }
+                meta.is_file()
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("Failed to inspect {}", sub_index.display()));
+            }
+        };
+        let paired_sibling = stem_to_idx.get(&sub_name.to_lowercase()).cloned();
+
+        match (paired_sibling, has_sub_index) {
+            (Some((_, sibling_rel)), true) => {
+                let index_rel = relative_portable(root, &sub_index)?;
+                bail!(
+                    "Ambiguous container page for directory {:?}: both {sibling_rel:?} and \
+                     {index_rel:?} exist; keep one of them",
+                    relative_portable(root, &sub_path)?
+                );
+            }
+            (Some((sibling_idx, _)), false) => {
+                walk_directory(
+                    root,
+                    &sub_path,
+                    canonical_root,
+                    Some(sibling_idx),
+                    false,
+                    out,
+                )?;
+            }
+            (None, true) => {
+                let idx = out.len();
+                out.push(DiscoveredFile {
+                    rel_path: relative_portable(root, &sub_index)?,
+                    abs_path: sub_index,
+                    parent_idx: container_idx,
+                });
+                walk_directory(root, &sub_path, canonical_root, Some(idx), false, out)?;
+            }
+            (None, false) => {
+                let sub_rel = relative_portable(root, &sub_path)?;
+                bail!(
+                    "Subdirectory {sub_rel:?} contains Markdown files without a container page \
+                     of its own: add \"{sub_rel}/index.md\" or \"{sub_rel}.md\""
+                );
+            }
+        }
+    }
+
+    Ok(())
+}
+
+// ── Frontmatter, title & body parsing ───────────────────────────────────────
+
+fn parse_push_frontmatter(rel_path: &str, yaml: Option<&str>) -> Result<ConfluenceFrontmatter> {
+    let Some(yaml) = yaml else {
+        return Ok(ConfluenceFrontmatter::default());
+    };
+    let mut value: serde_norway::Value = serde_norway::from_str(yaml)
+        .with_context(|| format!("{rel_path}: failed to parse YAML frontmatter"))?;
+    if value.is_null() {
+        return Ok(ConfluenceFrontmatter::default());
+    }
+    if let serde_norway::Value::Mapping(mapping) = &mut value {
+        match mapping.get("type").and_then(serde_norway::Value::as_str) {
+            Some("jira") => {
+                bail!("{rel_path}: cannot push a `type: jira` document as a Confluence page")
+            }
+            Some("confluence") | None => {}
+            Some(other) => {
+                bail!("{rel_path}: expected `type: confluence` frontmatter, got `type: {other}`")
+            }
+        }
+        check_frontmatter_keys(mapping).with_context(|| format!("in {rel_path}"))?;
+        mapping.remove("type");
+        mapping.retain(|_, v| !v.is_null());
+    }
+    let mut fm: ConfluenceFrontmatter = serde_norway::from_value(value)
+        .with_context(|| format!("{rel_path}: failed to parse Confluence frontmatter"))?;
+    fm.keep_text_as_written(yaml);
+    if fm.content_type == ConfluenceContentType::BlogPost {
+        bail!(
+            "{rel_path}: blog post documents (`content_type: blogpost`) cannot be pushed in a \
+             page tree; use `confluence blog create` or `confluence blog write`"
+        );
+    }
+    Ok(fm)
+}
+
+fn plain_text_of_nodes(nodes: &[AdfNode]) -> String {
+    let mut out = String::new();
+    for node in nodes {
+        if let Some(text) = &node.text {
+            out.push_str(text);
+        }
+        if node.node_type == "hardBreak" {
+            out.push(' ');
+        }
+        if let Some(children) = &node.content {
+            out.push_str(&plain_text_of_nodes(children));
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn extract_leading_h1(adf: &mut AdfDocument) -> Option<String> {
+    let first = adf.content.first()?;
+    if first.node_type != "heading" {
+        return None;
+    }
+    let level = first
+        .attrs
+        .as_ref()
+        .and_then(|a| a.get("level"))
+        .and_then(Value::as_u64)?;
+    if level != 1 {
+        return None;
+    }
+    let text = plain_text_of_nodes(first.content.as_deref().unwrap_or_default());
+    if text.is_empty() {
+        return None;
+    }
+    adf.content.remove(0);
+    Some(text)
+}
+
+fn fallback_title(discovered: &DiscoveredFile, canonical_root: &Path) -> String {
+    let file_name = discovered
+        .abs_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Page");
+    if is_index_md(file_name) {
+        let dir_name = if discovered.rel_path.eq_ignore_ascii_case("index.md") {
+            canonical_root.file_name().and_then(|s| s.to_str())
+        } else {
+            discovered
+                .abs_path
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+        };
+        dir_name
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Index")
+            .to_string()
+    } else {
+        Path::new(file_name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Page")
+            .to_string()
+    }
+}
+
+fn parse_status(rel_path: &str, raw: Option<&str>) -> Result<PageStatus> {
+    match raw.map(str::trim) {
+        None | Some("") => Ok(PageStatus::Current),
+        Some(s) if s.eq_ignore_ascii_case(HISTORICAL_STATUS) => Ok(PageStatus::Current),
+        Some(s) => PageStatus::parse(s).ok_or_else(|| {
+            anyhow::anyhow!(
+                "{rel_path}: unsupported frontmatter `status: {s}` (use `current` or `draft`)"
+            )
+        }),
+    }
+}
+
+// ── Local image & internal link resolution ──────────────────────────────────
+
+fn is_remote_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.starts_with("//") {
+        return true;
+    }
+    let Some((scheme, _)) = trimmed.split_once(':') else {
+        return false;
+    };
+    // Single ASCII letters (`C:\...`) are Windows drive letters, not URI schemes.
+    scheme.len() >= 2
+        && scheme.as_bytes()[0].is_ascii_alphabetic()
+        && scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+fn percent_decode(input: &str) -> Option<String> {
+    if !input.contains('%') {
+        return None;
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn sha256_file(path: &Path) -> Result<String> {
+    let bytes =
+        std::fs::read(path).with_context(|| format!("Failed to read {}", path.display()))?;
+    Ok(format!("sha256:{}", hex_encode(&Sha256::digest(&bytes))))
+}
+
+fn resolve_local_image(
+    rel_md: &str,
+    md_dir: &Path,
+    canonical_root: &Path,
+    raw_url: &str,
+) -> Result<LocalImage> {
+    let clean = raw_url.split(['?', '#']).next().unwrap_or(raw_url);
+    if clean.trim().is_empty() {
+        bail!("{rel_md}: image has an empty local path");
+    }
+    let literal = md_dir.join(clean);
+    let candidate = if std::fs::symlink_metadata(&literal).is_ok() {
+        literal
+    } else if let Some(decoded) = percent_decode(clean) {
+        let decoded_path = md_dir.join(&decoded);
+        if std::fs::symlink_metadata(&decoded_path).is_ok() {
+            decoded_path
+        } else {
+            literal
+        }
+    } else {
+        literal
+    };
+
+    let meta = std::fs::symlink_metadata(&candidate).map_err(|_| {
+        anyhow::anyhow!(
+            "{rel_md}: local image {raw_url:?} does not exist (looked for {})",
+            candidate.display()
+        )
+    })?;
+    if meta.file_type().is_symlink() {
+        bail!(
+            "{rel_md}: refusing symbolic link for local image {raw_url:?} ({})",
+            candidate.display()
+        );
+    }
+    if !meta.is_file() {
+        bail!(
+            "{rel_md}: local image {raw_url:?} is not a regular file ({})",
+            candidate.display()
+        );
+    }
+    let canonical = std::fs::canonicalize(&candidate)
+        .with_context(|| format!("{rel_md}: failed to resolve image {}", candidate.display()))?;
+    if !canonical.starts_with(canonical_root) {
+        bail!("{rel_md}: local image {raw_url:?} resolves outside the pushed directory");
+    }
+    let filename = candidate
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .with_context(|| format!("{rel_md}: local image {raw_url:?} has no valid filename"))?
+        .to_string();
+    let sha256 = sha256_file(&canonical)?;
+    Ok(LocalImage {
+        key_lower: filename.to_lowercase(),
+        filename,
+        local_path: canonical,
+        sha256,
+    })
+}
+
+fn collect_local_image_urls(nodes: &[AdfNode], out: &mut Vec<String>) {
+    for node in nodes {
+        if node.node_type == "media" {
+            if let Some(attrs) = node.attrs.as_ref().and_then(Value::as_object) {
+                let is_ext = attrs.get("type").and_then(Value::as_str) == Some("external");
+                if let Some(url) = attrs.get("url").and_then(Value::as_str).filter(|_| is_ext) {
+                    if !url.is_empty() && !is_remote_url(url) {
+                        out.push(url.to_string());
+                    }
+                }
+            }
+        }
+        if let Some(children) = &node.content {
+            collect_local_image_urls(children, out);
+        }
+    }
+}
+
+fn collect_link_hrefs(nodes: &[AdfNode], out: &mut Vec<String>) {
+    for node in nodes {
+        for mark in node.marks.iter().flatten() {
+            if mark.mark_type == "link" {
+                if let Some(href) = mark
+                    .attrs
+                    .as_ref()
+                    .and_then(|a| a.get("href"))
+                    .and_then(Value::as_str)
+                {
+                    out.push(href.to_string());
+                }
+            }
+        }
+        if let Some(children) = &node.content {
+            collect_link_hrefs(children, out);
+        }
+    }
+}
+
+/// Lexically resolves `target_rel` relative to the directory of `from_rel`
+/// (both `/`-separated relative paths under `input_dir`). Returns `None` if
+/// `..` climbs above `input_dir`.
+fn resolve_relative_portable(from_rel: &str, target_rel: &str) -> Option<String> {
+    let mut stack: Vec<&str> = match from_rel.rfind('/') {
+        Some(idx) => from_rel[..idx]
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect(),
+        None => Vec::new(),
+    };
+    let normalized = portable_path(target_rel);
+    for seg in normalized.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                stack.pop()?;
+            }
+            part => stack.push(part),
+        }
+    }
+    if stack.is_empty() {
+        None
+    } else {
+        Some(stack.join("/"))
+    }
+}
+
+fn resolve_internal_links(
+    rel_md: &str,
+    adf: &AdfDocument,
+    by_rel_path: &BTreeMap<String, usize>,
+) -> Result<Vec<InternalLink>> {
+    let mut hrefs = Vec::new();
+    collect_link_hrefs(&adf.content, &mut hrefs);
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for raw_href in hrefs {
+        if !seen.insert(raw_href.clone()) {
+            continue;
+        }
+        let trimmed = raw_href.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with('#')
+            || trimmed.starts_with('/')
+            || is_remote_url(trimmed)
+        {
+            continue;
+        }
+        let (before_frag, fragment) = match trimmed.split_once('#') {
+            Some((p, f)) => (p, Some(f.to_string())),
+            None => (trimmed, None),
+        };
+        if before_frag.contains('?') || !has_md_extension(before_frag) {
+            continue;
+        }
+        let candidates =
+            std::iter::once(before_frag.to_string()).chain(percent_decode(before_frag));
+        let mut matched: Option<usize> = None;
+        let mut last_resolved: Option<String> = None;
+        for cand in candidates {
+            let Some(resolved) = resolve_relative_portable(rel_md, &cand) else {
+                bail!(
+                    "{rel_md}: relative Markdown link {raw_href:?} resolves outside the pushed directory"
+                );
+            };
+            if let Some(&idx) = by_rel_path.get(&resolved) {
+                matched = Some(idx);
+                break;
+            }
+            // Case-insensitive fallback for case-insensitive filesystems.
+            if let Some((_, &idx)) = by_rel_path
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(&resolved))
+            {
+                matched = Some(idx);
+                break;
+            }
+            last_resolved = Some(resolved);
+        }
+        let Some(target_idx) = matched else {
+            bail!(
+                "{rel_md}: relative Markdown link {raw_href:?} does not match any Markdown file \
+                 in the pushed directory (resolved to {:?})",
+                last_resolved.unwrap_or_else(|| before_frag.to_string())
+            );
+        };
+        out.push(InternalLink {
+            raw_href,
+            target_idx,
+            fragment,
+        });
+    }
+    Ok(out)
+}
+
+// ── ADF materialization ─────────────────────────────────────────────────────
+
+fn page_link_url(
+    instance_url: &str,
+    space_key: &str,
+    target_page_id: &str,
+    fragment: Option<&str>,
+) -> String {
+    let base = instance_url.trim_end_matches('/');
+    match fragment {
+        Some(frag) => format!("{base}/wiki/spaces/{space_key}/pages/{target_page_id}#{frag}"),
+        None => format!("{base}/wiki/spaces/{space_key}/pages/{target_page_id}"),
+    }
+}
+
+fn materialize_adf(
+    page: &ParsedPage,
+    file_ids: &BTreeMap<String, String>,
+    owner_page_id: &str,
+    instance_url: &str,
+    space_key: &str,
+    page_ids: &[Option<String>],
+) -> AdfDocument {
+    let link_map: BTreeMap<&str, String> = page
+        .md_links
+        .iter()
+        .map(|link| {
+            let target_id = page_ids
+                .get(link.target_idx)
+                .and_then(Option::as_deref)
+                .unwrap_or("0");
+            let rewritten =
+                page_link_url(instance_url, space_key, target_id, link.fragment.as_deref());
+            (link.raw_href.as_str(), rewritten)
+        })
+        .collect();
+
+    let mut doc = page.raw_adf.clone();
+    rewrite_nodes(
+        &mut doc.content,
+        &page.image_url_to_key,
+        file_ids,
+        owner_page_id,
+        &link_map,
+    );
+    doc
+}
+
+fn rewrite_nodes(
+    nodes: &mut [AdfNode],
+    image_url_to_key: &BTreeMap<String, String>,
+    file_ids: &BTreeMap<String, String>,
+    owner_page_id: &str,
+    link_map: &BTreeMap<&str, String>,
+) {
+    for node in nodes {
+        if node.node_type == "media" {
+            let matched_key = node
+                .attrs
+                .as_ref()
+                .and_then(Value::as_object)
+                .filter(|attrs| attrs.get("type").and_then(Value::as_str) == Some("external"))
+                .and_then(|attrs| attrs.get("url").and_then(Value::as_str))
+                .and_then(|url| image_url_to_key.get(url))
+                .cloned();
+            if let Some(key) = matched_key {
+                let file_id = file_ids.get(&key).map_or(PREVIEW_FILE_ID, String::as_str);
+                if let Some(Value::Object(attrs)) = &mut node.attrs {
+                    attrs.remove("url");
+                    attrs.insert("type".to_string(), json!("file"));
+                    attrs.insert("id".to_string(), json!(file_id));
+                    attrs.insert(
+                        "collection".to_string(),
+                        json!(format!("contentId-{owner_page_id}")),
+                    );
+                }
+            }
+        }
+        if let Some(marks) = &mut node.marks {
+            rewrite_marks(marks, link_map);
+        }
+        if let Some(children) = &mut node.content {
+            rewrite_nodes(
+                children,
+                image_url_to_key,
+                file_ids,
+                owner_page_id,
+                link_map,
+            );
+        }
+    }
+}
+
+fn rewrite_marks(marks: &mut [AdfMark], link_map: &BTreeMap<&str, String>) {
+    for mark in marks {
+        if mark.mark_type == "link" {
+            if let Some(Value::Object(attrs)) = &mut mark.attrs {
+                if let Some(rewritten) = attrs
+                    .get("href")
+                    .and_then(Value::as_str)
+                    .and_then(|href| link_map.get(href))
+                {
+                    attrs.insert("href".to_string(), json!(rewritten));
+                }
+            }
+        }
+    }
+}
+
+/// Server-populated dimension flags for a `mediaSingle` -> `media { type: "file" }`
+/// node in `written`: whether the written node omitted outer `width`/`widthType`
+/// and inner `width`/`height`.
+#[derive(Debug, Clone, Copy)]
+struct UnsizedMediaFlags {
+    outer_width: bool,
+    inner_width: bool,
+    inner_height: bool,
+}
+
+fn collect_written_media_and_links(
+    nodes: &[AdfNode],
+    unsized_media: &mut BTreeMap<String, UnsizedMediaFlags>,
+    written_hrefs: &mut BTreeSet<String>,
+) {
+    for node in nodes {
+        for mark in node.marks.iter().flatten() {
+            if mark.mark_type == "link" {
+                if let Some(href) = mark
+                    .attrs
+                    .as_ref()
+                    .and_then(|a| a.get("href"))
+                    .and_then(Value::as_str)
+                {
+                    written_hrefs.insert(href.to_string());
+                }
+            }
+        }
+        if node.node_type == "mediaSingle" {
+            let outer_attrs = node.attrs.as_ref().and_then(Value::as_object);
+            let no_outer_width = outer_attrs
+                .is_none_or(|a| !a.contains_key("width") && !a.contains_key("widthType"));
+            for child in node.content.as_deref().unwrap_or_default() {
+                if child.node_type == "media" {
+                    if let Some(m_attrs) = child.attrs.as_ref().and_then(Value::as_object) {
+                        if m_attrs.get("type").and_then(Value::as_str) == Some("file") {
+                            if let Some(id) = m_attrs.get("id").and_then(Value::as_str) {
+                                let no_w = !m_attrs.contains_key("width");
+                                let no_h = !m_attrs.contains_key("height");
+                                unsized_media
+                                    .entry(id.to_string())
+                                    .and_modify(|e| {
+                                        e.outer_width &= no_outer_width;
+                                        e.inner_width &= no_w;
+                                        e.inner_height &= no_h;
+                                    })
+                                    .or_insert(UnsizedMediaFlags {
+                                        outer_width: no_outer_width,
+                                        inner_width: no_w,
+                                        inner_height: no_h,
+                                    });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(children) = &node.content {
+            collect_written_media_and_links(children, unsized_media, written_hrefs);
+        }
+    }
+}
+
+/// Canonicalizes `{base}/wiki/spaces/{space}/pages/{id}/{title_slug}[#{frag}]`
+/// back to `{base}/wiki/spaces/{space}/pages/{id}[#{frag}]` when `written_hrefs`
+/// contains that exact slugless page URL. Confluence Cloud inserts the target
+/// page's title slug before `#fragment` when storing page links.
+fn canonicalize_confluence_page_href(
+    href: &str,
+    base: &str,
+    written_hrefs: &BTreeSet<String>,
+) -> Option<String> {
+    let rest = href.strip_prefix(base)?.strip_prefix("/wiki/spaces/")?;
+    let (before_frag, frag) = match rest.split_once('#') {
+        Some((p, f)) => (p, Some(f)),
+        None => (rest, None),
+    };
+    let (space, after_space) = before_frag.split_once("/pages/")?;
+    if space.is_empty() {
+        return None;
+    }
+    let (page_id, _slug) = after_space.split_once('/')?;
+    if page_id.is_empty() || !page_id.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let short = match frag {
+        Some(f) => format!("{base}/wiki/spaces/{space}/pages/{page_id}#{f}"),
+        None => format!("{base}/wiki/spaces/{space}/pages/{page_id}"),
+    };
+    written_hrefs.contains(&short).then_some(short)
+}
+
+fn normalize_stored_value(
+    value: &mut Value,
+    base: &str,
+    unsized_media: &BTreeMap<String, UnsizedMediaFlags>,
+    written_hrefs: &BTreeSet<String>,
+) {
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                normalize_stored_value(item, base, unsized_media, written_hrefs);
+            }
+        }
+        Value::Object(map) => {
+            if let Some(Value::Array(marks)) = map.get_mut("marks") {
+                for mark in marks.iter_mut().filter_map(Value::as_object_mut) {
+                    if mark.get("type").and_then(Value::as_str) == Some("link") {
+                        if let Some(Value::Object(attrs)) = mark.get_mut("attrs") {
+                            let replacement =
+                                attrs.get("href").and_then(Value::as_str).and_then(|h| {
+                                    canonicalize_confluence_page_href(h, base, written_hrefs)
+                                });
+                            if let Some(short) = replacement {
+                                attrs.insert("href".to_string(), Value::String(short));
+                            }
+                        }
+                    }
+                }
+            }
+            if map.get("type").and_then(Value::as_str) == Some("mediaSingle") {
+                let mut matched_flags: Option<UnsizedMediaFlags> = None;
+                if let Some(Value::Array(children)) = map.get_mut("content") {
+                    for child in children.iter_mut().filter_map(Value::as_object_mut) {
+                        if child.get("type").and_then(Value::as_str) == Some("media") {
+                            if let Some(Value::Object(m_attrs)) = child.get_mut("attrs") {
+                                let flags = (m_attrs.get("type").and_then(Value::as_str)
+                                    == Some("file"))
+                                .then(|| m_attrs.get("id").and_then(Value::as_str))
+                                .flatten()
+                                .and_then(|id| unsized_media.get(id))
+                                .copied();
+                                if let Some(f) = flags {
+                                    matched_flags = Some(f);
+                                    if f.inner_width {
+                                        m_attrs.remove("width");
+                                    }
+                                    if f.inner_height {
+                                        m_attrs.remove("height");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(f) = matched_flags.filter(|f| f.outer_width) {
+                    let _ = f;
+                    if let Some(Value::Object(outer_attrs)) = map.get_mut("attrs") {
+                        outer_attrs.remove("width");
+                        outer_attrs.remove("widthType");
+                    }
+                }
+            }
+            if let Some(Value::Array(children)) = map.get_mut("content") {
+                for child in children {
+                    normalize_stored_value(child, base, unsized_media, written_hrefs);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Normalizes a Confluence-stored ADF `Value` before comparing or diffing
+/// against `written`: strips image pixel dimensions (`width`, `height`,
+/// `widthType`) that Confluence Cloud auto-populates on un-sized `file` media
+/// nodes, and folds `/pages/{id}/{Title+Slug}#frag` links back to
+/// `/pages/{id}#frag` when `written` carries that exact target link.
+fn normalize_stored_for_push(stored: &Value, written: &AdfDocument, instance_url: &str) -> Value {
+    let mut unsized_media = BTreeMap::new();
+    let mut written_hrefs = BTreeSet::new();
+    collect_written_media_and_links(&written.content, &mut unsized_media, &mut written_hrefs);
+    let mut out = stored.clone();
+    normalize_stored_value(
+        &mut out,
+        instance_url.trim_end_matches('/'),
+        &unsized_media,
+        &written_hrefs,
+    );
+    out
+}
+
+/// Builds the temporary Pass 1 body for a newly created page whose final body
+/// must wait for Pass 2 (because it has local images to upload or forward links
+/// to pages created later in Pass 1). Local `mediaSingle` image blocks are
+/// omitted so no broken external URLs are sent, and unresolved forward `.md`
+/// links become `#` until Pass 2 writes the real page URLs.
+fn initial_create_adf(
+    page: &ParsedPage,
+    instance_url: &str,
+    space_key: &str,
+    page_ids: &[Option<String>],
+) -> AdfDocument {
+    let link_map: BTreeMap<&str, String> = page
+        .md_links
+        .iter()
+        .map(|link| {
+            let rewritten = match page_ids.get(link.target_idx).and_then(Option::as_deref) {
+                Some(id) => page_link_url(instance_url, space_key, id, link.fragment.as_deref()),
+                None => "#".to_string(),
+            };
+            (link.raw_href.as_str(), rewritten)
+        })
+        .collect();
+    let mut doc = page.raw_adf.clone();
+    strip_local_media_and_rewrite_links(&mut doc.content, &page.image_url_to_key, &link_map);
+    fill_missing_local_ids(&mut doc);
+    doc
+}
+
+fn is_local_media_single(node: &AdfNode, image_url_to_key: &BTreeMap<String, String>) -> bool {
+    if node.node_type != "mediaSingle" {
+        return false;
+    }
+    node.content
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .any(|child| {
+            child.node_type == "media"
+                && child
+                    .attrs
+                    .as_ref()
+                    .and_then(Value::as_object)
+                    .filter(|a| a.get("type").and_then(Value::as_str) == Some("external"))
+                    .and_then(|a| a.get("url").and_then(Value::as_str))
+                    .is_some_and(|url| image_url_to_key.contains_key(url))
+        })
+}
+
+fn strip_local_media_and_rewrite_links(
+    nodes: &mut Vec<AdfNode>,
+    image_url_to_key: &BTreeMap<String, String>,
+    link_map: &BTreeMap<&str, String>,
+) {
+    nodes.retain(|n| !is_local_media_single(n, image_url_to_key));
+    let mut idx = 0;
+    while idx < nodes.len() {
+        if let Some(marks) = &mut nodes[idx].marks {
+            rewrite_marks(marks, link_map);
+        }
+        let emptied_container = if let Some(children) = &mut nodes[idx].content {
+            strip_local_media_and_rewrite_links(children, image_url_to_key, link_map);
+            // Containers like `listItem`, `blockquote`, `panel`, `expand`, and
+            // `layoutColumn` require at least one child block in ADF: if
+            // stripping a local image left one empty, insert an empty paragraph.
+            children.is_empty()
+                && matches!(
+                    nodes[idx].node_type.as_str(),
+                    "listItem"
+                        | "blockquote"
+                        | "panel"
+                        | "expand"
+                        | "nestedExpand"
+                        | "layoutColumn"
+                        | "tableCell"
+                        | "tableHeader"
+                )
+        } else {
+            false
+        };
+        if emptied_container {
+            if let Some(children) = &mut nodes[idx].content {
+                children.push(AdfNode::paragraph(Vec::new()));
+            }
+        }
+        idx += 1;
+    }
+}
+
+// ── Space & page planning ───────────────────────────────────────────────────
+
+fn resolve_space_key(
+    explicit: Option<&str>,
+    pages: &[ParsedPage],
+    manifest: &BTreeMap<String, PushManifestEntry>,
+    warnings: &mut Vec<String>,
+) -> Result<String> {
+    if let Some(space) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        for page in pages {
+            let fm_space = page.frontmatter.space_key.trim();
+            if !fm_space.is_empty() && !fm_space.eq_ignore_ascii_case(space) {
+                warnings.push(format!(
+                    "{}: frontmatter `space_key` ({fm_space:?}) was overridden by explicit space \
+                     {space:?}",
+                    page.discovered.rel_path
+                ));
+            }
+        }
+        return Ok(space.to_string());
+    }
+
+    let mut found: Vec<String> = Vec::new();
+    for page in pages {
+        let fm_space = page.frontmatter.space_key.trim();
+        if !fm_space.is_empty()
+            && !found
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(fm_space))
+        {
+            found.push(fm_space.to_string());
+        }
+    }
+    if found.is_empty() {
+        for entry in manifest.values() {
+            if let Some(ms) = entry
+                .space_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if !found
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(ms))
+                {
+                    found.push(ms.to_string());
+                }
+            }
+        }
+    }
+    match found.as_slice() {
+        [only] => Ok(only.clone()),
+        [] => bail!(
+            "Space key is required: pass `--space <KEY>` (`space_key` over MCP), or set \
+             `space_key:` in frontmatter"
+        ),
+        many => bail!(
+            "Multiple `space_key` values found across files ({}); pass `--space <KEY>` \
+             (`space_key` over MCP) to choose one target space",
+            many.join(", ")
+        ),
+    }
+}
+
+fn parse_all_pages(
+    discovered: Vec<DiscoveredFile>,
+    canonical_root: &Path,
+    options: &PushOptions,
+) -> Result<Vec<ParsedPage>> {
+    let by_rel_path: BTreeMap<String, usize> = discovered
+        .iter()
+        .enumerate()
+        .map(|(idx, d)| (d.rel_path.clone(), idx))
+        .collect();
+
+    let mut out = Vec::with_capacity(discovered.len());
+    let mut titles_seen: BTreeMap<String, String> = BTreeMap::new();
+
+    for item in discovered {
+        let raw = std::fs::read_to_string(&item.abs_path)
+            .with_context(|| format!("Failed to read {}", item.abs_path.display()))?;
+        let (yaml, body) =
+            split_frontmatter(strip_bom(&raw)).with_context(|| format!("in {}", item.rel_path))?;
+        let fm = parse_push_frontmatter(&item.rel_path, yaml)?;
+
+        let mut raw_adf =
+            markdown_to_adf(&body).with_context(|| format!("in {}", item.rel_path))?;
+        check_attributes(&raw_adf).with_context(|| format!("in {}", item.rel_path))?;
+
+        let base_title = if !fm.title.trim().is_empty() {
+            fm.title.clone()
+        } else if let Some(h1_title) = extract_leading_h1(&mut raw_adf) {
+            h1_title
+        } else {
+            fallback_title(&item, canonical_root)
+        };
+        let title = match options.title_prefix.as_deref() {
+            Some(prefix) => format!("{prefix}{base_title}"),
+            None => base_title,
+        };
+        check_page_title(&title).with_context(|| format!("in {}", item.rel_path))?;
+
+        let title_key = title.trim().to_lowercase();
+        if let Some(other_path) = titles_seen.insert(title_key, item.rel_path.clone()) {
+            bail!(
+                "Duplicate page title {:?} in {} and {}: Confluence allows only one page per \
+                 title in a space, ignoring case",
+                title,
+                other_path,
+                item.rel_path
+            );
+        }
+
+        let status = parse_status(&item.rel_path, fm.status.as_deref())?;
+
+        // Resolve local images referenced by this page.
+        let mut raw_urls = Vec::new();
+        collect_local_image_urls(&raw_adf.content, &mut raw_urls);
+        let md_dir = item.abs_path.parent().unwrap_or(canonical_root);
+        let mut local_images: Vec<LocalImage> = Vec::new();
+        let mut by_key_lower: BTreeMap<String, usize> = BTreeMap::new();
+        let mut image_url_to_key: BTreeMap<String, String> = BTreeMap::new();
+        for raw_url in raw_urls {
+            if image_url_to_key.contains_key(&raw_url) {
+                continue;
+            }
+            let resolved = resolve_local_image(&item.rel_path, md_dir, canonical_root, &raw_url)?;
+            if let Some(&existing_idx) = by_key_lower.get(&resolved.key_lower) {
+                let prev = &local_images[existing_idx];
+                if prev.local_path != resolved.local_path {
+                    bail!(
+                        "{}: references two different local files with the same attachment \
+                         filename {:?} ({} and {}); a Confluence page holds at most one \
+                         attachment per filename",
+                        item.rel_path,
+                        resolved.filename,
+                        prev.local_path.display(),
+                        resolved.local_path.display()
+                    );
+                }
+                image_url_to_key.insert(raw_url, prev.key_lower.clone());
+            } else {
+                let idx = local_images.len();
+                image_url_to_key.insert(raw_url, resolved.key_lower.clone());
+                by_key_lower.insert(resolved.key_lower.clone(), idx);
+                local_images.push(resolved);
+            }
+        }
+
+        let md_links = resolve_internal_links(&item.rel_path, &raw_adf, &by_rel_path)?;
+
+        let uses_fm_parent = item.parent_idx.is_none() && options.parent_id.is_none();
+        let site = DocumentSite {
+            creates: Creates::Page,
+            instance: fm.instance.trim().to_string(),
+            parent: fm
+                .parent_id
+                .clone()
+                .filter(|id| uses_fm_parent && !id.trim().is_empty()),
+        };
+
+        out.push(ParsedPage {
+            discovered: item,
+            frontmatter: fm,
+            title,
+            status,
+            raw_adf,
+            source_body: body,
+            local_images,
+            image_url_to_key,
+            md_links,
+            site,
+        });
+    }
+
+    Ok(out)
+}
+
+/// Plans a push of `options.input_dir`.
+///
+/// When `api` is `Some`, validates space, parent, titles, existing pages,
+/// attachments, inline-comment anchors and editor drafts on Confluence; when
+/// `api` is `None` (an offline dry run without credentials), validates all
+/// local files, ADF schemas, images and internal links offline.
+pub async fn plan_push(api: Option<&ConfluenceApi>, options: PushOptions) -> Result<PushPlan> {
+    check_version_message(options.version_message.as_deref())?;
+    if let Some(space) = &options.space_key {
+        if space.trim().is_empty() {
+            bail!("The space key must not be blank");
+        }
+    }
+    if let Some(parent) = &options.parent_id {
+        if parent.trim().is_empty() {
+            bail!("The parent ID must not be blank");
+        }
+    }
+    if let Some(api) = api {
+        api.require_bodies("Pushing a local Markdown folder to Confluence")?;
+    }
+
+    let meta = std::fs::metadata(&options.input_dir)
+        .with_context(|| format!("Failed to access directory {}", options.input_dir.display()))?;
+    if !meta.is_dir() {
+        bail!("{} is not a directory", options.input_dir.display());
+    }
+    let canonical_root = std::fs::canonicalize(&options.input_dir)
+        .with_context(|| format!("Failed to resolve {}", options.input_dir.display()))?;
+
+    let loaded_manifest = read_manifest(&options.input_dir)?;
+    let path_to_manifest_id: BTreeMap<String, (String, PushManifestEntry)> = loaded_manifest
+        .iter()
+        .map(|(id, entry)| (entry.path.clone(), (id.clone(), entry.clone())))
+        .collect();
+
+    let mut warnings = Vec::new();
+    let discovered = discover_tree(&options.input_dir, &canonical_root)?;
+    let discovered_paths: BTreeSet<&str> = discovered.iter().map(|d| d.rel_path.as_str()).collect();
+    for (id, entry) in &loaded_manifest {
+        if !discovered_paths.contains(entry.path.as_str()) {
+            warnings.push(format!(
+                "manifest.json entry for page {id} ({:?}) has no local Markdown file; the remote \
+                 page is left untouched",
+                entry.path
+            ));
+        }
+    }
+
+    let parsed_pages = parse_all_pages(discovered, &canonical_root, &options)?;
+    let space_key = resolve_space_key(
+        options.space_key.as_deref(),
+        &parsed_pages,
+        &loaded_manifest,
+        &mut warnings,
+    )?;
+
+    // Match each parsed page to its existing page ID from `manifest.json` (if any).
+    let mut known_ids: Vec<Option<String>> = Vec::with_capacity(parsed_pages.len());
+    for page in &parsed_pages {
+        let fm_id = page.frontmatter.page_id.trim();
+        if let Some((manifest_id, _)) = path_to_manifest_id.get(&page.discovered.rel_path) {
+            if !fm_id.is_empty() && fm_id != manifest_id {
+                bail!(
+                    "{}: frontmatter `page_id` is {fm_id}, which disagrees with \
+                     manifest.json ({manifest_id})",
+                    page.discovered.rel_path
+                );
+            }
+            known_ids.push(Some(manifest_id.clone()));
+        } else {
+            if !fm_id.is_empty() {
+                warnings.push(format!(
+                    "{}: frontmatter `page_id: {fm_id}` is ignored because the file is not in \
+                     manifest.json; a new page will be created",
+                    page.discovered.rel_path
+                ));
+            }
+            known_ids.push(None);
+        }
+    }
+
+    let instance_url = api.map_or("https://example.invalid", ConfluenceApi::instance_url);
+
+    // Check site & space & explicit `--parent` when connected.
+    let space_id = if let Some(api) = api {
+        for (idx, page) in parsed_pages.iter().enumerate() {
+            if known_ids[idx].is_none() {
+                // `DocumentSite::check` emits warnings via `warnings::report`; capture
+                // cross-site errors cleanly with the file path.
+                page.site
+                    .check(instance_url)
+                    .with_context(|| format!("in {}", page.discovered.rel_path))?;
+            } else if !page.frontmatter.instance.trim().is_empty()
+                && !same_site(&page.frontmatter.instance, instance_url)
+            {
+                bail!(
+                    "{}: frontmatter `instance` is {}, which does not match target site \
+                     {instance_url}",
+                    page.discovered.rel_path,
+                    page.frontmatter.instance
+                );
+            }
+        }
+        let sid = api.resolve_space_id(&space_key).await?;
+        if let Some(parent_id) = options.parent_id.as_deref() {
+            api.check_parent("page", parent_id, &space_key, &sid)
+                .await?;
+        }
+        Some(sid)
+    } else {
+        None
+    };
+
+    // Set of page IDs belonging to pages in this push (so renaming page A to a
+    // title nobody else outside holds works cleanly; local duplicate titles were
+    // already rejected above).
+    let pushed_id_set: BTreeSet<&str> = known_ids.iter().filter_map(Option::as_deref).collect();
+
+    let mut planned_pages = Vec::with_capacity(parsed_pages.len());
+    let mut internal_pages = Vec::with_capacity(parsed_pages.len());
+    let mut counts = PushCounts {
+        total: parsed_pages.len(),
+        ..PushCounts::default()
+    };
+
+    for (idx, page) in parsed_pages.into_iter().enumerate() {
+        let (planned_parent, explicit_parent_id) =
+            resolve_page_parent(&page, &options, &known_ids, &internal_pages);
+
+        match known_ids[idx].clone() {
+            None => {
+                // Brand-new page.
+                let media_warnings = check_unknown_media(
+                    &page.raw_adf,
+                    BodyWrite::Create,
+                    ConfluenceContentType::Page,
+                    &page.title,
+                    options.on_unknown_media(),
+                )
+                .with_context(|| format!("in {}", page.discovered.rel_path))?;
+                warnings.extend(
+                    media_warnings
+                        .into_iter()
+                        .map(|w| format!("{}: {w}", page.discovered.rel_path)),
+                );
+
+                // Validate preview ADF with placeholder file IDs.
+                let mut preview_adf = materialize_adf(
+                    &page,
+                    &BTreeMap::new(),
+                    "0",
+                    instance_url,
+                    &space_key,
+                    &known_ids,
+                );
+                fill_missing_local_ids(&mut preview_adf);
+                ValidatedAdfDocument::try_new_with_source(
+                    preview_adf.clone(),
+                    Some(&page.source_body),
+                )
+                .with_context(|| format!("in {}", page.discovered.rel_path))?;
+                warnings.extend(
+                    body_warnings(&preview_adf, LinkWrite::Create)
+                        .into_iter()
+                        .map(|w| format!("{}: {w}", page.discovered.rel_path)),
+                );
+
+                if let (Some(api), Some(sid)) = (api, space_id.as_deref()) {
+                    if let Some(ref fm_parent) = explicit_parent_id {
+                        if options.parent_id.is_none() {
+                            api.check_parent("page", fm_parent, &space_key, sid)
+                                .await
+                                .with_context(|| format!("in {}", page.discovered.rel_path))?;
+                        }
+                    }
+                    if page.status == PageStatus::Current {
+                        if let Some(holder) = api.title_holder(sid, &page.title, None).await? {
+                            if !pushed_id_set.contains(holder.id.as_str()) {
+                                return Err(title_taken(&page.title, &space_key, &holder)
+                                    .context(format!("in {}", page.discovered.rel_path)));
+                            }
+                        }
+                    }
+                }
+
+                let upload_names: Vec<String> = page
+                    .local_images
+                    .iter()
+                    .map(|i| i.filename.clone())
+                    .collect();
+                counts.created += 1;
+                counts.attachments_uploaded += upload_names.len();
+
+                let images = page
+                    .local_images
+                    .iter()
+                    .cloned()
+                    .map(|image| PlannedImage {
+                        image,
+                        plan: ImagePlan::Upload,
+                    })
+                    .collect();
+
+                planned_pages.push(PlannedPage {
+                    path: page.discovered.rel_path.clone(),
+                    title: page.title.clone(),
+                    status: page.status.as_str().to_string(),
+                    parent: planned_parent,
+                    action: PlannedPageAction::Create {
+                        attachments_to_upload: upload_names,
+                    },
+                });
+                internal_pages.push(InternalPage {
+                    parsed: page,
+                    existing_id: None,
+                    explicit_parent_id,
+                    base_version: None,
+                    title_changed: false,
+                    body_changed: true,
+                    stored_body: None,
+                    images,
+                });
+            }
+            Some(page_id) => {
+                let manifest_entry = loaded_manifest.get(&page_id);
+                let media_warnings = check_unknown_media(
+                    &page.raw_adf,
+                    BodyWrite::Document,
+                    ConfluenceContentType::Page,
+                    &page_id,
+                    options.on_unknown_media(),
+                )
+                .with_context(|| format!("in {}", page.discovered.rel_path))?;
+
+                if let (Some(api), Some(sid)) = (api, space_id.as_deref()) {
+                    plan_connected_existing_page(
+                        api,
+                        sid,
+                        &space_key,
+                        instance_url,
+                        &options,
+                        page,
+                        page_id,
+                        manifest_entry,
+                        planned_parent,
+                        explicit_parent_id,
+                        media_warnings,
+                        &known_ids,
+                        &pushed_id_set,
+                        &mut warnings,
+                        &mut counts,
+                        &mut planned_pages,
+                        &mut internal_pages,
+                    )
+                    .await?;
+                } else {
+                    plan_offline_existing_page(
+                        &space_key,
+                        instance_url,
+                        page,
+                        page_id,
+                        manifest_entry,
+                        planned_parent,
+                        explicit_parent_id,
+                        media_warnings,
+                        &known_ids,
+                        &mut warnings,
+                        &mut counts,
+                        &mut planned_pages,
+                        &mut internal_pages,
+                    )?;
+                }
+            }
+        }
+    }
+
+    let manifest_path = options.input_dir.join(MANIFEST_FILE);
+    Ok(PushPlan {
+        input_dir: options.input_dir.clone(),
+        manifest_path,
+        space_key,
+        space_id,
+        warnings,
+        pages: planned_pages,
+        counts,
+        internal: internal_pages,
+        loaded_manifest,
+        options,
+    })
+}
+
+fn resolve_page_parent(
+    page: &ParsedPage,
+    options: &PushOptions,
+    known_ids: &[Option<String>],
+    internal_so_far: &[InternalPage],
+) -> (PlannedParent, Option<String>) {
+    if let Some(p_idx) = page.discovered.parent_idx {
+        if let Some(existing_parent_id) = known_ids.get(p_idx).and_then(Clone::clone) {
+            return (
+                PlannedParent::Existing {
+                    id: existing_parent_id.clone(),
+                },
+                Some(existing_parent_id),
+            );
+        }
+        let parent_path = internal_so_far
+            .get(p_idx)
+            .map(|p| p.parsed.discovered.rel_path.clone())
+            .unwrap_or_default();
+        return (PlannedParent::NewPage { path: parent_path }, None);
+    }
+    if let Some(ref explicit) = options.parent_id {
+        return (
+            PlannedParent::Existing {
+                id: explicit.clone(),
+            },
+            Some(explicit.clone()),
+        );
+    }
+    if let Some(fm_parent) = page
+        .frontmatter
+        .parent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return (
+            PlannedParent::Existing {
+                id: fm_parent.to_string(),
+            },
+            Some(fm_parent.to_string()),
+        );
+    }
+    (PlannedParent::SpaceTop, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn plan_connected_existing_page(
+    api: &ConfluenceApi,
+    space_id: &str,
+    space_key: &str,
+    instance_url: &str,
+    options: &PushOptions,
+    page: ParsedPage,
+    page_id: String,
+    manifest_entry: Option<&PushManifestEntry>,
+    planned_parent: PlannedParent,
+    explicit_parent_id: Option<String>,
+    media_warnings: Vec<String>,
+    known_ids: &[Option<String>],
+    pushed_id_set: &BTreeSet<&str>,
+    warnings: &mut Vec<String>,
+    counts: &mut PushCounts,
+    planned_pages: &mut Vec<PlannedPage>,
+    internal_pages: &mut Vec<InternalPage>,
+) -> Result<()> {
+    let content_api = api
+        .content(ConfluenceContentType::Page)
+        .with_version_message(options.version_message.clone());
+    let current = api
+        .hint_content_type(
+            content_api.get_content(&page_id).await,
+            ConfluenceContentType::Page,
+            &page_id,
+            options.hints.content_type,
+        )
+        .await
+        .with_context(|| format!("for {} (page {page_id})", page.discovered.rel_path))?;
+
+    let (actual_space, current_version, remote_status_str, actual_parent, live_doc) =
+        match &current.metadata {
+            ContentMetadata::Confluence {
+                space_key,
+                version,
+                status,
+                parent_id,
+                live_doc,
+                ..
+            } => (
+                space_key.as_str(),
+                *version,
+                status.as_deref(),
+                parent_id.as_deref(),
+                *live_doc,
+            ),
+            ContentMetadata::Jira { .. } => ("", None, None, None, false),
+        };
+
+    let remote_status =
+        PageStatus::of_content(ConfluenceContentType::Page, &page_id, remote_status_str)
+            .with_context(|| format!("in {}", page.discovered.rel_path))?;
+    if !actual_space.is_empty() && !actual_space.eq_ignore_ascii_case(space_key) {
+        bail!(
+            "{}: tracked page {page_id} is in space {actual_space}, not {space_key}; `push` \
+             cannot move pages across spaces",
+            page.discovered.rel_path
+        );
+    }
+    if !page
+        .frontmatter
+        .status
+        .as_deref()
+        .map_or("", str::trim)
+        .is_empty()
+        && page.status != remote_status
+    {
+        bail!(
+            "{}: frontmatter `status` is {}, but page {page_id} is {}; `push` does not change \
+             an existing page's status",
+            page.discovered.rel_path,
+            page.status.as_str(),
+            remote_status.as_str()
+        );
+    }
+
+    // Warn when an existing page's remote parent differs from the tree's parent.
+    let wanted_parent = match &planned_parent {
+        PlannedParent::Existing { id } => Some(id.as_str()),
+        PlannedParent::NewPage { .. } | PlannedParent::SpaceTop => None,
+    };
+    if let Some(wanted) = wanted_parent {
+        if actual_parent != Some(wanted)
+            && (page.discovered.parent_idx.is_some() || options.parent_id.is_some())
+        {
+            warnings.push(format!(
+                "{}: page {page_id} has parent {} on Confluence, not {wanted}; `push` updates \
+                 the page in place (use `confluence move` to reparent it)",
+                page.discovered.rel_path,
+                actual_parent.unwrap_or("none")
+            ));
+        }
+    } else if let PlannedParent::NewPage { ref path } = planned_parent {
+        warnings.push(format!(
+            "{}: page {page_id} already exists on Confluence, so it is not moved under new \
+             parent {path:?} (use `confluence move` after creation to reparent it)",
+            page.discovered.rel_path
+        ));
+    }
+
+    // Optimistic version / live-doc digest check.
+    check_existing_version(
+        &page,
+        &page_id,
+        manifest_entry,
+        &current,
+        current_version,
+        live_doc,
+        options,
+        warnings,
+    )?;
+
+    // Plan attachments on `page_id` when local images are referenced.
+    let (planned_images, file_ids, to_upload_names, to_update_names) =
+        plan_existing_page_images(api, &page_id, &page.local_images, manifest_entry).await?;
+
+    let mut preview_adf = materialize_adf(
+        &page,
+        &file_ids,
+        &page_id,
+        instance_url,
+        space_key,
+        known_ids,
+    );
+    fill_missing_local_ids(&mut preview_adf);
+    let validated =
+        ValidatedAdfDocument::try_new_with_source(preview_adf.clone(), Some(&page.source_body))
+            .with_context(|| format!("in {}", page.discovered.rel_path))?;
+
+    let has_new_link_target = page.md_links.iter().any(|l| {
+        known_ids
+            .get(l.target_idx)
+            .and_then(Option::as_ref)
+            .is_none()
+    });
+    let attachments_changed = !to_upload_names.is_empty() || !to_update_names.is_empty();
+    let title_changed = page.title != current.title;
+    let normalized_stored = current
+        .body_adf
+        .as_ref()
+        .filter(|v| !v.is_null())
+        .map(|stored| normalize_stored_for_push(stored, &preview_adf, instance_url));
+    let same_stored = normalized_stored
+        .as_ref()
+        .is_some_and(|stored| same_body(&preview_adf, stored));
+    let body_changed = has_new_link_target || attachments_changed || !same_stored;
+
+    if !title_changed && !body_changed {
+        counts.unchanged += 1;
+        planned_pages.push(PlannedPage {
+            path: page.discovered.rel_path.clone(),
+            title: page.title.clone(),
+            status: remote_status.as_str().to_string(),
+            parent: planned_parent,
+            action: PlannedPageAction::Unchanged {
+                page_id: page_id.clone(),
+                version: current_version,
+            },
+        });
+        internal_pages.push(InternalPage {
+            parsed: ParsedPage {
+                status: remote_status,
+                ..page
+            },
+            existing_id: Some(page_id),
+            explicit_parent_id,
+            base_version: current_version,
+            title_changed: false,
+            body_changed: false,
+            stored_body: current.body_adf,
+            images: planned_images,
+        });
+        return Ok(());
+    }
+
+    if let Some(draft_msg_warn) =
+        draft_message_warning(options.version_message.as_deref(), &current)
+    {
+        warnings.push(format!("{}: {draft_msg_warn}", page.discovered.rel_path));
+    }
+    warnings.extend(
+        media_warnings
+            .into_iter()
+            .map(|w| format!("{}: {w}", page.discovered.rel_path)),
+    );
+    warnings.extend(
+        body_warnings(&preview_adf, LinkWrite::Update)
+            .into_iter()
+            .map(|w| format!("{}: {w}", page.discovered.rel_path)),
+    );
+
+    if title_changed && remote_status == PageStatus::Current {
+        if let Some(holder) = api
+            .title_holder(space_id, &page.title, Some(&page_id))
+            .await?
+        {
+            if !pushed_id_set.contains(holder.id.as_str()) {
+                return Err(title_taken(&page.title, space_key, &holder)
+                    .context(format!("in {}", page.discovered.rel_path)));
+            }
+        }
+    }
+
+    let anchor_warnings = check_write_anchors(
+        &content_api,
+        &page_id,
+        &current,
+        &validated,
+        options.on_detach(),
+    )
+    .await
+    .with_context(|| format!("in {}", page.discovered.rel_path))?;
+    warnings.extend(
+        anchor_warnings
+            .into_iter()
+            .map(|w| format!("{}: {w}", page.discovered.rel_path)),
+    );
+
+    let draft_warnings =
+        check_write_draft(&content_api, &page_id, &current, options.on_editor_draft())
+            .await
+            .with_context(|| format!("in {}", page.discovered.rel_path))?;
+    warnings.extend(
+        draft_warnings
+            .into_iter()
+            .map(|w| format!("{}: {w}", page.discovered.rel_path)),
+    );
+
+    let diff = if body_changed {
+        let before_doc: AdfDocument = normalized_stored
+            .as_ref()
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_else(AdfDocument::new);
+        let rendered = jfm_diff(&before_doc, &preview_adf)
+            .with_context(|| format!("Failed to diff {}", page.discovered.rel_path))?;
+        if rendered.is_empty() {
+            Some("@@ ADF attributes/media updated @@\n".to_string())
+        } else {
+            Some(rendered)
+        }
+    } else {
+        None
+    };
+
+    counts.updated += 1;
+    counts.attachments_uploaded += to_upload_names.len();
+    counts.attachments_updated += to_update_names.len();
+
+    planned_pages.push(PlannedPage {
+        path: page.discovered.rel_path.clone(),
+        title: page.title.clone(),
+        status: remote_status.as_str().to_string(),
+        parent: planned_parent,
+        action: PlannedPageAction::Update {
+            page_id: page_id.clone(),
+            base_version: current_version,
+            title_from: title_changed.then(|| current.title.clone()),
+            body_changed,
+            diff,
+            attachments_to_upload: to_upload_names,
+            attachments_to_update: to_update_names,
+        },
+    });
+    internal_pages.push(InternalPage {
+        parsed: ParsedPage {
+            status: remote_status,
+            ..page
+        },
+        existing_id: Some(page_id),
+        explicit_parent_id,
+        base_version: current_version,
+        title_changed,
+        body_changed,
+        stored_body: current.body_adf,
+        images: planned_images,
+    });
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_existing_version(
+    page: &ParsedPage,
+    page_id: &str,
+    manifest_entry: Option<&PushManifestEntry>,
+    current: &ContentItem,
+    current_version: Option<u32>,
+    live_doc: bool,
+    options: &PushOptions,
+    warnings: &mut Vec<String>,
+) -> Result<()> {
+    let expected = manifest_entry
+        .and_then(|e| e.version)
+        .or(page.frontmatter.version);
+    if let (Some(read_at), Some(actual)) = (expected, current_version) {
+        if read_at != actual {
+            if options.ignore_version {
+                warnings.push(format!(
+                    "{}: overwriting version {actual} of page {page_id} (last synced at version \
+                     {read_at})",
+                    page.discovered.rel_path
+                ));
+                return Ok(());
+            }
+            bail!(
+                "{}: version conflict on page {page_id}: local sync is based on version \
+                 {read_at}, but Confluence is at version {actual}. To overwrite version \
+                 {actual} anyway, {}",
+                page.discovered.rel_path,
+                options.hints.ignore_version
+            );
+        }
+    }
+    if manifest_entry.and_then(|e| e.version).is_none() {
+        if let Some(digest) = page
+            .frontmatter
+            .digest
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if digest != held_digest(Some(&current.title), current.body_adf.as_ref(), page_id) {
+                if options.ignore_version {
+                    warnings.push(format!(
+                        "{}: overwriting live doc {page_id} whose content changed since read",
+                        page.discovered.rel_path
+                    ));
+                } else {
+                    bail!(
+                        "{}: live doc {page_id} has changed on Confluence since it was read. \
+                         To overwrite it anyway, {}",
+                        page.discovered.rel_path,
+                        options.hints.ignore_version
+                    );
+                }
+            }
+        } else if live_doc && page.frontmatter.version.is_some() {
+            warnings.push(format!(
+                "{}: page {page_id} is a live doc without a `digest`, so remote edits made \
+                 without a version bump cannot be detected",
+                page.discovered.rel_path
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn plan_existing_page_images(
+    api: &ConfluenceApi,
+    page_id: &str,
+    local_images: &[LocalImage],
+    manifest_entry: Option<&PushManifestEntry>,
+) -> Result<(
+    Vec<PlannedImage>,
+    BTreeMap<String, String>,
+    Vec<String>,
+    Vec<String>,
+)> {
+    if local_images.is_empty() {
+        return Ok((Vec::new(), BTreeMap::new(), Vec::new(), Vec::new()));
+    }
+    let remote = api
+        .list_attachments_of(ConfluenceContentType::Page, page_id, None, 0)
+        .await
+        .with_context(|| format!("Failed to list attachments of page {page_id}"))?;
+    let remote_by_lower: BTreeMap<String, &ConfluenceAttachment> = remote
+        .results
+        .iter()
+        .map(|att| (att.title.to_lowercase(), att))
+        .collect();
+
+    let mut planned = Vec::with_capacity(local_images.len());
+    let mut file_ids = BTreeMap::new();
+    let mut to_upload = Vec::new();
+    let mut to_update = Vec::new();
+
+    for img in local_images {
+        match remote_by_lower.get(&img.key_lower).copied() {
+            None => {
+                to_upload.push(img.filename.clone());
+                file_ids.insert(img.key_lower.clone(), PREVIEW_FILE_ID.to_string());
+                planned.push(PlannedImage {
+                    image: img.clone(),
+                    plan: ImagePlan::Upload,
+                });
+            }
+            Some(remote_att) => {
+                let recorded = manifest_entry.and_then(|e| e.attachments.get(&img.key_lower));
+                let resolved_fid = remote_att
+                    .file_id
+                    .clone()
+                    .or_else(|| recorded.and_then(|r| r.file_id.clone()));
+                let is_unchanged = match (recorded, resolved_fid.as_ref()) {
+                    (Some(rec), Some(_fid)) => rec.id == remote_att.id && rec.sha256 == img.sha256,
+                    _ => false,
+                };
+                if is_unchanged {
+                    let fid = resolved_fid.unwrap_or_else(|| PREVIEW_FILE_ID.to_string());
+                    file_ids.insert(img.key_lower.clone(), fid.clone());
+                    planned.push(PlannedImage {
+                        image: img.clone(),
+                        plan: ImagePlan::Unchanged {
+                            attachment_id: remote_att.id.clone(),
+                            file_id: fid,
+                        },
+                    });
+                } else {
+                    to_update.push(img.filename.clone());
+                    file_ids.insert(
+                        img.key_lower.clone(),
+                        resolved_fid.unwrap_or_else(|| PREVIEW_FILE_ID.to_string()),
+                    );
+                    planned.push(PlannedImage {
+                        image: img.clone(),
+                        plan: ImagePlan::Update {
+                            attachment_id: remote_att.id.clone(),
+                        },
+                    });
+                }
+            }
+        }
+    }
+
+    Ok((planned, file_ids, to_upload, to_update))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_offline_existing_page(
+    space_key: &str,
+    instance_url: &str,
+    page: ParsedPage,
+    page_id: String,
+    manifest_entry: Option<&PushManifestEntry>,
+    planned_parent: PlannedParent,
+    explicit_parent_id: Option<String>,
+    media_warnings: Vec<String>,
+    known_ids: &[Option<String>],
+    warnings: &mut Vec<String>,
+    counts: &mut PushCounts,
+    planned_pages: &mut Vec<PlannedPage>,
+    internal_pages: &mut Vec<InternalPage>,
+) -> Result<()> {
+    warnings.extend(
+        media_warnings
+            .into_iter()
+            .map(|w| format!("{}: {w}", page.discovered.rel_path)),
+    );
+    let mut preview_adf = materialize_adf(
+        &page,
+        &BTreeMap::new(),
+        &page_id,
+        instance_url,
+        space_key,
+        known_ids,
+    );
+    fill_missing_local_ids(&mut preview_adf);
+    ValidatedAdfDocument::try_new_with_source(preview_adf.clone(), Some(&page.source_body))
+        .with_context(|| format!("in {}", page.discovered.rel_path))?;
+    warnings.extend(
+        body_warnings(&preview_adf, LinkWrite::Update)
+            .into_iter()
+            .map(|w| format!("{}: {w}", page.discovered.rel_path)),
+    );
+
+    let mut upload_names = Vec::new();
+    let mut update_names = Vec::new();
+    let mut images = Vec::new();
+    for img in &page.local_images {
+        match manifest_entry.and_then(|e| e.attachments.get(&img.key_lower)) {
+            None => {
+                upload_names.push(img.filename.clone());
+                images.push(PlannedImage {
+                    image: img.clone(),
+                    plan: ImagePlan::Upload,
+                });
+            }
+            Some(rec) if rec.sha256 != img.sha256 => {
+                update_names.push(img.filename.clone());
+                images.push(PlannedImage {
+                    image: img.clone(),
+                    plan: ImagePlan::Update {
+                        attachment_id: rec.id.clone(),
+                    },
+                });
+            }
+            Some(rec) => {
+                images.push(PlannedImage {
+                    image: img.clone(),
+                    plan: ImagePlan::Unchanged {
+                        attachment_id: rec.id.clone(),
+                        file_id: rec
+                            .file_id
+                            .clone()
+                            .unwrap_or_else(|| PREVIEW_FILE_ID.to_string()),
+                    },
+                });
+            }
+        }
+    }
+
+    counts.updated += 1;
+    counts.attachments_uploaded += upload_names.len();
+    counts.attachments_updated += update_names.len();
+
+    let title_from = manifest_entry
+        .map(|e| e.title.clone())
+        .filter(|old| old != &page.title);
+
+    planned_pages.push(PlannedPage {
+        path: page.discovered.rel_path.clone(),
+        title: page.title.clone(),
+        status: page.status.as_str().to_string(),
+        parent: planned_parent,
+        action: PlannedPageAction::Update {
+            page_id: page_id.clone(),
+            base_version: manifest_entry.and_then(|e| e.version),
+            title_from,
+            body_changed: true,
+            diff: None,
+            attachments_to_upload: upload_names,
+            attachments_to_update: update_names,
+        },
+    });
+    internal_pages.push(InternalPage {
+        parsed: page,
+        existing_id: Some(page_id),
+        explicit_parent_id,
+        base_version: manifest_entry.and_then(|e| e.version),
+        title_changed: true,
+        body_changed: true,
+        stored_body: None,
+        images,
+    });
+    Ok(())
+}
+
+// ── Two-pass execution (`apply_push`) ───────────────────────────────────────
+
+/// Executes a [`PushPlan`] against Confluence Cloud, saving `manifest.json`
+/// after mutations (including when a later step fails or is cancelled).
+///
+/// Calls `on_event` after each page is created, updated or skipped so CLI
+/// callers can stream progress lines as work completes.
+pub async fn apply_push<F>(
+    api: &ConfluenceApi,
+    plan: PushPlan,
+    mut on_event: F,
+) -> Result<PushReport>
+where
+    F: FnMut(&AppliedPage),
+{
+    api.require_bodies("Pushing a local Markdown folder to Confluence")?;
+    let Some(space_id) = plan.space_id.clone() else {
+        bail!("Cannot apply an offline push plan without Confluence credentials");
+    };
+    let space_key = plan.space_key.clone();
+    let instance_url = api.instance_url().to_string();
+    let mut live_manifest = plan.loaded_manifest.clone();
+    let mut mutated = false;
+
+    let mut resolved_ids: Vec<Option<String>> = plan
+        .internal
+        .iter()
+        .map(|p| p.existing_id.clone())
+        .collect();
+    let mut resolved_parents: Vec<Option<String>> = vec![None; plan.internal.len()];
+    let mut deferred_new: BTreeSet<usize> = BTreeSet::new();
+    let mut created_ids: Vec<String> = Vec::new();
+    let mut updated_ids: Vec<String> = Vec::new();
+    let mut counts = PushCounts {
+        total: plan.internal.len(),
+        ..PushCounts::default()
+    };
+
+    // Pass 1: create new pages in parent-before-child order so every page in
+    // the tree has a real `page_id`.
+    for idx in 0..plan.internal.len() {
+        let page = &plan.internal[idx];
+        let parent_id = match page.parsed.discovered.parent_idx {
+            Some(p_idx) => resolved_ids[p_idx].clone(),
+            None => page.explicit_parent_id.clone(),
+        };
+        resolved_parents[idx].clone_from(&parent_id);
+
+        if page.existing_id.is_some() {
+            continue;
+        }
+
+        if interrupt::requested() {
+            if mutated {
+                let _ = write_manifest(&plan.input_dir, &live_manifest);
+            }
+            return Err(Cancelled(cancelled_summary(
+                &plan.manifest_path,
+                &created_ids,
+                &updated_ids,
+                mutated,
+            ))
+            .into());
+        }
+
+        let needs_pass2 = !page.images.is_empty()
+            || page
+                .parsed
+                .md_links
+                .iter()
+                .any(|l| resolved_ids[l.target_idx].is_none());
+
+        let create_adf = if needs_pass2 {
+            initial_create_adf(&page.parsed, &instance_url, &space_key, &resolved_ids)
+        } else {
+            let mut doc = materialize_adf(
+                &page.parsed,
+                &BTreeMap::new(),
+                "0",
+                &instance_url,
+                &space_key,
+                &resolved_ids,
+            );
+            fill_missing_local_ids(&mut doc);
+            doc
+        };
+        let validated = match ValidatedAdfDocument::try_new_with_source(
+            create_adf,
+            Some(&page.parsed.source_body),
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                if mutated {
+                    let _ = write_manifest(&plan.input_dir, &live_manifest);
+                }
+                return Err(anyhow::Error::from(err)
+                    .context(format!("in {}", page.parsed.discovered.rel_path)));
+            }
+        };
+
+        let new_id = match api
+            .post_new_content(
+                ConfluenceContentType::Page,
+                &space_key,
+                &space_id,
+                &page.parsed.title,
+                &validated,
+                parent_id.as_deref(),
+                page.parsed.status,
+                NewContentOptions::default(),
+            )
+            .await
+        {
+            Ok(id) => id,
+            Err(err) => {
+                if mutated {
+                    let _ = write_manifest(&plan.input_dir, &live_manifest);
+                }
+                return Err(err.context(format!("creating {}", page.parsed.discovered.rel_path)));
+            }
+        };
+
+        mutated = true;
+        resolved_ids[idx] = Some(new_id.clone());
+        created_ids.push(new_id.clone());
+        live_manifest.insert(
+            new_id,
+            PushManifestEntry {
+                title: page.parsed.title.clone(),
+                path: page.parsed.discovered.rel_path.clone(),
+                parent_id,
+                root: None,
+                space_key: Some(space_key.clone()),
+                version: Some(1),
+                attachments: BTreeMap::new(),
+            },
+        );
+
+        if needs_pass2 {
+            deferred_new.insert(idx);
+        }
+    }
+
+    // Pass 2: upload/update attachments, finalize deferred newly created pages,
+    // update modified existing pages, and build per-page results in tree order.
+    let mut results: Vec<AppliedPage> = Vec::with_capacity(plan.internal.len());
+    let mut warnings = plan.warnings;
+
+    for idx in 0..plan.internal.len() {
+        let page = &plan.internal[idx];
+        let Some(page_id) = resolved_ids[idx].clone() else {
+            bail!(
+                "Internal error: missing resolved page ID for {}",
+                page.parsed.discovered.rel_path
+            );
+        };
+        let is_new = page.existing_id.is_none();
+
+        if is_new && !deferred_new.contains(&idx) {
+            counts.created += 1;
+            let applied = AppliedPage {
+                path: page.parsed.discovered.rel_path.clone(),
+                page_id,
+                title: page.parsed.title.clone(),
+                outcome: "created",
+                version: Some(1),
+                attachments_uploaded: Vec::new(),
+                attachments_updated: Vec::new(),
+            };
+            on_event(&applied);
+            results.push(applied);
+            continue;
+        }
+
+        if !is_new && !page.title_changed && !page.body_changed {
+            // Unchanged existing page — ensure manifest entry has up-to-date metadata.
+            let prev = live_manifest.get(&page_id).cloned();
+            let mut att_map = prev
+                .as_ref()
+                .map(|e| e.attachments.clone())
+                .unwrap_or_default();
+            for img in &page.images {
+                if let ImagePlan::Unchanged {
+                    attachment_id,
+                    file_id,
+                } = &img.plan
+                {
+                    att_map.insert(
+                        img.image.key_lower.clone(),
+                        ManifestAttachment {
+                            id: attachment_id.clone(),
+                            file_id: Some(file_id.clone()),
+                            sha256: img.image.sha256.clone(),
+                        },
+                    );
+                }
+            }
+            live_manifest.insert(
+                page_id.clone(),
+                PushManifestEntry {
+                    title: page.parsed.title.clone(),
+                    path: page.parsed.discovered.rel_path.clone(),
+                    parent_id: prev
+                        .as_ref()
+                        .and_then(|e| e.parent_id.clone())
+                        .or_else(|| resolved_parents[idx].clone()),
+                    root: prev.and_then(|e| e.root),
+                    space_key: Some(space_key.clone()),
+                    version: page.base_version,
+                    attachments: att_map,
+                },
+            );
+            counts.unchanged += 1;
+            let applied = AppliedPage {
+                path: page.parsed.discovered.rel_path.clone(),
+                page_id,
+                title: page.parsed.title.clone(),
+                outcome: "unchanged",
+                version: page.base_version,
+                attachments_uploaded: Vec::new(),
+                attachments_updated: Vec::new(),
+            };
+            on_event(&applied);
+            results.push(applied);
+            continue;
+        }
+
+        // Upload or update attachments for `page_id` first so their `fileId`s
+        // can be written into the body.
+        let mut file_ids: BTreeMap<String, String> = BTreeMap::new();
+        let mut att_manifest: BTreeMap<String, ManifestAttachment> = live_manifest
+            .get(&page_id)
+            .map(|e| e.attachments.clone())
+            .unwrap_or_default();
+        let mut uploaded_names = Vec::new();
+        let mut updated_att_names = Vec::new();
+
+        for img in &page.images {
+            match &img.plan {
+                ImagePlan::Unchanged {
+                    attachment_id,
+                    file_id,
+                } => {
+                    file_ids.insert(img.image.key_lower.clone(), file_id.clone());
+                    att_manifest.insert(
+                        img.image.key_lower.clone(),
+                        ManifestAttachment {
+                            id: attachment_id.clone(),
+                            file_id: Some(file_id.clone()),
+                            sha256: img.image.sha256.clone(),
+                        },
+                    );
+                }
+                ImagePlan::Upload | ImagePlan::Update { .. } => {
+                    if interrupt::requested() {
+                        if mutated {
+                            let _ = write_manifest(&plan.input_dir, &live_manifest);
+                        }
+                        return Err(Cancelled(cancelled_summary(
+                            &plan.manifest_path,
+                            &created_ids,
+                            &updated_ids,
+                            mutated,
+                        ))
+                        .into());
+                    }
+                    let att_res = match &img.plan {
+                        ImagePlan::Upload => {
+                            api.upload_attachment(
+                                &page_id,
+                                &img.image.local_path,
+                                Some(&img.image.filename),
+                                None,
+                                false,
+                            )
+                            .await
+                        }
+                        ImagePlan::Update { attachment_id, .. } => {
+                            api.update_attachment(
+                                &page_id,
+                                attachment_id,
+                                &img.image.local_path,
+                                None,
+                                None,
+                                false,
+                            )
+                            .await
+                        }
+                        ImagePlan::Unchanged { .. } => unreachable!(),
+                    };
+                    let att = match att_res {
+                        Ok(att) => att,
+                        Err(err) => {
+                            if mutated {
+                                let _ = write_manifest(&plan.input_dir, &live_manifest);
+                            }
+                            return Err(err.context(format!(
+                                "uploading attachment {:?} to page {page_id} ({})",
+                                img.image.filename, page.parsed.discovered.rel_path
+                            )));
+                        }
+                    };
+                    mutated = true;
+                    let resolved_fid = match att.file_id {
+                        Some(fid) if !fid.is_empty() => fid,
+                        _ => lookup_file_id(api, &page_id, &att.id)
+                            .await
+                            .unwrap_or_else(|| att.id.clone()),
+                    };
+                    file_ids.insert(img.image.key_lower.clone(), resolved_fid.clone());
+                    att_manifest.insert(
+                        img.image.key_lower.clone(),
+                        ManifestAttachment {
+                            id: att.id,
+                            file_id: Some(resolved_fid),
+                            sha256: img.image.sha256.clone(),
+                        },
+                    );
+                    if let Some(entry) = live_manifest.get_mut(&page_id) {
+                        entry.attachments = att_manifest.clone();
+                    }
+                    if matches!(img.plan, ImagePlan::Upload) {
+                        uploaded_names.push(img.image.filename.clone());
+                        counts.attachments_uploaded += 1;
+                    } else {
+                        updated_att_names.push(img.image.filename.clone());
+                        counts.attachments_updated += 1;
+                    }
+                }
+            }
+        }
+
+        if interrupt::requested() {
+            if mutated {
+                let _ = write_manifest(&plan.input_dir, &live_manifest);
+            }
+            return Err(Cancelled(cancelled_summary(
+                &plan.manifest_path,
+                &created_ids,
+                &updated_ids,
+                mutated,
+            ))
+            .into());
+        }
+
+        let mut final_adf = materialize_adf(
+            &page.parsed,
+            &file_ids,
+            &page_id,
+            &instance_url,
+            &space_key,
+            &resolved_ids,
+        );
+        fill_missing_local_ids(&mut final_adf);
+        let validated = match ValidatedAdfDocument::try_new_with_source(
+            final_adf.clone(),
+            Some(&page.parsed.source_body),
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                if mutated {
+                    let _ = write_manifest(&plan.input_dir, &live_manifest);
+                }
+                return Err(anyhow::Error::from(err)
+                    .context(format!("in {}", page.parsed.discovered.rel_path)));
+            }
+        };
+
+        // If an existing page's attachment binary was updated under the same
+        // `fileId` and neither the title nor the materialized ADF changed, no
+        // page body PUT is needed — the attachment version bump is already live!
+        let skip_body_put = !is_new
+            && !page.title_changed
+            && page
+                .stored_body
+                .as_ref()
+                .is_some_and(|stored| same_body(&final_adf, stored));
+
+        let final_version = if skip_body_put {
+            page.base_version
+        } else {
+            let msg = if is_new {
+                None
+            } else {
+                plan.options.version_message.clone()
+            };
+            let content_api = api
+                .content(ConfluenceContentType::Page)
+                .with_version_message(msg);
+            let base_version = if is_new { Some(1) } else { page.base_version };
+            let title_arg = (!is_new && page.title_changed).then_some(page.parsed.title.as_str());
+            let kept = match content_api
+                .update_content(&page_id, &validated, title_arg, base_version)
+                .await
+            {
+                Ok(kept) => kept,
+                Err(err) => {
+                    if mutated {
+                        let _ = write_manifest(&plan.input_dir, &live_manifest);
+                    }
+                    return Err(err.context(format!(
+                        "updating page {page_id} ({})",
+                        page.parsed.discovered.rel_path
+                    )));
+                }
+            };
+            mutated = true;
+            if let (false, Some(v)) = (is_new, kept) {
+                warnings.push(format!(
+                    "{}: Confluence accepted the update of page {page_id} without creating a new \
+                     version (still at version {v})",
+                    page.parsed.discovered.rel_path
+                ));
+            }
+            kept.or_else(|| base_version.map(|v| page.parsed.status.next_version(v)))
+        };
+
+        let prev = live_manifest.get(&page_id).cloned();
+        live_manifest.insert(
+            page_id.clone(),
+            PushManifestEntry {
+                title: page.parsed.title.clone(),
+                path: page.parsed.discovered.rel_path.clone(),
+                parent_id: prev
+                    .as_ref()
+                    .and_then(|e| e.parent_id.clone())
+                    .or_else(|| resolved_parents[idx].clone()),
+                root: prev.and_then(|e| e.root),
+                space_key: Some(space_key.clone()),
+                version: final_version,
+                attachments: att_manifest,
+            },
+        );
+
+        let outcome = if is_new {
+            counts.created += 1;
+            "created"
+        } else {
+            counts.updated += 1;
+            updated_ids.push(page_id.clone());
+            "updated"
+        };
+        let applied = AppliedPage {
+            path: page.parsed.discovered.rel_path.clone(),
+            page_id,
+            title: page.parsed.title.clone(),
+            outcome,
+            version: final_version,
+            attachments_uploaded: uploaded_names,
+            attachments_updated: updated_att_names,
+        };
+        on_event(&applied);
+        results.push(applied);
+    }
+
+    if mutated || !plan.manifest_path.exists() || live_manifest != plan.loaded_manifest {
+        write_manifest(&plan.input_dir, &live_manifest)?;
+    }
+
+    Ok(PushReport {
+        space_key,
+        space_id,
+        input_dir: plan.input_dir.display().to_string(),
+        manifest_path: plan.manifest_path.display().to_string(),
+        counts,
+        created_ids,
+        updated_ids,
+        pages: results,
+        warnings,
+    })
+}
+
+async fn lookup_file_id(api: &ConfluenceApi, page_id: &str, attachment_id: &str) -> Option<String> {
+    let page = api
+        .list_attachments_of(ConfluenceContentType::Page, page_id, None, 0)
+        .await
+        .ok()?;
+    page.results
+        .into_iter()
+        .find(|a| a.id == attachment_id)
+        .and_then(|a| a.file_id)
+        .filter(|fid| !fid.is_empty())
+}
+
+fn cancelled_summary(
+    manifest_path: &Path,
+    created_ids: &[String],
+    updated_ids: &[String],
+    manifest_saved: bool,
+) -> String {
+    if created_ids.is_empty() && updated_ids.is_empty() && !manifest_saved {
+        return crate::atlassian::interrupt::NOTHING_SUBMITTED.to_string();
+    }
+    let created = if created_ids.is_empty() {
+        "none".to_string()
+    } else {
+        created_ids.join(", ")
+    };
+    let updated = if updated_ids.is_empty() {
+        "none".to_string()
+    } else {
+        updated_ids.join(", ")
+    };
+    format!(
+        "Push cancelled. Created: {created}. Updated: {updated}. {} records the completed changes",
+        manifest_path.display()
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use serde_json::json;
+    use tempfile::TempDir;
+    use tokio_util::sync::CancellationToken;
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+    use super::*;
+    use crate::atlassian::auth::{AtlassianAuth, AtlassianCredentials};
+    use crate::atlassian::client::AtlassianClient;
+    use crate::atlassian::interrupt::test_support::cancelled;
+
+    /// Minimal valid 1x1 PNG binary for attachment upload tests.
+    const TINY_PNG: &[u8] = &[
+        0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, b'I', b'H', b'D',
+        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
+        0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0a, b'I', b'D', b'A', b'T', 0x78, 0x9c, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00, b'I',
+        b'E', b'N', b'D', 0xae, 0x42, 0x60, 0x82,
+    ];
+
+    fn default_options(dir: &Path) -> PushOptions {
+        PushOptions {
+            input_dir: dir.to_path_buf(),
+            space_key: Some("ENG".to_string()),
+            parent_id: None,
+            title_prefix: None,
+            version_message: None,
+            ignore_version: false,
+            detach_comments: false,
+            overwrite_editor_draft: false,
+            unlink_media: false,
+            hints: PUSH_CLI,
+        }
+    }
+
+    fn test_api(server: &MockServer) -> ConfluenceApi {
+        let client = AtlassianClient::new(&server.uri(), "user@example.com", "token").unwrap();
+        ConfluenceApi::new(client)
+    }
+
+    fn write_file_in(root: &Path, rel: &str, content: impl AsRef<[u8]>) {
+        let full = root.join(rel);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(full, content).unwrap();
+    }
+
+    async fn mount_space(server: &MockServer, space_key: &str, space_id: &str) {
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/spaces"))
+            .and(query_param("keys", space_key))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "results": [{
+                    "id": space_id,
+                    "key": space_key,
+                    "name": space_key,
+                    "type": "global",
+                    "status": "current"
+                }]
+            })))
+            .mount(server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path(format!("/wiki/api/v2/spaces/{space_id}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": space_id,
+                "key": space_key,
+                "name": space_key
+            })))
+            .mount(server)
+            .await;
+    }
+
+    async fn mount_free_titles(server: &MockServer, space_id: &str) {
+        Mock::given(method("GET"))
+            .and(path(format!("/wiki/api/v2/spaces/{space_id}/pages")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"results": []})))
+            .mount(server)
+            .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn mount_existing_page(
+        server: &MockServer,
+        page_id: &str,
+        space_id: &str,
+        title: &str,
+        status: &str,
+        version: u32,
+        parent_id: Option<&str>,
+        adf_body: Value,
+    ) {
+        let mut body_json = json!({
+            "id": page_id,
+            "title": title,
+            "status": status,
+            "spaceId": space_id,
+            "version": { "number": version },
+            "body": {
+                "atlas_doc_format": {
+                    "value": serde_json::to_string(&adf_body).unwrap()
+                }
+            }
+        });
+        if let Some(pid) = parent_id {
+            body_json["parentId"] = json!(pid);
+        }
+        Mock::given(method("GET"))
+            .and(path(format!("/wiki/api/v2/pages/{page_id}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body_json))
+            .mount(server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "/wiki/api/v2/pages/{page_id}/inline-comments"
+            )))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"results": []})))
+            .mount(server)
+            .await;
+    }
+
+    struct SequentialPageCreator {
+        counter: Arc<AtomicUsize>,
+        space_id: String,
+    }
+
+    impl Respond for SequentialPageCreator {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let n = self.counter.fetch_add(1, Ordering::SeqCst) + 1;
+            let body: Value = serde_json::from_slice(&req.body).unwrap_or_else(|_| json!({}));
+            ResponseTemplate::new(200).set_body_json(json!({
+                "id": format!("100{n}"),
+                "title": body.get("title").and_then(Value::as_str).unwrap_or("Untitled"),
+                "status": body.get("status").and_then(Value::as_str).unwrap_or("current"),
+                "spaceId": self.space_id,
+                "version": { "number": 1 }
+            }))
+        }
+    }
+
+    // ── Manifest I/O & portable paths ────────────────────────────────────────
+
+    #[test]
+    fn manifest_roundtrip_normalizes_paths_and_preserves_download_root() {
+        assert_eq!(portable_path(r"sub\nested\index.md"), "sub/nested/index.md");
+
+        let dir = TempDir::new().unwrap();
+        assert!(read_manifest(dir.path()).unwrap().is_empty());
+
+        fs::write(
+            dir.path().join(MANIFEST_FILE),
+            r#"{
+                "101": {
+                    "title": "Root",
+                    "path": "sub\\index.md",
+                    "parent_id": "50",
+                    "root": {"id": "101", "content_type": "page"},
+                    "space_key": "ENG",
+                    "version": 3,
+                    "attachments": {
+                        "Diagram.PNG": {
+                            "id": "att1",
+                            "file_id": "11111111-1111-1111-1111-111111111111",
+                            "sha256": "sha256:abcd"
+                        }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let loaded = read_manifest(dir.path()).unwrap();
+        let entry = &loaded["101"];
+        assert_eq!(entry.path, "sub/index.md");
+        assert_eq!(entry.version, Some(3));
+        assert!(entry.attachments.contains_key("diagram.png"));
+        assert_eq!(
+            entry.root,
+            Some(json!({"id": "101", "content_type": "page"}))
+        );
+
+        write_manifest(dir.path(), &loaded).unwrap();
+        let reloaded = read_manifest(dir.path()).unwrap();
+        assert_eq!(reloaded, loaded);
+    }
+
+    #[test]
+    fn manifest_rejects_malformed_json_and_duplicate_paths() {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join(MANIFEST_FILE), "{not valid json").unwrap();
+        let err = read_manifest(dir.path()).unwrap_err();
+        assert!(err.to_string().contains("Failed to parse"), "{err:#}");
+
+        fs::write(
+            dir.path().join(MANIFEST_FILE),
+            r#"{
+                "1": {"title": "A", "path": "same.md"},
+                "2": {"title": "B", "path": "same.md"}
+            }"#,
+        )
+        .unwrap();
+        let err = read_manifest(dir.path()).unwrap_err();
+        assert!(
+            err.to_string().contains("maps both page 1 and page 2"),
+            "{err:#}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manifest_refuses_symlinks_on_read_and_write() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let target = outside.path().join("real.json");
+        fs::write(&target, "{}").unwrap();
+        symlink(&target, dir.path().join(MANIFEST_FILE)).unwrap();
+
+        let err = read_manifest(dir.path()).unwrap_err();
+        assert!(err.to_string().contains("symbolic links"), "{err:#}");
+
+        let err = write_manifest(dir.path(), &BTreeMap::new()).unwrap_err();
+        assert!(err.to_string().contains("symbolic links"), "{err:#}");
+    }
+
+    // ── Tree discovery & validation ──────────────────────────────────────────
+
+    #[tokio::test]
+    async fn tree_discovery_orders_parents_before_children_and_ignores_metadata() {
+        let dir = TempDir::new().unwrap();
+        write_file_in(dir.path(), "index.md", "# Handbook\n\nRoot.");
+        write_file_in(dir.path(), "alpha.md", "# Alpha\n\nLeaf.");
+        write_file_in(dir.path(), "paired.md", "# Paired\n\nSection.");
+        write_file_in(dir.path(), "paired/child.md", "# Paired Child\n\nLeaf.");
+        write_file_in(dir.path(), "sub/index.md", "# Sub\n\nContainer.");
+        write_file_in(dir.path(), "sub/deep.md", "# Deep\n\nNested.");
+        // Ignored entries:
+        write_file_in(dir.path(), "attachments/ignored.md", "# Ignored");
+        write_file_in(dir.path(), ".hidden/secret.md", "# Secret");
+        write_file_in(dir.path(), ".draft.md", "# Hidden File");
+        write_file_in(dir.path(), "assets/diagram.png", TINY_PNG);
+        write_file_in(dir.path(), "meta.json", "{}");
+        write_file_in(dir.path(), "download.log", "ok");
+
+        let plan = plan_push(None, default_options(dir.path())).await.unwrap();
+        let paths_and_parents: Vec<(&str, &PlannedParent)> = plan
+            .pages
+            .iter()
+            .map(|p| (p.path.as_str(), &p.parent))
+            .collect();
+        assert_eq!(
+            paths_and_parents,
+            vec![
+                ("index.md", &PlannedParent::SpaceTop),
+                (
+                    "alpha.md",
+                    &PlannedParent::NewPage {
+                        path: "index.md".to_string()
+                    }
+                ),
+                (
+                    "paired.md",
+                    &PlannedParent::NewPage {
+                        path: "index.md".to_string()
+                    }
+                ),
+                (
+                    "paired/child.md",
+                    &PlannedParent::NewPage {
+                        path: "paired.md".to_string()
+                    }
+                ),
+                (
+                    "sub/index.md",
+                    &PlannedParent::NewPage {
+                        path: "index.md".to_string()
+                    }
+                ),
+                (
+                    "sub/deep.md",
+                    &PlannedParent::NewPage {
+                        path: "sub/index.md".to_string()
+                    }
+                ),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn tree_discovery_supports_multi_root_and_rejects_ambiguous_or_orphan_dirs() {
+        // Multi-root directory (no root index.md, like `confluence download --space`):
+        let multi = TempDir::new().unwrap();
+        write_file_in(multi.path(), "first.md", "# First");
+        write_file_in(multi.path(), "second/index.md", "# Second");
+        let mut opts = default_options(multi.path());
+        opts.parent_id = Some("777".to_string());
+        let plan = plan_push(None, opts).await.unwrap();
+        assert_eq!(plan.pages.len(), 2);
+        assert_eq!(
+            plan.pages[0].parent,
+            PlannedParent::Existing {
+                id: "777".to_string()
+            }
+        );
+        assert_eq!(
+            plan.pages[1].parent,
+            PlannedParent::Existing {
+                id: "777".to_string()
+            }
+        );
+
+        // Ambiguous container: both `sub.md` and `sub/index.md`:
+        let ambig = TempDir::new().unwrap();
+        write_file_in(ambig.path(), "sub.md", "# Sub A");
+        write_file_in(ambig.path(), "sub/index.md", "# Sub B");
+        let err = plan_push(None, default_options(ambig.path()))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("Ambiguous container page"),
+            "{err:#}"
+        );
+
+        // Unparented subdirectory with `.md` inside:
+        let orphan = TempDir::new().unwrap();
+        write_file_in(orphan.path(), "index.md", "# Root");
+        write_file_in(orphan.path(), "orphan/leaf.md", "# Leaf");
+        let err = plan_push(None, default_options(orphan.path()))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("contains Markdown files without a container page"),
+            "{err:#}"
+        );
+
+        // Empty directory:
+        let empty = TempDir::new().unwrap();
+        let err = plan_push(None, default_options(empty.path()))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("No Markdown (.md) files found"),
+            "{err:#}"
+        );
+
+        // Non-directory path:
+        let file_path = orphan.path().join("index.md");
+        let err = plan_push(None, default_options(&file_path))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not a directory"), "{err:#}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlinks_and_escaping_paths_are_refused() {
+        use std::os::unix::fs::symlink;
+
+        let outside = TempDir::new().unwrap();
+        write_file_in(outside.path(), "secret.md", "# Secret");
+        write_file_in(outside.path(), "secret.png", TINY_PNG);
+
+        // Symlinked `.md` file:
+        let sym_md = TempDir::new().unwrap();
+        symlink(
+            outside.path().join("secret.md"),
+            sym_md.path().join("index.md"),
+        )
+        .unwrap();
+        let err = plan_push(None, default_options(sym_md.path()))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("symbolic link"), "{err:#}");
+
+        // Symlinked `sub/index.md`:
+        let sym_sub = TempDir::new().unwrap();
+        write_file_in(sym_sub.path(), "index.md", "# Root");
+        write_file_in(sym_sub.path(), "sub/leaf.md", "# Leaf");
+        symlink(
+            outside.path().join("secret.md"),
+            sym_sub.path().join("sub/index.md"),
+        )
+        .unwrap();
+        let err = plan_push(None, default_options(sym_sub.path()))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("symbolic link"), "{err:#}");
+
+        // Symlinked local image:
+        let sym_img = TempDir::new().unwrap();
+        symlink(
+            outside.path().join("secret.png"),
+            sym_img.path().join("pic.png"),
+        )
+        .unwrap();
+        write_file_in(sym_img.path(), "index.md", "# Root\n\n![alt](pic.png)\n");
+        let err = plan_push(None, default_options(sym_img.path()))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("symbolic link"), "{err:#}");
+
+        // Image escaping `input_dir` via `..`:
+        let parent_box = TempDir::new().unwrap();
+        write_file_in(parent_box.path(), "outside.png", TINY_PNG);
+        let nested = parent_box.path().join("docs");
+        write_file_in(&nested, "index.md", "# Docs\n\n![alt](../outside.png)\n");
+        let err = plan_push(None, default_options(&nested)).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("resolves outside the pushed directory"),
+            "{err:#}"
+        );
+
+        // Relative `.md` link escaping `input_dir` via `..`:
+        let link_escape = parent_box.path().join("docs2");
+        write_file_in(
+            &link_escape,
+            "index.md",
+            "# Docs\n\nSee [Out](../outside.md).\n",
+        );
+        let err = plan_push(None, default_options(&link_escape))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("resolves outside the pushed directory"),
+            "{err:#}"
+        );
+    }
+
+    // ── Titles, frontmatter, space resolution & link/image validation ────────
+
+    #[tokio::test]
+    async fn title_resolution_precedence_and_prefix_work() {
+        let dir = TempDir::new().unwrap();
+        // 1. Frontmatter `title` wins and preserves leading H1 in body:
+        write_file_in(
+            dir.path(),
+            "fm.md",
+            "---\ntitle: Explicit Title\nstatus: draft\n---\n# Body H1\n\nParagraph.\n",
+        );
+        // 2. Leading `# H1` (even after a UTF-8 BOM) with inline formatting becomes title and is stripped:
+        write_file_in(
+            dir.path(),
+            "h1.md",
+            "\u{feff}# Heading **One** `code`\n\nBody text.\n",
+        );
+        // 3. Fallback stem when body starts with H2 or paragraph:
+        write_file_in(dir.path(), "my-guide.md", "## Section\n\nNo H1 here.\n");
+        // 4. Nested `sub/index.md` without H1 falls back to directory name `sub`:
+        write_file_in(dir.path(), "sub/index.md", "Plain body.\n");
+
+        let mut opts = default_options(dir.path());
+        opts.title_prefix = Some("i451-".to_string());
+        let plan = plan_push(None, opts).await.unwrap();
+
+        let by_path: BTreeMap<&str, &PlannedPage> =
+            plan.pages.iter().map(|p| (p.path.as_str(), p)).collect();
+        assert_eq!(by_path["fm.md"].title, "i451-Explicit Title");
+        assert_eq!(by_path["fm.md"].status, "draft");
+        assert_eq!(by_path["h1.md"].title, "i451-Heading One code");
+        assert_eq!(by_path["my-guide.md"].title, "i451-my-guide");
+        assert_eq!(by_path["sub/index.md"].title, "i451-sub");
+
+        // Verify `fm.md` kept its `# Body H1` while `h1.md` stripped its H1:
+        let fm_internal = plan
+            .internal
+            .iter()
+            .find(|p| p.parsed.discovered.rel_path == "fm.md")
+            .unwrap();
+        assert_eq!(fm_internal.parsed.raw_adf.content[0].node_type, "heading");
+        let h1_internal = plan
+            .internal
+            .iter()
+            .find(|p| p.parsed.discovered.rel_path == "h1.md")
+            .unwrap();
+        assert_eq!(h1_internal.parsed.raw_adf.content[0].node_type, "paragraph");
+    }
+
+    #[tokio::test]
+    async fn frontmatter_space_and_validation_errors_are_descriptive() {
+        // Duplicate titles (case-insensitive):
+        let dup = TempDir::new().unwrap();
+        write_file_in(dup.path(), "a.md", "# Same Title");
+        write_file_in(dup.path(), "b.md", "# same title");
+        let err = plan_push(None, default_options(dup.path()))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Duplicate page title"), "{err:#}");
+
+        // `type: jira` refused:
+        let jira_doc = TempDir::new().unwrap();
+        write_file_in(jira_doc.path(), "index.md", "---\ntype: jira\n---\n# T");
+        let err = plan_push(None, default_options(jira_doc.path()))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("type: jira"), "{err:#}");
+
+        // `type: bogus` refused:
+        let other_doc = TempDir::new().unwrap();
+        write_file_in(other_doc.path(), "index.md", "---\ntype: bogus\n---\n# T");
+        let err = plan_push(None, default_options(other_doc.path()))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("type: bogus"), "{err:#}");
+
+        // `content_type: blogpost` refused:
+        let blog_doc = TempDir::new().unwrap();
+        write_file_in(
+            blog_doc.path(),
+            "index.md",
+            "---\ntype: confluence\ncontent_type: blogpost\n---\n# Blog",
+        );
+        let err = plan_push(None, default_options(blog_doc.path()))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("blogpost"), "{err:#}");
+
+        // Unsupported status refused:
+        let bad_status = TempDir::new().unwrap();
+        write_file_in(
+            bad_status.path(),
+            "index.md",
+            "---\nstatus: archived\n---\n# T",
+        );
+        let err = plan_push(None, default_options(bad_status.path()))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("unsupported frontmatter `status"),
+            "{err:#}"
+        );
+
+        // Blank `--space`, `--parent`, and `--message` refused:
+        let ok_dir = TempDir::new().unwrap();
+        write_file_in(ok_dir.path(), "index.md", "---\n---\n# Clean");
+        let mut blank_space = default_options(ok_dir.path());
+        blank_space.space_key = Some("   ".to_string());
+        assert!(plan_push(None, blank_space)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("space key must not be blank"));
+
+        let mut blank_parent = default_options(ok_dir.path());
+        blank_parent.parent_id = Some(" ".to_string());
+        assert!(plan_push(None, blank_parent)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("parent ID must not be blank"));
+
+        let mut blank_msg = default_options(ok_dir.path());
+        blank_msg.version_message = Some("   ".to_string());
+        assert!(plan_push(None, blank_msg).await.is_err());
+
+        // Space resolution: missing, conflicting, inferred from frontmatter, inferred from manifest, override warning:
+        let mut no_space = default_options(ok_dir.path());
+        no_space.space_key = None;
+        assert!(plan_push(None, no_space.clone())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Space key is required"));
+
+        // Inferred from manifest when frontmatter omits `space_key`:
+        let mut m = BTreeMap::new();
+        m.insert(
+            "42".to_string(),
+            PushManifestEntry {
+                title: "Clean".to_string(),
+                path: "index.md".to_string(),
+                parent_id: None,
+                root: None,
+                space_key: Some("MNF".to_string()),
+                version: Some(1),
+                attachments: BTreeMap::new(),
+            },
+        );
+        write_manifest(ok_dir.path(), &m).unwrap();
+        let plan = plan_push(None, no_space).await.unwrap();
+        assert_eq!(plan.space_key, "MNF");
+
+        // Conflicting frontmatter `space_key` values across files:
+        let conflict = TempDir::new().unwrap();
+        write_file_in(conflict.path(), "a.md", "---\nspace_key: ONE\n---\n# A");
+        write_file_in(conflict.path(), "b.md", "---\nspace_key: TWO\n---\n# B");
+        let mut conflict_opts = default_options(conflict.path());
+        conflict_opts.space_key = None;
+        assert!(plan_push(None, conflict_opts)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Multiple `space_key` values"));
+
+        // Explicit `--space` overrides frontmatter with a warning:
+        let plan = plan_push(None, default_options(conflict.path()))
+            .await
+            .unwrap();
+        assert_eq!(plan.space_key, "ENG");
+        assert_eq!(plan.warnings.len(), 2);
+        assert!(plan.warnings[0].contains("overridden by explicit space"));
+    }
+
+    #[tokio::test]
+    async fn image_and_link_edge_cases_percent_encoding_and_collisions() {
+        let dir = TempDir::new().unwrap();
+        write_file_in(dir.path(), "shared/my diagram.png", TINY_PNG);
+        write_file_in(
+            dir.path(),
+            "index.md",
+            "# Home\n\n\
+             ![Encoded](shared/my%20diagram.png?cache=1#view)\n\n\
+             ![Duplicate](shared/my%20diagram.png)\n\n\
+             ![External](https://example.com/banner.png)\n\n\
+             Links: [Guide](sub/my%20guide.md#setup), [Same](#top), [PDF](spec.pdf), [Web](https://example.com).\n",
+        );
+        write_file_in(dir.path(), "sub/index.md", "# Sub Container\n");
+        write_file_in(
+            dir.path(),
+            "sub/my guide.md",
+            "---\nstatus: historical\npage_id: \"999\"\n---\n# My Guide\n\nBack to [Home](../index.md) and\n\n![Shared](../shared/my%20diagram.png)\n",
+        );
+
+        let plan = plan_push(None, default_options(dir.path())).await.unwrap();
+        assert_eq!(plan.counts.created, 3);
+        // `index.md` deduplicates the two references to `my diagram.png`, and `sub/my guide.md` uploads its own copy:
+        assert_eq!(plan.counts.attachments_uploaded, 2);
+        // Untracked file with frontmatter `page_id` emits a clear warning:
+        assert!(plan
+            .warnings
+            .iter()
+            .any(|w| w.contains("frontmatter `page_id: 999` is ignored")));
+
+        // Missing local image refused:
+        let missing_img = TempDir::new().unwrap();
+        write_file_in(
+            missing_img.path(),
+            "index.md",
+            "# Home\n\n![Missing](nope.png)\n",
+        );
+        assert!(plan_push(None, default_options(missing_img.path()))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("does not exist"));
+
+        // Directory used as image refused:
+        fs::create_dir_all(missing_img.path().join("adir.png")).unwrap();
+        write_file_in(
+            missing_img.path(),
+            "index.md",
+            "# Home\n\n![Dir](adir.png)\n",
+        );
+        assert!(plan_push(None, default_options(missing_img.path()))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("not a regular file"));
+
+        // Two different local files with the same attachment basename on one page refused:
+        let basename_clash = TempDir::new().unwrap();
+        write_file_in(basename_clash.path(), "a/pic.png", TINY_PNG);
+        write_file_in(basename_clash.path(), "b/pic.png", TINY_PNG);
+        write_file_in(
+            basename_clash.path(),
+            "index.md",
+            "# Home\n\n![One](a/pic.png)\n\n![Two](b/pic.png)\n",
+        );
+        assert!(plan_push(None, default_options(basename_clash.path()))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("same attachment filename"));
+
+        // Broken relative `.md` link refused:
+        let broken_link = TempDir::new().unwrap();
+        write_file_in(
+            broken_link.path(),
+            "index.md",
+            "# Home\n\nSee [Missing](missing.md).\n",
+        );
+        assert!(plan_push(None, default_options(broken_link.path()))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("does not match any Markdown file"));
+    }
+
+    // ── End-to-end wiremock push, two-pass links/images & idempotent re-push ─
+
+    #[tokio::test]
+    async fn single_pass_push_creates_pages_without_put_when_no_images_or_forward_links() {
+        let server = MockServer::start().await;
+        mount_space(&server, "ENG", "100").await;
+        mount_free_titles(&server, "100").await;
+
+        let counter = Arc::new(AtomicUsize::new(0));
+        Mock::given(method("POST"))
+            .and(path("/wiki/api/v2/pages"))
+            .respond_with(SequentialPageCreator {
+                counter: Arc::clone(&counter),
+                space_id: "100".to_string(),
+            })
+            .mount(&server)
+            .await;
+
+        let dir = TempDir::new().unwrap();
+        write_file_in(dir.path(), "index.md", "# Root Page\n\nWelcome.\n");
+        // Backward link to `index.md` is already resolved during Pass 1!
+        write_file_in(
+            dir.path(),
+            "child.md",
+            "# Child Page\n\nBack to [Root](index.md#top).\n",
+        );
+
+        let api = test_api(&server);
+        let plan = plan_push(Some(&api), default_options(dir.path()))
+            .await
+            .unwrap();
+        assert!(plan.has_changes());
+        assert_eq!(plan.counts.created, 2);
+
+        let mut events = Vec::new();
+        let report = apply_push(&api, plan, |ev| events.push(ev.clone()))
+            .await
+            .unwrap();
+        assert_eq!(report.created_ids, vec!["1001", "1002"]);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].outcome, "created");
+        assert_eq!(events[1].outcome, "created");
+
+        // Verify 0 PUT requests were needed!
+        let requests = server.received_requests().await.unwrap();
+        assert!(requests.iter().all(|r| r.method.as_str() != "PUT"));
+        let posts: Vec<&Request> = requests
+            .iter()
+            .filter(|r| r.method.as_str() == "POST" && r.url.path() == "/wiki/api/v2/pages")
+            .collect();
+        assert_eq!(posts.len(), 2);
+        let child_post: Value = serde_json::from_slice(&posts[1].body).unwrap();
+        assert_eq!(child_post["parentId"], "1001");
+        let child_adf_str = child_post["body"]["value"].as_str().unwrap();
+        assert!(
+            child_adf_str.contains(&format!("{}/wiki/spaces/ENG/pages/1001#top", server.uri())),
+            "{child_adf_str}"
+        );
+
+        let manifest = read_manifest(dir.path()).unwrap();
+        assert_eq!(manifest["1001"].path, "index.md");
+        assert_eq!(manifest["1002"].parent_id.as_deref(), Some("1001"));
+    }
+
+    #[tokio::test]
+    async fn two_pass_push_uploads_images_rewrites_forward_links_and_repushes_idempotently() {
+        let server = MockServer::start().await;
+        mount_space(&server, "ENG", "100").await;
+        mount_free_titles(&server, "100").await;
+
+        let counter = Arc::new(AtomicUsize::new(0));
+        Mock::given(method("POST"))
+            .and(path("/wiki/api/v2/pages"))
+            .respond_with(SequentialPageCreator {
+                counter: Arc::clone(&counter),
+                space_id: "100".to_string(),
+            })
+            .mount(&server)
+            .await;
+
+        // `upload_attachment` checks existing attachments first via v2, then POSTs multipart to v1.
+        // Return NO `extensions.fileId` on the upload response so `lookup_file_id` fallback is exercised too!
+        let file_uuid = "22222222-3333-4444-5555-666666666666";
+        let uploaded = Arc::new(AtomicUsize::new(0));
+        let uploaded_for_list = Arc::clone(&uploaded);
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/1001/attachments"))
+            .respond_with(move |_: &Request| {
+                if uploaded_for_list.load(Ordering::SeqCst) == 0 {
+                    ResponseTemplate::new(200).set_body_json(json!({"results": []}))
+                } else {
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "results": [{
+                            "id": "att900",
+                            "title": "chart.png",
+                            "fileId": file_uuid,
+                            "version": { "number": 1 }
+                        }]
+                    }))
+                }
+            })
+            .mount(&server)
+            .await;
+
+        let uploaded_for_post = Arc::clone(&uploaded);
+        Mock::given(method("POST"))
+            .and(path("/wiki/rest/api/content/1001/child/attachment"))
+            .respond_with(move |_: &Request| {
+                uploaded_for_post.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "results": [{
+                        "id": "att900",
+                        "title": "chart.png",
+                        "version": { "number": 1 }
+                    }]
+                }))
+            })
+            .mount(&server)
+            .await;
+
+        // Track the latest ADF written via PUT to page 1001 so the subsequent idempotent re-push reads it back!
+        let stored_1001: Arc<std::sync::Mutex<Value>> = Arc::new(std::sync::Mutex::new(
+            json!({"version": 1, "type": "doc", "content": []}),
+        ));
+        let stored_1001_get = Arc::clone(&stored_1001);
+        let version_1001 = Arc::new(AtomicUsize::new(1));
+        let version_1001_get = Arc::clone(&version_1001);
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/1001"))
+            .respond_with(move |_: &Request| {
+                let adf = stored_1001_get.lock().unwrap().clone();
+                let ver = version_1001_get.load(Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "id": "1001",
+                    "title": "Overview",
+                    "status": "current",
+                    "spaceId": "100",
+                    "version": { "number": ver },
+                    "body": {
+                        "atlas_doc_format": {
+                            "value": serde_json::to_string(&adf).unwrap()
+                        }
+                    }
+                }))
+            })
+            .mount(&server)
+            .await;
+
+        let stored_1001_put = Arc::clone(&stored_1001);
+        let version_1001_put = Arc::clone(&version_1001);
+        Mock::given(method("PUT"))
+            .and(path("/wiki/api/v2/pages/1001"))
+            .respond_with(move |req: &Request| {
+                let payload: Value = serde_json::from_slice(&req.body).unwrap();
+                // Simulate Confluence Cloud server-side normalization on save:
+                // 1) inserting `/Details` before `#sec` on `/pages/1002#sec`
+                // 2) populating `width`/`widthType`/`height` on un-sized `file` media.
+                let mutated_str = payload["body"]["value"]
+                    .as_str()
+                    .unwrap()
+                    .replace("/pages/1002#sec", "/pages/1002/Details#sec");
+                let mut adf_val: Value = serde_json::from_str(&mutated_str).unwrap();
+                if let Some(bq) = adf_val["content"].as_array_mut().and_then(|c| c.get_mut(1)) {
+                    if let Some(ms) = bq["content"].as_array_mut().and_then(|c| c.get_mut(0)) {
+                        ms["attrs"]["width"] = json!(1);
+                        ms["attrs"]["widthType"] = json!("pixel");
+                        if let Some(m) = ms["content"].as_array_mut().and_then(|c| c.get_mut(0)) {
+                            m["attrs"]["width"] = json!(1);
+                            m["attrs"]["height"] = json!(1);
+                        }
+                    }
+                }
+                *stored_1001_put.lock().unwrap() = adf_val;
+                let next_ver = payload["version"]["number"].as_u64().unwrap() as usize;
+                version_1001_put.store(next_ver, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "id": "1001",
+                    "version": { "number": next_ver }
+                }))
+            })
+            .mount(&server)
+            .await;
+
+        // Adjust 1002's stored body to match filled localIds:
+        let mut doc_1002 = markdown_to_adf("Detailed section.\n").unwrap();
+        fill_missing_local_ids(&mut doc_1002);
+        mount_existing_page(
+            &server,
+            "1002",
+            "100",
+            "Details",
+            "current",
+            1,
+            Some("1001"),
+            serde_json::to_value(&doc_1002).unwrap(),
+        )
+        .await;
+
+        let dir = TempDir::new().unwrap();
+        write_file_in(dir.path(), "assets/chart.png", TINY_PNG);
+        // Include a local image inside a blockquote so `strip_local_media_and_rewrite_links`
+        // also exercises the empty-container paragraph safeguard in Pass 1!
+        write_file_in(
+            dir.path(),
+            "index.md",
+            "# Overview\n\nSee [Details](sub/index.md#sec).\n\n> ![Chart](assets/chart.png)\n",
+        );
+        write_file_in(
+            dir.path(),
+            "sub/index.md",
+            "# Details\n\nDetailed section.\n",
+        );
+
+        let api = test_api(&server);
+        let plan = plan_push(Some(&api), default_options(dir.path()))
+            .await
+            .unwrap();
+        assert_eq!(plan.counts.created, 2);
+        assert_eq!(plan.counts.attachments_uploaded, 1);
+
+        let report = apply_push(&api, plan, |_| {}).await.unwrap();
+        assert_eq!(report.counts.created, 2);
+        assert_eq!(report.counts.attachments_uploaded, 1);
+        assert_eq!(report.pages[0].version, Some(2));
+        assert_eq!(report.pages[0].attachments_uploaded, vec!["chart.png"]);
+
+        let final_1001 = serde_json::to_string(&*stored_1001.lock().unwrap()).unwrap();
+        assert!(final_1001.contains(file_uuid), "{final_1001}");
+        assert!(final_1001.contains("contentId-1001"), "{final_1001}");
+        assert!(
+            final_1001.contains(&format!(
+                "{}/wiki/spaces/ENG/pages/1002/Details#sec",
+                server.uri()
+            )),
+            "{final_1001}"
+        );
+
+        // Now run a second push on the exact same directory: must be 100% idempotent!
+        let req_count_before = server.received_requests().await.unwrap().len();
+        let replan = plan_push(Some(&api), default_options(dir.path()))
+            .await
+            .unwrap();
+        assert!(
+            !replan.has_changes(),
+            "expected 0 changes: {:?}",
+            replan.pages
+        );
+        assert_eq!(replan.counts.unchanged, 2);
+        assert_eq!(replan.counts.created, 0);
+        assert_eq!(replan.counts.updated, 0);
+
+        let rereport = apply_push(&api, replan, |_| {}).await.unwrap();
+        assert_eq!(rereport.counts.unchanged, 2);
+        let after_reqs = server.received_requests().await.unwrap();
+        for req in &after_reqs[req_count_before..] {
+            assert_eq!(
+                req.method.as_str(),
+                "GET",
+                "unexpected mutation on idempotent re-push: {} {}",
+                req.method,
+                req.url
+            );
+        }
+    }
+
+    // ── Updates, attachment updates, safety guards & conflicts ───────────────
+
+    #[tokio::test]
+    async fn update_existing_page_diffs_renames_updates_attachment_and_skips_redundant_put() {
+        let server = MockServer::start().await;
+        mount_space(&server, "ENG", "100").await;
+        mount_free_titles(&server, "100").await;
+
+        let file_uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let dir = TempDir::new().unwrap();
+        write_file_in(dir.path(), "chart.png", TINY_PNG);
+        write_file_in(
+            dir.path(),
+            "index.md",
+            "# Renamed Title\n\nUpdated paragraph.\n\n![Chart](chart.png)\n",
+        );
+
+        let mut manifest = BTreeMap::new();
+        manifest.insert(
+            "500".to_string(),
+            PushManifestEntry {
+                title: "Old Title".to_string(),
+                path: "index.md".to_string(),
+                parent_id: None,
+                root: Some(json!({"id": "500"})),
+                space_key: Some("ENG".to_string()),
+                version: Some(4),
+                attachments: BTreeMap::from([(
+                    "chart.png".to_string(),
+                    ManifestAttachment {
+                        id: "att50".to_string(),
+                        file_id: Some(file_uuid.to_string()),
+                        sha256: "sha256:0000".to_string(), // differs -> triggers attachment update!
+                    },
+                )]),
+            },
+        );
+        // Also include an orphaned manifest entry to verify the non-destructive warning:
+        manifest.insert(
+            "501".to_string(),
+            PushManifestEntry {
+                title: "Removed Locally".to_string(),
+                path: "removed.md".to_string(),
+                parent_id: Some("500".to_string()),
+                root: None,
+                space_key: Some("ENG".to_string()),
+                version: Some(1),
+                attachments: BTreeMap::new(),
+            },
+        );
+        write_manifest(dir.path(), &manifest).unwrap();
+
+        let old_doc = markdown_to_adf("Old paragraph.\n").unwrap();
+        mount_existing_page(
+            &server,
+            "500",
+            "100",
+            "Old Title",
+            "current",
+            4,
+            None,
+            serde_json::to_value(old_doc).unwrap(),
+        )
+        .await;
+
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/500/attachments"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "results": [{
+                    "id": "att50",
+                    "title": "chart.png",
+                    "fileId": file_uuid,
+                    "status": "current",
+                    "pageId": "500",
+                    "version": { "number": 1 }
+                }]
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/attachments/att50"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "att50",
+                "title": "chart.png",
+                "fileId": file_uuid,
+                "status": "current",
+                "pageId": "500",
+                "version": { "number": 1 }
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path(
+                "/wiki/rest/api/content/500/child/attachment/att50/data",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "att50",
+                "title": "chart.png",
+                "extensions": { "fileId": file_uuid },
+                "version": { "number": 2 }
+            })))
+            .mount(&server)
+            .await;
+
+        // Respond on PUT with same version `4` so we also exercise the no-new-version `kept` warning!
+        Mock::given(method("PUT"))
+            .and(path("/wiki/api/v2/pages/500"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "500",
+                "version": { "number": 4 }
+            })))
+            .mount(&server)
+            .await;
+
+        let api = test_api(&server);
+        let mut opts = default_options(dir.path());
+        opts.version_message = Some("Sync docs".to_string());
+
+        // Also check offline dry-run planning on an existing page with updated attachment + rename:
+        let offline_plan = plan_push(None, opts.clone()).await.unwrap();
+        assert_eq!(offline_plan.counts.updated, 1);
+        assert_eq!(offline_plan.counts.attachments_updated, 1);
+        assert!(apply_push(&api, offline_plan, |_| {})
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("offline push plan"));
+
+        let plan = plan_push(Some(&api), opts).await.unwrap();
+        assert!(plan
+            .warnings
+            .iter()
+            .any(|w| w.contains("removed.md") && w.contains("left untouched")));
+        match &plan.pages[0].action {
+            PlannedPageAction::Update {
+                title_from,
+                diff,
+                attachments_to_update,
+                ..
+            } => {
+                assert_eq!(title_from.as_deref(), Some("Old Title"));
+                assert_eq!(attachments_to_update, &vec!["chart.png".to_string()]);
+                let d = diff.as_deref().unwrap();
+                assert!(
+                    d.contains("-Old paragraph.") && d.contains("+Updated paragraph."),
+                    "{d}"
+                );
+            }
+            other => panic!("expected Update, got {other:?}"),
+        }
+
+        let report = apply_push(&api, plan, |_| {}).await.unwrap();
+        assert_eq!(report.counts.updated, 1);
+        assert_eq!(report.counts.attachments_updated, 1);
+        assert!(report
+            .warnings
+            .iter()
+            .any(|w| w.contains("without creating a new version")));
+        let saved = read_manifest(dir.path()).unwrap();
+        assert_eq!(saved["500"].root, Some(json!({"id": "500"})));
+        assert!(saved.contains_key("501")); // orphaned entry preserved!
+    }
+
+    #[tokio::test]
+    async fn safety_guards_refuse_conflicts_drafts_detached_comments_media_and_server_dc() {
+        // 1. Server/DC PAT client is refused upfront:
+        let server = MockServer::start().await;
+        let pat_client = AtlassianClient::from_credentials(&AtlassianCredentials {
+            instance_url: server.uri(),
+            auth: AtlassianAuth::Bearer {
+                token: "pat-token".into(),
+            },
+        })
+        .unwrap();
+        let pat_api = ConfluenceApi::new(pat_client);
+        let dir = TempDir::new().unwrap();
+        write_file_in(dir.path(), "index.md", "# Title\n\nHello.\n");
+        assert!(plan_push(Some(&pat_api), default_options(dir.path()))
+            .await
+            .is_err());
+
+        mount_space(&server, "ENG", "100").await;
+        let api = test_api(&server);
+
+        // 2. Title collision with an existing external page on new page:
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/spaces/100/pages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "results": [{"id": "9999", "title": "Title", "status": "current"}]
+            })))
+            .mount(&server)
+            .await;
+        let err = plan_push(Some(&api), default_options(dir.path()))
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("9999"), "{err:#}");
+
+        // 3. Version conflict, live doc digest conflict, editor draft, inline comment, unknown media, cross-space, cross-site:
+        let s2 = MockServer::start().await;
+        mount_space(&s2, "ENG", "100").await;
+        mount_free_titles(&s2, "100").await;
+        let api2 = test_api(&s2);
+
+        let tracked_dir = TempDir::new().unwrap();
+        write_file_in(
+            tracked_dir.path(),
+            "index.md",
+            "# Page\n\nReplacement text.\n",
+        );
+        let mut manifest = BTreeMap::new();
+        manifest.insert(
+            "600".to_string(),
+            PushManifestEntry {
+                title: "Page".to_string(),
+                path: "index.md".to_string(),
+                parent_id: None,
+                root: None,
+                space_key: Some("ENG".to_string()),
+                version: Some(1),
+                attachments: BTreeMap::new(),
+            },
+        );
+        write_manifest(tracked_dir.path(), &manifest).unwrap();
+
+        // Remote is at version 3, carrying an open inline comment annotation AND an unpublished editor draft!
+        let annotated_adf = json!({
+            "version": 1,
+            "type": "doc",
+            "content": [{
+                "type": "paragraph",
+                "content": [{
+                    "type": "text",
+                    "text": "Original highlighted phrase",
+                    "marks": [{
+                        "type": "annotation",
+                        "attrs": {
+                            "id": "marker-1",
+                            "annotationType": "inlineComment"
+                        }
+                    }]
+                }]
+            }]
+        });
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/600"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "600",
+                "title": "Page",
+                "status": "current",
+                "spaceId": "100",
+                "parentId": "888",
+                "version": { "number": 3 },
+                "body": {
+                    "atlas_doc_format": {
+                        "value": serde_json::to_string(&annotated_adf).unwrap()
+                    }
+                }
+            })))
+            .mount(&s2)
+            .await;
+
+        // Higher-priority mock for `get-draft=true` returning an unpublished draft:
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/600"))
+            .and(query_param("get-draft", "true"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "600",
+                "title": "Unpublished Draft Title",
+                "status": "draft",
+                "spaceId": "100",
+                "body": {
+                    "atlas_doc_format": {
+                        "value": "{\"version\":1,\"type\":\"doc\",\"content\":[]}"
+                    }
+                }
+            })))
+            .with_priority(1)
+            .mount(&s2)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/600/inline-comments"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "results": [{
+                    "id": "c1",
+                    "status": "current",
+                    "resolutionStatus": "open",
+                    "properties": {
+                        "inlineMarkerRef": "marker-1",
+                        "inlineOriginalSelection": "Original highlighted phrase"
+                    }
+                }]
+            })))
+            .mount(&s2)
+            .await;
+
+        // Version conflict refused first:
+        let mut opts = default_options(tracked_dir.path());
+        opts.parent_id = Some("777".to_string());
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/777"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "777",
+                "title": "Parent",
+                "status": "current",
+                "spaceId": "100"
+            })))
+            .mount(&s2)
+            .await;
+        let err = plan_push(Some(&api2), opts.clone()).await.unwrap_err();
+        assert!(format!("{err:#}").contains("version conflict"), "{err:#}");
+
+        // With `ignore_version: true`, open inline comment detachment is refused next:
+        opts.ignore_version = true;
+        let err = plan_push(Some(&api2), opts.clone()).await.unwrap_err();
+        assert!(format!("{err:#}").contains("--detach-comments"), "{err:#}");
+
+        // With `detach_comments: true`, unpublished editor draft is refused next:
+        opts.detach_comments = true;
+        let err = plan_push(Some(&api2), opts.clone()).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("--overwrite-editor-draft"),
+            "{err:#}"
+        );
+
+        // With `overwrite_editor_draft: true`, all three emit warnings and plan succeeds!
+        opts.overwrite_editor_draft = true;
+        let plan = plan_push(Some(&api2), opts.clone()).await.unwrap();
+        assert_eq!(plan.counts.updated, 1);
+        assert!(plan
+            .warnings
+            .iter()
+            .any(|w| w.contains("overwriting version 3")));
+        assert!(plan.warnings.iter().any(|w| w.contains("has parent 888")));
+
+        // `UNKNOWN_MEDIA_ID` refused without `unlink_media`, allowed with `unlink_media: true`:
+        write_file_in(
+            tracked_dir.path(),
+            "index.md",
+            "# Page\n\n![broken](){id=UNKNOWN_MEDIA_ID collection=\"\"}\n",
+        );
+        let err = plan_push(Some(&api2), opts.clone()).await.unwrap_err();
+        assert!(format!("{err:#}").contains("--unlink-media"), "{err:#}");
+        opts.unlink_media = true;
+        let plan = plan_push(Some(&api2), opts).await.unwrap();
+        assert_eq!(plan.counts.updated, 1);
+    }
+
+    #[tokio::test]
+    async fn live_doc_digest_cross_site_cross_space_and_status_mismatch_checks() {
+        let server = MockServer::start().await;
+        mount_space(&server, "ENG", "100").await;
+        mount_space(&server, "OTHER", "200").await;
+        mount_free_titles(&server, "100").await;
+        let api = test_api(&server);
+
+        // 1. Cross-site `instance` on tracked page refused:
+        let dir = TempDir::new().unwrap();
+        write_file_in(
+            dir.path(),
+            "index.md",
+            "---\ninstance: https://other-site.atlassian.net\npage_id: \"700\"\n---\n# T\n",
+        );
+        let mut m = BTreeMap::new();
+        m.insert(
+            "700".to_string(),
+            PushManifestEntry {
+                title: "T".to_string(),
+                path: "index.md".to_string(),
+                parent_id: None,
+                root: None,
+                space_key: Some("ENG".to_string()),
+                version: None,
+                attachments: BTreeMap::new(),
+            },
+        );
+        write_manifest(dir.path(), &m).unwrap();
+        assert!(plan_push(Some(&api), default_options(dir.path()))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("does not match target site"));
+
+        // 2. Frontmatter `page_id` disagreeing with `manifest.json` refused:
+        write_file_in(dir.path(), "index.md", "---\npage_id: \"999\"\n---\n# T\n");
+        assert!(plan_push(Some(&api), default_options(dir.path()))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("disagrees with manifest.json"));
+
+        // 3. Live doc `digest` mismatch refused without `ignore_version`:
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/700"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "700",
+                "title": "T",
+                "status": "current",
+                "subtype": "live",
+                "spaceId": "100",
+                "version": { "number": 1 },
+                "body": {
+                    "atlas_doc_format": {
+                        "value": "{\"version\":1,\"type\":\"doc\",\"content\":[]}"
+                    }
+                }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/700/inline-comments"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"results": []})))
+            .mount(&server)
+            .await;
+
+        write_file_in(
+            dir.path(),
+            "index.md",
+            "---\ndigest: stale-digest\n---\n# T\n\nBody.\n",
+        );
+        let err = plan_push(Some(&api), default_options(dir.path()))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("live doc 700 has changed"),
+            "{err:#}"
+        );
+
+        let mut ignore = default_options(dir.path());
+        ignore.ignore_version = true;
+        let plan = plan_push(Some(&api), ignore).await.unwrap();
+        assert!(plan
+            .warnings
+            .iter()
+            .any(|w| w.contains("overwriting live doc 700")));
+
+        // 4. Existing page `status` mismatch refused:
+        write_file_in(
+            dir.path(),
+            "index.md",
+            "---\nstatus: draft\n---\n# T\n\nBody.\n",
+        );
+        assert!(plan_push(Some(&api), default_options(dir.path()))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("does not change an existing page's status"));
+
+        // 5. Cross-space tracked page refused:
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/701"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "701",
+                "title": "Other Space Page",
+                "status": "current",
+                "spaceId": "200",
+                "version": { "number": 1 },
+                "body": {
+                    "atlas_doc_format": {
+                        "value": "{\"version\":1,\"type\":\"doc\",\"content\":[]}"
+                    }
+                }
+            })))
+            .mount(&server)
+            .await;
+        m.clear();
+        m.insert(
+            "701".to_string(),
+            PushManifestEntry {
+                title: "Other Space Page".to_string(),
+                path: "index.md".to_string(),
+                parent_id: None,
+                root: None,
+                space_key: Some("ENG".to_string()),
+                version: Some(1),
+                attachments: BTreeMap::new(),
+            },
+        );
+        write_manifest(dir.path(), &m).unwrap();
+        write_file_in(dir.path(), "index.md", "# Other Space Page\n");
+        assert!(plan_push(Some(&api), default_options(dir.path()))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("is in space OTHER, not ENG"));
+    }
+
+    // ── Cancellation & mid-run partial manifest persistence ──────────────────
+
+    #[tokio::test]
+    async fn cancellation_before_and_during_push_saves_completed_work_to_manifest() {
+        let server = MockServer::start().await;
+        mount_space(&server, "ENG", "100").await;
+        mount_free_titles(&server, "100").await;
+        let api = test_api(&server);
+
+        let dir = TempDir::new().unwrap();
+        write_file_in(dir.path(), "a.md", "# Page A\n\nFirst.\n");
+        write_file_in(dir.path(), "b.md", "# Page B\n\nSecond.\n");
+
+        // 1. Pre-cancelled before Pass 1 sends anything -> `NOTHING_SUBMITTED` & no manifest written:
+        let plan_before = plan_push(Some(&api), default_options(dir.path()))
+            .await
+            .unwrap();
+        let err = interrupt::scope(cancelled(), apply_push(&api, plan_before, |_| {}))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("cancelled before anything was submitted"),
+            "{err:#}"
+        );
+        assert!(!dir.path().join(MANIFEST_FILE).exists());
+
+        // 2. Cancelled right as the first page creation responds -> Page A is saved in `manifest.json`!
+        let token = CancellationToken::new();
+        let cancel_on_first = crate::atlassian::interrupt::test_support::CancelOnRequest {
+            token: token.clone(),
+            response: ResponseTemplate::new(200).set_body_json(json!({
+                "id": "1001",
+                "title": "Page A",
+                "status": "current",
+                "spaceId": "100",
+                "version": { "number": 1 }
+            })),
+        };
+        Mock::given(method("POST"))
+            .and(path("/wiki/api/v2/pages"))
+            .respond_with(cancel_on_first)
+            .mount(&server)
+            .await;
+
+        let plan_mid = plan_push(Some(&api), default_options(dir.path()))
+            .await
+            .unwrap();
+        let err = interrupt::scope(token, apply_push(&api, plan_mid, |_| {}))
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("Created: 1001"), "{msg}");
+        assert!(msg.contains("records the completed changes"), "{msg}");
+
+        let partial = read_manifest(dir.path()).unwrap();
+        assert_eq!(partial.len(), 1);
+        assert_eq!(partial["1001"].path, "a.md");
+    }
+}

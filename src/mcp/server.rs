@@ -65,6 +65,7 @@ impl JiraiyaServer {
             + Self::confluence_space_tool_router()
             + Self::confluence_state_tool_router()
             + Self::confluence_bulk_tool_router()
+            + Self::confluence_push_tool_router()
             + Self::confluence_template_tool_router()
             + Self::patch_tool_router()
             + Self::atlassian_tool_router()
@@ -1284,6 +1285,7 @@ mod tests {
             "confluence_restore",
             "confluence_move",
             "confluence_download",
+            "confluence_push",
             "confluence_blog_list",
             "confluence_blog_read",
             "confluence_blog_read_to_file",

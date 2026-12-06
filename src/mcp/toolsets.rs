@@ -280,6 +280,7 @@ pub const TOOLSETS: &[Toolset] = &[
             "confluence_compare",
             "confluence_compare_section",
             "confluence_download",
+            "confluence_push",
         ],
     },
     Toolset {

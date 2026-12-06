@@ -129,6 +129,7 @@ Commands:
   attachment   Manages attachments on Confluence pages
   folder       Creates, reads, deletes and restores Confluence folders
   download     Recursively downloads a Confluence page tree, or a blog post (mirrors the `confluence_download` MCP tool)
+  push         Publishes a local Markdown folder as a Confluence page tree (mirrors the `confluence_push` MCP tool)
   children     Lists child pages of a Confluence page or top-level pages in a space (mirrors the `confluence_children` MCP tool)
   history      Lists version history (metadata) for a Confluence page or blog post (mirrors the `confluence_history` MCP tool)
   compare      Compares two versions of a Confluence page or blog post (structural diff)
@@ -1498,6 +1499,31 @@ Options:
       --force    Skips the confirmation prompt
       --dry-run  Prints what would be published without publishing it. Reads the page and looks its title up in the space
   -h, --help     Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya confluence push - Publishes a local Markdown folder as a Confluence page tree (mirrors the `confluence_push` MCP tool)
+
+Publishes a local Markdown folder as a Confluence page tree (mirrors the `confluence_push` MCP tool)
+
+Usage: push [OPTIONS] [DIR]
+
+Arguments:
+  [DIR]  Local directory containing Markdown (`.md`) files to publish [default: .]
+
+Options:
+      --space <SPACE>           Space key (e.g., "ENG"). Overrides frontmatter and `manifest.json`; required when neither gives a space key. Also takes a URL in the space
+      --parent <PARENT>         ID of the Confluence page or folder to place top-level pages of `DIR` under. Also takes its URL
+      --title-prefix <PREFIX>   Prepends PREFIX to every page's resolved title
+      --message <TEXT>          Version message stored on pages updated during this push, shown by `confluence history`. Unchanged pages are skipped
+      --ignore-version          Overwrites existing pages even when their Confluence version has moved past the version recorded in `manifest.json` or frontmatter
+      --detach-comments         Updates a page even when the new body drops the highlight of open inline comments, detaching them from the text
+      --overwrite-editor-draft  Updates a published page even when its draft in the Confluence editor differs from the published page, discarding unpublished changes
+      --unlink-media            Allows bodies holding media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`) or cross-page stored file media on new pages
+      --force                   Skips the confirmation prompt
+      --dry-run                 Validates the folder, checks Confluence, and shows planned creates, attachment uploads/updates, and unified JFM diffs without writing
+  -h, --help                    Print help (see more with '--help')
 
 
 ================================================================================
