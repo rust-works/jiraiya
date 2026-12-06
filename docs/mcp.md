@@ -317,7 +317,7 @@ Every tool is in at least one toolset.
 
 | Toolset                   | Tools | What they do                                                                                                           |
 |---------------------------|-------|------------------------------------------------------------------------------------------------------------------------|
-| `jira-core`               | 26    | Read, search, create, write, edit, assign, transition, comment on, label, delete and check permissions on issues       |
+| `jira-core`               | 28    | Read, search, pick, create, write, edit, assign, transition, comment on, label, delete and check permissions on issues |
 | `jira-jql`                | 4     | Check JQL queries and look up their fields, functions and values                                                       |
 | `jira-properties`         | 4     | Entity properties on issues, projects, comments and users                                                              |
 | `jira-users`              | 5     | Find Jira users, groups and who can be assigned                                                                        |
@@ -362,7 +362,7 @@ description ends with a `Mirrors \`jiraiya <subcommand>\`` reference, and each
 corresponding CLI subcommand's `--help` names its tool, following
 [STYLE-0029](STYLE_GUIDE.md#style-0029-mcp-tool--parameter-description-checklist).
 
-### Jira: core (24 tools)
+### Jira: core (25 tools)
 
 | Tool                   | Purpose                                                                                                                                                                                                                                                                                                       |
 |------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -370,6 +370,7 @@ corresponding CLI subcommand's `--help` names its tool, following
 | `jira_read_to_file`    | `jira_read` into a local file (`output_file`, with `overwrite`); returns a summary. See [`*_to_file` tools](#_to_file-tools).                                                                                                                                                                                 |
 | `jira_read_many`       | Fetch several issues by key or ID in one call (Jira Cloud's bulk read): `{key, content}` each, `content` as `jira_read` returns it, or `{key, error}` for a key not found or not visible. Takes `jira_read`'s `format`, `fields` and `all_fields`.                                                            |
 | `jira_search`          | JQL search. Pass raw `jql`, or the `project` / `assignee` / `status` filters (AND-ed), not both, or a saved filter's `filter_id` on its own. `has_more` says the limit cut the results. `fields` adds fields to each issue; `count: true` returns a count.                                                    |
+| `jira_pick`            | Issue picker suggestions from partial text or an issue key (or recent history when `query` is omitted), grouped into sections. Optional `current_jql`, `project` (key or ID), `current_issue_key`, `show_sub_tasks`, `show_sub_task_parent`. Jira Cloud only.                                                 |
 | `jira_create`          | Create an issue. `custom_fields` takes a `{name-or-id: value}` map resolved against the create screen.                                                                                                                                                                                                        |
 | `jira_clone`           | Clone an issue: the fields its create screen accepts (each one not copied is warned of), a `Cloners` link and, if asked, sub-tasks (`subtask_type`, `subtask_custom_fields`), links, attachments.                                                                                                             |
 | `jira_bulk_create`     | Create many issues and link them in one call. See [Bulk create](#bulk-create-jira_bulk_create).                                                                                                                                                                                                               |
@@ -396,7 +397,7 @@ the query with Jira's JQL parser first, so a query that names an unknown field,
 project or value is an error with Jira's message (`Jira rejected the JQL query:
 ...`), not an empty result. See [Searching](user-guide.md#searching).
 
-### Jira: everything else (103 tools)
+### Jira: everything else (104 tools)
 
 | Family      | Tools                                                                                                                                                                                                                                                                      |
 |-------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -413,7 +414,7 @@ project or value is an error with Jira's message (`Jira rejected the JQL query:
 | Sprints     | `jira_sprint_list` (`total`, `has_more`), `jira_sprint_read`, `jira_sprint_issues` (`fields` as for boards), `jira_sprint_add`, `jira_sprint_create`, `jira_sprint_update`, `jira_sprint_delete`                                                                           |
 | Backlog     | `jira_backlog_add` (out of sprints, or to a board's backlog), `jira_issue_rank` (before or after an issue)                                                                                                                                                                 |
 | Links       | `jira_link_list`, `jira_link_types`, `jira_link_create`, `jira_link_parent`, `jira_link_remove`, `jira_link_remote_list`, `jira_link_remote_create`, `jira_link_remote_delete`                                                                                             |
-| Labels      | `jira_label_add`, `jira_label_remove` (incremental; report what changed and what was already so)                                                                                                                                                                           |
+| Labels      | `jira_label_list` (site labels on Jira Cloud, optional `search`, `limit`, `total`, `has_more`), `jira_label_add`, `jira_label_remove` (incremental; report what changed and what was already so)                                                                           |
 | History     | `jira_changelog` (one issue), `jira_changelog_many` (several: `{key, entries}` or `{key, error}` each; Jira Cloud's bulk changelog read, times in UTC)                                                                                                                     |
 | Attachments | `jira_attachment_list`, `jira_attachment_upload`, `jira_attachment_download`, `jira_attachment_images`, `jira_attachment_delete`                                                                                                                                           |
 | Watchers    | `jira_watcher_list`, `jira_watcher_add`, `jira_watcher_remove`                                                                                                                                                                                                             |

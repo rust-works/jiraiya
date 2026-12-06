@@ -830,6 +830,23 @@ input); plain strings must be JSON-quoted (for example `'"hello"'`). Pass
 `property delete` prompts for confirmation unless `--force` is passed, and
 supports `--dry-run`.
 
+### Picking issues
+
+`jira pick` calls Jira Cloud's issue picker (`GET /rest/api/3/issue/picker`) to
+suggest issues from partial text or a key, grouped into sections (such as
+History Search and Current Search):
+
+```bash
+jiraiya jira pick "login bug"
+jiraiya jira pick --project PROJ --jql 'status != Done' "auth"
+jiraiya jira pick --exclude-issue PROJ-12 --no-subtasks
+jiraiya jira pick -o yaml
+```
+
+Omit the query to see recent history suggestions. `--project` accepts a project
+key (resolved to its numeric ID) or a numeric project ID. Jira Cloud only;
+mirrors the `jira_pick` MCP tool.
+
 ### Writing JQL
 
 ```bash
@@ -1969,14 +1986,20 @@ rather than `Added remote link`. An update replaces every field of the link: a
 
 ### Labels, components and versions
 
-`jira label` adds and removes single labels and leaves the others alone:
+`jira label` lists labels across a Jira Cloud site and adds or removes single
+labels on an issue, leaving the issue's other labels alone:
 
 ```bash
+jiraiya jira label list
+jiraiya jira label list --search back --limit 20
+jiraiya jira label list --limit 0 -o plain
 jiraiya jira label add PROJ-123 --labels backend,urgent
 jiraiya jira label remove PROJ-123 --labels stale
 ```
 
-Both read the issue's labels first, to report what changed. `label add`
+`label list` pages `GET /rest/api/3/label` (Jira Cloud only; mirrors
+`jira_label_list`), defaults to 50 labels (`--limit 0` for all), and supports
+case-insensitive substring filtering via `--search`. Both `label add` and `label remove` read the issue's labels first, to report what changed. `label add`
 reports the labels it added and those already on the issue, and refuses a label
 containing a space, which Jira rejects. `label remove` asks about only the
 labels the issue has, and names those it does not have; when it has none of
@@ -2384,8 +2407,8 @@ These are refused until each gets its Server/Data Center form:
   `worklog edit`.
 - **Cloud-only endpoints**: `read` with several keys (MCP `jira_read_many`),
   `activity` / `standup` (MCP `atlassian_activity`), `epic progress` (MCP
-  `jira_epic_progress`), `permissions`, `field options`, `jql check`,
-  `filter list` and
+  `jira_epic_progress`), `permissions`, `pick` (MCP `jira_pick`), `label list`
+  (MCP `jira_label_list`), `field options`, `jql check`, `filter list` and
   `filter list --mine` (Server and Data Center list only favourite filters:
   use `--favourite`), `dashboard` (`list`, `show` and `gadgets`), `group`
   (`search` and `members`), `project roles` and `project role`, `move` and every
