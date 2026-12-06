@@ -146,6 +146,12 @@ pub struct EditMetaField {
     /// [`crate::atlassian::custom_fields`]. Empty when the meta lists none.
     pub allowed_options: Vec<BulkFieldOption>,
 
+    /// Parent and child options for a cascading-select field
+    /// (`schema.kind == "option-with-child"`), taken from the meta
+    /// `allowedValues` with each entry's nested `children`. Empty for other
+    /// field types or when the meta lists none.
+    pub cascading_options: Vec<CreateMetaAllowedValue>,
+
     /// Whether the screen marks the field required, so it cannot be emptied:
     /// a sub-task's `parent`, for one. `false` when the meta leaves it out.
     pub required: bool,
@@ -2546,6 +2552,15 @@ impl JiraEditMetaField {
             })
             .collect()
     }
+
+    /// The raw `allowedValues` as a parent/child option tree, for cascading
+    /// select validation.
+    pub(crate) fn cascading_options(&self) -> Vec<CreateMetaAllowedValue> {
+        self.allowed_values
+            .iter()
+            .map(JiraAllowedValueRaw::to_allowed_value)
+            .collect()
+    }
 }
 
 #[derive(Deserialize)]
@@ -2691,6 +2706,16 @@ impl JiraAllowedValueRaw {
                 .into_iter()
                 .map(Self::into_allowed_value)
                 .collect(),
+        }
+    }
+
+    /// Borrows and normalizes one raw allowed value into a
+    /// [`CreateMetaAllowedValue`], preserving nested `children`.
+    pub(crate) fn to_allowed_value(&self) -> CreateMetaAllowedValue {
+        CreateMetaAllowedValue {
+            id: self.id.clone(),
+            value: self.value.clone().or_else(|| self.name.clone()),
+            children: self.children.iter().map(Self::to_allowed_value).collect(),
         }
     }
 }

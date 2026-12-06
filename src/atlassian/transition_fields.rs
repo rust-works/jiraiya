@@ -160,6 +160,7 @@ mod tests {
                     },
                     allowed_values: Vec::new(),
                     allowed_options: Vec::new(),
+                    cascading_options: Vec::new(),
                     required: false,
                     has_default: false,
                 },

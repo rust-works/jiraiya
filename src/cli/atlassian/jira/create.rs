@@ -91,8 +91,11 @@ pub struct CreateCommand {
     /// components, versions) accept comma-separated values (`Labels=a,b,c`)
     /// or a list (`Labels=[a, b]`). A user-valued custom field takes an
     /// account ID (a list of them for a multi-user field), never a display
-    /// name. A version picker takes a version's name or ID, and a components
-    /// or versions list one for each value, sent as `{"id": ...}`.
+    /// display name. A version picker takes a version's name or ID, and a
+    /// components or versions list one for each value, sent as `{"id": ...}`.
+    /// Time tracking takes `{originalEstimate: 2h, remainingEstimate: 1h}`,
+    /// cascading selects take a parent option or `{value: Parent, child: Child}`
+    /// (or IDs), and the Sprint field takes a positive numeric sprint ID.
     ///
     /// NAME resolves against the project + issue-type create screen: a
     /// `customfield_<digits>` id matches first, otherwise the display name.

@@ -28,7 +28,9 @@ use crate::atlassian::jira_bulk_edit::{pick_option, pick_option_by_name};
 use crate::atlassian::jira_hierarchy::check_parent_text;
 use crate::atlassian::jira_label::check_label;
 use crate::atlassian::jira_marks::check_marks;
-use crate::atlassian::jira_types::{EditMeta, EditMetaField, JiraField, JiraIssue};
+use crate::atlassian::jira_types::{
+    CreateMetaAllowedValue, EditMeta, EditMetaField, JiraField, JiraIssue,
+};
 use crate::atlassian::warnings;
 
 #[cfg(test)]
@@ -561,15 +563,17 @@ pub fn convert_textarea_string_values(
 /// Whether a value for `field` can be expressed in a JFM document, that is,
 /// whether [`resolve_custom_fields`] can build its API value.
 ///
-/// A user-valued custom field can, by account ID (issue #374). Comments,
-/// worklogs, attachments, issue links, the assignee and reporter, and other
-/// structured fields have their own commands and cannot.
+/// A user-valued custom field can, by account ID (issue #374), as can time
+/// tracking estimates, cascading selects, and the Sprint field (issue #763).
+/// Comments, worklogs, attachments, issue links, the assignee and reporter,
+/// and other structured fields have their own commands and cannot.
 pub(crate) fn accepts_document_value(field: &EditMetaField) -> bool {
-    if field.is_adf_rich_text() || user_field(field).is_some() {
+    if field.is_adf_rich_text() || user_field(field).is_some() || is_sprint_field(field) {
         return true;
     }
     match field.schema.kind.as_str() {
-        "option" | "issuelink" | "string" | "number" | "date" | "datetime" | "version" => true,
+        "option" | "option-with-child" | "issuelink" | "string" | "number" | "date"
+        | "datetime" | "version" | "timetracking" => true,
         "array" => matches!(
             field.schema.items.as_deref(),
             None | Some("string" | "option" | "component" | "version")
@@ -626,6 +630,9 @@ fn scalar_to_api_value(
             validate_option_value(field, id, &s)?;
             Ok(serde_json::json!({ "value": s }))
         }
+        ("option-with-child", _) => cascading_select_value(value, field, id),
+        ("timetracking", _) => timetracking_value(value, field),
+        ("array", Some(SPRINT_CUSTOM_TYPE)) => sprint_value(value, field),
         ("array", _) => {
             // Element shape depends on the array's item type: labels and
             // labels-like custom fields take bare strings, components and
@@ -712,7 +719,7 @@ fn scalar_to_api_value(
             field.name
         )),
         (other, _) => Err(anyhow!(
-            "Unsupported field type '{other}' for '{}'; custom field writes currently support option, textfield, number, date, issue-link, user (by account ID), version (by name or ID), and arrays of options, strings/labels, components, versions, or users",
+            "Unsupported field type '{other}' for '{}'; custom field writes currently support option, cascading select, textfield, number, date, datetime, time tracking, issue-link, user (by account ID), version (by name or ID), sprint (by numeric ID), and arrays of options, strings/labels, components, versions, or users",
             field.name
         )),
     }
@@ -1165,13 +1172,6 @@ pub(crate) fn list_items(
 
 /// The error for an array field whose items cannot be set from a value.
 fn unsupported_array(field: &EditMetaField, items: &str) -> anyhow::Error {
-    if field.schema.custom.as_deref() == Some(SPRINT_CUSTOM_TYPE) {
-        return anyhow!(
-            "Field '{}' is a sprint field, which cannot be set this way; use `jira sprint add` \
-             (MCP: `jira_sprint_add`) to move the issue into a sprint",
-            field.name
-        );
-    }
     let instead = match items {
         "attachment" => "; use `jira attachment upload` (MCP: `jira_attachment_upload`)",
         "issuelinks" => "; use `jira link create` (MCP: `jira_link_create`)",
@@ -1186,7 +1186,632 @@ fn unsupported_array(field: &EditMetaField, items: &str) -> anyhow::Error {
 }
 
 /// The schema `custom` type of Jira Software's Sprint field.
-const SPRINT_CUSTOM_TYPE: &str = "com.pyxis.greenhopper.jira:gh-sprint";
+pub(crate) const SPRINT_CUSTOM_TYPE: &str = "com.pyxis.greenhopper.jira:gh-sprint";
+
+/// Whether `field` is Jira Software's Sprint custom field.
+pub(crate) fn is_sprint_field(field: &EditMetaField) -> bool {
+    field.schema.custom.as_deref() == Some(SPRINT_CUSTOM_TYPE)
+}
+
+/// Read-only keys returned by Jira inside a `timetracking` object on read.
+///
+/// Ignored when present alongside writable estimates (`originalEstimate` /
+/// `remainingEstimate`) so a read document or `jira clone` round-trips cleanly.
+pub(crate) const TIMETRACKING_READ_ONLY_KEYS: &[&str] = &[
+    "timeSpent",
+    "time_spent",
+    "originalEstimateSeconds",
+    "remainingEstimateSeconds",
+    "timeSpentSeconds",
+];
+
+/// A time tracking mapping that holds no writable estimates (`originalEstimate`
+/// or `remainingEstimate`), such as `{}` or a read issue with only logged
+/// `timeSpent`.
+///
+/// Explicit `--set-field` / MCP calls surface this as an error; document
+/// creates and clones skip it because worklogs are never copied onto a new
+/// issue.
+#[derive(Debug)]
+pub struct EmptyTimeTracking {
+    /// The field's name.
+    pub field: String,
+}
+
+impl std::fmt::Display for EmptyTimeTracking {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "time tracking field '{}' has no estimates to set; give `originalEstimate` and/or \
+             `remainingEstimate` (e.g. `{{originalEstimate: 2h, remainingEstimate: 1h}}`)",
+            self.field
+        )
+    }
+}
+
+impl std::error::Error for EmptyTimeTracking {}
+
+/// One writable estimate entry in a `timetracking` mapping.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum EstimateValue {
+    /// Set the estimate to the given duration string (e.g. `"2h"`).
+    Set(String),
+    /// Clear the estimate (`null` or `""`).
+    Clear,
+}
+
+impl EstimateValue {
+    /// The string Jira expects on the wire (`""` when clearing).
+    fn as_wire_str(&self) -> &str {
+        match self {
+            Self::Set(s) => s.as_str(),
+            Self::Clear => "",
+        }
+    }
+
+    /// The estimate string when set, or `None` when cleared (for diffing).
+    pub(crate) fn as_option(&self) -> Option<&str> {
+        match self {
+            Self::Set(s) => Some(s.as_str()),
+            Self::Clear => None,
+        }
+    }
+}
+
+/// Parsed writable estimates from a time tracking mapping.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TimeTrackingInput {
+    /// `originalEstimate` change, or `None` when omitted.
+    pub(crate) original_estimate: Option<EstimateValue>,
+    /// `remainingEstimate` change, or `None` when omitted.
+    pub(crate) remaining_estimate: Option<EstimateValue>,
+}
+
+/// Parses a `timetracking` YAML mapping into its writable estimates.
+///
+/// Accepts both Jira's camelCase keys (`originalEstimate`, `remainingEstimate`)
+/// and snake_case aliases (`original_estimate`, `remaining_estimate`), ignoring
+/// Jira's read-only keys ([`TIMETRACKING_READ_ONLY_KEYS`]) and rejecting any
+/// other key or duplicate alias.
+pub(crate) fn parse_timetracking_mapping(
+    mapping: &serde_norway::Mapping,
+    field: &str,
+) -> Result<TimeTrackingInput> {
+    for key in mapping.keys() {
+        let Some(k) = key.as_str() else {
+            bail!(
+                "expected string keys (`originalEstimate`, `remainingEstimate`) for time tracking \
+                 field '{field}'"
+            );
+        };
+        if !matches!(
+            k,
+            "originalEstimate" | "original_estimate" | "remainingEstimate" | "remaining_estimate"
+        ) && !TIMETRACKING_READ_ONLY_KEYS.contains(&k)
+        {
+            bail!(
+                "unknown key '{k}' for time tracking field '{field}'; expected `originalEstimate` \
+                 and/or `remainingEstimate`"
+            );
+        }
+    }
+
+    let original_estimate =
+        estimate_entry(mapping, "originalEstimate", "original_estimate", field)?;
+    let remaining_estimate =
+        estimate_entry(mapping, "remainingEstimate", "remaining_estimate", field)?;
+    Ok(TimeTrackingInput {
+        original_estimate,
+        remaining_estimate,
+    })
+}
+
+/// Reads one estimate entry from `mapping`, accepting `camel` or `snake` (not
+/// both).
+fn estimate_entry(
+    mapping: &serde_norway::Mapping,
+    camel: &str,
+    snake: &str,
+    field: &str,
+) -> Result<Option<EstimateValue>> {
+    let raw = match (mapping.get(camel), mapping.get(snake)) {
+        (Some(_), Some(_)) => {
+            bail!("time tracking field '{field}': give `{camel}` or `{snake}`, not both")
+        }
+        (Some(v), None) => (camel, v),
+        (None, Some(v)) => (snake, v),
+        (None, None) => return Ok(None),
+    };
+    let (key, val) = raw;
+    if clears(val) {
+        return Ok(Some(EstimateValue::Clear));
+    }
+    match val {
+        serde_norway::Value::String(s) => Ok(Some(EstimateValue::Set(s.trim().to_string()))),
+        serde_norway::Value::Number(n) => {
+            number_as_text(n, field).map(|s| Some(EstimateValue::Set(s)))
+        }
+        _ => bail!(
+            "expected a duration string (e.g. '2h' or '1d 4h') for `{key}` in time tracking field \
+             '{field}'"
+        ),
+    }
+}
+
+/// Converts a time tracking value to Jira's `{"originalEstimate": ...,
+/// "remainingEstimate": ...}` payload.
+///
+/// `null` or empty text clears both estimates. A mapping (or flow mapping text
+/// from `--set-field`) sets whichever of `originalEstimate` /
+/// `remainingEstimate` (or snake_case aliases) it names, with `null` or `""`
+/// clearing that individual estimate.
+fn timetracking_value(
+    value: &serde_norway::Value,
+    field: &EditMetaField,
+) -> Result<serde_json::Value> {
+    if clears(value) {
+        return Ok(serde_json::json!({
+            "originalEstimate": "",
+            "remainingEstimate": "",
+        }));
+    }
+    let written = match value {
+        serde_norway::Value::String(s) => {
+            flow_collection(s).filter(serde_norway::Value::is_mapping)
+        }
+        _ => None,
+    };
+    let serde_norway::Value::Mapping(mapping) = written.as_ref().unwrap_or(value) else {
+        bail!(
+            "expected a mapping with `originalEstimate` and/or `remainingEstimate` (e.g. \
+             `{{originalEstimate: 2h, remainingEstimate: 1h}}`) for time tracking field '{}'",
+            field.name
+        );
+    };
+    let parsed = parse_timetracking_mapping(mapping, &field.name)?;
+    if parsed.original_estimate.is_none() && parsed.remaining_estimate.is_none() {
+        return Err(EmptyTimeTracking {
+            field: field.name.clone(),
+        }
+        .into());
+    }
+    let mut out = serde_json::Map::new();
+    if let Some(orig) = parsed.original_estimate {
+        out.insert(
+            "originalEstimate".to_string(),
+            serde_json::Value::String(orig.as_wire_str().to_string()),
+        );
+    }
+    if let Some(rem) = parsed.remaining_estimate {
+        out.insert(
+            "remainingEstimate".to_string(),
+            serde_json::Value::String(rem.as_wire_str().to_string()),
+        );
+    }
+    Ok(serde_json::Value::Object(out))
+}
+
+/// How one level of a cascading select is named: by its option `value` or its
+/// option `id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OptionSelector {
+    /// Option display value (`{"value": "..."}`).
+    Value(String),
+    /// Option ID (`{"id": "..."}`).
+    Id(String),
+}
+
+impl OptionSelector {
+    fn to_json_pair(&self) -> (&'static str, serde_json::Value) {
+        match self {
+            Self::Value(v) => ("value", serde_json::Value::String(v.clone())),
+            Self::Id(id) => ("id", serde_json::Value::String(id.clone())),
+        }
+    }
+}
+
+/// Parsed parent and optional child selection for a cascading select field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CascadingSelection {
+    /// The top-level option.
+    pub(crate) parent: OptionSelector,
+    /// The nested child option, or `None` for parent-only selection.
+    pub(crate) child: Option<OptionSelector>,
+}
+
+/// Parses a cascading select input value (plain parent string, flat `{value,
+/// child}` mapping, nested Jira `{value, child: {value}}` mapping, or ID-based
+/// `{id, child: {id}}` mapping).
+pub(crate) fn parse_cascading_input(
+    value: &serde_norway::Value,
+    field: &str,
+) -> Result<CascadingSelection> {
+    let written = match value {
+        serde_norway::Value::String(s) => {
+            flow_collection(s).filter(serde_norway::Value::is_mapping)
+        }
+        _ => None,
+    };
+    match written.as_ref().unwrap_or(value) {
+        serde_norway::Value::Mapping(mapping) => {
+            check_cascading_keys(mapping, field, true)?;
+            let parent = option_selector_from_mapping(mapping, field, "parent")?;
+            let child = match mapping.get("child") {
+                None => None,
+                Some(child_val) if clears(child_val) => None,
+                Some(serde_norway::Value::Mapping(child_map)) => {
+                    check_cascading_keys(child_map, field, false)?;
+                    Some(option_selector_from_mapping(child_map, field, "child")?)
+                }
+                Some(other) => {
+                    let text = yaml_as_string(other, field).with_context(|| {
+                        format!(
+                            "expected a child option value or `{{value: ...}}` / `{{id: ...}}` \
+                             for cascading select field '{field}'"
+                        )
+                    })?;
+                    Some(OptionSelector::Value(text))
+                }
+            };
+            Ok(CascadingSelection { parent, child })
+        }
+        other => {
+            let parent = yaml_as_string(other, field).with_context(|| {
+                format!(
+                    "expected an option value or `{{value: ..., child: ...}}` mapping for \
+                     cascading select field '{field}'"
+                )
+            })?;
+            Ok(CascadingSelection {
+                parent: OptionSelector::Value(parent),
+                child: None,
+            })
+        }
+    }
+}
+
+/// Refuses unknown keys inside a cascading select mapping (parent or child).
+fn check_cascading_keys(
+    mapping: &serde_norway::Mapping,
+    field: &str,
+    allow_child: bool,
+) -> Result<()> {
+    for key in mapping.keys() {
+        let Some(k) = key.as_str() else {
+            bail!("expected string keys in cascading select field '{field}'");
+        };
+        let allowed = match k {
+            "value" | "id" | "self" | "disabled" => true,
+            "child" => allow_child,
+            _ => false,
+        };
+        if !allowed {
+            let expected = if allow_child {
+                "`value`, `id`, and optional `child`"
+            } else {
+                "`value` or `id`"
+            };
+            bail!("unknown key '{k}' in cascading select field '{field}'; expected {expected}");
+        }
+    }
+    Ok(())
+}
+
+/// Extracts `value` (preferred when both `value` and `id` are present, as in a
+/// raw Jira object) or `id` from a cascading select option mapping.
+fn option_selector_from_mapping(
+    mapping: &serde_norway::Mapping,
+    field: &str,
+    level: &str,
+) -> Result<OptionSelector> {
+    let val = match mapping.get("value") {
+        None => None,
+        Some(v) if clears(v) => None,
+        Some(v) => Some(yaml_as_string(v, field).with_context(|| {
+            format!(
+                "expected a string `value` for {level} option in cascading select field '{field}'"
+            )
+        })?),
+    };
+    let id = mapping_text(mapping, "id", field)?;
+    match (val, id) {
+        (Some(v), _) => Ok(OptionSelector::Value(v)),
+        (None, Some(i)) => Ok(OptionSelector::Id(i)),
+        (None, None) => {
+            bail!("expected `value` or `id` for {level} option in cascading select field '{field}'")
+        }
+    }
+}
+
+/// Converts a cascading select value into Jira's `{"value": ..., "child":
+/// {"value": ...}}` (or `id`-based) payload, validating against
+/// [`EditMetaField::cascading_options`] when the screen enumerates them.
+fn cascading_select_value(
+    value: &serde_norway::Value,
+    field: &EditMetaField,
+    id: &str,
+) -> Result<serde_json::Value> {
+    if clears(value) {
+        return Ok(serde_json::Value::Null);
+    }
+    let selection = parse_cascading_input(value, &field.name)?;
+    validate_cascading_selection(field, id, &selection)?;
+    let mut out = serde_json::Map::new();
+    let (pk, pv) = selection.parent.to_json_pair();
+    out.insert(pk.to_string(), pv);
+    if let Some(child) = selection.child {
+        let mut child_obj = serde_json::Map::new();
+        let (ck, cv) = child.to_json_pair();
+        child_obj.insert(ck.to_string(), cv);
+        out.insert("child".to_string(), serde_json::Value::Object(child_obj));
+    }
+    Ok(serde_json::Value::Object(out))
+}
+
+/// Validates a cascading select parent (and optional child) against the
+/// screen's enumerated options when present.
+fn validate_cascading_selection(
+    field: &EditMetaField,
+    id: &str,
+    selection: &CascadingSelection,
+) -> Result<()> {
+    if field.cascading_options.is_empty() {
+        return Ok(());
+    }
+    let parent = match &selection.parent {
+        OptionSelector::Value(val) => field
+            .cascading_options
+            .iter()
+            .find(|opt| opt.value.as_deref() == Some(val.as_str()))
+            .ok_or_else(|| {
+                anyhow!(
+                    "Field '{}' ({id}): '{val}' is not an allowed option. Valid options: {}",
+                    field.name,
+                    format_option_values(&field.cascading_options)
+                )
+            })?,
+        OptionSelector::Id(opt_id) => field
+            .cascading_options
+            .iter()
+            .find(|opt| opt.id.as_deref() == Some(opt_id.as_str()))
+            .ok_or_else(|| {
+                anyhow!(
+                    "Field '{}' ({id}): option ID '{opt_id}' is not an allowed option. Valid \
+                     options: {}",
+                    field.name,
+                    format_option_ids(&field.cascading_options)
+                )
+            })?,
+    };
+    let Some(child) = &selection.child else {
+        return Ok(());
+    };
+    let parent_label = parent
+        .value
+        .as_deref()
+        .or(parent.id.as_deref())
+        .unwrap_or("");
+    if parent.children.is_empty() {
+        bail!(
+            "Field '{}' ({id}): parent option '{parent_label}' has no child options",
+            field.name
+        );
+    }
+    match child {
+        OptionSelector::Value(val) => {
+            if !parent
+                .children
+                .iter()
+                .any(|c| c.value.as_deref() == Some(val.as_str()))
+            {
+                bail!(
+                    "Field '{}' ({id}): '{val}' is not an allowed child option for \
+                     '{parent_label}'. Valid child options: {}",
+                    field.name,
+                    format_option_values(&parent.children)
+                );
+            }
+        }
+        OptionSelector::Id(opt_id) => {
+            if !parent
+                .children
+                .iter()
+                .any(|c| c.id.as_deref() == Some(opt_id.as_str()))
+            {
+                bail!(
+                    "Field '{}' ({id}): child option ID '{opt_id}' is not an allowed child option \
+                     for '{parent_label}'. Valid child options: {}",
+                    field.name,
+                    format_option_ids(&parent.children)
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn format_option_values(options: &[CreateMetaAllowedValue]) -> String {
+    options
+        .iter()
+        .filter_map(|o| o.value.as_deref().or(o.id.as_deref()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn format_option_ids(options: &[CreateMetaAllowedValue]) -> String {
+    options
+        .iter()
+        .filter_map(|o| {
+            let id = o.id.as_deref()?;
+            Some(match o.value.as_deref() {
+                Some(v) => format!("{v} ({id})"),
+                None => id.to_string(),
+            })
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// A sprint field value that only lists closed sprints (e.g. a completed
+/// issue's sprint history from `jira read --all-fields`), which Jira refuses to
+/// assign to an issue.
+#[derive(Debug)]
+pub struct ClosedSprintsOnly {
+    /// The field's name.
+    pub field: String,
+}
+
+impl std::fmt::Display for ClosedSprintsOnly {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "sprint field '{}' only lists closed sprints, which cannot be set on an issue; give \
+             the numeric ID of an active or future sprint (use `jira sprint list` / MCP \
+             `jira_sprint_list` to find it)",
+            self.field
+        )
+    }
+}
+
+impl std::error::Error for ClosedSprintsOnly {}
+
+/// The warning a document create or clone emits when skipping a sprint entry
+/// that lists only closed sprints.
+pub(crate) fn closed_sprints_only_warning(name: &str) -> String {
+    format!("`{name}` only lists closed sprints, which a new issue cannot be put into; skipped")
+}
+
+/// Extracts the target numeric sprint ID from a sprint field value, or `None`
+/// when clearing (`null`, empty text, or `[]`).
+///
+/// Accepts a positive integer or digit string, a sprint mapping `{id: <n>,
+/// ...}`, or a read sprint list `[{id, state, ...}, ...]` (selecting the single
+/// active or future sprint).
+pub(crate) fn extract_sprint_id(value: &serde_norway::Value, field: &str) -> Result<Option<u64>> {
+    if clears(value) {
+        return Ok(None);
+    }
+    let written = match value {
+        serde_norway::Value::String(s) => flow_collection(s),
+        _ => None,
+    };
+    match written.as_ref().unwrap_or(value) {
+        v @ (serde_norway::Value::Number(_) | serde_norway::Value::String(_)) => {
+            parse_positive_sprint_id(v, field).map(Some)
+        }
+        serde_norway::Value::Mapping(mapping) => sprint_id_from_mapping(mapping, field).map(Some),
+        serde_norway::Value::Sequence(items) => {
+            if items.is_empty() {
+                return Ok(None);
+            }
+            let has_state = items.iter().any(|item| {
+                item.as_mapping()
+                    .and_then(|m| m.get("state"))
+                    .and_then(serde_norway::Value::as_str)
+                    .is_some()
+            });
+            if !has_state {
+                if items.len() == 1 {
+                    return extract_sprint_id(&items[0], field);
+                }
+                bail!(
+                    "sprint field '{field}' takes a single numeric sprint ID, not a list of {} \
+                     sprints",
+                    items.len()
+                );
+            }
+            let mut open: Vec<&serde_norway::Value> = Vec::new();
+            let mut closed_count = 0usize;
+            for item in items {
+                let state = item
+                    .as_mapping()
+                    .and_then(|m| m.get("state"))
+                    .and_then(serde_norway::Value::as_str);
+                if state.is_some_and(|s| s.eq_ignore_ascii_case("closed")) {
+                    closed_count += 1;
+                } else {
+                    open.push(item);
+                }
+            }
+            match open.as_slice() {
+                [] if closed_count > 0 => Err(ClosedSprintsOnly {
+                    field: field.to_string(),
+                }
+                .into()),
+                [only] => extract_sprint_id(only, field),
+                _ => bail!(
+                    "sprint field '{field}' lists {} non-closed sprints; give a single numeric \
+                     sprint ID (Jira sets one sprint at a time)",
+                    open.len()
+                ),
+            }
+        }
+        other => Err(invalid_sprint_id_error(other, field)),
+    }
+}
+
+fn sprint_id_from_mapping(mapping: &serde_norway::Mapping, field: &str) -> Result<u64> {
+    if mapping
+        .get("state")
+        .and_then(serde_norway::Value::as_str)
+        .is_some_and(|s| s.eq_ignore_ascii_case("closed"))
+    {
+        return Err(ClosedSprintsOnly {
+            field: field.to_string(),
+        }
+        .into());
+    }
+    let Some(id_val) = mapping.get("id") else {
+        bail!(
+            "expected a numeric sprint ID or a mapping with `id` for sprint field '{field}'; use \
+             `jira sprint list` (MCP: `jira_sprint_list`) to find the sprint ID"
+        );
+    };
+    parse_positive_sprint_id(id_val, field)
+}
+
+fn parse_positive_sprint_id(value: &serde_norway::Value, field: &str) -> Result<u64> {
+    match value {
+        serde_norway::Value::Number(n) => {
+            if let Some(id) = n.as_u64().filter(|&id| id > 0) {
+                return Ok(id);
+            }
+            Err(invalid_sprint_id_error(value, field))
+        }
+        serde_norway::Value::String(s) => {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                if let Some(id) = trimmed.parse::<u64>().ok().filter(|&id| id > 0) {
+                    return Ok(id);
+                }
+            }
+            Err(invalid_sprint_id_error(value, field))
+        }
+        _ => Err(invalid_sprint_id_error(value, field)),
+    }
+}
+
+fn invalid_sprint_id_error(value: &serde_norway::Value, field: &str) -> anyhow::Error {
+    let got = match value {
+        serde_norway::Value::String(s) => format!("'{s}'"),
+        serde_norway::Value::Number(n) => n.to_string(),
+        serde_norway::Value::Bool(b) => b.to_string(),
+        _ => "a structured value".to_string(),
+    };
+    anyhow!(
+        "expected a positive numeric sprint ID (e.g. 42) for sprint field '{field}', got {got}; \
+         use `jira sprint list` (MCP: `jira_sprint_list`) to find the sprint ID"
+    )
+}
+
+/// Converts a Sprint field value into Jira's expected integer sprint ID (or
+/// `null` to clear).
+fn sprint_value(value: &serde_norway::Value, field: &EditMetaField) -> Result<serde_json::Value> {
+    Ok(match extract_sprint_id(value, &field.name)? {
+        Some(id) => serde_json::json!(id),
+        None => serde_json::Value::Null,
+    })
+}
 
 /// Parses a number written as text: an integer when it is one, otherwise a
 /// finite decimal.
@@ -1328,7 +1953,7 @@ fn validate_option_value(field: &EditMetaField, id: &str, value: &str) -> Result
 /// Whether `value` asks to clear a field: null, or text that is empty or only
 /// whitespace. `--set-field "NAME="` reads as null, and an MCP field map
 /// gives `null` or `""`.
-fn clears(value: &serde_norway::Value) -> bool {
+pub(crate) fn clears(value: &serde_norway::Value) -> bool {
     match value {
         serde_norway::Value::Null => true,
         serde_norway::Value::String(s) => s.trim().is_empty(),
@@ -1338,7 +1963,7 @@ fn clears(value: &serde_norway::Value) -> bool {
 
 /// A scalar as text, for the field named `field`. A decimal is refused; see
 /// [`number_as_text`].
-fn yaml_as_string(value: &serde_norway::Value, field: &str) -> Result<String> {
+pub(crate) fn yaml_as_string(value: &serde_norway::Value, field: &str) -> Result<String> {
     match value {
         serde_norway::Value::String(s) => Ok(s.clone()),
         serde_norway::Value::Bool(b) => Ok(b.to_string()),
@@ -1663,6 +2288,7 @@ mod tests {
                     },
                     allowed_values: Vec::new(),
                     allowed_options: Vec::new(),
+                    cascading_options: Vec::new(),
                     required: false,
                     has_default: false,
                 },
@@ -1682,6 +2308,7 @@ mod tests {
                 schema,
                 allowed_values: Vec::new(),
                 allowed_options: Vec::new(),
+                cascading_options: Vec::new(),
                 required: false,
                 has_default: false,
             },
@@ -1703,6 +2330,7 @@ mod tests {
                 },
                 allowed_values: allowed.iter().map(|v| (*v).to_string()).collect(),
                 allowed_options: Vec::new(),
+                cascading_options: Vec::new(),
                 required: false,
                 has_default: false,
             },
@@ -1757,38 +2385,51 @@ mod tests {
     /// Every type the check accepts must be one the resolver can build.
     #[test]
     fn accepts_document_value_matches_the_resolver() {
-        for (kind, items, accepted) in [
-            ("option", None, true),
-            ("string", None, true),
-            ("number", None, true),
-            ("date", None, true),
-            ("datetime", None, true),
-            ("issuelink", None, true),
-            ("version", None, true),
-            ("array", None, true),
-            ("array", Some("string"), true),
-            ("array", Some("component"), true),
-            ("array", Some("attachment"), false),
-            ("array", Some("json"), false),
-            ("comments-page", None, false),
-            ("user", None, false),
-            ("timetracking", None, false),
-            ("any", None, false),
+        for (kind, items, custom, accepted) in [
+            ("option", None, None, true),
+            ("option-with-child", None, None, true),
+            ("string", None, None, true),
+            ("number", None, None, true),
+            ("date", None, None, true),
+            ("datetime", None, None, true),
+            ("issuelink", None, None, true),
+            ("version", None, None, true),
+            ("timetracking", None, None, true),
+            ("array", None, None, true),
+            ("array", Some("string"), None, true),
+            ("array", Some("component"), None, true),
+            ("array", Some("json"), Some(SPRINT_CUSTOM_TYPE), true),
+            ("array", Some("attachment"), None, false),
+            ("array", Some("json"), None, false),
+            ("comments-page", None, None, false),
+            ("user", None, None, false),
+            ("any", None, None, false),
         ] {
             let schema = EditMetaSchema {
                 kind: kind.to_string(),
                 items: items.map(str::to_string),
+                custom: custom.map(str::to_string),
                 ..EditMetaSchema::default()
             };
             let editmeta = meta_with_schema("f", "F", schema);
             let field = &editmeta.fields["f"];
-            assert_eq!(accepts_document_value(field), accepted, "{kind} {items:?}");
+            assert_eq!(
+                accepts_document_value(field),
+                accepted,
+                "{kind} {items:?} {custom:?}"
+            );
             if accepted {
                 let value = match kind {
                     "number" => serde_norway::Value::Number(1.into()),
                     "date" => serde_norway::Value::String("2026-12-24".to_string()),
                     "datetime" => serde_norway::Value::String("2026-12-24T10:00Z".to_string()),
                     "version" => serde_norway::Value::String("10000".to_string()),
+                    "timetracking" => {
+                        serde_norway::Value::String("{originalEstimate: 2h}".to_string())
+                    }
+                    _ if custom == Some(SPRINT_CUSTOM_TYPE) => {
+                        serde_norway::Value::Number(42.into())
+                    }
                     // This screen lists no components, so only an ID names one.
                     _ if items == Some("component") => {
                         serde_norway::Value::String("10000".to_string())
@@ -2844,15 +3485,18 @@ content:
 
     #[test]
     fn another_unsupported_type_lists_what_can_be_set() {
-        let editmeta = meta(&[("customfield_20001", "Time", "timetracking", None)]);
-        let scalars = BTreeMap::from([("Time".to_string(), serde_norway::Value::from("1h"))]);
+        let editmeta = meta(&[("customfield_20001", "Team", "team", None)]);
+        let scalars = BTreeMap::from([("Team".to_string(), serde_norway::Value::from("Alpha"))]);
         let err = resolve_custom_fields(&scalars, &[], &editmeta).unwrap_err();
         let msg = format!("{err:#}");
         assert!(
-            msg.contains("Unsupported field type 'timetracking' for 'Time'"),
+            msg.contains("Unsupported field type 'team' for 'Team'"),
             "{msg}"
         );
         assert!(msg.contains("user (by account ID)"), "{msg}");
+        assert!(msg.contains("cascading select"), "{msg}");
+        assert!(msg.contains("time tracking"), "{msg}");
+        assert!(msg.contains("sprint (by numeric ID)"), "{msg}");
     }
 
     #[test]
@@ -3328,7 +3972,7 @@ content:
     }
 
     #[test]
-    fn sprint_field_is_refused_with_a_pointer_to_sprint_add() {
+    fn sprint_field_accepts_numeric_id_and_points_bad_input_to_sprint_list() {
         let editmeta = meta_with_schema(
             "customfield_10020",
             "Sprint",
@@ -3339,8 +3983,11 @@ content:
                 system: None,
             },
         );
-        let err = resolve_set_field("Sprint=1", &editmeta).unwrap_err();
-        assert!(format!("{err:#}").contains("jira sprint add"), "{err:#}");
+        let out = resolve_set_field("Sprint=42", &editmeta).unwrap();
+        assert_eq!(out, serde_json::json!(42));
+
+        let err = resolve_set_field("Sprint=Sprint 1", &editmeta).unwrap_err();
+        assert!(format!("{err:#}").contains("jira sprint list"), "{err:#}");
     }
 
     #[test]
@@ -3597,6 +4244,7 @@ content:
                 },
                 allowed_values: Vec::new(),
                 allowed_options: Vec::new(),
+                cascading_options: Vec::new(),
                 required: false,
                 has_default: false,
             },
@@ -4813,5 +5461,495 @@ content:
             "the body section `Notes`",
             "'Notes' (customfield_1)",
         );
+    }
+
+    // ── Time tracking, cascading selects, and sprints (issue #763) ──
+
+    fn timetracking_meta() -> EditMeta {
+        meta_with_schema(
+            "timetracking",
+            "Time tracking",
+            EditMetaSchema {
+                kind: "timetracking".to_string(),
+                system: Some("timetracking".to_string()),
+                ..EditMetaSchema::default()
+            },
+        )
+    }
+
+    fn cascading_meta(options: Vec<CreateMetaAllowedValue>) -> EditMeta {
+        let mut editmeta = meta_with_schema(
+            "customfield_10055",
+            "Region",
+            EditMetaSchema {
+                kind: "option-with-child".to_string(),
+                custom: Some(
+                    "com.atlassian.jira.plugin.system.customfieldtypes:cascadingselect".to_string(),
+                ),
+                ..EditMetaSchema::default()
+            },
+        );
+        editmeta
+            .fields
+            .get_mut("customfield_10055")
+            .unwrap()
+            .cascading_options = options;
+        editmeta
+    }
+
+    fn sample_cascading_options() -> Vec<CreateMetaAllowedValue> {
+        vec![
+            CreateMetaAllowedValue {
+                id: Some("10100".to_string()),
+                value: Some("Europe".to_string()),
+                children: vec![
+                    CreateMetaAllowedValue {
+                        id: Some("10101".to_string()),
+                        value: Some("France".to_string()),
+                        children: Vec::new(),
+                    },
+                    CreateMetaAllowedValue {
+                        id: Some("10102".to_string()),
+                        value: Some("Germany".to_string()),
+                        children: Vec::new(),
+                    },
+                ],
+            },
+            CreateMetaAllowedValue {
+                id: Some("10200".to_string()),
+                value: Some("Antarctica".to_string()),
+                children: Vec::new(),
+            },
+        ]
+    }
+
+    fn sprint_meta() -> EditMeta {
+        meta_with_schema(
+            "customfield_10020",
+            "Sprint",
+            EditMetaSchema {
+                kind: "array".to_string(),
+                items: Some("json".to_string()),
+                custom: Some(SPRINT_CUSTOM_TYPE.to_string()),
+                ..EditMetaSchema::default()
+            },
+        )
+    }
+
+    #[test]
+    fn timetracking_accepts_estimates_in_camel_and_snake_case() {
+        let editmeta = timetracking_meta();
+        let out = resolve_set_field(
+            "Time tracking={originalEstimate: 1w 2d, remainingEstimate: 4d}",
+            &editmeta,
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            serde_json::json!({"originalEstimate": "1w 2d", "remainingEstimate": "4d"})
+        );
+
+        let snake = resolve_set_field(
+            "Time tracking={original_estimate: 2h, remaining_estimate: 30m}",
+            &editmeta,
+        )
+        .unwrap();
+        assert_eq!(
+            snake,
+            serde_json::json!({"originalEstimate": "2h", "remainingEstimate": "30m"})
+        );
+
+        // Single estimate only, and whole-number duration (`0`).
+        let orig_only =
+            resolve_set_field("Time tracking={originalEstimate: 3h}", &editmeta).unwrap();
+        assert_eq!(orig_only, serde_json::json!({"originalEstimate": "3h"}));
+        let zero = resolve_set_field("Time tracking={remainingEstimate: 0}", &editmeta).unwrap();
+        assert_eq!(zero, serde_json::json!({"remainingEstimate": "0"}));
+    }
+
+    #[test]
+    fn timetracking_ignores_read_only_keys_from_jira_read() {
+        let editmeta = timetracking_meta();
+        let yaml: serde_norway::Value = serde_norway::from_str(
+            "originalEstimate: 2h\noriginalEstimateSeconds: 7200\nremainingEstimate: 1h\n\
+             remainingEstimateSeconds: 3600\ntimeSpent: 1h\ntimeSpentSeconds: 3600\n",
+        )
+        .unwrap();
+        let scalars = BTreeMap::from([("Time tracking".to_string(), yaml)]);
+        let out = resolve_custom_fields(&scalars, &[], &editmeta).unwrap();
+        assert_eq!(
+            out["timetracking"],
+            serde_json::json!({"originalEstimate": "2h", "remainingEstimate": "1h"})
+        );
+    }
+
+    #[test]
+    fn timetracking_clears_whole_field_or_individual_estimate() {
+        let editmeta = timetracking_meta();
+        let cleared = resolve_set_field("Time tracking=", &editmeta).unwrap();
+        assert_eq!(
+            cleared,
+            serde_json::json!({"originalEstimate": "", "remainingEstimate": ""})
+        );
+
+        let clear_rem = resolve_set_field(
+            "Time tracking={originalEstimate: 2h, remainingEstimate: null}",
+            &editmeta,
+        )
+        .unwrap();
+        assert_eq!(
+            clear_rem,
+            serde_json::json!({"originalEstimate": "2h", "remainingEstimate": ""})
+        );
+    }
+
+    #[test]
+    fn timetracking_rejects_bad_keys_duplicates_empty_and_non_mappings() {
+        let editmeta = timetracking_meta();
+        // Plain scalar is refused so originalEstimate vs remainingEstimate is unambiguous.
+        let err = resolve_set_field("Time tracking=2h", &editmeta).unwrap_err();
+        assert!(format!("{err:#}").contains("originalEstimate"), "{err:#}");
+
+        // Unknown key refused.
+        let err = resolve_set_field("Time tracking={estimate: 2h}", &editmeta).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("unknown key 'estimate'"),
+            "{err:#}"
+        );
+
+        // Both camel and snake case refused.
+        let err = resolve_set_field(
+            "Time tracking={originalEstimate: 2h, original_estimate: 3h}",
+            &editmeta,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("not both"), "{err:#}");
+
+        // Decimal duration refused.
+        let err =
+            resolve_set_field("Time tracking={originalEstimate: 1.5}", &editmeta).unwrap_err();
+        assert!(format!("{err:#}").contains("written in quotes"), "{err:#}");
+
+        // Non-string duration (e.g. boolean) refused.
+        let err =
+            resolve_set_field("Time tracking={originalEstimate: true}", &editmeta).unwrap_err();
+        assert!(format!("{err:#}").contains("duration string"), "{err:#}");
+
+        // Read-only keys only / empty mapping returns EmptyTimeTracking.
+        let err = resolve_set_field("Time tracking={timeSpent: 1h}", &editmeta).unwrap_err();
+        assert!(err.downcast_ref::<EmptyTimeTracking>().is_some());
+        assert!(format!("{err:#}").contains("has no estimates to set"));
+        let err = resolve_set_field("Time tracking={}", &editmeta).unwrap_err();
+        assert!(err.downcast_ref::<EmptyTimeTracking>().is_some());
+        assert!(format!("{err:#}").contains("originalEstimate"));
+
+        // Non-string mapping key refused.
+        let mut map = serde_norway::Mapping::new();
+        map.insert(
+            serde_norway::Value::from(1),
+            serde_norway::Value::from("2h"),
+        );
+        let scalars = BTreeMap::from([(
+            "Time tracking".to_string(),
+            serde_norway::Value::Mapping(map),
+        )]);
+        let err = resolve_custom_fields(&scalars, &[], &editmeta).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("expected string keys"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn cascading_select_accepts_parent_only_flat_nested_id_and_clear() {
+        let editmeta = cascading_meta(sample_cascading_options());
+
+        // Plain string → parent only.
+        let out = resolve_set_field("Region=Europe", &editmeta).unwrap();
+        assert_eq!(out, serde_json::json!({"value": "Europe"}));
+
+        // Flat `{value, child}`.
+        let out = resolve_set_field("Region={value: Europe, child: France}", &editmeta).unwrap();
+        assert_eq!(
+            out,
+            serde_json::json!({"value": "Europe", "child": {"value": "France"}})
+        );
+
+        // Nested Jira shape `{value, child: {value}}`.
+        let out = resolve_set_field("Region={value: Europe, child: {value: Germany}}", &editmeta)
+            .unwrap();
+        assert_eq!(
+            out,
+            serde_json::json!({"value": "Europe", "child": {"value": "Germany"}})
+        );
+
+        // IDs.
+        let out =
+            resolve_set_field("Region={id: '10100', child: {id: '10101'}}", &editmeta).unwrap();
+        assert_eq!(
+            out,
+            serde_json::json!({"id": "10100", "child": {"id": "10101"}})
+        );
+
+        // Clearing child with `child: null` emits parent only.
+        let out = resolve_set_field("Region={value: Europe, child: null}", &editmeta).unwrap();
+        assert_eq!(out, serde_json::json!({"value": "Europe"}));
+
+        // Raw Jira object with both `value` and `id` prefers `value`.
+        let raw: serde_norway::Value = serde_norway::from_str(
+            "self: https://example.atlassian.net/x\nid: '10100'\nvalue: Europe\n\
+             child:\n  self: https://example.atlassian.net/y\n  id: '10101'\n  value: France\n",
+        )
+        .unwrap();
+        let scalars = BTreeMap::from([("Region".to_string(), raw)]);
+        let out = resolve_custom_fields(&scalars, &[], &editmeta).unwrap();
+        assert_eq!(
+            out["customfield_10055"],
+            serde_json::json!({"value": "Europe", "child": {"value": "France"}})
+        );
+
+        // Clearing the whole field sends `null`.
+        let cleared = resolve_set_field("Region=", &editmeta).unwrap();
+        assert_eq!(cleared, serde_json::Value::Null);
+    }
+
+    #[test]
+    fn cascading_select_validates_options_and_rejects_bad_inputs() {
+        let editmeta = cascading_meta(sample_cascading_options());
+
+        // Unknown parent value.
+        let err = resolve_set_field("Region=Asia", &editmeta).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("'Asia' is not an allowed option"), "{msg}");
+        assert!(msg.contains("Europe, Antarctica"), "{msg}");
+
+        // Unknown parent ID.
+        let err = resolve_set_field("Region={id: '99999'}", &editmeta).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("option ID '99999' is not an allowed option"),
+            "{msg}"
+        );
+        assert!(msg.contains("Europe (10100)"), "{msg}");
+
+        // Parent with no children given a child.
+        let err =
+            resolve_set_field("Region={value: Antarctica, child: Pole}", &editmeta).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("parent option 'Antarctica' has no child options"),
+            "{err:#}"
+        );
+
+        // Unknown child value.
+        let err =
+            resolve_set_field("Region={value: Europe, child: Brazil}", &editmeta).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("'Brazil' is not an allowed child option"),
+            "{msg}"
+        );
+        assert!(msg.contains("France, Germany"), "{msg}");
+
+        // Unknown child ID.
+        let err =
+            resolve_set_field("Region={id: '10100', child: {id: '99999'}}", &editmeta).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("child option ID '99999' is not an allowed child option"),
+            "{msg}"
+        );
+        assert!(msg.contains("France (10101)"), "{msg}");
+
+        // Unknown key in parent or child mapping.
+        let err = resolve_set_field("Region={parent: Europe}", &editmeta).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("unknown key 'parent'"),
+            "{err:#}"
+        );
+        let err = resolve_set_field("Region={value: Europe, child: {name: France}}", &editmeta)
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("unknown key 'name'"), "{err:#}");
+
+        // Missing value/id in parent or child mapping.
+        let err = resolve_set_field("Region={}", &editmeta).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("expected `value` or `id`"),
+            "{err:#}"
+        );
+        let err = resolve_set_field("Region={value: Europe, child: {}}", &editmeta).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("expected `value` or `id`"),
+            "{err:#}"
+        );
+        // Non-string value or child sequence refused.
+        let err = resolve_set_field("Region={value: [a]}", &editmeta).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("expected a string `value`"),
+            "{err:#}"
+        );
+        let err = resolve_set_field("Region={value: Europe, child: [a]}", &editmeta).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("expected a child option value"),
+            "{err:#}"
+        );
+        // Option with ID only (no display value) formats cleanly in errors.
+        let id_only_meta = cascading_meta(vec![CreateMetaAllowedValue {
+            id: Some("10300".to_string()),
+            value: None,
+            children: Vec::new(),
+        }]);
+        let err = resolve_set_field("Region={id: '99999'}", &id_only_meta).unwrap_err();
+        assert!(format!("{err:#}").contains("10300"), "{err:#}");
+
+        // Unquoted decimal refused.
+        let err = resolve_set_field("Region={value: 2.10}", &editmeta).unwrap_err();
+        assert!(format!("{err:#}").contains("written in quotes"), "{err:#}");
+
+        // Non-string mapping key refused.
+        let mut map = serde_norway::Mapping::new();
+        map.insert(
+            serde_norway::Value::from(1),
+            serde_norway::Value::from("Europe"),
+        );
+        let scalars = BTreeMap::from([("Region".to_string(), serde_norway::Value::Mapping(map))]);
+        let err = resolve_custom_fields(&scalars, &[], &editmeta).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("expected string keys"),
+            "{err:#}"
+        );
+
+        // Sequence for cascading select or child refused.
+        let scalars = BTreeMap::from([(
+            "Region".to_string(),
+            serde_norway::Value::Sequence(vec!["Europe".into()]),
+        )]);
+        assert!(resolve_custom_fields(&scalars, &[], &editmeta).is_err());
+
+        // When screen lists no cascading_options, values pass through.
+        let open_meta = cascading_meta(Vec::new());
+        let out = resolve_set_field("Region={value: Custom, child: Sub}", &open_meta).unwrap();
+        assert_eq!(
+            out,
+            serde_json::json!({"value": "Custom", "child": {"value": "Sub"}})
+        );
+    }
+
+    #[test]
+    fn sprint_accepts_numeric_id_mapping_open_list_and_clear() {
+        let editmeta = sprint_meta();
+
+        // Bare number and string digits.
+        let scalars = BTreeMap::from([("Sprint".to_string(), serde_norway::Value::from(42))]);
+        let out = resolve_custom_fields(&scalars, &[], &editmeta).unwrap();
+        assert_eq!(out["customfield_10020"], serde_json::json!(42));
+
+        let out = resolve_set_field("Sprint=42", &editmeta).unwrap();
+        assert_eq!(out, serde_json::json!(42));
+
+        // Mapping `{id: 42}` and single-element list `[42]`.
+        let out =
+            resolve_set_field("Sprint={id: 42, name: Sprint 2, state: active}", &editmeta).unwrap();
+        assert_eq!(out, serde_json::json!(42));
+
+        let out = resolve_set_field("Sprint=[42]", &editmeta).unwrap();
+        assert_eq!(out, serde_json::json!(42));
+
+        // Read sprint list with closed history + one active/future sprint picks the open one.
+        let list: serde_norway::Value = serde_norway::from_str(
+            "- id: 12\n  name: Sprint 1\n  state: closed\n- id: 15\n  name: Sprint 2\n  state: active\n",
+        )
+        .unwrap();
+        let scalars = BTreeMap::from([("Sprint".to_string(), list)]);
+        let out = resolve_custom_fields(&scalars, &[], &editmeta).unwrap();
+        assert_eq!(out["customfield_10020"], serde_json::json!(15));
+
+        // Clearing via empty `--set-field`, `null`, or `[]` sends `null` (not `[]`).
+        for input in ["Sprint=", "Sprint=[]"] {
+            let cleared = resolve_set_field(input, &editmeta).unwrap();
+            assert_eq!(cleared, serde_json::Value::Null, "{input}");
+        }
+    }
+
+    #[test]
+    fn sprint_rejects_invalid_ids_closed_only_and_multiple_sprints() {
+        let editmeta = sprint_meta();
+
+        for bad in [
+            "Sprint=0",
+            "Sprint=-1",
+            "Sprint=1.5",
+            "Sprint=Sprint 2",
+            "Sprint=0x10",
+        ] {
+            let err = resolve_set_field(bad, &editmeta).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains("positive numeric sprint ID"), "{bad}: {msg}");
+            assert!(msg.contains("jira sprint list"), "{bad}: {msg}");
+        }
+
+        // Boolean / negative YAML number refused.
+        for bad in [
+            serde_norway::Value::Bool(true),
+            serde_norway::Value::from(0),
+            serde_norway::Value::from(-5),
+            serde_norway::Value::from(1.5),
+        ] {
+            let scalars = BTreeMap::from([("Sprint".to_string(), bad.clone())]);
+            assert!(
+                resolve_custom_fields(&scalars, &[], &editmeta).is_err(),
+                "{bad:?}"
+            );
+        }
+
+        // Mapping missing `id` or with structured `id` refused.
+        let err = resolve_set_field("Sprint={name: Sprint 2}", &editmeta).unwrap_err();
+        assert!(format!("{err:#}").contains("mapping with `id`"), "{err:#}");
+        let err = resolve_set_field("Sprint={id: [1]}", &editmeta).unwrap_err();
+        assert!(format!("{err:#}").contains("structured value"), "{err:#}");
+
+        // Closed-only sprint list and closed sprint mapping return ClosedSprintsOnly.
+        let closed_list: serde_norway::Value =
+            serde_norway::from_str("- id: 12\n  name: Sprint 1\n  state: closed\n").unwrap();
+        let err = resolve_custom_fields(
+            &BTreeMap::from([("Sprint".to_string(), closed_list)]),
+            &[],
+            &editmeta,
+        )
+        .unwrap_err();
+        assert!(err.downcast_ref::<ClosedSprintsOnly>().is_some());
+        assert!(format!("{err:#}").contains("only lists closed sprints"));
+
+        let err = resolve_set_field("Sprint={id: 12, state: closed}", &editmeta).unwrap_err();
+        assert!(err.downcast_ref::<ClosedSprintsOnly>().is_some());
+        assert!(format!("{err:#}").contains("jira sprint list"));
+
+        // Future sprint in list is selected cleanly.
+        let future_list: serde_norway::Value =
+            serde_norway::from_str("- id: 20\n  name: Next\n  state: future\n").unwrap();
+        let out = resolve_custom_fields(
+            &BTreeMap::from([("Sprint".to_string(), future_list)]),
+            &[],
+            &editmeta,
+        )
+        .unwrap();
+        assert_eq!(out["customfield_10020"], serde_json::json!(20));
+
+        // Multiple plain IDs or multiple open sprints refused.
+        let err = resolve_set_field("Sprint=[12, 15]", &editmeta).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("single numeric sprint ID"),
+            "{err:#}"
+        );
+
+        let two_open: serde_norway::Value =
+            serde_norway::from_str("- id: 15\n  state: active\n- id: 16\n  state: future\n")
+                .unwrap();
+        let err = resolve_custom_fields(
+            &BTreeMap::from([("Sprint".to_string(), two_open)]),
+            &[],
+            &editmeta,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("non-closed sprints"), "{err:#}");
     }
 }

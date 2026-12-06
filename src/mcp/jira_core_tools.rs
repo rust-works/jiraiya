@@ -253,8 +253,11 @@ pub struct JiraCreateParams {
     /// `{"accountId": ...}`; a display name is refused, never looked up), and a
     /// version's name or ID for a version picker, and a list of them for a
     /// components or versions field (sent as `{"id": ...}`, one per value; a
-    /// name the screen does not list is refused). `null` or `""` gives a field
-    /// no value, as in `jira_edit`. Use this for fields
+    /// name the screen does not list is refused), `{originalEstimate,
+    /// remainingEstimate}` (or snake_case) for time tracking, a parent string
+    /// or `{value, child}` (or `{id, child: {id}}`) for cascading selects, and
+    /// a positive numeric sprint ID for the Sprint field. `null` or `""` gives
+    /// a field no value, as in `jira_edit`. Use this for fields
     /// a project requires at create time — without them JIRA rejects the
     /// create with HTTP 400. To change fields after creation use `jira_edit`.
     /// The description belongs in `description`: a `Description` entry here
@@ -362,7 +365,10 @@ pub struct JiraEditParams {
     /// ID, and components and versions fields a list of names or IDs (each
     /// becomes `{"id": ...}`; a name the screen does not list is refused,
     /// unless it is an archived version the issue holds in Fix versions or
-    /// Affects versions).
+    /// Affects versions), time tracking `{originalEstimate,
+    /// remainingEstimate}` (or snake_case), cascading selects a parent value
+    /// or `{value, child}` (or `{id, child: {id}}`), and the Sprint field a
+    /// positive numeric sprint ID (sent as an integer, cleared with `null`).
     /// Rich-text fields (e.g. Acceptance Criteria) take JFM
     /// markdown (auto-converted to ADF) or a raw ADF document object
     /// (`{"type": "doc", ...}`) which is validated and forwarded as-is.
@@ -419,8 +425,10 @@ pub struct JiraTransitionParams {
     /// `jira_edit`'s `fields` are (select/option → option string, arrays a
     /// string array, number/date the bare scalar, a user-valued custom field
     /// an account ID, a version picker a version's name or ID, a components
-    /// or versions field a list of them). Names resolve against the
-    /// transition's screen fields. `null` or `""` clears a field,
+    /// or versions field a list of them, time tracking `{originalEstimate,
+    /// remainingEstimate}`, a cascading select a parent value or `{value,
+    /// child}`, and a sprint a positive numeric sprint ID). Names resolve
+    /// against the transition's screen fields. `null` or `""` clears a field,
     /// as in `jira_edit`.
     #[serde(default)]
     pub custom_fields: Option<std::collections::BTreeMap<String, serde_json::Value>>,
@@ -12068,5 +12076,84 @@ mod tests {
             .map_or("", |t| t.text.as_str());
         assert!(text.contains("key: PROJ-7"), "{text}");
         assert!(text.contains("field_id: summary"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn run_jira_edit_sets_and_clears_timetracking_cascading_and_sprint() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/editmeta"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "fields": {
+                    "timetracking": {
+                        "name": "Time tracking",
+                        "schema": {"type": "timetracking", "system": "timetracking"}
+                    },
+                    "customfield_10055": {
+                        "name": "Region",
+                        "schema": {
+                            "type": "option-with-child",
+                            "custom": "com.atlassian.jira.plugin.system.customfieldtypes:cascadingselect"
+                        },
+                        "allowedValues": [{
+                            "id": "10100",
+                            "value": "Europe",
+                            "children": [{"id": "10101", "value": "France"}]
+                        }]
+                    },
+                    "customfield_10020": {
+                        "name": "Sprint",
+                        "schema": {
+                            "type": "array",
+                            "items": "json",
+                            "custom": "com.pyxis.greenhopper.jira:gh-sprint"
+                        }
+                    }
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
+        let cache = CatalogueCache::new(std::time::Duration::from_secs(60));
+
+        // Dry-run set all three via MCP JSON values.
+        let fields = std::collections::BTreeMap::from([
+            (
+                "Time tracking".to_string(),
+                serde_json::json!({"originalEstimate": "2h", "remainingEstimate": "1h"}),
+            ),
+            (
+                "Region".to_string(),
+                serde_json::json!({"value": "Europe", "child": "France"}),
+            ),
+            ("Sprint".to_string(), serde_json::json!(42)),
+        ]);
+        let yaml = run_jira_edit(&client, &cache, "PROJ-1", &fields, true)
+            .await
+            .unwrap();
+        let preview: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
+        let sent = &preview["body"]["fields"];
+        assert_eq!(sent["timetracking"]["originalEstimate"], "2h");
+        assert_eq!(sent["timetracking"]["remainingEstimate"], "1h");
+        assert_eq!(sent["customfield_10055"]["value"], "Europe");
+        assert_eq!(sent["customfield_10055"]["child"]["value"], "France");
+        assert_eq!(sent["customfield_10020"], 42);
+
+        // Dry-run clear all three via `null`.
+        let clear = std::collections::BTreeMap::from([
+            ("Time tracking".to_string(), serde_json::Value::Null),
+            ("Region".to_string(), serde_json::Value::Null),
+            ("Sprint".to_string(), serde_json::Value::Null),
+        ]);
+        let yaml = run_jira_edit(&client, &cache, "PROJ-1", &clear, true)
+            .await
+            .unwrap();
+        let preview: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
+        let sent = &preview["body"]["fields"];
+        assert_eq!(sent["timetracking"]["originalEstimate"], "");
+        assert_eq!(sent["timetracking"]["remainingEstimate"], "");
+        assert!(sent["customfield_10055"].is_null());
+        assert!(sent["customfield_10020"].is_null());
     }
 }

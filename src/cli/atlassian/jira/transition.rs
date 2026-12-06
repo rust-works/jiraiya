@@ -91,7 +91,10 @@ pub struct ExecuteCommand {
     /// Set a transition-screen field inline: `--set-field "NAME=VALUE"`. Can
     /// be used multiple times. VALUE is text, read by the field's type (a
     /// number field takes a number, a user-valued custom field an account
-    /// ID, a version picker a version's name or ID). Array fields accept
+    /// ID, a version picker a version's name or ID, time tracking
+    /// `{originalEstimate: 2h, remainingEstimate: 1h}`, a cascading select a
+    /// parent value or `{value: Parent, child: Child}`, and a sprint a
+    /// numeric sprint ID). Array fields accept
     /// comma-separated values (`Labels=a,b,c`) or a list (`Labels=[a, b]`);
     /// components and versions are named or given by ID.
     /// Names resolve against the transition's screen fields.

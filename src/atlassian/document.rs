@@ -1146,7 +1146,8 @@ pub(crate) fn is_adf_document(value: &serde_json::Value) -> bool {
 /// representation suitable for frontmatter serialization.
 ///
 /// - Option/select objects (`{self, value, id}`) collapse to their
-///   `value` string.
+///   `value` string. Cascading-select objects that also carry a `child` option
+///   (`{value, child: {value}}`) become `{value, child}`.
 /// - User objects with an `accountId` (a user picker) become
 ///   `{name, account_id}`: the display name, when Jira gives one, and the
 ///   account ID. A user object without an account ID (a Server or Data Center
@@ -1183,7 +1184,18 @@ pub(crate) fn extract_custom_field_scalar(
         }
         J::Object(map) => {
             if let Some(v) = map.get("value").and_then(|v| v.as_str()) {
-                Some(serde_norway::Value::String(v.to_string()))
+                if let Some(child_v) = map.get("child").and_then(|child| {
+                    child
+                        .as_str()
+                        .or_else(|| child.get("value").and_then(serde_json::Value::as_str))
+                }) {
+                    let mut cascading = serde_norway::Mapping::new();
+                    cascading.insert("value".into(), v.into());
+                    cascading.insert("child".into(), child_v.into());
+                    Some(serde_norway::Value::Mapping(cascading))
+                } else {
+                    Some(serde_norway::Value::String(v.to_string()))
+                }
             } else if let Some((account_id, name)) = user_account(value) {
                 let mut user = serde_norway::Mapping::new();
                 if let Some(name) = name {
@@ -2199,6 +2211,41 @@ mod tests {
         assert_eq!(
             extract_custom_field_scalar(&value),
             Some(serde_norway::Value::String("Unplanned".to_string()))
+        );
+    }
+
+    #[test]
+    fn extract_scalar_preserves_cascading_select_child() {
+        let nested = serde_json::json!({
+            "self": "https://example.atlassian.net/rest/api/3/customFieldOption/10100",
+            "value": "Europe",
+            "id": "10100",
+            "child": {
+                "self": "https://example.atlassian.net/rest/api/3/customFieldOption/10101",
+                "value": "France",
+                "id": "10101"
+            }
+        });
+        assert_eq!(
+            yaml_of(&extract_custom_field_scalar(&nested).unwrap()),
+            "value: Europe\nchild: France\n"
+        );
+        // Flat `{value, child}` is idempotent (used by `jira_write::as_read`).
+        let flat = serde_json::json!({"value": "Europe", "child": "France"});
+        assert_eq!(
+            yaml_of(&extract_custom_field_scalar(&flat).unwrap()),
+            "value: Europe\nchild: France\n"
+        );
+        // A parent without a child (or `child: null`) stays a plain string.
+        let parent_only = serde_json::json!({
+            "self": "https://example.atlassian.net/rest/api/3/customFieldOption/10100",
+            "value": "Europe",
+            "id": "10100",
+            "child": null
+        });
+        assert_eq!(
+            extract_custom_field_scalar(&parent_only),
+            Some(serde_norway::Value::String("Europe".to_string()))
         );
     }
 

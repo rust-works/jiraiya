@@ -1366,6 +1366,7 @@ mod tests {
                     name: format!("name {id}"),
                 })
                 .collect(),
+            cascading_options: Vec::new(),
             required: false,
             has_default: false,
         }

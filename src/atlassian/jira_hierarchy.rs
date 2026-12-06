@@ -851,6 +851,7 @@ mod tests {
                     schema: crate::atlassian::jira_types::EditMetaSchema::default(),
                     allowed_values: Vec::new(),
                     allowed_options: Vec::new(),
+                    cascading_options: Vec::new(),
                     required,
                     has_default: false,
                 },
