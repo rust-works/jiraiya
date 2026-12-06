@@ -116,7 +116,7 @@ Commands:
   edit         Interactive fetch-edit-push cycle for a Confluence page
   search       Searches Confluence content using CQL (mirrors the `confluence_search` MCP tool)
   create       Creates a new Confluence page (mirrors the `confluence_create` MCP tool)
-  delete       Deletes a Confluence page, or discards a draft (mirrors the `confluence_delete` MCP tool)
+  delete       Deletes a Confluence page, alone or with its subtree, or discards a draft (mirrors the `confluence_delete` MCP tool)
   publish      Publishes a Confluence draft that has never been published (mirrors the `confluence_publish` MCP tool)
   restore      Restores a Confluence page from the trash, or an earlier version of it (mirrors the `confluence_restore` MCP tool)
   set-owner    Changes the owner of a Confluence page (mirrors the `confluence_set_owner` MCP tool)
@@ -1122,9 +1122,9 @@ Options:
 
 ================================================================================
 
-jiraiya confluence delete - Deletes a Confluence page, or discards a draft (mirrors the `confluence_delete` MCP tool)
+jiraiya confluence delete - Deletes a Confluence page, alone or with its subtree, or discards a draft (mirrors the `confluence_delete` MCP tool)
 
-Deletes a Confluence page, or discards a draft (mirrors the `confluence_delete` MCP tool)
+Deletes a Confluence page, alone or with its subtree, or discards a draft (mirrors the `confluence_delete` MCP tool)
 
 Usage: delete [OPTIONS] <ID>
 
@@ -1132,11 +1132,13 @@ Arguments:
   <ID>  Confluence page ID (e.g., 12345678). Also takes its URL
 
 Options:
-      --force    Skips the confirmation prompt
-      --dry-run  Prints what the delete would do without doing it: move the page to the trash, purge it or discard it, or refuse. Reads the page to name it and check its status
-      --purge    Deletes the page permanently instead of moving it to the trash (requires space admin). A page not yet in the trash is moved there first; a page already there can only be purged
-      --draft    Discards a draft that has never been published. Confluence deletes it permanently: it does not go to the trash
-  -h, --help     Print help (see more with '--help')
+      --force             Skips the confirmation prompt
+      --dry-run           Prints what the delete would do without doing it: move the page (or, with `--recursive`, the whole subtree) to the trash, purge it or discard it, or refuse. Reads the page to name it and check its status
+      --purge             Deletes the page permanently instead of moving it to the trash (requires space admin). A page not yet in the trash is moved there first; a page already there can only be purged
+      --draft             Discards a draft that has never been published. Confluence deletes it permanently: it does not go to the trash
+      --recursive         Moves the page and every page and folder under it to the trash, leaves first (Confluence Cloud only). Cannot be combined with `--purge` or `--draft`
+      --expect-count <N>  With `--recursive`, refuses to delete unless the subtree has N items (root included), as `--dry-run` counts them
+  -h, --help              Print help (see more with '--help')
 
 
 ================================================================================

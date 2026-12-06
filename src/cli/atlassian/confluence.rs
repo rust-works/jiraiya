@@ -153,13 +153,21 @@ pub enum ConfluenceSubcommands {
     /// it is. To keep such media, create the page without them and add them with
     /// `write`, which keeps a link to the attachments where they are.
     Create(create::CreateCommand),
-    /// Deletes a Confluence page, or discards a draft (mirrors the `confluence_delete` MCP tool).
+    /// Deletes a Confluence page, alone or with its subtree, or discards a draft (mirrors the `confluence_delete` MCP tool).
     ///
     /// A page is moved to the space's trash. On Confluence Cloud the pages and
-    /// folders under it are not deleted: they move up to its parent, and
-    /// restoring the page does not move them back. The question and `--dry-run`
-    /// say where they go. The result names the page or folder it was under: a
-    /// restore from the trash puts it under the space's home page instead.
+    /// folders under it are not deleted unless `--recursive` is given: without
+    /// it they move up to its parent, and restoring the page does not move
+    /// them back. The question and `--dry-run` say where they go. The result
+    /// names the page or folder it was under: a restore from the trash puts it
+    /// under the space's home page instead.
+    ///
+    /// `--recursive` (Confluence Cloud only) walks every page and folder under
+    /// the page, lists the whole subtree on `--dry-run` and before asking, and
+    /// moves them to the trash leaves first so nothing is reparented upward.
+    /// It refuses a subtree holding non-current items (such as unpublished
+    /// drafts) or content types jiraiya cannot trash, and cannot be combined
+    /// with `--purge` or `--draft`.
     Delete(delete::DeleteCommand),
     /// Publishes a Confluence draft that has never been published (mirrors the `confluence_publish` MCP tool).
     ///
@@ -571,6 +579,8 @@ mod tests {
                 dry_run: false,
                 purge: false,
                 draft: false,
+                recursive: false,
+                expect_count: None,
             }),
             instance: crate::cli::atlassian::InstanceArg::default(),
         };

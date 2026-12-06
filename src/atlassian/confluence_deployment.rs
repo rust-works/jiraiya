@@ -978,6 +978,32 @@ mod tests {
         refused!(s, |c| c.delete_folder("f1"), CloudOnly);
         refused!(s, |c| c.plan_folder_restore("f1"), CloudOnly);
         refused!(s, |c| c.restore_folder("f1"), CloudOnly);
+        let subtree_plan = crate::atlassian::confluence_api::SubtreeDeletePlan {
+            root: crate::atlassian::confluence_api::SubtreeNode {
+                id: "1".to_string(),
+                kind: crate::atlassian::confluence_api::SubtreeKind::Page,
+                title: "Root".to_string(),
+                parent_id: None,
+                children: Vec::new(),
+            },
+            root_status: "current".to_string(),
+            parent: None,
+            space_key: None,
+        };
+        refused!(
+            s,
+            |c| c.plan_subtree_delete("1", crate::atlassian::confluence_api::SUBTREE_CLI),
+            CloudOnly
+        );
+        refused!(
+            s,
+            |c| c.apply_subtree_delete(
+                &subtree_plan,
+                None,
+                crate::atlassian::confluence_api::SUBTREE_CLI
+            ),
+            CloudOnly
+        );
 
         let new_space = crate::atlassian::confluence_api::NewSpace {
             key: "SPACE".to_string(),

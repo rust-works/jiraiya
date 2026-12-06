@@ -639,6 +639,8 @@ impl From<DeleteBlogCommand> for DeleteCommand {
             dry_run: cmd.dry_run,
             purge: cmd.purge,
             draft: cmd.draft,
+            recursive: false,
+            expect_count: None,
         }
     }
 }
