@@ -317,7 +317,7 @@ Every tool is in at least one toolset.
 
 | Toolset                   | Tools | What they do                                                                                                           |
 |---------------------------|-------|------------------------------------------------------------------------------------------------------------------------|
-| `jira-core`               | 28    | Read, search, pick, create, write, edit, assign, transition, comment on, label, delete and check permissions on issues |
+| `jira-core`               | 29    | Read, search, pick, create, write, edit, assign, transition, comment on, label, delete, compute time in status and check permissions on issues |
 | `jira-jql`                | 4     | Check JQL queries and look up their fields, functions and values                                                       |
 | `jira-properties`         | 4     | Entity properties on issues, projects, comments and users                                                              |
 | `jira-users`              | 5     | Find Jira users, groups and who can be assigned                                                                        |
@@ -397,7 +397,7 @@ the query with Jira's JQL parser first, so a query that names an unknown field,
 project or value is an error with Jira's message (`Jira rejected the JQL query:
 ...`), not an empty result. See [Searching](user-guide.md#searching).
 
-### Jira: everything else (111 tools)
+### Jira: everything else (113 tools)
 
 | Family      | Tools                                                                                                                                                                                                                                                                                                                                                              |
 |-------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -417,7 +417,7 @@ project or value is an error with Jira's message (`Jira rejected the JQL query:
 | Backlog     | `jira_backlog_add` (out of sprints, or to a board's backlog), `jira_issue_rank` (before or after an issue)                                                                                                                                                                                                                                                         |
 | Links       | `jira_link_list`, `jira_link_types`, `jira_link_create`, `jira_link_parent`, `jira_link_remove`, `jira_link_remote_list`, `jira_link_remote_create`, `jira_link_remote_delete`, `jira_link_confluence`                                                                                                                                                             |
 | Labels      | `jira_label_list` (site labels on Jira Cloud, optional `search`, `limit`, `total`, `has_more`), `jira_label_add`, `jira_label_remove` (incremental; report what changed and what was already so)                                                                                                                                                                   |
-| History     | `jira_changelog` (one issue), `jira_changelog_many` (several: `{key, entries}` or `{key, error}` each; Jira Cloud's bulk changelog read, times in UTC)                                                                                                                                                                                                             |
+| History     | `jira_changelog` (one issue), `jira_changelog_many` (several: `{key, entries}` or `{key, error}` each; Jira Cloud's bulk changelog read, times in UTC), `jira_time_in_status` (time in status, cycle time, lead time and cohort summary for `keys` or `jql`; optional `start_statuses`/`done_statuses`; Cloud only)                                                |
 | Attachments | `jira_attachment_list`, `jira_attachment_upload`, `jira_attachment_download`, `jira_attachment_images`, `jira_attachment_delete`                                                                                                                                                                                                                                   |
 | Watchers    | `jira_watcher_list`, `jira_watcher_add`, `jira_watcher_remove`                                                                                                                                                                                                                                                                                                     |
 | Votes       | `jira_vote_list` (count, `has_voted`, the voters you may see), `jira_vote_add`, `jira_vote_remove` (your own vote; report whether it changed)                                                                                                                                                                                                                      |
@@ -496,7 +496,7 @@ With a Server or Data Center personal access token, the Jira tools call REST
 API v2 where it serves the same call as Cloud's v3, and a tool that needs
 rich text (ADF), a Cloud-only endpoint or account IDs fails with `... is not
 supported on Jira Server/Data Center yet` before sending anything;
-`jira_read_many` is one of them. A
+`jira_read_many` and `jira_time_in_status` are among them. A
 `dry_run` preview shows the v2 path, and refuses as the call would.
 `jira_search` (and its `count`), `jira_project_list`, `jira_resolution_list`,
 `jira_priority_list` without `project`, `jira_jql_fields`, `jira_jql_functions`
