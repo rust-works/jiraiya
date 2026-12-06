@@ -1542,15 +1542,18 @@ body, not a section's. The one document it takes is a
 
 ### Section Reads
 
-`confluence read --section`, `confluence blog read --section` and
-`jira read --section` (the `section` parameter of `confluence_read`,
-`confluence_blog_read`, `jira_read` and their `*_to_file` tools) output one
+`confluence read --section`, `confluence blog read --section`,
+`jira read --section` (with optional `--field` for a rich-text field) and
+`jira comment read --section` (the `section` parameter of `confluence_read`,
+`confluence_blog_read`, `jira_read`, their `*_to_file` tools, and
+`jira_comment_read`) output one
 [section](#section-edits) of a body: its heading and its body, which are the
 blocks a section replace of the same heading keeps and replaces. The heading is
 named, and picked by level or occurrence, as for a section edit, and a missing
 or ambiguous one is refused in the same words. Only JFM is output, since the
-ADF of a section would be a whole document to a write. A Jira section is one of
-the description, read from Jira Cloud.
+ADF of a section would be a whole document to a write. Jira section reads cover
+the issue description, rich-text custom fields and `Environment`, and comment
+bodies, on Jira Cloud.
 
 ```text
 ---
@@ -1568,18 +1571,20 @@ section: '## Install'
 Run the installer.
 ```
 
-| Field          | Meaning                                                                                                     |
-|----------------|-------------------------------------------------------------------------------------------------------------|
-| `type`         | `confluence-section` (a page or blog post) or `jira-section`.                                               |
-| `content_type` | `blogpost` for a blog post; omitted for a page.                                                             |
-| `instance`     | The site read from.                                                                                         |
-| `page_id`      | The page or blog post ID.                                                                                   |
-| `key`          | The issue key.                                                                                              |
-| `version`      | The version of the page or blog post read. Jira issues have none.                                           |
-| `section`      | The heading, as `--section` (`section`) takes it.                                                           |
+| Field          | Meaning                                                                                                      |
+|----------------|--------------------------------------------------------------------------------------------------------------|
+| `type`         | `confluence-section` (a page or blog post) or `jira-section`.                                                |
+| `content_type` | `blogpost` for a blog post; omitted for a page.                                                              |
+| `instance`     | The site read from.                                                                                          |
+| `page_id`      | The page or blog post ID.                                                                                    |
+| `key`          | The issue key.                                                                                               |
+| `field`        | Canonical field ID (e.g. `customfield_10088`, `environment`) for a Jira rich-text field; omitted otherwise.  |
+| `comment_id`   | Comment ID for a Jira comment section; omitted otherwise.                                                    |
+| `version`      | The version of the page or blog post read. Jira content has none.                                            |
+| `section`      | The heading, as `--section` (`section`) takes it.                                                            |
 | `occurrence`   | Which of the headings `section` matches this is, for `--occurrence` (`occurrence`); only when more than one. |
-| `occurrences`  | How many headings `section` matched; only with `occurrence`.                                                |
-| `digest`       | A fingerprint of the section's body as read; for Jira, whose descriptions have no version, and a live doc.  |
+| `occurrences`  | How many headings `section` matched; only with `occurrence`.                                                 |
+| `digest`       | A fingerprint of the section's body as read; for Jira (description, field or comment), and for a live doc.   |
 
 A section read is not the document, and writing it as one would delete the rest.
 So everything that takes a whole body (a write, create, comment, description or
@@ -1594,7 +1599,8 @@ A [section edit](#section-edits) takes a section read back as its new content.
 The frontmatter and the marker line are dropped, as is the heading, which the
 edit keeps. With the frontmatter, the edit is also held to the read:
 
-- It is refused for another page, blog post, issue or site than the one read.
+- It is refused for another page, blog post, issue, rich-text field, comment or
+  site than the one read.
 - A replace is refused unless `--section` and `--occurrence` name the section
   `section` and `occurrence` say was read, and refused when the number of
   headings of that name has changed since, since which one was read can then
@@ -1612,15 +1618,16 @@ edit keeps. With the frontmatter, the edit is also held to the read:
   read; read it again and redo the edit. No flag replaces it anyway. A read with
   no `digest` cannot be checked: it replaces the section as it is then, with a
   warning.
-- A Jira description has no version, so a replace is refused unless the body of
-  the section still has the `digest` read, that is, holds the same content.
-  `--overwrite-changed-section` (`overwrite_changed_section`) replaces it
-  anyway, with a warning; the diff shows what is discarded. Changes elsewhere
-  in the description do not matter, and an edit that would leave the
-  description as it is sends nothing and is not refused. After putting a
-  section back, read it again before editing it further. A read with no
-  `digest`, as made by an earlier version of jiraiya or with the line removed,
-  cannot be checked: it replaces the section as it is then, with a warning.
+- A Jira description, rich-text field or comment has no version, so a replace is
+  refused unless the body of the section still has the `digest` read, that is,
+  holds the same content. `--overwrite-changed-section`
+  (`overwrite_changed_section`) replaces it anyway, with a warning; the diff
+  shows what is discarded. Changes elsewhere in the body do not matter, and an
+  edit that would leave the body as it is sends nothing and is not refused.
+  After putting a section back, read it again before editing it further. A read
+  with no `digest`, as made by an earlier version of jiraiya or with the line
+  removed, cannot be checked: it replaces the section as it is then, with a
+  warning.
 
 The `digest` is `sha256:` and 64 hex digits, taken over the ADF of the blocks
 below the heading, compared as for [Unchanged Writes](#unchanged-writes), so
@@ -1636,13 +1643,15 @@ section somewhere else, remove the frontmatter and the marker line.
 
 ### Section Edits
 
-`confluence patch`, `confluence blog patch` and `jira patch` (the
-`confluence_patch`, `confluence_blog_patch` and `jira_patch` MCP tools) change
-one part of a body in place. The edit is made on the ADF the page or issue has
-now: only the new content is converted from JFM, and every node outside the
-edited part is written back as it was read. Inline-comment `annotation` marks,
-extensions and macros, `localId`s, and nodes JFM cannot hold keep their exact
-ADF, which a read, edit and write of the whole document cannot promise.
+`confluence patch`, `confluence blog patch`, `jira patch` (for the description
+or `--field`) and `jira comment patch` (the `confluence_patch`,
+`confluence_blog_patch`, `jira_patch` and `jira_comment_patch` MCP tools) change
+one part of a body in place. The edit is made on the ADF the page, issue field
+or comment has now: only the new content is converted from JFM, and every node
+outside the edited part is written back as it was read. Inline-comment
+`annotation` marks, extensions and macros, `localId`s, and nodes JFM cannot hold
+keep their exact ADF, which a read, edit and write of the whole document cannot
+promise.
 
 An edit that leaves the body as it is sends nothing. The edited body is compared
 with the one read as ADF, as for [Unchanged Writes](#unchanged-writes), and none
@@ -1695,9 +1704,11 @@ it drops (refused unless detaching is allowed; see
 [the editor's draft](#changes-refused-for-the-editors-draft). As every write does, it gives a task or
 decision whose `localId` is null the id `""`. A Confluence edit is sent on
 condition that the page is still at the version it was read at (see
-[Version Conflicts](#version-conflicts)). Jira has no such condition, so the
-description is read again just before the update and the edit refused if it
-has changed. Only the description is sent. A change made between an earlier
+[Version Conflicts](#version-conflicts)). Jira has no such condition, so the target body (description, rich-text field or
+comment) is read again just before the update and the edit refused if it has
+changed. Only that field or comment body is sent, and a comment patch keeps the
+comment's visibility restriction untouched (and refuses an edit that leaves the
+comment blank). A change made between an earlier
 [section read](#section-reads) and the edit is told by the read's `digest`.
 
 ## Atlassian Document Format (ADF)
