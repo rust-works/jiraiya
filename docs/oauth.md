@@ -347,9 +347,10 @@ default set includes these:
 - `manage:jira-configuration`: `GET /rest/api/3/priority/search` (`jira
   priority list`) and `GET /rest/api/3/field/{fieldId}/context` with its
   `/option` listing (`jira field options`);
-- `manage:jira-project`: creating, changing and deleting project components and
-  versions, and setting or deleting project entity properties (`jira property
-  set|delete --project`). These are writes, but a token with it can also change
+- `manage:jira-project`: creating, changing, merging and deleting project
+  components and versions, and setting or deleting project entity properties
+  (`jira property set|delete --project`). These are writes, but a token with it
+  can also change
   projects beyond them.
 
 So the token the default login asks for can do more than a read-only use needs.

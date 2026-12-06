@@ -335,16 +335,17 @@ These commands ask for confirmation:
 | `jira delete`              | `confluence delete`             |
 | `jira comment delete`      | `confluence comment delete`     |
 | `jira worklog delete`      | `confluence comment reanchor`   |
-| `jira version delete`      | `confluence label remove`       |
-| `jira component delete`    | `confluence attachment delete`  |
-| `jira sprint delete`       | `confluence watcher remove`     |
-| `jira link remove`         | `confluence restriction revoke` |
-| `jira link remote delete`  | `confluence access set`         |
-| `jira label remove`        | `confluence access revoke`      |
-| `jira watcher remove`      | `confluence blog patch`         |
-| `jira vote remove`         | `confluence status clear`       |
-| `jira attachment delete`   | `confluence archive`            |
-| `jira move`                | `confluence bulk`               |
+| `jira version merge`       | `confluence label remove`       |
+| `jira version delete`      | `confluence attachment delete`  |
+| `jira component delete`    | `confluence watcher remove`     |
+| `jira sprint delete`       | `confluence restriction revoke` |
+| `jira link remove`         | `confluence access set`         |
+| `jira link remote delete`  | `confluence access revoke`      |
+| `jira label remove`        | `confluence blog patch`         |
+| `jira watcher remove`      | `confluence status clear`       |
+| `jira vote remove`         | `confluence archive`            |
+| `jira attachment delete`   | `confluence bulk`               |
+| `jira move`                |                                 |
 | `jira bulk transition`     |                                 |
 | `jira bulk edit`           |                                 |
 | `jira bulk create`         |                                 |
@@ -369,7 +370,7 @@ Delete PROJ-123 (Fix login)? [y/N]
   does not exist or you cannot see it. So `jira version`, `component`,
   `comment`, `worklog`, `attachment`, `filter` and `sprint delete`,
   `jira link remove` and `link remote delete`, and `confluence comment` and
-  `attachment delete` read the item; `jira watcher remove` and
+  `attachment delete` read the item (`jira version merge` reads both versions); `jira watcher remove` and
   `jira vote remove` read the issue's watchers or votes, and say so, removing
   nothing and asking nothing, when the user is not watching or you have not
   voted; `confluence comment delete` also refuses
@@ -415,6 +416,7 @@ Delete PROJ-123 (Fix login)? [y/N]
   | `jira bulk delete`          | the key or summary of an issue or sub-task, or a sub-task was added                           |
   | `jira comment delete`       | the body                                                                                      |
   | `jira worklog delete`       | the time spent, start time or comment                                                         |
+  | `jira version merge`        | either version's name, description or dates, or whether it is released or archived            |
   | `jira version delete`       | the name, description or dates, or whether it is released or archived                         |
   | `jira component delete`     | the name, description, lead or default assignee                                               |
   | `jira sprint delete`        | the name, state, goal or dates                                                                |
@@ -1888,10 +1890,12 @@ jiraiya jira version edit 10000 --start-date 2027-01-04 --description "First rel
 jiraiya jira version edit 10000 --clear-release-date       # also --clear-start-date
 jiraiya jira version release 10000 --release-date 2027-02-01
 jiraiya jira version release 10000 --require-resolved      # refuse while issues are unresolved
+jiraiya jira version release 10000 --move-unfixed-issues-to 10001
 jiraiya jira version unrelease 10000
 jiraiya jira version archive 10000
 jiraiya jira version unarchive 10000
 jiraiya jira version rename 10000 1.0.1 --description "Patch release"
+jiraiya jira version merge 10000 --into 10001
 jiraiya jira version delete 10000 --move-fix-issues-to 10001
 jiraiya jira version delete 10000 --move-custom-field customfield_10010=10001
 ```
@@ -1931,11 +1935,22 @@ command fails and says so.
 (`fixed`), in Affects versions (`affected`) and in version-picker custom fields
 (`in_custom_fields`, then one line per field), and how many of the version's
 issues are unresolved. `version release` counts the unresolved issues first:
-when some remain it releases the version and warns on stderr with the count,
-and with `--require-resolved` it refuses and changes nothing. If the count
-cannot be read, `release` warns and goes ahead, and `--require-resolved`
-refuses. The count is read just before the release, so an issue reopened at
-that moment is not caught.
+`--move-unfixed-issues-to VERSION_ID` moves them to another version as part of
+the release, `--require-resolved` refuses the release and changes nothing while
+any remain, and without either the command releases the version and warns on
+stderr with the count. `--require-resolved` and `--move-unfixed-issues-to`
+cannot be combined. If the count cannot be read, `release` warns and goes
+ahead, and `--require-resolved` refuses. `--dry-run` reads the version (and any
+target version) and its unresolved count, and prints the `PUT` request it would
+send without releasing. The count is read just before the release, so an issue
+reopened at that moment is not caught.
+
+`version merge VERSION_ID --into TARGET_ID` merges `VERSION_ID` into
+`TARGET_ID`: Jira permanently deletes `VERSION_ID` and replaces it in Fix
+versions with `TARGET_ID`, clearing Affects versions references. Because it
+deletes `VERSION_ID`, it asks for confirmation first (`--force` skips the
+prompt, `--dry-run` previews after reading both versions). Use `version delete`
+when Affects versions or version-picker custom fields also need to be moved.
 
 `version delete` clears the version from the issues that hold it, unless you
 name a version to move them to: `--move-fix-issues-to`,
