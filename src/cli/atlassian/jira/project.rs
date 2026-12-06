@@ -361,12 +361,19 @@ fn create_meta_listing(meta: &CreateMeta) -> Listing {
 /// A field's allowed values for the `ALLOWED` column: all of them in `csv` and
 /// `plain`, and in `table` the first few, with a count of the rest.
 fn allowed_cell(field: &crate::atlassian::jira_types::CreateMetaField) -> Cell {
+    allowed_values_cell(&field.allowed_values)
+}
+
+/// Formats normalized allowed values for the `ALLOWED` column: all of them in
+/// `csv` and `plain`, and in `table` the first few with a count of the rest.
+pub(crate) fn allowed_values_cell(
+    allowed_values: &[crate::atlassian::jira_types::CreateMetaAllowedValue],
+) -> Cell {
     const MAX_SHOWN: usize = 3;
-    if field.allowed_values.is_empty() {
+    if allowed_values.is_empty() {
         return Cell::optional(None::<String>);
     }
-    let values: Vec<&str> = field
-        .allowed_values
+    let values: Vec<&str> = allowed_values
         .iter()
         .map(|v| v.value.as_deref().unwrap_or("?"))
         .collect();

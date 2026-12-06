@@ -67,6 +67,7 @@ pub const TOOLSETS: &[Toolset] = &[
             "jira_write",
             "jira_patch",
             "jira_edit",
+            "jira_edit_meta",
             "jira_transition",
             "jira_transition_list",
             "jira_comment",

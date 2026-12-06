@@ -2393,6 +2393,7 @@ Commands:
   write       Pushes content to a JIRA issue (mirrors the `jira_write` MCP tool)
   patch       Edits one section of a JIRA issue's description in place (mirrors the `jira_patch` MCP tool)
   edit        Interactive fetch-edit-push cycle for a JIRA issue
+  edit-meta   Shows the edit-screen fields and allowed values for a JIRA issue (mirrors the `jira_edit_meta` MCP tool)
   search      Searches JIRA issues using JQL (mirrors the `jira_search` MCP tool)
   jql         Checks JQL queries and looks up their fields, functions and values
   create      Creates a new JIRA issue (mirrors the `jira_create` MCP tool)
@@ -3275,6 +3276,23 @@ Arguments:
 
 Options:
   -h, --help  Print help
+
+
+================================================================================
+
+jiraiya jira edit-meta - Shows the edit-screen fields and allowed values for a JIRA issue (mirrors the `jira_edit_meta` MCP tool)
+
+Shows the edit-screen fields and allowed values for a JIRA issue (mirrors the `jira_edit_meta` MCP tool)
+
+Usage: edit-meta [OPTIONS] <KEY>
+
+Arguments:
+  <KEY>  JIRA issue key (e.g., PROJ-123). Also takes the issue's URL
+
+Options:
+      --search <SEARCH>  Filter fields by name or field ID (case-insensitive substring match). A blank value filters nothing
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help             Print help (see more with '--help')
 
 
 ================================================================================

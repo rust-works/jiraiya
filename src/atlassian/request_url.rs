@@ -436,6 +436,11 @@ mod builder_tests {
         sends!(s, c.get_editmeta(RAW), format!("GET {issue}/editmeta"));
         sends!(
             s,
+            c.get_issue_edit_meta(RAW),
+            format!("GET {issue}/editmeta")
+        );
+        sends!(
+            s,
             c.get_comments(RAW, 1),
             format!("GET {issue}/comment?orderBy=created&maxResults=1&startAt=0")
         );
@@ -590,6 +595,7 @@ mod builder_tests {
                 c.update_issue_with_custom_fields(bad, Some(&adf), None, &none)
             );
             rejects!(s, bad, c.get_editmeta(bad));
+            rejects!(s, bad, c.get_issue_edit_meta(bad));
             rejects!(s, bad, c.get_comments(bad, 1));
             rejects!(s, bad, c.add_comment(bad, &adf, None));
             rejects!(s, bad, c.comment_audience(bad));

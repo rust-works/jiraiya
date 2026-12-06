@@ -14,6 +14,7 @@ pub(crate) mod create;
 pub(crate) mod delete;
 pub(crate) mod dev;
 pub(crate) mod edit;
+pub(crate) mod edit_meta;
 pub(crate) mod field;
 pub(crate) mod filter;
 pub(crate) mod jql;
@@ -114,6 +115,14 @@ pub enum JiraSubcommands {
     Patch(patch::PatchCommand),
     /// Interactive fetch-edit-push cycle for a JIRA issue.
     Edit(edit::EditCommand),
+    /// Shows the edit-screen fields and allowed values for a JIRA issue (mirrors the `jira_edit_meta` MCP tool).
+    ///
+    /// Lists every field that the issue's edit screen accepts, required fields
+    /// first, with its field ID, schema type, display name and allowed values.
+    /// Use `--search` to filter by name or field ID, and `-o yaml` or `-o json`
+    /// for full metadata including supported operations (`set`, `add`, `remove`),
+    /// option IDs, cascading-select children and default values.
+    EditMeta(edit_meta::EditMetaCommand),
     /// Searches JIRA issues using JQL (mirrors the `jira_search` MCP tool).
     Search(search::SearchCommand),
     /// Checks JQL queries and looks up their fields, functions and values.
@@ -245,6 +254,7 @@ impl JiraCommand {
             JiraSubcommands::Write(cmd) => cmd.execute().await,
             JiraSubcommands::Patch(cmd) => cmd.execute().await,
             JiraSubcommands::Edit(cmd) => cmd.execute().await,
+            JiraSubcommands::EditMeta(cmd) => cmd.execute().await,
             JiraSubcommands::Search(cmd) => cmd.execute().await,
             JiraSubcommands::Jql(cmd) => cmd.execute().await,
             JiraSubcommands::Create(cmd) => cmd.execute().await,
@@ -956,5 +966,38 @@ mod tests {
             let cmd = JiraCommand::try_parse_from(args).unwrap();
             cmd.execute().await.unwrap();
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[allow(clippy::unwrap_used)]
+    async fn edit_meta_runs_through_the_command() {
+        use crate::test_support::atlassian_env::AtlassianEnvGuard;
+        use clap::Parser;
+
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/editmeta",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "fields": {
+                        "summary": {
+                            "name": "Summary",
+                            "required": true,
+                            "schema": { "type": "string" },
+                            "operations": ["set"]
+                        }
+                    }
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        let cmd =
+            JiraCommand::try_parse_from(["jira", "edit-meta", "PROJ-1", "-o", "yaml"]).unwrap();
+        cmd.execute().await.unwrap();
     }
 }

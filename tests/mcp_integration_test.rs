@@ -112,6 +112,8 @@ async fn list_tools_includes_all_jira_tools() -> Result<()> {
         "jira_create",
         "jira_bulk_create",
         "jira_write",
+        "jira_edit",
+        "jira_edit_meta",
         "jira_transition",
         "jira_comment",
         "jira_dev",
@@ -987,7 +989,7 @@ async fn jira_tool_handlers_round_trip_through_wiremock() -> Result<()> {
     let _env = AtlassianEnvGuard::new(&server.uri(), "test@test.com", "token")?;
     let (client, server_handle) = spawn_server().await;
 
-    let calls: [(&str, serde_json::Value); 13] = [
+    let calls: [(&str, serde_json::Value); 14] = [
         ("jira_read", serde_json::json!({"key": "PROJ-1"})),
         ("jira_search", serde_json::json!({"jql": "project = PROJ"})),
         (
@@ -1014,6 +1016,7 @@ async fn jira_tool_handlers_round_trip_through_wiremock() -> Result<()> {
             "jira_edit",
             serde_json::json!({"key": "PROJ-1", "fields": {"Labels": ["a", "b"]}}),
         ),
+        ("jira_edit_meta", serde_json::json!({"key": "PROJ-1"})),
         (
             "jira_transition",
             serde_json::json!({"key": "PROJ-1", "list": true}),
