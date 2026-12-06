@@ -1,6 +1,9 @@
-//! A read of one section of a page, blog post or Jira description
-//! (rust-works/jiraiya#533), and the refusal of it wherever a whole body is
-//! read.
+//! Section reads of Confluence pages/blog posts and Jira descriptions, fields
+//! and comments.
+//!
+//! Covers section view rendering and parsing (rust-works/jiraiya#533,
+//! rust-works/jiraiya#534), and refuses a section read wherever a whole body is
+//! expected.
 //!
 //! A section read holds a heading and its body, not the rest of the document.
 //! Written back as a whole body, it would delete everything else. So it is
@@ -18,7 +21,7 @@
 //! live doc, which can be edited without a new version
 //! (rust-works/jiraiya#736).
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::atlassian::adf::AdfDocument;
@@ -29,7 +32,8 @@ use crate::atlassian::confluence_rendered::refuse_rendered;
 use crate::atlassian::confluence_types::ConfluenceContentType;
 use crate::atlassian::convert::adf_to_markdown;
 use crate::atlassian::document::{
-    deserialize_id, deserialize_version, frontmatter_declares_type, split_delimited, strip_bom,
+    deserialize_id, deserialize_optional_id, deserialize_version, frontmatter_declares_type,
+    split_delimited, strip_bom,
 };
 use crate::atlassian::error::AtlassianError;
 use crate::atlassian::fence::{classify_lines, FenceLine};
@@ -57,11 +61,130 @@ const REFUSAL: &str = "this is a read of one section, not a whole body: writing 
                        write the whole body, read it without `--section` (MCP: without \
                        `section`) and edit that document";
 
+/// Which rich-text body of a Jira issue a section read or edit targets.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum JiraSectionTarget {
+    /// The issue's `description`.
+    #[default]
+    Description,
+    /// A rich-text field on the issue, by its canonical field ID (e.g.
+    /// `customfield_10088`, `environment`) and optional display name.
+    Field {
+        /// Canonical Jira field ID.
+        id: String,
+        /// Human-readable field name, when known (omitted from section-read
+        /// frontmatter, where the stable ID alone identifies the field).
+        name: Option<String>,
+    },
+    /// A comment on the issue, by its comment ID.
+    Comment {
+        /// Comment ID.
+        comment_id: String,
+    },
+}
+
+impl JiraSectionTarget {
+    /// Whether `self` and `other` name the same sub-resource of an issue,
+    /// comparing fields by their canonical ID regardless of display name.
+    #[must_use]
+    pub fn same_target(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Description, Self::Description) => true,
+            (Self::Field { id: a, .. }, Self::Field { id: b, .. })
+            | (Self::Comment { comment_id: a }, Self::Comment { comment_id: b }) => a == b,
+            _ => false,
+        }
+    }
+
+    fn field_label(id: &str, name: Option<&str>) -> String {
+        name.map_or_else(
+            || format!("field {id}"),
+            |name| format!("field '{name}' ({id})"),
+        )
+    }
+
+    /// Names the target within `issue_key` for body-parse and stale-read errors
+    /// (`PROJ-1`, `field 'Acceptance Criteria' (customfield_10088) on PROJ-1`,
+    /// `comment 10010 on PROJ-1`).
+    pub(crate) fn subject_of(&self, issue_key: &str) -> String {
+        match self {
+            Self::Description => issue_key.to_string(),
+            Self::Field { id, name } => {
+                format!("{} on {issue_key}", Self::field_label(id, name.as_deref()))
+            }
+            Self::Comment { comment_id } => format!("comment {comment_id} on {issue_key}"),
+        }
+    }
+
+    /// Names the target for CLI plan headings and update confirmations (`issue
+    /// PROJ-1`, `field 'Acceptance Criteria' (customfield_10088) on issue
+    /// PROJ-1`, `comment 10010 on PROJ-1`).
+    pub(crate) fn cli_subject(&self, issue_key: &str) -> String {
+        match self {
+            Self::Description => format!("issue {issue_key}"),
+            Self::Field { id, name } => format!(
+                "{} on issue {issue_key}",
+                Self::field_label(id, name.as_deref())
+            ),
+            Self::Comment { comment_id } => format!("comment {comment_id} on {issue_key}"),
+        }
+    }
+
+    /// Names what an unchanged edit leaves as it is (`the description of issue
+    /// PROJ-1`, `field 'Acceptance Criteria' (customfield_10088) of issue
+    /// PROJ-1`, `the body of comment 10010 on PROJ-1`).
+    pub(crate) fn unchanged_subject(&self, issue_key: &str) -> String {
+        match self {
+            Self::Description => format!("the description of issue {issue_key}"),
+            Self::Field { id, name } => format!(
+                "{} of issue {issue_key}",
+                Self::field_label(id, name.as_deref())
+            ),
+            Self::Comment { comment_id } => {
+                format!("the body of comment {comment_id} on {issue_key}")
+            }
+        }
+    }
+
+    /// Names what changed concurrently before `send_patch` (`The description of
+    /// PROJ-1`, `Field 'Acceptance Criteria' (customfield_10088) of PROJ-1`,
+    /// `Comment 10010 on PROJ-1`).
+    pub(crate) fn changed_while_editing(&self, issue_key: &str) -> String {
+        match self {
+            Self::Description => format!("The description of {issue_key}"),
+            Self::Field { id, name } => name.as_deref().map_or_else(
+                || format!("Field {id} of {issue_key}"),
+                |name| format!("Field '{name}' ({id}) of {issue_key}"),
+            ),
+            Self::Comment { comment_id } => format!("Comment {comment_id} on {issue_key}"),
+        }
+    }
+
+    /// Names the target in a cross-target section-read refusal (`issue PROJ-1`
+    /// or `the description of issue PROJ-1`, `field ... of issue PROJ-1`,
+    /// `comment 10010 on issue PROJ-1`).
+    pub(crate) fn read_of_subject(&self, issue_key: &str, specify_description: bool) -> String {
+        match self {
+            Self::Description if specify_description => {
+                format!("the description of issue {issue_key}")
+            }
+            Self::Description => format!("issue {issue_key}"),
+            Self::Field { id, name } => format!(
+                "{} of issue {issue_key}",
+                Self::field_label(id, name.as_deref())
+            ),
+            Self::Comment { comment_id } => format!("comment {comment_id} on issue {issue_key}"),
+        }
+    }
+}
+
 /// Where a section read was taken from, as its frontmatter says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SectionSource {
-    /// The page's or blog post's type; `None` for a Jira issue.
+    /// The page's or blog post's type; `None` for Jira content.
     pub content_type: Option<ConfluenceContentType>,
+    /// Which rich-text body of a Jira issue the section came from.
+    pub jira_target: JiraSectionTarget,
     /// The site's URL. Empty when the frontmatter does not say.
     pub instance: String,
     /// The page or blog post ID, or the issue key. Empty when the frontmatter
@@ -97,6 +220,10 @@ struct ViewFrontmatter<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     key: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    field: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    comment_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     version: Option<u32>,
     section: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -121,6 +248,10 @@ struct SourceFrontmatter {
     page_id: String,
     #[serde(default)]
     key: Option<String>,
+    #[serde(default)]
+    field: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_id")]
+    comment_id: Option<String>,
     #[serde(default, deserialize_with = "deserialize_version")]
     version: Option<u32>,
     #[serde(default)]
@@ -183,9 +314,34 @@ pub fn section_document(
     instance_url: &str,
     selector: &SectionSelector,
 ) -> Result<String> {
+    section_document_for(
+        item,
+        instance_url,
+        selector,
+        &JiraSectionTarget::Description,
+    )
+}
+
+/// As [`section_document`], recording `jira_target` (`field` or `comment_id`)
+/// when `item` is Jira content other than an issue's description.
+///
+/// # Errors
+///
+/// Fails when no heading matches, or more than one, and when the body cannot
+/// be rendered.
+pub fn section_document_for(
+    item: &ContentItem,
+    instance_url: &str,
+    selector: &SectionSelector,
+    jira_target: &JiraSectionTarget,
+) -> Result<String> {
+    let subject = match &item.metadata {
+        ContentMetadata::Jira { .. } => jira_target.subject_of(&item.id),
+        ContentMetadata::Confluence { .. } => item.id.clone(),
+    };
     let body = match &item.body_adf {
         Some(value) if !value.is_null() => serde_json::from_value(value.clone())
-            .with_context(|| format!("Failed to parse the current body of {}", item.id))?,
+            .with_context(|| format!("Failed to parse the current body of {subject}"))?,
         _ => AdfDocument::new(),
     };
     let section = read_section(&body, selector)?;
@@ -201,7 +357,7 @@ pub fn section_document(
     })?;
 
     let id = Some(item.id.as_str());
-    let (kind, content_type, page_id, key, version) = match &item.metadata {
+    let (kind, content_type, page_id, key, field, comment_id, version) = match &item.metadata {
         ContentMetadata::Confluence {
             content_type,
             version,
@@ -211,9 +367,18 @@ pub fn section_document(
             Some(*content_type).filter(|content_type| !content_type.is_page()),
             id,
             None,
+            None,
+            None,
             *version,
         ),
-        ContentMetadata::Jira { .. } => (JIRA_SECTION_TYPE, None, None, id, None),
+        ContentMetadata::Jira { .. } => {
+            let (field, comment_id) = match jira_target {
+                JiraSectionTarget::Description => (None, None),
+                JiraSectionTarget::Field { id: field_id, .. } => (Some(field_id.as_str()), None),
+                JiraSectionTarget::Comment { comment_id } => (None, Some(comment_id.as_str())),
+            };
+            (JIRA_SECTION_TYPE, None, None, id, field, comment_id, None)
+        }
     };
     let frontmatter = serde_norway::to_string(&ViewFrontmatter {
         r#type: kind,
@@ -221,6 +386,8 @@ pub fn section_document(
         instance: instance_url,
         page_id,
         key,
+        field,
+        comment_id,
         version,
         section: &section.heading,
         occurrence: section.occurrence,
@@ -308,8 +475,29 @@ fn parse_source(yaml: &str) -> Result<SectionSource> {
     let frontmatter: SourceFrontmatter =
         serde_norway::from_str(yaml).context("Failed to parse the section read's frontmatter")?;
     let jira = frontmatter.r#type == JIRA_SECTION_TYPE;
+    let non_empty = |value: Option<String>| {
+        value
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    let jira_target = if jira {
+        match (
+            non_empty(frontmatter.field),
+            non_empty(frontmatter.comment_id),
+        ) {
+            (Some(_), Some(_)) => {
+                bail!("A Jira section read's frontmatter cannot name both `field` and `comment_id`")
+            }
+            (Some(id), None) => JiraSectionTarget::Field { id, name: None },
+            (None, Some(comment_id)) => JiraSectionTarget::Comment { comment_id },
+            (None, None) => JiraSectionTarget::Description,
+        }
+    } else {
+        JiraSectionTarget::Description
+    };
     Ok(SectionSource {
         content_type: (!jira).then_some(frontmatter.content_type),
+        jira_target,
         instance: frontmatter.instance.unwrap_or_default().trim().to_string(),
         id: if jira {
             frontmatter.key.unwrap_or_default()
@@ -317,10 +505,7 @@ fn parse_source(yaml: &str) -> Result<SectionSource> {
             frontmatter.page_id
         },
         version: frontmatter.version,
-        digest: frontmatter
-            .digest
-            .map(|digest| digest.trim().to_string())
-            .filter(|digest| !digest.is_empty()),
+        digest: non_empty(frontmatter.digest),
         // A line with no `occurrence` matched one heading.
         at: frontmatter.section.and_then(|heading| {
             let occurrence = frontmatter.occurrence;
@@ -549,6 +734,7 @@ mod tests {
                 fragment.read,
                 Some(SectionRead::From(SectionSource {
                     content_type: Some(ConfluenceContentType::Page),
+                    jira_target: JiraSectionTarget::Description,
                     instance: SITE.to_string(),
                     id: "12345".to_string(),
                     version: Some(3),
@@ -588,6 +774,7 @@ mod tests {
             ),
             SectionRead::From(SectionSource {
                 content_type: None,
+                jira_target: JiraSectionTarget::Description,
                 instance: String::new(),
                 id: "PROJ-1".to_string(),
                 version: None,
@@ -602,6 +789,7 @@ mod tests {
             ),
             SectionRead::From(SectionSource {
                 content_type: Some(ConfluenceContentType::BlogPost),
+                jira_target: JiraSectionTarget::Description,
                 instance: String::new(),
                 id: "12".to_string(),
                 version: Some(4),
@@ -686,5 +874,199 @@ mod tests {
     fn the_marker_line_is_one_the_detection_knows() {
         assert!(MARKER_LINE.starts_with(MARKER_START));
         assert!(!MARKER_LINE.contains('\n'));
+    }
+
+    #[test]
+    fn jira_field_and_comment_sections_record_and_parse_their_target() {
+        let field_target = JiraSectionTarget::Field {
+            id: "customfield_10088".to_string(),
+            name: Some("Acceptance Criteria".to_string()),
+        };
+        let field_view = section_document_for(
+            &issue(Some(sectioned_body())),
+            SITE,
+            &install(),
+            &field_target,
+        )
+        .unwrap();
+        assert!(
+            field_view.contains("key: PROJ-1\nfield: customfield_10088\nsection: '## Install'\n"),
+            "{field_view}"
+        );
+        assert_refused(body_to_validated_adf(&field_view), &field_view);
+        let (_, read) = take_section_view(&field_view).unwrap().unwrap();
+        let SectionRead::From(source) = read else {
+            panic!("expected From, got {read:?}");
+        };
+        assert_eq!(
+            source.jira_target,
+            JiraSectionTarget::Field {
+                id: "customfield_10088".to_string(),
+                name: None,
+            }
+        );
+        assert!(source.jira_target.same_target(&field_target));
+        assert!(!source
+            .jira_target
+            .same_target(&JiraSectionTarget::Description));
+
+        let comment_target = JiraSectionTarget::Comment {
+            comment_id: "10010".to_string(),
+        };
+        let comment_view = section_document_for(
+            &issue(Some(sectioned_body())),
+            SITE,
+            &install(),
+            &comment_target,
+        )
+        .unwrap();
+        assert!(
+            comment_view.contains("key: PROJ-1\ncomment_id: '10010'\nsection: '## Install'\n"),
+            "{comment_view}"
+        );
+        assert_refused(body_to_validated_adf(&comment_view), &comment_view);
+        let (_, read) = take_section_view(&comment_view).unwrap().unwrap();
+        let SectionRead::From(source) = read else {
+            panic!("expected From, got {read:?}");
+        };
+        assert_eq!(source.jira_target, comment_target);
+        assert!(source.jira_target.same_target(&comment_target));
+        assert!(!source.jira_target.same_target(&field_target));
+
+        // An unquoted numeric `comment_id` in frontmatter parses as its string ID.
+        let unquoted = "---\ntype: jira-section\nkey: PROJ-1\ncomment_id: 10010\nsection: S\n---\n";
+        let (_, read) = take_section_view(unquoted).unwrap().unwrap();
+        assert!(matches!(
+            read,
+            SectionRead::From(SectionSource {
+                jira_target: JiraSectionTarget::Comment { comment_id },
+                ..
+            }) if comment_id == "10010"
+        ));
+
+        // Naming both `field` and `comment_id` in frontmatter is refused.
+        let both =
+            "---\ntype: jira-section\nkey: PROJ-1\nfield: customfield_1\ncomment_id: 10\n---\n";
+        let err = take_section_view(both).unwrap_err().to_string();
+        assert!(
+            err.contains("cannot name both `field` and `comment_id`"),
+            "{err}"
+        );
+
+        // Unreadable body errors name the field or comment.
+        let bad_field = section_document_for(
+            &issue(Some(serde_json::json!(7))),
+            SITE,
+            &install(),
+            &field_target,
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            bad_field,
+            "Failed to parse the current body of field 'Acceptance Criteria' (customfield_10088) on PROJ-1"
+        );
+        let bad_comment = section_document_for(
+            &issue(Some(serde_json::json!(7))),
+            SITE,
+            &install(),
+            &comment_target,
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            bad_comment,
+            "Failed to parse the current body of comment 10010 on PROJ-1"
+        );
+    }
+
+    #[test]
+    fn jira_section_target_labels_each_kind_with_and_without_display_name() {
+        let desc = JiraSectionTarget::Description;
+        let named = JiraSectionTarget::Field {
+            id: "customfield_1".to_string(),
+            name: Some("Notes".to_string()),
+        };
+        let unnamed = JiraSectionTarget::Field {
+            id: "customfield_1".to_string(),
+            name: None,
+        };
+        let comment = JiraSectionTarget::Comment {
+            comment_id: "42".to_string(),
+        };
+
+        assert_eq!(desc.subject_of("PROJ-1"), "PROJ-1");
+        assert_eq!(
+            named.subject_of("PROJ-1"),
+            "field 'Notes' (customfield_1) on PROJ-1"
+        );
+        assert_eq!(
+            unnamed.subject_of("PROJ-1"),
+            "field customfield_1 on PROJ-1"
+        );
+        assert_eq!(comment.subject_of("PROJ-1"), "comment 42 on PROJ-1");
+
+        assert_eq!(desc.cli_subject("PROJ-1"), "issue PROJ-1");
+        assert_eq!(
+            named.cli_subject("PROJ-1"),
+            "field 'Notes' (customfield_1) on issue PROJ-1"
+        );
+        assert_eq!(
+            unnamed.cli_subject("PROJ-1"),
+            "field customfield_1 on issue PROJ-1"
+        );
+        assert_eq!(comment.cli_subject("PROJ-1"), "comment 42 on PROJ-1");
+
+        assert_eq!(
+            desc.unchanged_subject("PROJ-1"),
+            "the description of issue PROJ-1"
+        );
+        assert_eq!(
+            named.unchanged_subject("PROJ-1"),
+            "field 'Notes' (customfield_1) of issue PROJ-1"
+        );
+        assert_eq!(
+            unnamed.unchanged_subject("PROJ-1"),
+            "field customfield_1 of issue PROJ-1"
+        );
+        assert_eq!(
+            comment.unchanged_subject("PROJ-1"),
+            "the body of comment 42 on PROJ-1"
+        );
+
+        assert_eq!(
+            desc.changed_while_editing("PROJ-1"),
+            "The description of PROJ-1"
+        );
+        assert_eq!(
+            named.changed_while_editing("PROJ-1"),
+            "Field 'Notes' (customfield_1) of PROJ-1"
+        );
+        assert_eq!(
+            unnamed.changed_while_editing("PROJ-1"),
+            "Field customfield_1 of PROJ-1"
+        );
+        assert_eq!(
+            comment.changed_while_editing("PROJ-1"),
+            "Comment 42 on PROJ-1"
+        );
+
+        assert_eq!(desc.read_of_subject("PROJ-1", false), "issue PROJ-1");
+        assert_eq!(
+            desc.read_of_subject("PROJ-1", true),
+            "the description of issue PROJ-1"
+        );
+        assert_eq!(
+            named.read_of_subject("PROJ-1", true),
+            "field 'Notes' (customfield_1) of issue PROJ-1"
+        );
+        assert_eq!(
+            unnamed.read_of_subject("PROJ-1", false),
+            "field customfield_1 of issue PROJ-1"
+        );
+        assert_eq!(
+            comment.read_of_subject("PROJ-1", false),
+            "comment 42 on issue PROJ-1"
+        );
     }
 }

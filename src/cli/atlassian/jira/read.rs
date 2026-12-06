@@ -7,18 +7,19 @@ use serde::Serialize;
 use crate::atlassian::adf_patch::SectionSelector;
 use crate::atlassian::api::AtlassianApi;
 use crate::atlassian::client::AtlassianClient;
-use crate::atlassian::custom_fields::ids_to_key_by;
+use crate::atlassian::custom_fields::{ids_to_key_by, resolve_rich_text_read_field};
 use crate::atlassian::document::issue_to_jfm_document_keyed;
-use crate::atlassian::jira_api::JiraApi;
+use crate::atlassian::jira_api::{jira_content_item, JiraApi};
 use crate::atlassian::jira_bulk_read::{BulkEntry, BulkOutcome};
 use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_types::{FieldSelection, JiraIssue};
+use crate::atlassian::section_view::JiraSectionTarget;
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::{
     create_client, issue_fields_value, output_text, run_read, run_read_jira_with_fields,
 };
 use crate::cli::atlassian::pasted_url;
-use crate::cli::atlassian::section::{output_section, SectionArgs};
+use crate::cli::atlassian::section::{output_section, output_section_for, SectionArgs};
 use crate::cli::atlassian::web::{self, WebArgs};
 use crate::utils::terminal::{safe_eprintln, Document};
 
@@ -55,12 +56,23 @@ pub struct ReadCommand {
     #[arg(long, conflicts_with_all = ["fields", "section", "web", "print"])]
     pub all_fields: bool,
 
+    /// Rich-text field whose section `--section` reads instead of the
+    /// description, by field ID (e.g. `customfield_10088`) or display name
+    /// (e.g. `"Acceptance Criteria"`, `"Environment"`).
+    #[arg(
+        long,
+        value_name = "FIELD",
+        requires = "section",
+        conflicts_with_all = ["fields", "all_fields", "web", "print"]
+    )]
+    pub field: Option<String>,
+
     /// `--web` and `--print`. Several keys open as one issue search.
     #[command(flatten)]
     pub web: WebArgs,
 
     /// `--section`, `--level` and `--occurrence`: reads one section of the
-    /// description of one issue.
+    /// description (or of `--field`) of one issue.
     #[command(flatten)]
     pub section: SectionArgs,
 }
@@ -91,6 +103,7 @@ impl ReadCommand {
                 client,
                 &keys[0],
                 &selector,
+                self.field.as_deref(),
                 self.out_file.as_deref(),
                 &instance_url,
             )
@@ -142,14 +155,28 @@ impl ReadCommand {
 }
 
 /// Fetches issue `key` and outputs the section `selector` names of its
-/// description, to `out_file` or standard output.
-async fn run_read_section(
+/// description (or of `field`), to `out_file` or standard output.
+pub(crate) async fn run_read_section(
     client: AtlassianClient,
     key: &str,
     selector: &SectionSelector,
+    field: Option<&str>,
     out_file: Option<&str>,
     instance_url: &str,
 ) -> Result<()> {
+    if let Some(field_arg) = field {
+        client.require_jira_cloud(
+            "Reading one section of a Jira rich-text field",
+            ServerDcGap::RichText,
+        )?;
+        let resolved = resolve_rich_text_read_field(&client, key, field_arg, "--field").await?;
+        let item = jira_content_item(resolved.issue_key, resolved.value);
+        let target = JiraSectionTarget::Field {
+            id: resolved.field_id,
+            name: Some(resolved.field_name),
+        };
+        return output_section_for(&item, selector, &target, out_file, instance_url);
+    }
     client.require_jira_cloud(
         "Reading one section of a Jira issue's description",
         ServerDcGap::RichText,
@@ -346,6 +373,7 @@ mod tests {
             format: ContentFormat::Adf,
             fields: vec![],
             all_fields: false,
+            field: None,
             web: crate::cli::atlassian::web::WebArgs::default(),
             section: crate::cli::atlassian::section::SectionArgs::default(),
         };
@@ -363,6 +391,7 @@ mod tests {
             format: ContentFormat::default(),
             fields: vec![],
             all_fields: false,
+            field: None,
             web: crate::cli::atlassian::web::WebArgs::default(),
             section: crate::cli::atlassian::section::SectionArgs::default(),
         };
@@ -381,6 +410,7 @@ mod tests {
             format: ContentFormat::Jfm,
             fields: vec!["customfield_10088".to_string(), "Sprint".to_string()],
             all_fields: false,
+            field: None,
             web: crate::cli::atlassian::web::WebArgs::default(),
             section: crate::cli::atlassian::section::SectionArgs::default(),
         };
@@ -396,6 +426,7 @@ mod tests {
             format: ContentFormat::Jfm,
             fields: vec![],
             all_fields: true,
+            field: None,
             web: crate::cli::atlassian::web::WebArgs::default(),
             section: crate::cli::atlassian::section::SectionArgs::default(),
         };
@@ -416,6 +447,7 @@ mod tests {
             format: ContentFormat::Jfm,
             fields: vec![],
             all_fields: false,
+            field: None,
             web: crate::cli::atlassian::web::WebArgs::default(),
             section: crate::cli::atlassian::section::SectionArgs::default(),
         };
@@ -662,6 +694,7 @@ mod tests {
             format: ContentFormat::Jfm,
             fields: vec![],
             all_fields: false,
+            field: None,
             web: crate::cli::atlassian::web::WebArgs::default(),
             section: crate::cli::atlassian::section::SectionArgs::default(),
         };
@@ -688,6 +721,7 @@ mod tests {
             format: ContentFormat::Jfm,
             fields: vec![],
             all_fields: true,
+            field: None,
             web: crate::cli::atlassian::web::WebArgs::default(),
             section: crate::cli::atlassian::section::SectionArgs::default(),
         };
@@ -750,6 +784,7 @@ mod tests {
             format: ContentFormat::Jfm,
             fields: strings(&["customfield_10001"]),
             all_fields: false,
+            field: None,
             web: crate::cli::atlassian::web::WebArgs::default(),
             section: crate::cli::atlassian::section::SectionArgs::default(),
         };

@@ -1,6 +1,7 @@
-//! MCP tools that edit one section of a Confluence page or blog post, or of a
-//! JIRA issue's description, in place (rust-works/jiraiya#444): `confluence_patch`,
-//! `confluence_blog_patch` and `jira_patch`.
+//! MCP tools for in-place section and find/replace edits.
+//!
+//! Serves `confluence_patch`, `confluence_blog_patch`, `jira_patch` and
+//! `jira_comment_patch` (rust-works/jiraiya#444, rust-works/jiraiya#534).
 
 use anyhow::{Context, Result};
 use rmcp::{
@@ -18,14 +19,15 @@ use crate::atlassian::confluence_write::{
     check_version_message, no_new_version_message, unrecorded_message_note,
 };
 use crate::atlassian::content_patch::{
-    hold_to_read, parse_fragment, plan_patch, send_patch, Fragment, OnChangedSection, PatchChecks,
-    PatchPlan, PatchProduct,
+    hold_to_read, hold_to_read_for, parse_fragment, plan_patch, send_patch, Fragment,
+    OnChangedSection, PatchChecks, PatchPlan, PatchProduct,
 };
+use crate::atlassian::custom_fields::resolve_rich_text_edit_field;
 use crate::atlassian::editor_draft::OnEditorDraft;
 use crate::atlassian::inline_comment::OnDetach;
-use crate::atlassian::jira_api::JiraApi;
+use crate::atlassian::jira_api::{JiraApi, JiraCommentApi, JiraFieldApi};
 use crate::atlassian::jira_deployment::ServerDcGap;
-use crate::atlassian::section_view::SectionRead;
+use crate::atlassian::section_view::{JiraSectionTarget, SectionRead};
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::create_client;
 
@@ -82,6 +84,31 @@ pub struct ConfluencePatchParams {
 pub struct JiraPatchParams {
     /// JIRA issue key (e.g. `PROJ-123`).
     pub key: String,
+    /// Rich-text field to edit instead of the description, by field ID
+    /// (e.g. `customfield_10088`) or display name on the edit screen
+    /// (e.g. `"Acceptance Criteria"`, `"Environment"`). Omit to edit the
+    /// issue's description.
+    #[serde(default)]
+    pub field: Option<String>,
+    /// The edit to make.
+    #[serde(flatten)]
+    pub edit: PatchEditParams,
+    /// Replaces a section with a read of it, passed as `content`, even though
+    /// the section has changed since it was read, discarding what was changed.
+    /// Without it such an edit (and its dry run) is refused. Defaults to
+    /// `false`.
+    #[serde(default)]
+    pub overwrite_changed_section: bool,
+}
+
+/// Parameters for the `jira_comment_patch` tool.
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+pub struct JiraCommentPatchParams {
+    /// JIRA issue key (e.g. `PROJ-123`).
+    pub key: String,
+    /// Comment ID to edit (e.g. `"10010"`, from `jira_comment` with
+    /// `action = "list"`).
+    pub comment_id: String,
     /// The edit to make.
     #[serde(flatten)]
     pub edit: PatchEditParams,
@@ -277,6 +304,10 @@ impl PatchEditParams {
 #[derive(Debug, Serialize)]
 struct PatchReport<'a> {
     id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    field: Option<&'a str>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     dry_run: bool,
     updated: bool,
@@ -302,12 +333,24 @@ struct PatchReport<'a> {
 fn report(
     plan: &PatchPlan,
     noun: &str,
+    jira_target: &JiraSectionTarget,
     dry_run: bool,
     kept: Option<u32>,
     message: Option<&str>,
 ) -> Result<String> {
+    let (id, key, field) = match jira_target {
+        JiraSectionTarget::Comment { comment_id } => {
+            (comment_id.as_str(), Some(plan.id.as_str()), None)
+        }
+        JiraSectionTarget::Field { id: field_id, .. } => {
+            (plan.id.as_str(), None, Some(field_id.as_str()))
+        }
+        JiraSectionTarget::Description => (plan.id.as_str(), None, None),
+    };
     let yaml = serde_norway::to_string(&PatchReport {
-        id: &plan.id,
+        id,
+        key,
+        field,
         dry_run,
         updated: !dry_run && !plan.unchanged && kept.is_none(),
         unchanged: plan.unchanged,
@@ -374,7 +417,15 @@ async fn run(
         ContentMetadata::Confluence { content_type, .. } => content_type.noun(),
         ContentMetadata::Jira { .. } => "issue",
     };
-    report(&plan, noun, dry_run, kept, api.version_message())
+    let jira_target = api.jira_target();
+    report(
+        &plan,
+        noun,
+        &jira_target,
+        dry_run,
+        kept,
+        api.version_message(),
+    )
 }
 
 /// Edits the page or blog post `params.id`.
@@ -419,7 +470,22 @@ pub(super) async fn patch_confluence(
     run(&api, &current, &edit, checks, params.edit.dry_run).await
 }
 
-/// Edits the description of the issue `params.key`.
+fn jira_patch_checks(overwrite_changed_section: bool) -> PatchChecks {
+    PatchChecks {
+        expected_version: None,
+        on_detach: OnDetach::Allow,
+        on_unknown_media: OnUnknownMedia::Refuse(None),
+        on_editor_draft: OnEditorDraft::Refuse(None),
+        stale_read: None,
+        on_changed_section: if overwrite_changed_section {
+            OnChangedSection::Overwrite
+        } else {
+            OnChangedSection::Refuse(Some("set `overwrite_changed_section: true`"))
+        },
+    }
+}
+
+/// Edits the description or `params.field` of the issue `params.key`.
 pub(super) async fn patch_jira(params: &JiraPatchParams) -> Result<String> {
     let (edit, read) = params.edit.edit(PatchProduct::Jira)?;
     if params.overwrite_changed_section && !matches!(edit, PatchEdit::ReplaceSection { .. }) {
@@ -429,22 +495,58 @@ pub(super) async fn patch_jira(params: &JiraPatchParams) -> Result<String> {
         );
     }
     let (client, instance_url) = create_client()?;
+    let checks = jira_patch_checks(params.overwrite_changed_section);
+    if let Some(field_arg) = &params.field {
+        client.require_jira_cloud("Editing a Jira rich-text field", ServerDcGap::RichText)?;
+        let editmeta = client.get_editmeta(&params.key).await?;
+        let (field_id, field_name) = resolve_rich_text_edit_field(&editmeta, field_arg, "`field`")?;
+        let api = JiraFieldApi::new(client, field_id, field_name);
+        let current = api.get_content(&params.key).await?;
+        let checks = hold_to_read_for(
+            read.as_ref(),
+            &current,
+            &api.jira_target(),
+            &instance_url,
+            &edit,
+            checks,
+        )?;
+        return run(&api, &current, &edit, checks, params.edit.dry_run).await;
+    }
     client.require_jira_cloud("Editing a Jira issue's description", ServerDcGap::RichText)?;
     let api = JiraApi::new(client);
     let current = api.get_content(&params.key).await?;
-    let checks = PatchChecks {
-        expected_version: None,
-        on_detach: OnDetach::Allow,
-        on_unknown_media: OnUnknownMedia::Refuse(None),
-        on_editor_draft: OnEditorDraft::Refuse(None),
-        stale_read: None,
-        on_changed_section: if params.overwrite_changed_section {
-            OnChangedSection::Overwrite
-        } else {
-            OnChangedSection::Refuse(Some("set `overwrite_changed_section: true`"))
-        },
-    };
-    let checks = hold_to_read(read.as_ref(), &current, &instance_url, &edit, checks)?;
+    let checks = hold_to_read_for(
+        read.as_ref(),
+        &current,
+        &api.jira_target(),
+        &instance_url,
+        &edit,
+        checks,
+    )?;
+    run(&api, &current, &edit, checks, params.edit.dry_run).await
+}
+
+/// Edits comment `params.comment_id` on issue `params.key`.
+pub(super) async fn patch_jira_comment(params: &JiraCommentPatchParams) -> Result<String> {
+    let (edit, read) = params.edit.edit(PatchProduct::Jira)?;
+    if params.overwrite_changed_section && !matches!(edit, PatchEdit::ReplaceSection { .. }) {
+        anyhow::bail!(
+            "`overwrite_changed_section` goes with a replace of a section: not with `find` or \
+             `append`"
+        );
+    }
+    let (client, instance_url) = create_client()?;
+    client.require_jira_cloud("Editing a Jira comment", ServerDcGap::RichText)?;
+    let api = JiraCommentApi::new(client, params.comment_id.clone());
+    let current = api.get_content(&params.key).await?;
+    let checks = hold_to_read_for(
+        read.as_ref(),
+        &current,
+        &api.jira_target(),
+        &instance_url,
+        &edit,
+        jira_patch_checks(params.overwrite_changed_section),
+    )?;
     run(&api, &current, &edit, checks, params.edit.dry_run).await
 }
 
@@ -538,29 +640,33 @@ impl JiraiyaServer {
         Ok(patch_result(params.edit.dry_run, text))
     }
 
-    /// Tool: edit one section of a JIRA issue's description.
+    /// Tool: edit one section of a JIRA issue's description or rich-text field.
     #[tool(
-        description = "Edit one part of a JIRA issue's description (`key`) in place, without \
-                       sending the whole description: replace the body of the section under a \
-                       heading (`section` + `content`), add to its end (`append: true`), or \
-                       replace text (`find` + `replace`, optionally within `section`), with \
-                       the matching rules of `confluence_patch`. The rest of the description \
-                       is written back exactly as it is in ADF, and only the description is \
-                       sent. JIRA has no version lock, so the description is read again just \
-                       before the update and the edit refused if it changed meanwhile. A \
-                       section read by `jira_read` with `section`, edited, can be passed as \
+        description = "Edit one part of a JIRA issue's description or rich-text field (`key`, \
+                       e.g. `PROJ-123`) in place, without sending the whole body: replace the \
+                       body of the section under a heading (`section` + `content`), add to its \
+                       end (`append: true`), or replace text (`find` + `replace`, optionally \
+                       within `section`), with the matching rules of `confluence_patch`. Omit \
+                       `field` to edit `description`; pass `field` (a field ID such as \
+                       `customfield_10088` or a display name on the edit screen such as \
+                       `\"Acceptance Criteria\"` or `\"Environment\"`) to edit that rich-text \
+                       field instead. The rest of the ADF is written back exactly as it is, and \
+                       only the edited field (`description` or `field`) is sent. JIRA has no \
+                       version lock, so the target body is read again just before the update and \
+                       the edit refused if it changed meanwhile. A section read by `jira_read` \
+                       with `section` (and `field` for a field), edited, can be passed as \
                        `content`; replacing the section with it is refused if the section has \
                        changed since it was read, unless `overwrite_changed_section: true` \
                        (ask the user first), and warns when the read gives no `digest` to \
-                       tell. Returns \
-                       YAML: the edit, its `target`, `matches` and a JFM `diff`. An edit that \
-                       leaves the description as it is sends nothing, and returns \
-                       `updated: false` and `unchanged: true`. Set \
-                       `dry_run: true` to see that without writing. Use `jira_write` to \
-                       replace the whole description. Mirrors `jiraiya jira patch --force` \
-                       (and `--dry-run`).",
+                       tell. Returns YAML: `id` (and `field` when set), `edit`, `target`, \
+                       `matches` and a JFM `diff`. An edit that leaves the body as it is sends \
+                       nothing, and returns `updated: false` and `unchanged: true`. Set \
+                       `dry_run: true` to see that without writing. Use `jira_write` or \
+                       `jira_edit` to replace a whole description or field, and \
+                       `jira_comment_patch` for a comment body. Mirrors `jiraiya jira patch \
+                       --force` (and `--dry-run`).",
         annotations(
-            title = "Edit Jira description section",
+            title = "Edit Jira description or rich-text field section",
             read_only_hint = false,
             destructive_hint = true,
             idempotent_hint = false,
@@ -572,6 +678,44 @@ impl JiraiyaServer {
         Parameters(params): Parameters<JiraPatchParams>,
     ) -> Result<CallToolResult, McpError> {
         let text = patch_jira(&params).await.map_err(tool_error)?;
+        Ok(patch_result(params.edit.dry_run, text))
+    }
+
+    /// Tool: edit one section of a JIRA issue comment's body.
+    #[tool(
+        description = "Edit one part of an existing JIRA issue comment (`key` + `comment_id`, \
+                       e.g. `PROJ-123` and `\"10010\"` from `jira_comment` with \
+                       `action = \"list\"`) in place, without rewriting the whole comment: \
+                       replace the body of the section under a heading (`section` + `content`), \
+                       add to its end (`append: true`), or replace text (`find` + `replace`, \
+                       optionally within `section`), with the matching rules of `jira_patch`. \
+                       Everything outside the edited part is written back as it is in ADF, and \
+                       the comment's visibility restriction is kept as it is. An edit that \
+                       leaves the comment body blank is refused before anything is sent. The \
+                       comment is read again just before the update and the edit refused if its \
+                       body changed meanwhile. A section read by `jira_comment_read` with \
+                       `section`, edited, can be passed as `content`; replacing the section with \
+                       it is refused if the section has changed since it was read, unless \
+                       `overwrite_changed_section: true` (ask the user first). Returns YAML: \
+                       `id` (comment ID), `key` (issue key), `edit`, `target`, `matches` and a \
+                       JFM `diff` (`updated: false` and `unchanged: true` when nothing \
+                       changed). Set `dry_run: true` to preview the diff without writing. Use \
+                       `jira_comment_edit` to replace the whole comment body or change its \
+                       `visibility`, and `jira_patch` for an issue's description or rich-text \
+                       field. Mirrors `jiraiya jira comment patch --force` (and `--dry-run`).",
+        annotations(
+            title = "Edit Jira comment section",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    pub async fn jira_comment_patch(
+        &self,
+        Parameters(params): Parameters<JiraCommentPatchParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let text = patch_jira_comment(&params).await.map_err(tool_error)?;
         Ok(patch_result(params.edit.dry_run, text))
     }
 }
@@ -890,6 +1034,7 @@ mod tests {
         let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
         let params = JiraPatchParams {
             key: "PROJ-1".to_string(),
+            field: None,
             edit: PatchEditParams {
                 section: Some("Usage".to_string()),
                 append: true,
@@ -957,6 +1102,7 @@ mod tests {
         let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
         let params = JiraPatchParams {
             key: "PROJ-1".to_string(),
+            field: None,
             edit: find("Call", "Call"),
             overwrite_changed_section: false,
         };
@@ -1018,7 +1164,12 @@ mod tests {
     #[test]
     fn the_tools_take_the_flattened_edit_parameters() {
         let server = JiraiyaServer::new();
-        for name in ["confluence_patch", "confluence_blog_patch", "jira_patch"] {
+        for name in [
+            "confluence_patch",
+            "confluence_blog_patch",
+            "jira_patch",
+            "jira_comment_patch",
+        ] {
             let tool = server.tool_router.get(name).unwrap();
             let schema = serde_json::to_value(&*tool.input_schema).unwrap();
             for param in [
@@ -1385,6 +1536,7 @@ mod tests {
         let result = JiraiyaServer::new()
             .jira_patch(Parameters(JiraPatchParams {
                 key: "PROJ-1".to_string(),
+                field: None,
                 edit: section_edit(&section),
                 overwrite_changed_section: false,
             }))
@@ -1464,5 +1616,211 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("is blank"), "{err}");
         assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn jira_field_and_comment_section_tools_round_trip_and_keep_capped_records() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+
+        const TEXTAREA: &str = "com.atlassian.jira.plugin.system.customfieldtypes:textarea";
+        let server = wiremock::MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/field"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                    "id": "customfield_10088",
+                    "name": "Acceptance Criteria",
+                    "custom": true,
+                    "schema": {"type": "string", "custom": TEXTAREA}
+                }])),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/editmeta"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "fields": {
+                    "customfield_10088": {
+                        "name": "Acceptance Criteria",
+                        "schema": {"type": "string", "custom": TEXTAREA}
+                    }
+                }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "key": "PROJ-1",
+                "fields": {
+                    "summary": "S",
+                    "description": sectioned_body(),
+                    "customfield_10088": sectioned_body()
+                }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/PROJ-1"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+
+        let comment_json = serde_json::json!({
+            "id": "10010",
+            "author": {"displayName": "Alice", "accountId": "acc-1"},
+            "created": "2026-01-01T00:00:00.000+0000",
+            "visibility": {"type": "role", "value": "Administrators"},
+            "body": sectioned_body()
+        });
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/comment/10010"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(comment_json.clone()))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/PROJ-1/comment/10010"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(comment_json))
+            .mount(&server)
+            .await;
+
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        let tool = JiraiyaServer::new();
+
+        // `field` without `section` on `jira_read` is refused.
+        let err = tool
+            .jira_read(Parameters(params(
+                serde_json::json!({"key": "PROJ-1", "field": "Acceptance Criteria"}),
+            )))
+            .await
+            .unwrap_err();
+        assert!(
+            err.message.contains("pass `section` with it"),
+            "{}",
+            err.message
+        );
+
+        // Read field section -> patch field -> verify `field:` in reply & PUT body.
+        let field_sec = text(
+            &tool
+                .jira_read(Parameters(params(serde_json::json!({
+                    "key": "PROJ-1",
+                    "field": "Acceptance Criteria",
+                    "section": "Install"
+                }))))
+                .await
+                .unwrap(),
+        );
+        assert!(
+            field_sec.contains("field: customfield_10088\n"),
+            "{field_sec}"
+        );
+
+        let field_reply = text(
+            &tool
+                .jira_patch(Parameters(params(serde_json::json!({
+                    "key": "PROJ-1",
+                    "field": "Acceptance Criteria",
+                    "section": "Install",
+                    "content": field_sec.replace("Run it.", "Test it.")
+                }))))
+                .await
+                .unwrap(),
+        );
+        let (yaml, _) = parse_with_warnings(&field_reply);
+        assert_eq!(yaml["id"], "PROJ-1", "{field_reply}");
+        assert_eq!(yaml["field"], "customfield_10088", "{field_reply}");
+        assert_eq!(yaml["updated"], true, "{field_reply}");
+
+        // Read comment whole (JFM + ADF) and by section, then patch it.
+        let whole_comment = text(
+            &tool
+                .jira_comment_read(Parameters(params(serde_json::json!({
+                    "key": "PROJ-1",
+                    "comment_id": "10010"
+                }))))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(
+            whole_comment,
+            "## Install\n\nRun it.\n\n## Usage\n\nCall it.\n"
+        );
+
+        let adf_comment: serde_json::Value = serde_json::from_str(&text(
+            &tool
+                .jira_comment_read(Parameters(params(serde_json::json!({
+                    "key": "PROJ-1",
+                    "comment_id": "10010",
+                    "format": "adf"
+                }))))
+                .await
+                .unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(adf_comment, sectioned_body());
+
+        let err = tool
+            .jira_comment_read(Parameters(params(serde_json::json!({
+                "key": "PROJ-1",
+                "comment_id": "10010",
+                "section": "Install",
+                "format": "adf"
+            }))))
+            .await
+            .unwrap_err();
+        assert!(
+            err.message.contains("`section` returns JFM only"),
+            "{}",
+            err.message
+        );
+
+        let comment_sec = text(
+            &tool
+                .jira_comment_read(Parameters(params(serde_json::json!({
+                    "key": "PROJ-1",
+                    "comment_id": "10010",
+                    "section": "Install"
+                }))))
+                .await
+                .unwrap(),
+        );
+        assert!(
+            comment_sec.contains("comment_id: '10010'\n"),
+            "{comment_sec}"
+        );
+
+        // Under a tight response cap, `jira_comment_patch` keeps `id`, `key` and `updated`.
+        let _cap = cap_responses_at(20);
+        let capped = tool
+            .jira_comment_patch(Parameters(params(serde_json::json!({
+                "key": "PROJ-1",
+                "comment_id": "10010",
+                "section": "Install",
+                "content": comment_sec.replace("Run it.", "Ship it.")
+            }))))
+            .await
+            .unwrap();
+        assert_eq!(
+            cut_answer(&capped),
+            "id: '10010'\nkey: PROJ-1\nupdated: true\n\n\n[output truncated]"
+        );
+
+        let err = tool
+            .jira_comment_patch(Parameters(params(serde_json::json!({
+                "key": "PROJ-1",
+                "comment_id": "10010",
+                "find": "Call",
+                "replace": "Use",
+                "overwrite_changed_section": true
+            }))))
+            .await
+            .unwrap_err();
+        assert!(
+            err.message.contains("goes with a replace of a section"),
+            "{}",
+            err.message
+        );
     }
 }

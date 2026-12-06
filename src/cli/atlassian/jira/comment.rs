@@ -4,24 +4,39 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
 use crate::atlassian::adf::AdfDocument;
+use crate::atlassian::adf_patch::SectionSelector;
 use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocument};
+use crate::atlassian::api::AtlassianApi;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::comment_body::{check_comment_body, render_comment_body_jfm};
+use crate::atlassian::confluence_media::OnUnknownMedia;
+use crate::atlassian::content_patch::{
+    hold_to_read_for, OnChangedSection, PatchChecks, PatchProduct,
+};
+use crate::atlassian::convert::adf_to_markdown;
+use crate::atlassian::editor_draft::OnEditorDraft;
+use crate::atlassian::inline_comment::OnDetach;
+use crate::atlassian::jira_api::{jira_content_item, JiraCommentApi};
+use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_marks::check_marks;
 use crate::atlassian::jira_types::{JiraComment, JiraVisibility, JiraVisibilityChange};
 use crate::atlassian::request_url::path_segment;
-use crate::atlassian::section_view::refuse_view;
+use crate::atlassian::section_view::{refuse_view, JiraSectionTarget};
 use crate::cli::atlassian::format::{
     print_listing, Cell, ContentFormat, Listing, OutputFormat, Table,
 };
-use crate::cli::atlassian::helpers::{create_client, input_name, read_input};
+use crate::cli::atlassian::helpers::{
+    confirm_apply, create_client, input_name, output_text, read_input,
+};
 use crate::cli::atlassian::jira::comment_audience::NewComment;
 use crate::cli::atlassian::jira::visibility::{
     self, check_visibility_applied, Caller, RestrictedItem, VisibilityArgs, VisibilityEditArgs,
 };
 use crate::cli::atlassian::pasted_url;
+use crate::cli::atlassian::patch::{run_patch, PatchArgs};
+use crate::cli::atlassian::section::{output_section_for, PlainSectionArgs};
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
-use crate::utils::terminal::{self, safe_println, safe_writeln};
+use crate::utils::terminal::{self, safe_eprintln, safe_println, safe_writeln, Document};
 
 /// Manages comments on a JIRA issue.
 #[derive(Parser)]
@@ -39,6 +54,13 @@ pub enum CommentSubcommands {
     /// The table names each comment's author; JSON and YAML output give the
     /// display name (`author`) and the account ID (`author_account_id`).
     List(ListCommand),
+    /// Reads a comment on a JIRA issue as JFM markdown or ADF JSON (mirrors the `jira_comment_read` MCP tool).
+    ///
+    /// `--section` outputs only the section under one heading of the comment,
+    /// which `jira comment patch --section` takes back and `jira comment edit`
+    /// refuses. It records a digest of the section's body, so that putting it
+    /// back is refused if the section has changed since.
+    Read(ReadCommand),
     /// Adds a comment to a JIRA issue (mirrors the `jira_comment` MCP tool with `action: add`).
     ///
     /// On an issue of a Jira Service Management project an ordinary comment is
@@ -54,6 +76,18 @@ pub enum CommentSubcommands {
     Add(AddCommand),
     /// Edits an existing comment on a JIRA issue (mirrors the `jira_comment_edit` MCP tool).
     Edit(EditCommand),
+    /// Edits one section of a comment on a JIRA issue in place (mirrors the `jira_comment_patch` MCP tool).
+    ///
+    /// Replaces the body under a heading, appends to it, or replaces text,
+    /// leaving the rest of the comment's ADF and its visibility restriction as
+    /// they are. `--dry-run` shows the change as a diff.
+    ///
+    /// The comment is read again just before the update, and the edit refused
+    /// if its body changed meanwhile. A section as `jira comment read
+    /// --section` gives it can be put back, edited; replacing a section that
+    /// has changed since it was read is refused unless
+    /// `--overwrite-changed-section` is given.
+    Patch(PatchCommand),
     /// Deletes a comment from a JIRA issue (mirrors the `jira_comment_delete` MCP tool).
     Delete(DeleteCommand),
 }
@@ -63,8 +97,10 @@ impl CommentCommand {
     pub async fn execute(self) -> Result<()> {
         match self.command {
             CommentSubcommands::List(cmd) => cmd.execute().await,
+            CommentSubcommands::Read(cmd) => cmd.execute().await,
             CommentSubcommands::Add(cmd) => cmd.execute().await,
             CommentSubcommands::Edit(cmd) => cmd.execute().await,
+            CommentSubcommands::Patch(cmd) => cmd.execute().await,
             CommentSubcommands::Delete(cmd) => cmd.execute().await,
         }
     }
@@ -92,6 +128,107 @@ impl ListCommand {
         let (client, _instance_url) = create_client()?;
         run_list_comments(&client, &self.key, self.limit, &self.output).await
     }
+}
+
+/// Reads a comment on a JIRA issue as JFM markdown or ADF JSON.
+#[derive(Parser)]
+pub struct ReadCommand {
+    /// JIRA issue key (e.g., PROJ-123). Also takes the issue's URL.
+    #[arg(value_parser = pasted_url::issue_key)]
+    pub key: String,
+
+    /// Comment ID to read.
+    pub comment_id: String,
+
+    /// Output file (writes to stdout if omitted).
+    #[arg(long = "out-file", value_name = "PATH")]
+    pub out_file: Option<String>,
+
+    /// Output format.
+    #[arg(long, value_enum, default_value_t = ContentFormat::Jfm)]
+    pub format: ContentFormat,
+
+    /// `--section`, `--level` and `--occurrence`: reads one section of the
+    /// comment's body.
+    #[command(flatten)]
+    pub section: PlainSectionArgs,
+}
+
+impl ReadCommand {
+    /// Fetches the comment and outputs its body or section.
+    pub async fn execute(self) -> Result<()> {
+        self.dispatch(create_client).await
+    }
+
+    async fn dispatch<F>(self, make_client: F) -> Result<()>
+    where
+        F: FnOnce() -> Result<(AtlassianClient, String)>,
+    {
+        let selector = self.section.selector(&self.format)?;
+        let (client, instance_url) = make_client()?;
+        run_read_comment(
+            &client,
+            &instance_url,
+            &self.key,
+            &self.comment_id,
+            &self.format,
+            selector.as_ref(),
+            self.out_file.as_deref(),
+        )
+        .await
+    }
+}
+
+/// Fetches comment `comment_id` on `key` and outputs its whole body or
+/// `selector` section to `out_file` or standard output.
+async fn run_read_comment(
+    client: &AtlassianClient,
+    instance_url: &str,
+    key: &str,
+    comment_id: &str,
+    format: &ContentFormat,
+    selector: Option<&SectionSelector>,
+    out_file: Option<&str>,
+) -> Result<()> {
+    let comment = client.get_comment(key, comment_id).await?;
+    if let Some(selector) = selector {
+        let item = jira_content_item(key.to_string(), comment.body_adf);
+        let target = JiraSectionTarget::Comment {
+            comment_id: comment.id,
+        };
+        return output_section_for(&item, selector, &target, out_file, instance_url);
+    }
+    match format {
+        ContentFormat::Jfm => {
+            let mut text = match &comment.body_adf {
+                Some(value) if !value.is_null() => {
+                    let adf: AdfDocument =
+                        serde_json::from_value(value.clone()).with_context(|| {
+                            format!(
+                                "Failed to parse ADF body of comment {} on {key}",
+                                comment.id
+                            )
+                        })?;
+                    adf_to_markdown(&adf)?
+                }
+                _ => String::new(),
+            };
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            output_text(&text, Document::Text, out_file)?;
+        }
+        ContentFormat::Adf => {
+            let adf = comment.body_adf.unwrap_or(serde_json::Value::Null);
+            let text =
+                serde_json::to_string_pretty(&adf).context("Failed to serialize ADF JSON")?;
+            output_text(&text, Document::Json, out_file)?;
+        }
+    }
+    if let Some(path) = out_file {
+        safe_eprintln!("Saved to: {path}");
+    }
+    Ok(())
 }
 
 /// Adds a comment to a JIRA issue.
@@ -186,6 +323,79 @@ impl EditCommand {
             &self.comment_id,
             &adf,
             visibility.as_ref(),
+        )
+        .await
+    }
+}
+
+/// Edits one section of a comment on a JIRA issue in place.
+#[derive(Parser)]
+pub struct PatchCommand {
+    /// JIRA issue key (e.g., PROJ-123). Also takes the issue's URL.
+    #[arg(value_parser = pasted_url::issue_key)]
+    pub key: String,
+
+    /// Comment ID to edit.
+    pub comment_id: String,
+
+    /// What to edit.
+    #[command(flatten)]
+    pub args: PatchArgs,
+
+    /// Replaces a section with a read of it even though the section has
+    /// changed since it was read, discarding what was changed. Without it
+    /// such an edit (and its dry run) is refused.
+    #[arg(long, conflicts_with_all = ["find", "append"])]
+    pub overwrite_changed_section: bool,
+}
+
+impl PatchCommand {
+    /// Edits the comment's body in place.
+    pub async fn execute(self) -> Result<()> {
+        self.dispatch(|| create_client().map(|(client, _)| client))
+            .await
+    }
+
+    /// Runs the command, building a client with `make_client` once the edit
+    /// has been read.
+    async fn dispatch<F>(self, make_client: F) -> Result<()>
+    where
+        F: FnOnce() -> Result<AtlassianClient>,
+    {
+        let (edit, read) = self.args.edit(PatchProduct::Jira)?;
+        let client = make_client()?;
+        client.require_jira_cloud("Editing a Jira comment", ServerDcGap::RichText)?;
+        let instance_url = client.instance_url().to_string();
+        let api = JiraCommentApi::new(client, self.comment_id);
+        let current = api.get_content(&self.key).await?;
+        let checks = PatchChecks {
+            expected_version: None,
+            on_detach: OnDetach::Allow,
+            on_unknown_media: OnUnknownMedia::Refuse(None),
+            on_editor_draft: OnEditorDraft::Refuse(None),
+            stale_read: None,
+            on_changed_section: if self.overwrite_changed_section {
+                OnChangedSection::Overwrite
+            } else {
+                OnChangedSection::Refuse(Some("pass --overwrite-changed-section"))
+            },
+        };
+        let checks = hold_to_read_for(
+            read.as_ref(),
+            &current,
+            &api.jira_target(),
+            &instance_url,
+            &edit,
+            checks,
+        )?;
+        run_patch(
+            &api,
+            &current,
+            &edit,
+            checks,
+            "comment",
+            &self.args,
+            confirm_apply,
         )
         .await
     }
@@ -871,7 +1081,10 @@ mod tests {
                 .into_visibility("comment")?
                 .map(JiraVisibilityChange::Restrict)),
             CommentSubcommands::Edit(edit) => edit.visibility.into_change("comment"),
-            CommentSubcommands::List(_) | CommentSubcommands::Delete(_) => Ok(None),
+            CommentSubcommands::List(_)
+            | CommentSubcommands::Read(_)
+            | CommentSubcommands::Patch(_)
+            | CommentSubcommands::Delete(_) => Ok(None),
         }
     }
 
@@ -2088,5 +2301,370 @@ mod tests {
             "{err}"
         );
         assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    async fn mount_sectioned_comment(server: &wiremock::MockServer) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+
+        let comment = serde_json::json!({
+            "id": "10010",
+            "author": {"displayName": "Alice", "accountId": "acc-1"},
+            "created": "2026-01-01T00:00:00.000+0000",
+            "visibility": {"type": "role", "value": "Administrators"},
+            "body": crate::test_support::sectioned_body()
+        });
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/comment/10010"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(comment.clone()))
+            .mount(server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/PROJ-1/comment/10010"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(comment))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_comment_is_read_whole_or_by_section_and_patched_preserving_visibility() {
+        use crate::test_support::{put_bodies, sectioned_body};
+
+        let server = wiremock::MockServer::start().await;
+        mount_sectioned_comment(&server).await;
+        let uri = server.uri();
+        let make_pair = || Ok((AtlassianClient::new(&uri, "u@t.com", "token")?, uri.clone()));
+        let make_client = || AtlassianClient::new(&uri, "u@t.com", "token");
+        let dir = tempfile::tempdir().unwrap();
+
+        // Whole comment read as JFM and ADF (plus stdout without `--out-file`).
+        let whole_md = dir.path().join("whole.md");
+        ReadCommand::try_parse_from([
+            "read",
+            "PROJ-1",
+            "10010",
+            "--out-file",
+            whole_md.to_str().unwrap(),
+        ])
+        .unwrap()
+        .dispatch(make_pair)
+        .await
+        .unwrap();
+        let md = std::fs::read_to_string(&whole_md).unwrap();
+        assert_eq!(md, "## Install\n\nRun it.\n\n## Usage\n\nCall it.\n");
+
+        let whole_adf = dir.path().join("whole.json");
+        ReadCommand::try_parse_from([
+            "read",
+            "PROJ-1",
+            "10010",
+            "--format",
+            "adf",
+            "--out-file",
+            whole_adf.to_str().unwrap(),
+        ])
+        .unwrap()
+        .dispatch(make_pair)
+        .await
+        .unwrap();
+        let adf_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&whole_adf).unwrap()).unwrap();
+        assert_eq!(adf_json, sectioned_body());
+
+        ReadCommand::try_parse_from(["read", "PROJ-1", "10010"])
+            .unwrap()
+            .dispatch(make_pair)
+            .await
+            .unwrap();
+
+        // Section read -> refused by `comment edit` -> accepted by `comment patch`.
+        let sec_path = dir.path().join("section.md");
+        let sec_str = sec_path.to_str().unwrap();
+        ReadCommand::try_parse_from([
+            "read",
+            "PROJ-1",
+            "10010",
+            "--section",
+            "Install",
+            "--out-file",
+            sec_str,
+        ])
+        .unwrap()
+        .dispatch(make_pair)
+        .await
+        .unwrap();
+        let sec_doc = std::fs::read_to_string(&sec_path).unwrap();
+        assert!(
+            sec_doc.contains("key: PROJ-1\ncomment_id: '10010'\nsection: '## Install'\n"),
+            "{sec_doc}"
+        );
+
+        let edit_err = parse_comment_input(Some(sec_str), ContentFormat::Jfm).unwrap_err();
+        assert!(
+            format!("{edit_err:#}").contains("a read of one section, not a whole body"),
+            "{edit_err:#}"
+        );
+        assert!(put_bodies(&server).await.is_empty());
+
+        // Dry run and unchanged send nothing.
+        PatchCommand::try_parse_from([
+            "patch",
+            "PROJ-1",
+            "10010",
+            sec_str,
+            "--section",
+            "Install",
+            "--force",
+        ])
+        .unwrap()
+        .dispatch(make_client)
+        .await
+        .unwrap();
+        assert!(put_bodies(&server).await.is_empty());
+
+        std::fs::write(&sec_path, sec_doc.replace("Run it.", "Ship it.")).unwrap();
+        PatchCommand::try_parse_from([
+            "patch",
+            "PROJ-1",
+            "10010",
+            sec_str,
+            "--section",
+            "Install",
+            "--dry-run",
+        ])
+        .unwrap()
+        .dispatch(make_client)
+        .await
+        .unwrap();
+        assert!(put_bodies(&server).await.is_empty());
+
+        PatchCommand::try_parse_from([
+            "patch",
+            "PROJ-1",
+            "10010",
+            sec_str,
+            "--section",
+            "Install",
+            "--force",
+        ])
+        .unwrap()
+        .dispatch(make_client)
+        .await
+        .unwrap();
+
+        let sent = put_bodies(&server).await;
+        assert_eq!(sent.len(), 1);
+        let mut expected = sectioned_body();
+        expected["content"][1]["content"][0]["text"] = serde_json::json!("Ship it.");
+        // `visibility` is omitted on PUT so Jira preserves the comment's restriction.
+        assert_eq!(sent[0], serde_json::json!({"body": expected}));
+
+        // Stale digest refused without `--overwrite-changed-section`, allowed with it.
+        let (before, after) = sec_doc.split_once("digest: sha256:").unwrap();
+        let stale = format!("{before}digest: sha256:0{after}").replace("Run it.", "Ship it.");
+        std::fs::write(&sec_path, stale).unwrap();
+        let stale_err = PatchCommand::try_parse_from([
+            "patch",
+            "PROJ-1",
+            "10010",
+            sec_str,
+            "--section",
+            "Install",
+            "--force",
+        ])
+        .unwrap()
+        .dispatch(make_client)
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            stale_err.contains("comment 10010 on PROJ-1 being replaced has changed")
+                && stale_err.ends_with("pass --overwrite-changed-section"),
+            "{stale_err}"
+        );
+        assert_eq!(put_bodies(&server).await.len(), 1);
+
+        PatchCommand::try_parse_from([
+            "patch",
+            "PROJ-1",
+            "10010",
+            sec_str,
+            "--section",
+            "Install",
+            "--overwrite-changed-section",
+            "--force",
+        ])
+        .unwrap()
+        .dispatch(make_client)
+        .await
+        .unwrap();
+        assert_eq!(put_bodies(&server).await.len(), 2);
+
+        // PAT is refused before any request.
+        let pat_server = wiremock::MockServer::start().await;
+        let pat_cmd = PatchCommand::try_parse_from([
+            "patch",
+            "PROJ-1",
+            "10010",
+            "--find",
+            "Call",
+            "--replace",
+            "Use",
+            "--force",
+        ])
+        .unwrap();
+        let pat_err = pat_cmd
+            .dispatch(|| Ok(crate::test_support::pat_client(&pat_server.uri())))
+            .await
+            .unwrap_err();
+        assert!(
+            pat_err
+                .to_string()
+                .contains("not supported on Jira Server/Data Center"),
+            "{pat_err}"
+        );
+        assert!(pat_server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn comment_command_execute_dispatches_read_and_patch() {
+        let _home = crate::test_support::HomeGuard::new();
+        let read_err = CommentCommand::try_parse_from(["comment", "read", "PROJ-1", "10010"])
+            .unwrap()
+            .execute()
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            read_err.contains("credentials not configured"),
+            "{read_err}"
+        );
+        let patch_err = CommentCommand::try_parse_from([
+            "comment",
+            "patch",
+            "PROJ-1",
+            "10010",
+            "--find",
+            "Call",
+            "--replace",
+            "Use",
+            "--dry-run",
+        ])
+        .unwrap()
+        .execute()
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            patch_err.contains("credentials not configured"),
+            "{patch_err}"
+        );
+    }
+
+    #[test]
+    fn comment_patch_overwrite_changed_section_goes_with_replace_only() {
+        assert!(
+            PatchCommand::try_parse_from([
+                "patch",
+                "PROJ-1",
+                "10010",
+                "--section",
+                "S",
+                "--overwrite-changed-section"
+            ])
+            .unwrap()
+            .overwrite_changed_section
+        );
+        assert!(PatchCommand::try_parse_from([
+            "patch",
+            "PROJ-1",
+            "10010",
+            "--section",
+            "S",
+            "--append",
+            "--overwrite-changed-section"
+        ])
+        .is_err());
+        assert!(PatchCommand::try_parse_from([
+            "patch",
+            "PROJ-1",
+            "10010",
+            "--find",
+            "a",
+            "--replace",
+            "b",
+            "--overwrite-changed-section"
+        ])
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn run_read_comment_handles_empty_and_invalid_body() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+
+        let server = wiremock::MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/comment/10010"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "10010",
+                "body": null
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/comment/10011"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "10011",
+                "body": {"type": "doc", "content": "not-an-array"}
+            })))
+            .mount(&server)
+            .await;
+        let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("empty.md");
+        run_read_comment(
+            &client,
+            &server.uri(),
+            "PROJ-1",
+            "10010",
+            &ContentFormat::Jfm,
+            None,
+            Some(out.to_str().unwrap()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "");
+
+        let out_adf = dir.path().join("empty.json");
+        run_read_comment(
+            &client,
+            &server.uri(),
+            "PROJ-1",
+            "10010",
+            &ContentFormat::Adf,
+            None,
+            Some(out_adf.to_str().unwrap()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&out_adf).unwrap().trim(), "null");
+
+        let err = run_read_comment(
+            &client,
+            &server.uri(),
+            "PROJ-1",
+            "10011",
+            &ContentFormat::Jfm,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Failed to parse ADF body of comment 10011 on PROJ-1"),
+            "{err}"
+        );
     }
 }

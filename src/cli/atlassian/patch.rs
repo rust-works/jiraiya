@@ -1,6 +1,6 @@
 //! The arguments and the run shared by `confluence patch`, `confluence blog
-//! patch` and `jira patch`, which edit one part of a body in place
-//! (rust-works/jiraiya#444).
+//! patch`, `jira patch` and `jira comment patch`, which edit one part of a body
+//! in place (rust-works/jiraiya#444, rust-works/jiraiya#534).
 
 use anyhow::{bail, Result};
 use clap::Args;
@@ -152,7 +152,12 @@ pub(crate) async fn run_patch(
         );
         return Ok(());
     }
-    print_plan(&plan, noun, api.version_message(), args.dry_run);
+    print_plan(
+        &plan,
+        &cli_subject_of(api, noun, &plan.id),
+        api.version_message(),
+        args.dry_run,
+    );
     if args.dry_run {
         return Ok(());
     }
@@ -167,7 +172,10 @@ pub(crate) async fn run_patch(
     }
     let kept = send_patch(api, &plan).await?;
     let unrecorded = kept.map_or("", |_| unrecorded_message_note(api.version_message()));
-    safe_println!("{}{unrecorded}", sent_patch_message(noun, &plan.id, kept));
+    safe_println!(
+        "{}{unrecorded}",
+        sent_patch_message_for(api, noun, &plan.id, kept)
+    );
     Ok(())
 }
 
@@ -185,8 +193,31 @@ fn checks_after_asking(mut checks: PatchChecks) -> PatchChecks {
     checks
 }
 
-/// Says what became of the sent edit of the `noun` `id`: that it was updated,
-/// or, with the version it was `kept` at, that Confluence made no new one.
+/// Names what is being edited (`page 12345`, `issue PROJ-1`, `field ... on
+/// issue PROJ-1`, `comment 10010 on PROJ-1`).
+fn cli_subject_of(api: &dyn AtlassianApi, noun: &str, id: &str) -> String {
+    if api.backend_name() == "jira" {
+        api.jira_target().cli_subject(id)
+    } else {
+        format!("{noun} {id}")
+    }
+}
+
+/// Says what became of the sent edit of `api` (`id`): that it was updated, or,
+/// with the version it was `kept` at, that Confluence made no new one.
+fn sent_patch_message_for(
+    api: &dyn AtlassianApi,
+    noun: &str,
+    id: &str,
+    kept: Option<u32>,
+) -> String {
+    kept.map_or_else(
+        || format!("Updated {}.", cli_subject_of(api, noun, id)),
+        |version| format!("{}.", no_new_version_message(noun, id, version)),
+    )
+}
+
+#[cfg(test)]
 fn sent_patch_message(noun: &str, id: &str, kept: Option<u32>) -> String {
     kept.map_or_else(
         || format!("Updated {noun} {id}."),
@@ -196,13 +227,13 @@ fn sent_patch_message(noun: &str, id: &str, kept: Option<u32>) -> String {
 
 /// Says that the edit of the `noun` `id` was not sent, as it changes nothing.
 fn unchanged_patch_message(api: &dyn AtlassianApi, noun: &str, id: &str) -> String {
-    let part = if api.backend_name() == "jira" {
-        "description"
+    let what = if api.backend_name() == "jira" {
+        api.jira_target().unchanged_subject(id)
     } else {
-        "body"
+        format!("the body of {noun} {id}")
     };
     format!(
-        "No changes detected: the edit leaves the {part} of {noun} {id} as it is, so nothing was \
+        "No changes detected: the edit leaves {what} as it is, so nothing was \
          sent."
     )
 }
@@ -215,14 +246,14 @@ fn version_line(base: u32, next: u32, dry_run: bool) -> String {
 }
 
 /// Prints what `plan` changes.
-fn print_plan(plan: &PatchPlan, noun: &str, message: Option<&str>, dry_run: bool) {
+fn print_plan(plan: &PatchPlan, subject: &str, message: Option<&str>, dry_run: bool) {
     let heading = if dry_run {
         "Dry run of the edit"
     } else {
         "Edit"
     };
     let summary = terminal::line(&plan.summary);
-    safe_println!("{heading} of {noun} {}: {summary}", plan.id);
+    safe_println!("{heading} of {subject}: {summary}");
     safe_println!("  Target: {}", terminal::line(&plan.target));
     if let (Some(base), Some(next)) = (plan.base_version, plan.next_version) {
         safe_println!("{}", version_line(base, next, dry_run));
@@ -355,6 +386,31 @@ mod tests {
             unchanged_patch_message(&JiraApi::new(client().unwrap()), "issue", "PROJ-1"),
             "No changes detected: the edit leaves the description of issue PROJ-1 as it is, so \
              nothing was sent."
+        );
+        let field_api = crate::atlassian::jira_api::JiraFieldApi::new(
+            client().unwrap(),
+            "customfield_10088".to_string(),
+            "Acceptance Criteria".to_string(),
+        );
+        assert_eq!(
+            unchanged_patch_message(&field_api, "issue", "PROJ-1"),
+            "No changes detected: the edit leaves field 'Acceptance Criteria' (customfield_10088) \
+             of issue PROJ-1 as it is, so nothing was sent."
+        );
+        assert_eq!(
+            sent_patch_message_for(&field_api, "issue", "PROJ-1", None),
+            "Updated field 'Acceptance Criteria' (customfield_10088) on issue PROJ-1."
+        );
+        let comment_api =
+            crate::atlassian::jira_api::JiraCommentApi::new(client().unwrap(), "10010".to_string());
+        assert_eq!(
+            unchanged_patch_message(&comment_api, "comment", "PROJ-1"),
+            "No changes detected: the edit leaves the body of comment 10010 on PROJ-1 as it is, \
+             so nothing was sent."
+        );
+        assert_eq!(
+            sent_patch_message_for(&comment_api, "comment", "PROJ-1", None),
+            "Updated comment 10010 on PROJ-1."
         );
     }
 

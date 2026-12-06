@@ -148,11 +148,12 @@ pub(crate) fn shorten_reason(reason: &mut String) {
 }
 
 /// Wraps a document that the caller may edit and write back — the output of
-/// `jira_read`, `jira_read_many`, `confluence_read`, `confluence_blog_read`,
-/// `confluence_template_read` and `atlassian_convert` — in a `CallToolResult`
-/// without the response cap: a document cut short would, once written back,
-/// delete the rest of the issue or page. A read's `*_to_file` sibling, such as
-/// `jira_read_to_file`, keeps a large one out of the caller's context instead.
+/// `jira_read`, `jira_read_many`, `jira_comment_read`, `confluence_read`,
+/// `confluence_blog_read`, `confluence_template_read` and `atlassian_convert` —
+/// in a `CallToolResult` without the response cap: a document cut short would,
+/// once written back, delete the rest of the issue, comment or page. A read's
+/// `*_to_file` sibling, such as `jira_read_to_file`, keeps a large one out of
+/// the caller's context instead.
 pub(crate) fn whole_document_result(text: String) -> CallToolResult {
     CallToolResult::success(vec![Content::text(text)])
 }
@@ -373,7 +374,7 @@ mod tests {
             ("mcp/atlassian_tools.rs", 1),
             ("mcp/confluence_template_tools.rs", 1),
             ("mcp/confluence_tools.rs", 1),
-            ("mcp/jira_core_tools.rs", 2),
+            ("mcp/jira_core_tools.rs", 3),
         ]
         .map(|(file, count)| (file.to_string(), count));
         assert_eq!(calls, expected);

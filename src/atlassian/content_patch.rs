@@ -1,10 +1,11 @@
 //! Plans and sends an edit of one part of a Confluence page or blog post, or
-//! of a Jira issue's description (issue rust-works/jiraiya#444).
+//! of a Jira issue's description, rich-text field or comment
+//! (rust-works/jiraiya#444, rust-works/jiraiya#534).
 //!
 //! The edit itself is made on the ADF the item has now, by [`apply_patch`],
 //! so the rest of the body goes back as it came. `confluence patch`, `confluence blog patch`,
-//! `jira patch` and their MCP tools all go through [`plan_patch`] and
-//! [`send_patch`].
+//! `jira patch`, `jira comment patch` and their MCP tools all go through
+//! [`plan_patch`] and [`send_patch`].
 
 use anyhow::{bail, Context, Result};
 
@@ -15,6 +16,7 @@ use crate::atlassian::adf_patch::{
 };
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::api::{AtlassianApi, ContentItem, ContentMetadata};
+use crate::atlassian::comment_body::check_comment_body;
 use crate::atlassian::confluence_links::{body_warnings, LinkWrite};
 use crate::atlassian::confluence_media::{
     resolve_write_media, BodyWrite, OnUnknownMedia, RebuiltMedia,
@@ -30,7 +32,7 @@ use crate::atlassian::inline_comment::{check_write_anchors, OnDetach};
 use crate::atlassian::jira_marks::check_marks;
 use crate::atlassian::recheck::recheck_write_with_media;
 use crate::atlassian::section_view::{
-    section_digest, take_section_view, SectionRead, SectionSource,
+    section_digest, take_section_view, JiraSectionTarget, SectionRead, SectionSource,
 };
 
 /// The product whose content an edit is for.
@@ -38,7 +40,7 @@ use crate::atlassian::section_view::{
 pub enum PatchProduct {
     /// A Confluence page or blog post.
     Confluence,
-    /// A Jira issue's description.
+    /// A Jira issue's description, rich-text field or comment.
     Jira,
 }
 
@@ -119,6 +121,31 @@ pub fn hold_to_read(
     current: &ContentItem,
     instance_url: &str,
     edit: &PatchEdit,
+    checks: PatchChecks,
+) -> Result<PatchChecks> {
+    hold_to_read_for(
+        read,
+        current,
+        &JiraSectionTarget::Description,
+        instance_url,
+        edit,
+        checks,
+    )
+}
+
+/// As [`hold_to_read`], checking `jira_target` (`description`, `field` or
+/// `comment_id`) when `current` is Jira content.
+///
+/// # Errors
+///
+/// Fails under the same conditions as [`hold_to_read`], plus when `read` was
+/// taken from a different rich-text field or comment on the same issue.
+pub fn hold_to_read_for(
+    read: Option<&SectionRead>,
+    current: &ContentItem,
+    jira_target: &JiraSectionTarget,
+    instance_url: &str,
+    edit: &PatchEdit,
     mut checks: PatchChecks,
 ) -> Result<PatchChecks> {
     let source = match read {
@@ -127,7 +154,7 @@ pub fn hold_to_read(
         Some(SectionRead::From(source)) => Some(source),
     };
     if let Some(source) = source {
-        check_read_of(source, current, instance_url)?;
+        check_read_of(source, current, jira_target, instance_url)?;
         checks.expected_version = checks.expected_version.or(source.version);
     }
     let (section, content) = match edit {
@@ -152,9 +179,13 @@ pub fn hold_to_read(
             return Ok(checks);
         }
     }
+    let subject = match &current.metadata {
+        ContentMetadata::Jira { .. } => jira_target.subject_of(&current.id),
+        ContentMetadata::Confluence { .. } => current.id.clone(),
+    };
     let body = match &current.body_adf {
         Some(value) if !value.is_null() => serde_json::from_value(value.clone())
-            .with_context(|| format!("Failed to parse the current body of {}", current.id))?,
+            .with_context(|| format!("Failed to parse the current body of {subject}"))?,
         _ => AdfDocument::new(),
     };
     if let Some(at) = source.and_then(|source| source.at.as_ref()) {
@@ -166,10 +197,9 @@ pub fn hold_to_read(
                  and occurrence (`--section`/`--occurrence`; MCP `section`/`occurrence`)"
             ),
             None => bail!(
-                "The headings named {:?} in {} are not those there were when the section was \
-                 read. Nothing was changed: read the section again",
+                "The headings named {:?} in {subject} are not those there were when the section \
+                 was read. Nothing was changed: read the section again",
                 at.heading,
-                current.id
             ),
         }
     }
@@ -193,34 +223,44 @@ pub fn hold_to_read(
     Ok(checks)
 }
 
-/// Fails unless `source` is a read of `current`, on the site at
-/// `instance_url`.
-fn check_read_of(source: &SectionSource, current: &ContentItem, instance_url: &str) -> Result<()> {
-    let noun = |content_type: Option<ConfluenceContentType>| {
-        content_type.map_or("issue", ConfluenceContentType::noun)
-    };
+/// Fails unless `source` is a read of `current` (and `jira_target`), on the
+/// site at `instance_url`.
+fn check_read_of(
+    source: &SectionSource,
+    current: &ContentItem,
+    jira_target: &JiraSectionTarget,
+    instance_url: &str,
+) -> Result<()> {
     let target = match &current.metadata {
         ContentMetadata::Confluence { content_type, .. } => Some(*content_type),
         ContentMetadata::Jira { .. } => None,
     };
+    let same_jira_target = target.is_some() || source.jira_target.same_target(jira_target);
     // Issue keys are matched in any case, as Jira matches them.
     let other_id = !source.id.is_empty() && !source.id.eq_ignore_ascii_case(&current.id);
     let other_site = !source.instance.is_empty() && !same_site(&source.instance, instance_url);
-    if source.content_type == target && !other_id && !other_site {
+    if source.content_type == target && same_jira_target && !other_id && !other_site {
         return Ok(());
     }
+    let specify_description =
+        target.is_none() && source.content_type.is_none() && !same_jira_target;
+    let describe =
+        |content_type: Option<ConfluenceContentType>, subtarget: &JiraSectionTarget, id: &str| {
+            content_type.map_or_else(
+                || subtarget.read_of_subject(id, specify_description),
+                |ct| format!("{} {id}", ct.noun()),
+            )
+        };
     let site = if other_site {
         format!(" on {}", source.instance)
     } else {
         String::new()
     };
     bail!(
-        "The new content is a read of a section of {} {}{site}, not of {} {} being patched. \
+        "The new content is a read of a section of {}{site}, not of {} being patched. \
          Nothing was changed. To copy it there, remove its frontmatter and marker line",
-        noun(source.content_type),
-        source.id,
-        noun(target),
-        current.id
+        describe(source.content_type, &source.jira_target, &source.id),
+        describe(target, jira_target, &current.id)
     )
 }
 
@@ -367,6 +407,11 @@ pub async fn plan_patch(
     checks: PatchChecks,
 ) -> Result<PatchPlan> {
     let id = current.id.clone();
+    let jira_target = api.jira_target();
+    let subject = match &current.metadata {
+        ContentMetadata::Jira { .. } => jira_target.subject_of(&id),
+        ContentMetadata::Confluence { .. } => id.clone(),
+    };
     let (base_version, next_version) = match &current.metadata {
         ContentMetadata::Confluence {
             content_type,
@@ -396,7 +441,7 @@ pub async fn plan_patch(
 
     let before = match &current.body_adf {
         Some(value) if !value.is_null() => serde_json::from_value(value.clone())
-            .with_context(|| format!("Failed to parse the current body of {id}"))?,
+            .with_context(|| format!("Failed to parse the current body of {subject}"))?,
         _ => AdfDocument::new(),
     };
     let patched = match apply_patch(&before, edit) {
@@ -405,7 +450,7 @@ pub async fn plan_patch(
         // be made, as when a block was moved out of the section with its id:
         // that is the thing to say.
         Err(err) => {
-            check_stale_read(&id, checks.stale_read, checks.on_changed_section)?;
+            check_stale_read(&subject, checks.stale_read, checks.on_changed_section)?;
             return Err(err);
         }
     };
@@ -418,7 +463,28 @@ pub async fn plan_patch(
     let body = ValidatedAdfDocument::try_new(patched.doc)?;
     // The whole body is checked, as new content may land in a quote or panel.
     if matches!(current.metadata, ContentMetadata::Jira { .. }) && !unchanged {
-        check_marks(&body)?;
+        match &jira_target {
+            JiraSectionTarget::Comment { .. } => {
+                check_comment_body(&body, "the edit")?;
+                check_marks(&body)?;
+            }
+            JiraSectionTarget::Field {
+                id: field_id,
+                name: Some(name),
+            } => {
+                check_marks(&body)
+                    .with_context(|| format!("Field '{name}' ({field_id}) cannot be sent"))?;
+            }
+            JiraSectionTarget::Field {
+                id: field_id,
+                name: None,
+            } => {
+                check_marks(&body).with_context(|| format!("Field {field_id} cannot be sent"))?;
+            }
+            JiraSectionTarget::Description => {
+                check_marks(&body)?;
+            }
+        }
     }
 
     let mut warnings = patched.warnings;
@@ -428,7 +494,7 @@ pub async fn plan_patch(
     }
     // An edit that sends nothing discards nothing.
     if !unchanged {
-        let warning = check_stale_read(&id, checks.stale_read, checks.on_changed_section)?;
+        let warning = check_stale_read(&subject, checks.stale_read, checks.on_changed_section)?;
         warnings.extend(warning.map(str::to_string));
     }
     let mut rebuilt_media = None;
@@ -526,9 +592,9 @@ pub async fn send_patch(api: &dyn AtlassianApi, plan: &PatchPlan) -> Result<Opti
         let now = api.get_content(&plan.id).await?;
         if !same_body(now.body_adf.as_ref(), plan.read.body_adf.as_ref()) {
             bail!(
-                "The description of {} changed while the edit was being made. Nothing was \
+                "{} changed while the edit was being made. Nothing was \
                  written: make the edit again",
-                plan.id
+                api.jira_target().changed_while_editing(&plan.id)
             );
         }
     }
@@ -1616,6 +1682,7 @@ mod tests {
         let Fragment { content, read } = section_read("Install");
         let source = SectionSource {
             content_type: Some(ConfluenceContentType::Page),
+            jira_target: JiraSectionTarget::Description,
             instance: SITE.to_string(),
             id: "12345".to_string(),
             version: Some(3),
@@ -1761,6 +1828,7 @@ mod tests {
         for id in ["", "proj-1"] {
             let source = SectionSource {
                 content_type: None,
+                jira_target: JiraSectionTarget::Description,
                 instance: String::new(),
                 id: id.to_string(),
                 version: None,
@@ -1868,5 +1936,208 @@ mod tests {
         );
         // A page has its version, and its read gives no digest.
         assert_eq!(stale(&without_digest, &page(false, typed)), None);
+    }
+
+    #[tokio::test]
+    async fn jira_field_and_comment_patches_check_targets_marks_blank_comments_and_concurrent_edits(
+    ) {
+        use crate::atlassian::jira_api::{jira_content_item, JiraCommentApi, JiraFieldApi};
+
+        let issue_item = jira_content_item("PROJ-1".to_string(), Some(body()));
+        let field_target = JiraSectionTarget::Field {
+            id: "customfield_10088".to_string(),
+            name: Some("Acceptance Criteria".to_string()),
+        };
+        let comment_target = JiraSectionTarget::Comment {
+            comment_id: "10010".to_string(),
+        };
+        let other_comment = JiraSectionTarget::Comment {
+            comment_id: "10011".to_string(),
+        };
+
+        // Cross-target section reads on the same issue are refused.
+        let desc_view = crate::atlassian::section_view::section_document(
+            &issue_item,
+            SITE,
+            &section("Install"),
+        )
+        .unwrap();
+        let field_view = crate::atlassian::section_view::section_document_for(
+            &issue_item,
+            SITE,
+            &section("Install"),
+            &field_target,
+        )
+        .unwrap();
+        let comment_view = crate::atlassian::section_view::section_document_for(
+            &issue_item,
+            SITE,
+            &section("Install"),
+            &comment_target,
+        )
+        .unwrap();
+
+        for (view, target, wanted) in [
+            (
+                &desc_view,
+                &field_target,
+                "section of the description of issue PROJ-1, not of field 'Acceptance Criteria' (customfield_10088) of issue PROJ-1",
+            ),
+            (
+                &field_view,
+                &JiraSectionTarget::Description,
+                "section of field customfield_10088 of issue PROJ-1, not of the description of issue PROJ-1",
+            ),
+            (
+                &comment_view,
+                &other_comment,
+                "section of comment 10010 on issue PROJ-1, not of comment 10011 on issue PROJ-1",
+            ),
+        ] {
+            let frag = parse_fragment(view, false, PatchProduct::Jira).unwrap();
+            let edit = replace_with("Install", frag.content);
+            let err = hold_to_read_for(
+                frag.read.as_ref(),
+                &issue_item,
+                target,
+                SITE,
+                &edit,
+                unchecked(),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains(wanted), "{wanted} not in {err}");
+        }
+
+        // Unreadable body and heading-count mismatch name the field or comment.
+        let frag = parse_fragment(&comment_view, false, PatchProduct::Jira).unwrap();
+        let edit = replace_with("Install", frag.content.clone());
+        let broken = jira_content_item("PROJ-1".to_string(), Some(json!(5)));
+        let err = hold_to_read_for(
+            frag.read.as_ref(),
+            &broken,
+            &comment_target,
+            SITE,
+            &edit,
+            unchecked(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            err,
+            "Failed to parse the current body of comment 10010 on PROJ-1"
+        );
+
+        let empty_item = jira_content_item("PROJ-1".to_string(), None);
+        let err = hold_to_read_for(
+            frag.read.as_ref(),
+            &empty_item,
+            &comment_target,
+            SITE,
+            &edit,
+            unchecked(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.starts_with("The headings named \"## Install\" in comment 10010 on PROJ-1"),
+            "{err}"
+        );
+
+        // Blank comment body produced by find/replace is refused in plan_patch.
+        let server = MockServer::start().await;
+        let client = || AtlassianClient::new(&server.uri(), "u@t.com", "token").unwrap();
+        let comment_api = JiraCommentApi::new(client(), "10010".to_string());
+        let one_line = jira_content_item(
+            "PROJ-1".to_string(),
+            Some(json!({"version": 1, "type": "doc", "content": [
+                {"type": "paragraph", "content": [{"type": "text", "text": "remove me"}]}
+            ]})),
+        );
+        let blank_edit = PatchEdit::FindReplace {
+            section: None,
+            find: "remove me".to_string(),
+            replace: String::new(),
+            matches: Matches::Only,
+        };
+        let err = plan_patch(&comment_api, &one_line, &blank_edit, REFUSE)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("The comment body from the edit is blank"),
+            "{err}"
+        );
+
+        // Mark refusals on a rich-text field name the field.
+        let field_api = JiraFieldApi::new(
+            client(),
+            "customfield_10088".to_string(),
+            "Acceptance Criteria".to_string(),
+        );
+        let wide_rule = parse_fragment("***\n{breakout=wide}\n", false, PatchProduct::Jira)
+            .unwrap()
+            .content;
+        let bad_edit = replace_with("Install", wide_rule.clone());
+        let err = format!(
+            "{:#}",
+            plan_patch(&field_api, &issue_item, &bad_edit, REFUSE)
+                .await
+                .unwrap_err()
+        );
+        assert!(
+            err.starts_with("Field 'Acceptance Criteria' (customfield_10088) cannot be sent"),
+            "{err}"
+        );
+
+        // Concurrent modification before `send_patch` names the field or comment.
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "key": "PROJ-1",
+                "fields": {"customfield_10088": {"version": 1, "type": "doc", "content": []}}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/comment/10010"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "10010",
+                "body": {"version": 1, "type": "doc", "content": []}
+            })))
+            .mount(&server)
+            .await;
+
+        let ok_edit = PatchEdit::FindReplace {
+            section: None,
+            find: "Run".to_string(),
+            replace: "Build".to_string(),
+            matches: Matches::Only,
+        };
+        let field_plan = plan_patch(&field_api, &issue_item, &ok_edit, REFUSE)
+            .await
+            .unwrap();
+        let err = send_patch(&field_api, &field_plan)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "Field 'Acceptance Criteria' (customfield_10088) of PROJ-1 changed while the edit was \
+             being made. Nothing was written: make the edit again"
+        );
+
+        let comment_plan = plan_patch(&comment_api, &issue_item, &ok_edit, REFUSE)
+            .await
+            .unwrap();
+        let err = send_patch(&comment_api, &comment_plan)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "Comment 10010 on PROJ-1 changed while the edit was being made. Nothing was written: \
+             make the edit again"
+        );
     }
 }

@@ -1,12 +1,13 @@
-//! `--section` of `confluence read`, `confluence blog read` and `jira read`,
-//! which read one section of a body (rust-works/jiraiya#533).
+//! `--section` of `confluence read`, `confluence blog read`, `jira read` and
+//! `jira comment read`, which read one section of a body
+//! (rust-works/jiraiya#533, rust-works/jiraiya#534).
 
 use anyhow::{bail, Result};
 use clap::Args;
 
 use crate::atlassian::adf_patch::SectionSelector;
 use crate::atlassian::api::ContentItem;
-use crate::atlassian::section_view::section_document;
+use crate::atlassian::section_view::{section_document_for, JiraSectionTarget};
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::output_text;
 use crate::utils::terminal::{safe_eprintln, Document};
@@ -39,21 +40,62 @@ impl SectionArgs {
     /// The section asked for, if one is. Refused with `--format adf`: the ADF
     /// of a section would be a whole document to a write.
     pub(crate) fn selector(&self, format: &ContentFormat) -> Result<Option<SectionSelector>> {
-        let Some(heading) = &self.section else {
-            return Ok(None);
-        };
-        if matches!(format, ContentFormat::Adf) {
-            bail!(
-                "--section outputs JFM only: the ADF of one section would be taken by `write \
-                 --format adf` as the whole body. Leave out --format adf"
-            );
-        }
-        Ok(Some(SectionSelector {
-            heading: heading.clone(),
-            level: self.level,
-            occurrence: self.occurrence,
-        }))
+        section_selector(self.section.as_deref(), self.level, self.occurrence, format)
     }
+}
+
+/// Which section to read, for a command that has no `--web` flag (`jira comment
+/// read`).
+#[derive(Args, Debug, Clone, Default)]
+pub struct PlainSectionArgs {
+    /// Outputs only the section under this heading, given as `read` shows it
+    /// or as plain text; a leading `##` gives its level. The section is the
+    /// heading and what follows it, up to the next heading of its level or
+    /// higher in the same container, as for `patch --section`. The output is
+    /// marked as one section: `edit` and `write` refuse it, and `patch
+    /// --section` of the same heading takes it back, edited, as the section's
+    /// new body. JFM only.
+    #[arg(long, value_name = "HEADING")]
+    pub section: Option<String>,
+
+    /// The level of the section's heading (1 to 6), to choose among headings
+    /// of the same text.
+    #[arg(long, requires = "section", value_parser = clap::value_parser!(u8).range(1..=6))]
+    pub level: Option<u8>,
+
+    /// Which of the headings that match to take, counting from 1 in document
+    /// order. Without it, more than one match is refused.
+    #[arg(long, value_name = "N", requires = "section")]
+    pub occurrence: Option<usize>,
+}
+
+impl PlainSectionArgs {
+    /// The section asked for, if one is. Refused with `--format adf`.
+    pub(crate) fn selector(&self, format: &ContentFormat) -> Result<Option<SectionSelector>> {
+        section_selector(self.section.as_deref(), self.level, self.occurrence, format)
+    }
+}
+
+fn section_selector(
+    section: Option<&str>,
+    level: Option<u8>,
+    occurrence: Option<usize>,
+    format: &ContentFormat,
+) -> Result<Option<SectionSelector>> {
+    let Some(heading) = section else {
+        return Ok(None);
+    };
+    if matches!(format, ContentFormat::Adf) {
+        bail!(
+            "--section outputs JFM only: the ADF of one section would be taken by `write \
+             --format adf` as the whole body. Leave out --format adf"
+        );
+    }
+    Ok(Some(SectionSelector {
+        heading: heading.to_string(),
+        level,
+        occurrence,
+    }))
 }
 
 /// Outputs the section `selector` names of `item`, to `out_file` or standard
@@ -64,7 +106,25 @@ pub(crate) fn output_section(
     out_file: Option<&str>,
     instance_url: &str,
 ) -> Result<()> {
-    let document = section_document(item, instance_url, selector)?;
+    output_section_for(
+        item,
+        selector,
+        &JiraSectionTarget::Description,
+        out_file,
+        instance_url,
+    )
+}
+
+/// As [`output_section`], recording `jira_target` (`field` or `comment_id`) for
+/// Jira rich-text fields and comments.
+pub(crate) fn output_section_for(
+    item: &ContentItem,
+    selector: &SectionSelector,
+    jira_target: &JiraSectionTarget,
+    out_file: Option<&str>,
+    instance_url: &str,
+) -> Result<()> {
+    let document = section_document_for(item, instance_url, selector, jira_target)?;
     output_text(&document, Document::Text, out_file)?;
     if let Some(path) = out_file {
         safe_eprintln!("Saved to: {path}");
@@ -116,11 +176,28 @@ mod tests {
         ]));
         for args in [
             &["PROJ-1", "--level", "2"][..],
+            &["PROJ-1", "--field", "customfield_10088"],
             &["PROJ-1", "--section", "S", "--fields", "duedate"],
             &["PROJ-1", "--section", "S", "--all-fields"],
+            &[
+                "PROJ-1",
+                "--section",
+                "S",
+                "--field",
+                "ac",
+                "--fields",
+                "duedate",
+            ],
             &["PROJ-1", "--section", "S", "--print"],
         ] {
             assert!(refused::<jira::read::ReadCommand>(args), "{args:?}");
+        }
+        for args in [
+            &["PROJ-1", "10010", "--level", "2"][..],
+            &["PROJ-1", "10010", "--occurrence", "1"],
+            &["PROJ-1", "10010", "--section", "S", "--level", "7"],
+        ] {
+            assert!(refused::<jira::comment::ReadCommand>(args), "{args:?}");
         }
     }
 
@@ -139,6 +216,18 @@ mod tests {
             jira::read::ReadCommand::try_parse_from([
                 "read",
                 "PROJ-1",
+                "--section",
+                "S",
+                "--format",
+                "adf",
+            ])
+            .unwrap()
+            .execute()
+            .await,
+            jira::comment::ReadCommand::try_parse_from([
+                "read",
+                "PROJ-1",
+                "10010",
                 "--section",
                 "S",
                 "--format",

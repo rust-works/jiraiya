@@ -15,6 +15,7 @@ use crate::atlassian::confluence_types::{
     ConfluenceComment, ConfluenceContentType, HISTORICAL_STATUS,
 };
 use crate::atlassian::editor_draft::EditorDraft;
+use crate::atlassian::section_view::JiraSectionTarget;
 
 /// A content item fetched from an Atlassian Cloud API.
 #[derive(Debug, Clone)]
@@ -139,6 +140,13 @@ pub trait AtlassianApi: Send + Sync {
 
     /// Returns the backend type name ("jira" or "confluence").
     fn backend_name(&self) -> &'static str;
+
+    /// Which rich-text body of a Jira issue this backend reads and writes.
+    /// Defaults to [`JiraSectionTarget::Description`]; Confluence backends
+    /// ignore it.
+    fn jira_target(&self) -> JiraSectionTarget {
+        JiraSectionTarget::Description
+    }
 
     /// Reads the draft the content's editor holds, for a write to check that
     /// it holds nothing the content lacks. `None` when there is none, as for a

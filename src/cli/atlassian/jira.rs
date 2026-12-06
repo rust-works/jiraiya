@@ -80,9 +80,10 @@ pub enum JiraSubcommands {
     /// multi-user field); with `--format adf` it is Jira's raw user object.
     ///
     /// `--section` outputs only the section under one heading of one issue's
-    /// description, which `jira patch --section` takes back and `jira write`
-    /// refuses. It records a digest of the section's body, so that putting it
-    /// back is refused if the section has changed since.
+    /// description (or, with `--field`, of one rich-text field), which `jira
+    /// patch --section` takes back and `jira write` refuses. It records a
+    /// digest of the section's body, so that putting it back is refused if the
+    /// section has changed since.
     Read(read::ReadCommand),
     /// Opens a JIRA issue in the web browser, or prints its URL.
     ///
@@ -99,22 +100,24 @@ pub enum JiraSubcommands {
     /// fields such as status are reported, and unknown frontmatter keys are
     /// rejected.
     Write(write::WriteCommand),
-    /// Edits one section of a JIRA issue's description in place (mirrors the `jira_patch` MCP tool).
+    /// Edits one section of a JIRA issue's description or rich-text field in place (mirrors the `jira_patch` MCP tool).
     ///
     /// Replaces the body under a heading, appends to it, or replaces text,
-    /// leaving the rest of the description identical in ADF. Only the
-    /// description is sent. `--dry-run` shows the change as a diff.
+    /// leaving the rest of the ADF identical. By default the description is
+    /// edited and only the description is sent; `--field` selects a rich-text
+    /// custom field or `Environment` instead and sends only that field.
+    /// `--dry-run` shows the change as a diff.
     ///
-    /// JIRA cannot refuse an update made on a stale read, so the description is
+    /// JIRA cannot refuse an update made on a stale read, so the target body is
     /// read again just before the update, and the edit refused if it has changed
     /// since it was made. A change made between that read and the update is still
     /// overwritten.
     ///
-    /// A section as `jira read --section` gives it can be put back, edited. A
-    /// replace with it is refused if the section has changed since it was read,
-    /// unless `--overwrite-changed-section` is given. A read with no `digest` in
-    /// its frontmatter cannot be checked: it replaces the section, with a
-    /// warning.
+    /// A section as `jira read --section` (with `--field` for a field) gives it
+    /// can be put back, edited. A replace with it is refused if the section has
+    /// changed since it was read, unless `--overwrite-changed-section` is given.
+    /// A read with no `digest` in its frontmatter cannot be checked: it replaces
+    /// the section, with a warning.
     Patch(patch::PatchCommand),
     /// Interactive fetch-edit-push cycle for a JIRA issue.
     Edit(edit::EditCommand),
@@ -326,6 +329,7 @@ mod tests {
                 format: ContentFormat::Jfm,
                 fields: vec![],
                 all_fields: false,
+                field: None,
                 web: crate::cli::atlassian::web::WebArgs::default(),
                 section: crate::cli::atlassian::section::SectionArgs::default(),
             }),
