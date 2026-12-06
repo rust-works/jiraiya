@@ -35,7 +35,7 @@ use url::Url;
 pub enum RefKind {
     /// A Jira issue key.
     Issue,
-    /// A Confluence page (or folder) ID.
+    /// A Confluence page, folder, whiteboard, database or Smart Link ID.
     Page,
     /// A Confluence blog post ID.
     BlogPost,
@@ -79,8 +79,9 @@ impl RefKind {
                 "https://<site>/browse/PROJ-123, or a board or search URL with ?selectedIssue=PROJ-123"
             }
             Self::Page => {
-                "https://<site>/wiki/spaces/SPACE/pages/123456/Title, a folder URL, \
-                 a ?pageId=123456 URL or a tiny link https://<site>/wiki/x/<code>"
+                "https://<site>/wiki/spaces/SPACE/pages/123456/Title, a folder, whiteboard, \
+                 database or Smart Link URL, a ?pageId=123456 URL or a tiny link \
+                 https://<site>/wiki/x/<code>"
             }
             Self::BlogPost => {
                 "https://<site>/wiki/spaces/SPACE/blog/2026/01/31/123456/Title, \
@@ -248,8 +249,8 @@ fn issue_key(url: &Url) -> Result<String, Unfound> {
         .ok_or(Unfound::NONE)
 }
 
-/// The content ID in a Confluence URL, of a page (or folder) when `page`, of
-/// a blog post when `blog`.
+/// The content ID in a Confluence URL, of a page (or folder, whiteboard,
+/// database or Smart Link) when `page`, of a blog post when `blog`.
 fn content_id(url: &Url, page: bool, blog: bool) -> Result<String, Unfound> {
     let segments = segments(url);
     if let Some(code) = tiny_link_code(&segments) {
@@ -261,7 +262,7 @@ fn content_id(url: &Url, page: bool, blog: bool) -> Result<String, Unfound> {
         return Ok(id);
     }
     let path = within_space(&segments);
-    let page_id = ["pages", "folder"]
+    let page_id = ["pages", "folder", "whiteboard", "database", "embed"]
         .iter()
         .find_map(|marker| id_after(path, marker));
     let blog_id = blog_post_id(path);
@@ -754,6 +755,12 @@ mod tests {
             "https://example.atlassian.net/wiki/spaces/SPACE/pages/edit-v2/123456",
             "https://example.atlassian.net/wiki/spaces/SPACE/pages/edit/123456",
             "https://example.atlassian.net/wiki/spaces/SPACE/folder/123456",
+            "https://example.atlassian.net/wiki/spaces/SPACE/whiteboard/123456",
+            "https://example.atlassian.net/wiki/spaces/SPACE/database/123456",
+            "https://example.atlassian.net/wiki/spaces/SPACE/embed/123456",
+            "https://example.atlassian.net/wiki/spaces/whiteboard/whiteboard/123456",
+            "https://example.atlassian.net/wiki/spaces/database/database/123456",
+            "https://example.atlassian.net/wiki/spaces/embed/embed/123456",
             "https://example.atlassian.net/wiki/pages/viewpage.action?pageId=123456",
             "https://confluence.example.com/pages/viewpage.action?pageId=123456",
             "https://example.atlassian.net/wiki/spaces/~5f00/pages/123456/Mine",

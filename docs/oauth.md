@@ -257,7 +257,7 @@ the new login, or others of the same grant, along with it.
 ## Scopes
 
 `jiraiya login` asks for the union of the scopes the Jira and Confluence
-operations jiraiya makes need, but for [twelve it leaves
+operations jiraiya makes need, but for [sixteen it leaves
 out](#scopes-the-default-set-leaves-out), plus `offline_access`, 42 in all. One
 table, `src/atlassian/oauth/scopes.tsv`, lists each operation by API, method and
 path with the scopes Atlassian's OpenAPI description of that API gives it. The default set,
@@ -312,7 +312,9 @@ for by default: `manage:confluence-configuration`,
 `read:task:confluence`, `write:task:confluence`. Not asked for by default:
 `read:whiteboard:confluence`, `read:database:confluence`,
 `read:embed:confluence`, `write:whiteboard:confluence`,
-`write:database:confluence`, `write:space:confluence`,
+`write:database:confluence`, `write:embed:confluence`,
+`delete:whiteboard:confluence`, `delete:database:confluence`,
+`delete:embed:confluence`, `write:space:confluence`,
 `read:watcher:confluence`, `read:user:confluence`
 (the last two for a REST v1 operation).
 
@@ -367,7 +369,7 @@ jiraiya login --scope "read:jira-work write:jira-work read:jira-user offline_acc
 
 ### Scopes the default set leaves out
 
-An app needs under **Permissions** every scope a login asks for, so these twelve
+An app needs under **Permissions** every scope a login asks for, so these sixteen
 are asked for only when `--scope` names them, and an app set up with the default
 set need not have them:
 
@@ -379,22 +381,31 @@ set need not have them:
   Confluence itself refuses a new post whose title is taken. Renaming or
   restoring a blog post does not need it.
 - `read:whiteboard:confluence`, `read:database:confluence` and
-  `read:embed:confluence`, used only to read one whiteboard, database or Smart
-  Link (embed) by its ID. Without them `confluence download` (MCP:
-  `confluence_download`) cannot take one as its root. It says what the ID is and
-  names the scope, or, where it cannot tell what the ID is (one that is no
-  content's, say), names the scopes of the types it could not ask about. A
-  folder is still found. `confluence children` of one, a download of a page,
-  folder or space that holds one, and moving one are not meant to need these
-  scopes: a move that is refused this read takes the title and parent from its
-  other reads, and warns if it cannot. The two `read:` scopes of whiteboards and
-  databases are also what `confluence access` needs to read theirs, and all
-  three are what `confluence permissions` needs to check permitted operations
-  on them.
-- `write:whiteboard:confluence` and `write:database:confluence`, used only by
-  `confluence access set`, `grant` and `revoke` (MCP: `confluence_access_*`) on a
-  whiteboard or database. Pages, blog posts and folders need no scope beyond the
+  `read:embed:confluence`, used to read one whiteboard, database or Smart Link
+  (embed) by its ID (`confluence whiteboard|database|smart-link get` and
+  `delete`; MCP: `confluence_{whiteboard,database,smart_link}_{get,delete}`).
+  Without them `confluence download` (MCP: `confluence_download`) also cannot
+  take one as its root. It says what the ID is and names the scope, or, where it
+  cannot tell what the ID is (one that is no content's, say), names the scopes
+  of the types it could not ask about. A folder is still found.
+  `confluence children` of one, a download of a page, folder or space that holds
+  one, and moving one are not meant to need these scopes: a move that is refused
+  this read takes the title and parent from its other reads, and warns if it
+  cannot. The two `read:` scopes of whiteboards and databases are also what
+  `confluence access` needs to read theirs, and all three are what
+  `confluence permissions` needs to check permitted operations on them.
+- `write:whiteboard:confluence`, `write:database:confluence` and
+  `write:embed:confluence`, used to create whiteboards, databases and Smart
+  Links (`confluence whiteboard|database|smart-link create`; MCP:
+  `confluence_{whiteboard,database,smart_link}_create`), and (for whiteboards
+  and databases) by `confluence access set`, `grant` and `revoke` (MCP:
+  `confluence_access_*`). Pages, blog posts and folders need no scope beyond the
   default set.
+- `delete:whiteboard:confluence`, `delete:database:confluence` and
+  `delete:embed:confluence`, used to move whiteboards, databases and Smart Links
+  to the trash (`confluence whiteboard|database|smart-link delete`; MCP:
+  `confluence_{whiteboard,database,smart_link}_delete`). Deleting one also reads
+  it first with its `read:` scope.
 - `readonly:content.attachment:confluence`, the scope Atlassian's description
   gives `GET /wiki/rest/api/content/{id}/child/attachment/{attachmentId}/download`,
   which attachment downloads follow when Confluence gives that link. A login with
