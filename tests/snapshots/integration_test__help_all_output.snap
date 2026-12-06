@@ -5170,6 +5170,7 @@ Arguments:
   <KEY>  JIRA issue key (e.g., PROJ-123). Also takes the issue's URL
 
 Options:
+      --include-fields   Include each transition's screen fields, required flags, and allowed values (`expand=transitions.fields`)
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')
 

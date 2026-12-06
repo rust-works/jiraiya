@@ -530,6 +530,12 @@ mod tests {
         );
         routes!(
             s,
+            |c| c.get_transitions_with_screen_fields("PROJ-1"),
+            "GET",
+            "issue/PROJ-1/transitions?expand=transitions.fields"
+        );
+        routes!(
+            s,
             |c| c.do_transition_with_fields("PROJ-1", "31", &resolution, None, None),
             "POST",
             "issue/PROJ-1/transitions"

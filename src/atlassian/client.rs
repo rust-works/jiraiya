@@ -663,9 +663,45 @@ fn edit_meta_from_raw_fields(
     EditMeta { fields }
 }
 
+/// Normalizes raw edit/transition-screen fields into sorted display metadata:
+/// required fields first, then alphabetically by name, then by field ID.
+fn issue_edit_meta_fields_from_raw(
+    raw: std::collections::BTreeMap<String, JiraEditMetaField>,
+) -> Vec<IssueEditMetaField> {
+    let mut fields: Vec<IssueEditMetaField> = raw
+        .into_iter()
+        .map(|(field_id, field)| {
+            let schema = EditMetaSchema::from(field.schema);
+            IssueEditMetaField {
+                field_id,
+                name: field.name.unwrap_or_default(),
+                required: field.required,
+                schema_type: schema.kind,
+                items: schema.items,
+                custom: schema.custom,
+                operations: field.operations,
+                allowed_values: field
+                    .allowed_values
+                    .into_iter()
+                    .map(JiraAllowedValueRaw::into_allowed_value)
+                    .collect(),
+                default_value: field.default_value,
+            }
+        })
+        .collect();
+
+    fields.sort_by(|a, b| {
+        b.required
+            .cmp(&a.required)
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.field_id.cmp(&b.field_id))
+    });
+
+    fields
+}
+
 /// Maps a raw transitions-response entry to the public [`JiraTransition`],
-/// dropping any expanded screen-field metadata (captured separately by
-/// [`AtlassianClient::get_transitions_with_fields`]).
+/// converting any expanded screen fields into [`IssueEditMetaField`] entries.
 fn transition_from_entry(t: JiraTransitionEntry) -> JiraTransition {
     JiraTransition {
         id: t.id,
@@ -676,6 +712,7 @@ fn transition_from_entry(t: JiraTransitionEntry) -> JiraTransition {
             category: to.status_category.and_then(|sc| sc.key),
         }),
         has_screen: t.has_screen,
+        fields: issue_edit_meta_fields_from_raw(t.fields),
     }
 }
 
@@ -4853,6 +4890,146 @@ mod tests {
             resolve_meta.fields.get("comment").map(|f| f.name.as_str()),
             Some("Comment")
         );
+    }
+
+    #[tokio::test]
+    async fn get_transitions_with_screen_fields_parses_and_sorts_fields() {
+        let server = wiremock::MockServer::start().await;
+
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/transitions",
+            ))
+            .and(wiremock::matchers::query_param(
+                "expand",
+                "transitions.fields",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "transitions": [
+                        {
+                            "id": "11",
+                            "name": "In Progress",
+                            "hasScreen": false
+                        },
+                        {
+                            "id": "21",
+                            "name": "Resolve",
+                            "hasScreen": true,
+                            "fields": {
+                                "customfield_10010": {
+                                    "name": "Category",
+                                    "required": false,
+                                    "schema": {
+                                        "type": "option-with-child",
+                                        "custom": "com.atlassian.jira.plugin.system.customfieldtypes:cascadingselect"
+                                    },
+                                    "operations": ["set"],
+                                    "allowedValues": [
+                                        {
+                                            "id": "100",
+                                            "value": "Backend",
+                                            "children": [
+                                                {"id": "101", "value": "API"}
+                                            ]
+                                        }
+                                    ]
+                                },
+                                "resolution": {
+                                    "name": "Resolution",
+                                    "required": true,
+                                    "schema": {"type": "resolution"},
+                                    "operations": ["set"],
+                                    "allowedValues": [
+                                        {"id": "10000", "name": "Done"},
+                                        {"id": "10001", "name": "Won't Do"}
+                                    ],
+                                    "defaultValue": {"id": "10000", "name": "Done"}
+                                },
+                                "labels": {
+                                    "name": "Labels",
+                                    "required": false,
+                                    "schema": {"type": "array", "items": "string"},
+                                    "operations": ["add", "set", "remove"]
+                                }
+                            }
+                        }
+                    ]
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let transitions = client
+            .get_transitions_with_screen_fields("PROJ-1")
+            .await
+            .unwrap();
+
+        assert_eq!(transitions.len(), 2);
+        assert!(transitions[0].fields.is_empty());
+
+        let resolve = &transitions[1];
+        assert_eq!(resolve.fields.len(), 3);
+        // Required field first, then alphabetically by name (Category, Labels).
+        assert_eq!(resolve.fields[0].field_id, "resolution");
+        assert!(resolve.fields[0].required);
+        assert_eq!(resolve.fields[0].schema_type, "resolution");
+        assert_eq!(resolve.fields[0].operations, vec!["set"]);
+        assert_eq!(resolve.fields[0].allowed_values.len(), 2);
+        assert_eq!(
+            resolve.fields[0].allowed_values[0].value.as_deref(),
+            Some("Done")
+        );
+        assert_eq!(
+            resolve.fields[0].default_value,
+            Some(serde_json::json!({"id": "10000", "name": "Done"}))
+        );
+
+        assert_eq!(resolve.fields[1].field_id, "customfield_10010");
+        assert!(!resolve.fields[1].required);
+        assert_eq!(resolve.fields[1].allowed_values[0].children.len(), 1);
+        assert_eq!(
+            resolve.fields[1].allowed_values[0].children[0]
+                .value
+                .as_deref(),
+            Some("API")
+        );
+
+        assert_eq!(resolve.fields[2].field_id, "labels");
+        assert_eq!(resolve.fields[2].items.as_deref(), Some("string"));
+        assert_eq!(resolve.fields[2].operations, vec!["add", "set", "remove"]);
+
+        // Serialized JSON omits `fields` for screenless transitions.
+        let json = serde_json::to_value(&transitions).unwrap();
+        assert!(json[0].get("fields").is_none());
+        assert_eq!(json[1]["fields"].as_array().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn get_transitions_with_screen_fields_api_error() {
+        let server = wiremock::MockServer::start().await;
+
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/NOPE-1/transitions",
+            ))
+            .and(wiremock::matchers::query_param(
+                "expand",
+                "transitions.fields",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(404).set_body_string("Not Found"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let err = client
+            .get_transitions_with_screen_fields("NOPE-1")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("404"), "{err}");
     }
 
     #[tokio::test]
@@ -16139,40 +16316,9 @@ impl AtlassianClient {
     pub async fn get_issue_edit_meta(&self, key: &str) -> Result<IssueEditMeta> {
         let raw = self.fetch_raw_editmeta(key).await?;
 
-        let mut fields: Vec<IssueEditMetaField> = raw
-            .fields
-            .into_iter()
-            .map(|(field_id, field)| {
-                let schema = EditMetaSchema::from(field.schema);
-                IssueEditMetaField {
-                    field_id,
-                    name: field.name.unwrap_or_default(),
-                    required: field.required,
-                    schema_type: schema.kind,
-                    items: schema.items,
-                    custom: schema.custom,
-                    operations: field.operations,
-                    allowed_values: field
-                        .allowed_values
-                        .into_iter()
-                        .map(JiraAllowedValueRaw::into_allowed_value)
-                        .collect(),
-                    default_value: field.default_value,
-                }
-            })
-            .collect();
-
-        // Required fields first, then alphabetically by name, then by field ID.
-        fields.sort_by(|a, b| {
-            b.required
-                .cmp(&a.required)
-                .then_with(|| a.name.cmp(&b.name))
-                .then_with(|| a.field_id.cmp(&b.field_id))
-        });
-
         Ok(IssueEditMeta {
             key: key.to_string(),
-            fields,
+            fields: issue_edit_meta_fields_from_raw(raw.fields),
         })
     }
 
@@ -17327,17 +17473,53 @@ impl AtlassianClient {
         Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
     }
 
-    /// Lists available transitions for a JIRA issue.
-    pub async fn get_transitions(&self, key: &str) -> Result<Vec<JiraTransition>> {
-        let url = format!("{}/transitions", self.issue_url(key)?);
+    /// Fetches the raw transitions response for a JIRA issue, optionally
+    /// expanding each transition's screen fields.
+    async fn fetch_transitions(
+        &self,
+        key: &str,
+        expand_fields: bool,
+    ) -> Result<JiraTransitionsResponse> {
+        let suffix = if expand_fields {
+            "?expand=transitions.fields"
+        } else {
+            ""
+        };
+        let url = format!("{}/transitions{suffix}", self.issue_url(key)?);
 
         let response = self.get_json(&url).await?;
 
-        let resp: JiraTransitionsResponse = Self::parse_json(
+        Self::parse_json(
             Self::ensure_success(response).await?,
             "Failed to parse transitions response",
         )
-        .await?;
+        .await
+    }
+
+    /// Lists available transitions for a JIRA issue.
+    pub async fn get_transitions(&self, key: &str) -> Result<Vec<JiraTransition>> {
+        let resp = self.fetch_transitions(key, false).await?;
+
+        Ok(resp
+            .transitions
+            .into_iter()
+            .map(transition_from_entry)
+            .collect())
+    }
+
+    /// Lists available transitions for a JIRA issue together with each
+    /// transition's screen fields (`required`, schema type, `operations`,
+    /// `allowed_values`, and `default_value`) populated on
+    /// [`JiraTransition::fields`].
+    ///
+    /// Reads `GET /rest/api/3/issue/{key}/transitions?expand=transitions.fields`
+    /// on Jira Cloud and `GET /rest/api/2/issue/{key}/transitions?expand=transitions.fields`
+    /// on Jira Server and Data Center.
+    pub async fn get_transitions_with_screen_fields(
+        &self,
+        key: &str,
+    ) -> Result<Vec<JiraTransition>> {
+        let resp = self.fetch_transitions(key, true).await?;
 
         Ok(resp
             .transitions
@@ -17361,18 +17543,7 @@ impl AtlassianClient {
         Vec<JiraTransition>,
         std::collections::BTreeMap<String, EditMeta>,
     )> {
-        let url = format!(
-            "{}/transitions?expand=transitions.fields",
-            self.issue_url(key)?
-        );
-
-        let response = self.get_json(&url).await?;
-
-        let resp: JiraTransitionsResponse = Self::parse_json(
-            Self::ensure_success(response).await?,
-            "Failed to parse transitions response",
-        )
-        .await?;
+        let resp = self.fetch_transitions(key, true).await?;
 
         let mut metas: std::collections::BTreeMap<String, EditMeta> =
             std::collections::BTreeMap::new();

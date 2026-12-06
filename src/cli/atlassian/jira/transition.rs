@@ -1,5 +1,7 @@
 //! CLI commands for listing and executing JIRA issue transitions.
 
+use std::io::{self, Write};
+
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
@@ -18,10 +20,11 @@ use crate::atlassian::jira_types::{
 };
 use crate::atlassian::transition_fields::resolve_transition_fields;
 use crate::atlassian::unconfirmed_create::is_unconfirmed;
-use crate::cli::atlassian::format::{print_listing, Cell, Column, Listing, OutputFormat, Table};
+use crate::cli::atlassian::format::{write_listing, Cell, Column, Listing, OutputFormat, Table};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::jira::comment::comment_added_message;
 use crate::cli::atlassian::jira::comment_audience::{check_public_comment, AddedBy};
+use crate::cli::atlassian::jira::project::allowed_values_cell;
 use crate::cli::atlassian::jira::visibility::{self, Caller, VisibilityArgs};
 use crate::cli::atlassian::pasted_url;
 use crate::utils::terminal::{self, safe_print};
@@ -60,6 +63,11 @@ pub struct ListCommand {
     #[arg(value_parser = pasted_url::issue_key)]
     pub key: String,
 
+    /// Include each transition's screen fields, required flags, and allowed
+    /// values (`expand=transitions.fields`).
+    #[arg(long)]
+    pub include_fields: bool,
+
     /// Output format.
     #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table)]
     pub output: OutputFormat,
@@ -68,8 +76,21 @@ pub struct ListCommand {
 impl ListCommand {
     /// Fetches and displays available transitions.
     pub async fn execute(self) -> Result<()> {
-        let (client, _instance_url) = create_client()?;
-        run_list_transitions(&client, &self.key, &self.output).await
+        self.execute_with(create_client()).await
+    }
+
+    /// Runs against an injected client result so tests can exercise dispatch
+    /// and client-creation errors without touching process-global env.
+    async fn execute_with(self, client: Result<(AtlassianClient, String)>) -> Result<()> {
+        let (client, _instance_url) = client?;
+        run_list_transitions(
+            &client,
+            &self.key,
+            self.include_fields,
+            &self.output,
+            &mut io::stdout(),
+        )
+        .await
     }
 }
 
@@ -145,14 +166,26 @@ impl ExecuteCommand {
     }
 }
 
-/// Lists transitions for an issue and prints them.
+/// Lists transitions for an issue and writes them to `writer`.
 async fn run_list_transitions(
     client: &AtlassianClient,
     key: &str,
+    include_fields: bool,
     output: &OutputFormat,
+    writer: &mut (dyn Write + Send),
 ) -> Result<()> {
-    let transitions = client.get_transitions(key).await?;
-    print_listing(&transitions, output, || transitions_listing(&transitions))
+    let transitions = if include_fields {
+        client.get_transitions_with_screen_fields(key).await?
+    } else {
+        client.get_transitions(key).await?
+    };
+    write_listing(&transitions, output, writer, || {
+        if include_fields {
+            transitions_fields_listing(&transitions)
+        } else {
+            transitions_listing(&transitions)
+        }
+    })
 }
 
 /// Resolves and executes a transition on an issue, optionally setting
@@ -592,6 +625,50 @@ fn transitions_listing(transitions: &[JiraTransition]) -> Listing {
     Listing::new(Table::new(columns).rows(rows)).empty_text("No transitions available.")
 }
 
+/// The transitions and their screen fields as a flat tabular listing.
+///
+/// Each field on a transition's screen gets its own row; transitions without
+/// screen fields emit one row with empty field cells so every available
+/// transition remains visible.
+fn transitions_fields_listing(transitions: &[JiraTransition]) -> Listing {
+    let columns = [
+        Column::new("ID"),
+        Column::new("TRANSITION"),
+        Column::new("REQUIRED"),
+        Column::new("FIELD ID"),
+        Column::new("TYPE"),
+        Column::new("NAME"),
+        Column::new("ALLOWED"),
+    ];
+    let mut rows = Vec::new();
+    for t in transitions {
+        if t.fields.is_empty() {
+            rows.push(vec![
+                Cell::new(&t.id),
+                Cell::new(&t.name),
+                Cell::optional(None::<String>),
+                Cell::optional(None::<String>),
+                Cell::optional(None::<String>),
+                Cell::optional(None::<String>),
+                Cell::optional(None::<String>),
+            ]);
+        } else {
+            for field in &t.fields {
+                rows.push(vec![
+                    Cell::new(&t.id),
+                    Cell::new(&t.name),
+                    Cell::mark(field.required),
+                    Cell::new(&field.field_id),
+                    Cell::new(&field.schema_type),
+                    Cell::new(&field.name),
+                    allowed_values_cell(&field.allowed_values),
+                ]);
+            }
+        }
+    }
+    Listing::new(Table::new(columns).rows(rows)).empty_text("No transitions available.")
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -606,18 +683,21 @@ mod tests {
                 name: "In Progress".to_string(),
                 to_status: None,
                 has_screen: None,
+                fields: vec![],
             },
             JiraTransition {
                 id: "21".to_string(),
                 name: "Done".to_string(),
                 to_status: None,
                 has_screen: None,
+                fields: vec![],
             },
             JiraTransition {
                 id: "31".to_string(),
                 name: "Won't Do".to_string(),
                 to_status: None,
                 has_screen: None,
+                fields: vec![],
             },
         ]
     }
@@ -677,12 +757,14 @@ mod tests {
                 name: "Done".to_string(),
                 to_status: None,
                 has_screen: None,
+                fields: vec![],
             },
             JiraTransition {
                 id: "21".to_string(),
                 name: "Done".to_string(),
                 to_status: None,
                 has_screen: None,
+                fields: vec![],
             },
         ];
         let err = resolve_transition("Done", &transitions).unwrap_err();
@@ -701,12 +783,14 @@ mod tests {
                 name: "Something Else".to_string(),
                 to_status: None,
                 has_screen: None,
+                fields: vec![],
             },
             JiraTransition {
                 id: "99".to_string(),
                 name: "Done".to_string(),
                 to_status: None,
                 has_screen: None,
+                fields: vec![],
             },
         ];
         let result = resolve_transition("Done", &transitions).unwrap();
@@ -743,6 +827,7 @@ mod tests {
                     category: Some("indeterminate".to_string()),
                 }),
                 has_screen: Some(false),
+                fields: vec![],
             },
             JiraTransition {
                 id: "31".to_string(),
@@ -753,6 +838,7 @@ mod tests {
                     category: Some("done".to_string()),
                 }),
                 has_screen: Some(true),
+                fields: vec![],
             },
         ];
         assert_eq!(
@@ -760,6 +846,87 @@ mod tests {
             "\"ID\",NAME,TO STATUS,CATEGORY\r\n21,In Progress,In Progress,indeterminate\r\n\
              31,Done,Done,done\r\n"
         );
+    }
+
+    #[test]
+    fn transitions_fields_listing_empty() {
+        assert_eq!(
+            transitions_fields_listing(&[]).table_view(),
+            "No transitions available.\n"
+        );
+    }
+
+    #[test]
+    fn transitions_fields_listing_shows_screenless_and_truncates_allowed_in_table_only() {
+        use crate::atlassian::jira_types::{CreateMetaAllowedValue, IssueEditMetaField};
+
+        let allowed = |v: &str| CreateMetaAllowedValue {
+            id: Some("1".to_string()),
+            value: Some(v.to_string()),
+            children: vec![],
+        };
+        let transitions = vec![
+            JiraTransition {
+                id: "11".to_string(),
+                name: "In Progress".to_string(),
+                to_status: None,
+                has_screen: Some(false),
+                fields: vec![],
+            },
+            JiraTransition {
+                id: "21".to_string(),
+                name: "Done".to_string(),
+                to_status: None,
+                has_screen: Some(true),
+                fields: vec![
+                    IssueEditMetaField {
+                        field_id: "resolution".to_string(),
+                        name: "Resolution".to_string(),
+                        required: true,
+                        schema_type: "resolution".to_string(),
+                        items: None,
+                        custom: None,
+                        operations: vec!["set".to_string()],
+                        allowed_values: vec![
+                            allowed("Done"),
+                            allowed("Won't Do"),
+                            allowed("Duplicate"),
+                            allowed("Cannot Reproduce"),
+                        ],
+                        default_value: None,
+                    },
+                    IssueEditMetaField {
+                        field_id: "comment".to_string(),
+                        name: "Comment".to_string(),
+                        required: false,
+                        schema_type: "comment".to_string(),
+                        items: None,
+                        custom: None,
+                        operations: vec!["add".to_string()],
+                        allowed_values: vec![],
+                        default_value: None,
+                    },
+                ],
+            },
+        ];
+
+        let listing = transitions_fields_listing(&transitions);
+        let table = listing.table_view();
+        assert!(table.contains("In Progress"), "{table}");
+        assert!(
+            table.contains("Done, Won't Do, Duplicate (+1 more)"),
+            "{table}"
+        );
+        assert_eq!(
+            listing.csv_view(),
+            "\"ID\",TRANSITION,REQUIRED,FIELD ID,TYPE,NAME,ALLOWED\r\n\
+             11,In Progress,,,,,\r\n\
+             21,Done,yes,resolution,resolution,Resolution,\"Done, Won't Do, Duplicate, Cannot Reproduce\"\r\n\
+             21,Done,no,comment,comment,Comment,\r\n"
+        );
+        assert!(listing
+            .plain_view()
+            .contains("Done, Won't Do, Duplicate, Cannot Reproduce"));
     }
 
     // ── run_list_transitions / run_execute_transition (wiremock) ───
@@ -793,11 +960,13 @@ mod tests {
             .await;
 
         let client = mock_client(&server.uri());
-        assert!(
-            run_list_transitions(&client, "PROJ-1", &OutputFormat::Table)
-                .await
-                .is_ok()
-        );
+        let mut out = Vec::new();
+        run_list_transitions(&client, "PROJ-1", false, &OutputFormat::Table, &mut out)
+            .await
+            .unwrap();
+        let table = String::from_utf8(out).unwrap();
+        assert!(table.contains("In Progress"), "{table}");
+        assert!(table.contains("Done"), "{table}");
     }
 
     #[tokio::test]
@@ -817,9 +986,158 @@ mod tests {
             .await;
 
         let client = mock_client(&server.uri());
-        assert!(run_list_transitions(&client, "PROJ-1", &OutputFormat::Yaml)
+        let mut out = Vec::new();
+        run_list_transitions(&client, "PROJ-1", false, &OutputFormat::Yaml, &mut out)
             .await
-            .is_ok());
+            .unwrap();
+        let yaml = String::from_utf8(out).unwrap();
+        assert!(yaml.contains("In Progress"), "{yaml}");
+        assert!(!yaml.contains("fields:"), "{yaml}");
+    }
+
+    #[tokio::test]
+    async fn run_list_transitions_include_fields_all_formats() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/transitions",
+            ))
+            .and(wiremock::matchers::query_param(
+                "expand",
+                "transitions.fields",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "transitions": [
+                        {
+                            "id": "11",
+                            "name": "In Progress",
+                            "hasScreen": false
+                        },
+                        {
+                            "id": "21",
+                            "name": "Done",
+                            "hasScreen": true,
+                            "fields": {
+                                "resolution": {
+                                    "name": "Resolution",
+                                    "required": true,
+                                    "schema": {"type": "resolution"},
+                                    "operations": ["set"],
+                                    "allowedValues": [
+                                        {"id": "10000", "name": "Done"},
+                                        {"id": "10001", "name": "Won't Do"}
+                                    ]
+                                }
+                            }
+                        }
+                    ]
+                })),
+            )
+            .mount(&server)
+            .await;
+
+        let client = mock_client(&server.uri());
+
+        let mut table_out = Vec::new();
+        run_list_transitions(
+            &client,
+            "PROJ-1",
+            true,
+            &OutputFormat::Table,
+            &mut table_out,
+        )
+        .await
+        .unwrap();
+        let table = String::from_utf8(table_out).unwrap();
+        assert!(table.contains("TRANSITION"), "{table}");
+        assert!(table.contains("REQUIRED"), "{table}");
+        assert!(table.contains("Resolution"), "{table}");
+        assert!(table.contains("Done, Won't Do"), "{table}");
+
+        let mut json_out = Vec::new();
+        run_list_transitions(&client, "PROJ-1", true, &OutputFormat::Json, &mut json_out)
+            .await
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&json_out).unwrap();
+        assert!(parsed[0].get("fields").is_none());
+        assert_eq!(parsed[1]["fields"][0]["field_id"], "resolution");
+        assert_eq!(parsed[1]["fields"][0]["required"], true);
+        assert_eq!(parsed[1]["fields"][0]["allowed_values"][0]["value"], "Done");
+
+        let mut yaml_out = Vec::new();
+        run_list_transitions(&client, "PROJ-1", true, &OutputFormat::Yaml, &mut yaml_out)
+            .await
+            .unwrap();
+        let yaml = String::from_utf8(yaml_out).unwrap();
+        assert!(yaml.contains("field_id: resolution"), "{yaml}");
+        assert!(yaml.contains("required: true"), "{yaml}");
+
+        let mut jsonl_out = Vec::new();
+        run_list_transitions(
+            &client,
+            "PROJ-1",
+            true,
+            &OutputFormat::Jsonl,
+            &mut jsonl_out,
+        )
+        .await
+        .unwrap();
+        let jsonl = String::from_utf8(jsonl_out).unwrap();
+        assert_eq!(jsonl.lines().count(), 2);
+        let second: serde_json::Value =
+            serde_json::from_str(jsonl.lines().nth(1).unwrap()).unwrap();
+        assert_eq!(second["fields"][0]["field_id"], "resolution");
+    }
+
+    #[tokio::test]
+    async fn run_list_transitions_include_fields_reads_v2_on_server_dc() {
+        use crate::atlassian::auth::AtlassianAuth;
+
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/2/issue/PROJ-1/transitions",
+            ))
+            .and(wiremock::matchers::query_param(
+                "expand",
+                "transitions.fields",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "transitions": [
+                        {
+                            "id": "21",
+                            "name": "Resolve",
+                            "hasScreen": true,
+                            "fields": {
+                                "resolution": {
+                                    "name": "Resolution",
+                                    "required": true,
+                                    "schema": {"type": "resolution"}
+                                }
+                            }
+                        }
+                    ]
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::with_auth(
+            &server.uri(),
+            &AtlassianAuth::Bearer {
+                token: "pat".into(),
+            },
+        )
+        .unwrap();
+        let mut out = Vec::new();
+        run_list_transitions(&client, "PROJ-1", true, &OutputFormat::Json, &mut out)
+            .await
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(parsed[0]["fields"][0]["field_id"], "resolution");
     }
 
     #[tokio::test]
@@ -835,10 +1153,60 @@ mod tests {
             .await;
 
         let client = mock_client(&server.uri());
-        let err = run_list_transitions(&client, "NOPE-1", &OutputFormat::Table)
+        let mut out = Vec::new();
+        let err = run_list_transitions(&client, "NOPE-1", false, &OutputFormat::Table, &mut out)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("404"));
+    }
+
+    #[tokio::test]
+    async fn list_command_execute_with_dispatches_and_propagates_client_error() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/transitions",
+            ))
+            .and(wiremock::matchers::query_param(
+                "expand",
+                "transitions.fields",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "transitions": [{"id": "11", "name": "In Progress"}]
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let cmd = ListCommand {
+            key: "PROJ-1".to_string(),
+            include_fields: true,
+            output: OutputFormat::Json,
+        };
+        let client = mock_client(&server.uri());
+        cmd.execute_with(Ok((client, server.uri()))).await.unwrap();
+
+        let err_cmd = ListCommand {
+            key: "PROJ-1".to_string(),
+            include_fields: false,
+            output: OutputFormat::Table,
+        };
+        let err = err_cmd
+            .execute_with(Err(anyhow::anyhow!("missing credentials")))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("missing credentials"), "{err}");
+    }
+
+    #[test]
+    fn list_command_parses_include_fields_flag() {
+        let cmd = ListCommand::try_parse_from(["list", "PROJ-1", "--include-fields", "-o", "yaml"])
+            .unwrap();
+        assert_eq!(cmd.key, "PROJ-1");
+        assert!(cmd.include_fields);
+        assert!(matches!(cmd.output, OutputFormat::Yaml));
     }
 
     #[tokio::test]
@@ -2041,6 +2409,7 @@ mod tests {
         let cmd = TransitionCommand {
             command: TransitionSubcommands::List(ListCommand {
                 key: "PROJ-1".to_string(),
+                include_fields: false,
                 output: OutputFormat::Table,
             }),
         };

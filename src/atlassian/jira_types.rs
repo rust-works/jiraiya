@@ -1983,6 +1983,11 @@ pub struct JiraTransition {
     /// Whether executing the transition triggers a screen requiring extra fields.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub has_screen: Option<bool>,
+    /// Fields on the transition's screen, sorted required-first then by name
+    /// and field ID. Populated only when screen fields are requested
+    /// (`expand=transitions.fields`); omitted when empty or not requested.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<IssueEditMetaField>,
 }
 
 /// Destination status of a JIRA workflow transition, embedded in
