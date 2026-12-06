@@ -1,6 +1,5 @@
 ---
 source: tests/integration_test.rs
-assertion_line: 19
 expression: help_output
 ---
 jiraiya - CLI and MCP server for Jira and Confluence, reading and writing them as JFM markdown.
@@ -170,6 +169,7 @@ Commands:
   task         Lists, completes and reopens Confluence tasks (action items)
   template     Lists, reads, creates, updates and deletes Confluence page templates; `create --template` creates a page from one
   views        Shows how often Confluence pages and blog posts were viewed (mirrors the `confluence_views` MCP tool)
+  likes        Shows the like count and users who liked a Confluence page, blog post or comment (mirrors the `confluence_likes` MCP tool)
   stale        Finds Confluence pages nobody has changed in a long time, with their views (mirrors the `confluence_stale_pages` MCP tool)
   bulk         Changes every page or blog post a CQL query matches: labels, moves, deletes, restrictions and watches
   property     Lists, reads, sets and deletes Confluence content and space properties
@@ -1482,6 +1482,27 @@ Options:
       --force            Skips the confirmation prompt
       --dry-run          Prints what would be removed without removing it. Reads the labels to say which of them are there
   -h, --help             Print help
+
+
+================================================================================
+
+jiraiya confluence likes - Shows the like count and users who liked a Confluence page, blog post or comment (mirrors the `confluence_likes` MCP tool)
+
+Shows the like count and users who liked a Confluence page, blog post or comment (mirrors the `confluence_likes` MCP tool)
+
+Usage: likes [OPTIONS] <ID>
+
+Arguments:
+  <ID>  Confluence page, blog post or comment ID. Also takes a page or blog post URL
+
+Options:
+      --blog             The ID is a blog post's instead of a page's
+      --footer-comment   The ID is a footer comment's instead of a page's
+      --inline-comment   The ID is an inline comment's instead of a page's
+      --count-only       Fetch only the like count without listing users
+      --limit <LIMIT>    Maximum number of users to list (0 for unlimited) [default: 25]
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help             Print help (see more with '--help')
 
 
 ================================================================================

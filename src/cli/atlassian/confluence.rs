@@ -18,6 +18,7 @@ pub(crate) mod folder;
 pub(crate) mod group;
 pub(crate) mod history;
 pub(crate) mod label;
+pub(crate) mod likes;
 pub(crate) mod long_task;
 pub(crate) mod move_page;
 pub(crate) mod open;
@@ -375,6 +376,16 @@ pub enum ConfluenceSubcommands {
     ///
     /// Confluence Cloud only. Page analytics needs a paid Confluence plan.
     Views(views::ViewsCommand),
+    /// Shows the like count and users who liked a Confluence page, blog post or comment (mirrors the `confluence_likes` MCP tool).
+    ///
+    /// Defaults to a page ID; pass `--blog`, `--footer-comment` or
+    /// `--inline-comment` for a blog post or comment. `--count-only` skips
+    /// fetching the liker list. Users are returned as Atlassian account IDs —
+    /// resolve them to display names with `jiraiya confluence user get`.
+    ///
+    /// Read-only: Atlassian publishes no REST API to like or unlike content.
+    /// Confluence Cloud only.
+    Likes(likes::LikesCommand),
     /// Finds Confluence pages nobody has changed in a long time, with their views (mirrors the `confluence_stale_pages` MCP tool).
     ///
     /// Lists what has not been changed in `--days` days (default 180), the
@@ -457,6 +468,7 @@ impl ConfluenceCommand {
             ConfluenceSubcommands::Task(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Template(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Views(cmd) => cmd.execute().await,
+            ConfluenceSubcommands::Likes(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Stale(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Bulk(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Property(cmd) => cmd.execute().await,
@@ -1636,5 +1648,31 @@ mod tests {
                 .await
                 .unwrap();
         }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used, clippy::await_holding_lock)]
+    async fn confluence_command_execute_likes_dispatch() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/wiki/api/v2/pages/42/likes/count",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({"count": 0})),
+            )
+            .mount(&server)
+            .await;
+
+        let _env = crate::test_support::atlassian_env::AtlassianEnvGuard::new(
+            &server.uri(),
+            "u@t.com",
+            "tok",
+        );
+        ConfluenceCommand::try_parse_from(["confluence", "likes", "42", "-o", "json"])
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
     }
 }

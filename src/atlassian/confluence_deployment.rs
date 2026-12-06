@@ -624,6 +624,33 @@ mod tests {
         let query = StaleQuery::default();
         refused!(s, |c| c.content_views(&ids, None), CloudOnly);
         refused!(s, |c| c.find_stale(&query), CloudOnly);
+        refused!(
+            s,
+            |c| c.get_like_count(
+                crate::atlassian::confluence_api::ConfluenceLikeTargetKind::Page,
+                "12345"
+            ),
+            CloudOnly
+        );
+        refused!(
+            s,
+            |c| c.get_like_users(
+                crate::atlassian::confluence_api::ConfluenceLikeTargetKind::Page,
+                "12345",
+                25
+            ),
+            CloudOnly
+        );
+        refused!(
+            s,
+            |c| c.get_likes(
+                crate::atlassian::confluence_api::ConfluenceLikeTargetKind::Page,
+                "12345",
+                true,
+                25
+            ),
+            CloudOnly
+        );
     }
 
     #[tokio::test]

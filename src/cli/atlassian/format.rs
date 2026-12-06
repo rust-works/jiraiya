@@ -38,8 +38,8 @@ pub use crate::cli::format::{
 
 use crate::atlassian::activity::ActivityReport;
 use crate::atlassian::confluence_api::{
-    ConfluencePermissionsCheck, ConfluenceProperty, ConfluencePropertyListPage, ContentViewsReport,
-    StaleReport,
+    ConfluenceLikes, ConfluencePermissionsCheck, ConfluenceProperty, ConfluencePropertyListPage,
+    ContentViewsReport, StaleReport,
 };
 use crate::atlassian::confluence_task::{ConfluenceTask, TaskPage};
 use crate::atlassian::confluence_template::{ConfluenceTemplate, ConfluenceTemplatePage};
@@ -900,6 +900,13 @@ impl JsonlSerialize for JiraPermissionsCheck {
 }
 
 impl JsonlSerialize for ConfluencePermissionsCheck {
+    fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
+        write_scalar_jsonl(self, out)
+    }
+}
+
+/// One line: the count belongs with the likers, matching `JiraVotes`.
+impl JsonlSerialize for ConfluenceLikes {
     fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
         write_scalar_jsonl(self, out)
     }
