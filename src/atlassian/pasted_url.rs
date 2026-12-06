@@ -49,6 +49,8 @@ pub enum RefKind {
     Sprint,
     /// A Jira saved filter ID.
     Filter,
+    /// A Jira dashboard ID.
+    Dashboard,
     /// A Jira project key.
     Project,
 }
@@ -65,6 +67,7 @@ impl RefKind {
             Self::Board => "board ID",
             Self::Sprint => "sprint ID",
             Self::Filter => "filter ID",
+            Self::Dashboard => "dashboard ID",
             Self::Project => "project key",
         }
     }
@@ -91,6 +94,10 @@ impl RefKind {
             Self::Board => "https://<site>/jira/software/projects/PROJ/boards/42, or ?rapidView=42",
             Self::Sprint => "a board or sprint report URL with ?sprint=17",
             Self::Filter => "https://<site>/issues/?filter=10000",
+            Self::Dashboard => {
+                "https://<site>/jira/dashboards/10000 or \
+                 https://<site>/secure/Dashboard.jspa?selectPageId=10000"
+            }
             Self::Project => {
                 "https://<site>/jira/software/projects/PROJ/boards/42, \
                  https://<site>/browse/PROJ or https://<site>/projects/PROJ"
@@ -148,6 +155,7 @@ pub fn resolve(kind: RefKind, input: &str) -> Result<Resolved> {
         RefKind::Board => board_id(&url),
         RefKind::Sprint => sprint_id(&url),
         RefKind::Filter => filter_id(&url),
+        RefKind::Dashboard => dashboard_id(&url),
         RefKind::Project => project_key(&url),
     };
     match found {
@@ -428,6 +436,17 @@ fn filter_id(url: &Url) -> Result<String, Unfound> {
     } else {
         Err(Unfound::NONE)
     }
+}
+
+/// The dashboard ID in a Jira URL: `/dashboards/<id>` or
+/// `?selectPageId=<id>`.
+fn dashboard_id(url: &Url) -> Result<String, Unfound> {
+    let segments = segments(url);
+    after(&segments, "dashboards")
+        .map(str::to_owned)
+        .or_else(|| query(url, "selectPageId"))
+        .filter(|id| is_number(id))
+        .ok_or(Unfound::NONE)
 }
 
 /// Whether `s` has the shape of a Jira project key: a letter, then letters,
@@ -1090,5 +1109,43 @@ mod tests {
             },
         )
         .await;
+    }
+
+    #[test]
+    fn resolves_dashboard_urls() {
+        for (input, expected) in [
+            ("10000", "10000"),
+            (
+                "https://example.atlassian.net/jira/dashboards/10000",
+                "10000",
+            ),
+            (
+                "https://example.atlassian.net/jira/dashboards/10000?something=1",
+                "10000",
+            ),
+            (
+                "https://example.atlassian.net/secure/Dashboard.jspa?selectPageId=10001",
+                "10001",
+            ),
+        ] {
+            let resolved = resolve(RefKind::Dashboard, input).unwrap();
+            assert_eq!(resolved.value, expected, "{input}");
+            assert_eq!(resolved.url.is_some(), is_url(input), "{input}");
+        }
+        for bad in [
+            "https://example.atlassian.net/jira/dashboards/not-a-number",
+            "https://example.atlassian.net/secure/Dashboard.jspa?selectPageId=abc",
+            "https://example.atlassian.net/browse/PROJ-1",
+        ] {
+            let message = format!("{:#}", resolve(RefKind::Dashboard, bad).unwrap_err());
+            assert!(
+                message.contains("names no dashboard ID"),
+                "{bad}: {message}"
+            );
+            assert!(
+                message.contains("/jira/dashboards/10000"),
+                "{bad}: {message}"
+            );
+        }
     }
 }

@@ -229,6 +229,15 @@ pub const TOOLSETS: &[Toolset] = &[
         ],
     },
     Toolset {
+        name: "jira-dashboards",
+        description: "Dashboards and their gadgets",
+        tools: &[
+            "jira_dashboard_list",
+            "jira_dashboard_get",
+            "jira_dashboard_gadgets",
+        ],
+    },
+    Toolset {
         name: "jira-bulk",
         description: "Create, move, transition, edit, watch and delete many issues at once",
         tools: &[

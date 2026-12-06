@@ -202,6 +202,15 @@ pub fn filter_id(input: &str) -> Result<String, String> {
     parse(RefKind::Filter, input)
 }
 
+/// A Jira dashboard ID, or a dashboard URL.
+///
+/// # Errors
+///
+/// A URL that names no dashboard.
+pub fn dashboard_id(input: &str) -> Result<String, String> {
+    parse(RefKind::Dashboard, input)
+}
+
 /// A Jira project key (or, where taken, ID), or a URL in the project.
 ///
 /// # Errors
@@ -632,5 +641,13 @@ mod tests {
         assert!(message.contains("names no sprint ID"), "{message}");
         let message = issue_key("https://").unwrap_err();
         assert!(message.contains("is not a valid URL"), "{message}");
+        assert_eq!(
+            dashboard_id("https://example.atlassian.net/jira/dashboards/10000").unwrap(),
+            "10000"
+        );
+        let urls = take_parsed_urls();
+        assert_eq!(urls.len(), 1);
+        let message = dashboard_id("https://example.atlassian.net/browse/PROJ-1").unwrap_err();
+        assert!(message.contains("names no dashboard ID"), "{message}");
     }
 }

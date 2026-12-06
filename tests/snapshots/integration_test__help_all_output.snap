@@ -2426,6 +2426,7 @@ Commands:
   version     Manages JIRA project versions (release versions)
   component   Manages JIRA project components
   filter      Manages saved JIRA filters
+  dashboard   Lists, searches and inspects JIRA Cloud dashboards and their gadgets
   help        Print this message or the help of the given subcommand(s)
 
 Options:
@@ -3224,6 +3225,74 @@ JFM FRONTMATTER (--format jfm):
 
 ADF INPUT (--format adf):
   The body is a raw ADF payload; supply --project and --summary as flags.
+
+
+================================================================================
+
+jiraiya jira dashboard - Lists, searches and inspects JIRA Cloud dashboards and their gadgets
+
+Lists, searches and inspects JIRA Cloud dashboards and their gadgets
+
+Usage: dashboard <COMMAND>
+
+Commands:
+  list     Lists or searches dashboards: all visible ones, yours, or your favourites (mirrors the `jira_dashboard_list` MCP tool)
+  show     Shows one dashboard with its metadata, shares and gadgets (mirrors the `jira_dashboard_get` MCP tool)
+  gadgets  Lists the gadgets on one dashboard (mirrors the `jira_dashboard_gadgets` MCP tool)
+  help     Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+
+
+================================================================================
+
+jiraiya jira dashboard gadgets - Lists the gadgets on one dashboard (mirrors the `jira_dashboard_gadgets` MCP tool)
+
+Lists the gadgets on one dashboard (mirrors the `jira_dashboard_gadgets` MCP tool)
+
+Usage: gadgets [OPTIONS] <DASHBOARD_ID>
+
+Arguments:
+  <DASHBOARD_ID>  Dashboard ID (from `dashboard list`). Also takes the dashboard's URL
+
+Options:
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira dashboard list - Lists or searches dashboards: all visible ones, yours, or your favourites (mirrors the `jira_dashboard_list` MCP tool)
+
+Lists or searches dashboards: all visible ones, yours, or your favourites (mirrors the `jira_dashboard_list` MCP tool)
+
+Usage: list [OPTIONS]
+
+Options:
+      --mine                Lists only the dashboards you own
+      --favourite           Lists only your favourite dashboards
+      --name <TEXT>         Lists dashboards whose name contains this text
+      --owner <ACCOUNT_ID>  Lists dashboards owned by this account ID (from `jira user search`)
+      --limit <LIMIT>       Maximum number of dashboards, 0 for unlimited [default: 50]
+  -o, --output <OUTPUT>     Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help                Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira dashboard show - Shows one dashboard with its metadata, shares and gadgets (mirrors the `jira_dashboard_get` MCP tool)
+
+Shows one dashboard with its metadata, shares and gadgets (mirrors the `jira_dashboard_get` MCP tool)
+
+Usage: show [OPTIONS] <DASHBOARD_ID>
+
+Arguments:
+  <DASHBOARD_ID>  Dashboard ID (from `dashboard list`). Also takes the dashboard's URL
+
+Options:
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help             Print help (see more with '--help')
 
 
 ================================================================================

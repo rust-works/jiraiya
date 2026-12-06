@@ -31,6 +31,10 @@ jira-platform	POST	/rest/api/3/component	manage:jira-project	spec
 jira-platform	GET	/rest/api/3/component/{id}	read:jira-work	spec
 jira-platform	PUT	/rest/api/3/component/{id}	manage:jira-project	spec
 jira-platform	DELETE	/rest/api/3/component/{id}	manage:jira-project	spec
+jira-platform	GET	/rest/api/3/dashboard	read:jira-work	spec
+jira-platform	GET	/rest/api/3/dashboard/search	read:jira-work	spec
+jira-platform	GET	/rest/api/3/dashboard/{dashboardId}/gadget	read:jira-work	spec
+jira-platform	GET	/rest/api/3/dashboard/{id}	read:jira-work	spec
 jira-platform	GET	/rest/api/3/field	read:jira-work	spec
 jira-platform	GET	/rest/api/3/field/{fieldId}/context	manage:jira-configuration	spec
 jira-platform	GET	/rest/api/3/field/{fieldId}/context/{contextId}/option	manage:jira-configuration	spec

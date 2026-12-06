@@ -57,6 +57,7 @@ pub mod jira_clone;
 pub(crate) mod jira_comment_audience;
 pub mod jira_component;
 pub mod jira_create_check;
+pub mod jira_dashboard;
 pub mod jira_deployment;
 pub mod jira_filter;
 pub mod jira_filter_share;

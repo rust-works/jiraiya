@@ -99,6 +99,7 @@ pub fn kind_of(tool: &str, param: &str) -> Option<RefKind> {
             "board_id" => Some(RefKind::Board),
             "sprint_id" => Some(RefKind::Sprint),
             "filter_id" => Some(RefKind::Filter),
+            "dashboard_id" => Some(RefKind::Dashboard),
             "project" | "projects" => Some(RefKind::Project),
             _ => None,
         };
@@ -148,6 +149,7 @@ fn takes_url(kind: RefKind, list: bool) -> &'static str {
         (RefKind::Board, _) => "Also takes the board's URL.",
         (RefKind::Sprint, _) => "Also takes a URL with `?sprint=`.",
         (RefKind::Filter, _) => "Also takes the filter's URL.",
+        (RefKind::Dashboard, _) => "Also takes the dashboard's URL.",
         (RefKind::Project, false) => "Also takes the project's URL.",
         (RefKind::Project, true) => "Each may be a project URL.",
     }
