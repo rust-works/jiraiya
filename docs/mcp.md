@@ -329,6 +329,7 @@ Every tool is in at least one toolset.
 | `jira-projects`           | 9     | Projects, issue types, statuses, fields, priorities and resolutions                                                    |
 | `jira-admin`              | 15    | Project versions and components                                                                                        |
 | `jira-filters`            | 10    | Saved filters and their sharing                                                                                        |
+| `jira-dashboards`         | 3     | Dashboards and their gadgets                                                                                           |
 | `jira-bulk`               | 10    | Create, move, transition, edit, watch and delete many issues at once                                                   |
 | `confluence-pages`        | 23    | Read, search, create, write, move, copy, publish, archive, restore and delete pages, their statuses and their versions |
 | `confluence-blogs`        | 9     | Blog posts                                                                                                             |
@@ -388,7 +389,7 @@ the query with Jira's JQL parser first, so a query that names an unknown field,
 project or value is an error with Jira's message (`Jira rejected the JQL query:
 ...`), not an empty result. See [Searching](user-guide.md#searching).
 
-### Jira: everything else (95 tools)
+### Jira: everything else (98 tools)
 
 | Family      | Tools                                                                                                                                                                                                                                                                      |
 |-------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -415,6 +416,7 @@ project or value is an error with Jira's message (`Jira rejected the JQL query:
 | Bulk        | `jira_move`, `jira_bulk_transition`, `jira_bulk_transition_list`, `jira_bulk_edit`, `jira_bulk_fields`, `jira_bulk_delete`, `jira_bulk_watch`, `jira_bulk_unwatch`, `jira_bulk_status`. See [Bulk changes](#bulk-changes-jira_move-jira_bulk_).                            |
 | Filters     | `jira_filter_list`, `jira_filter_get`, `jira_filter_create` and `jira_filter_update` (both take `share` and `editors`), `jira_filter_delete`, `jira_filter_favourite` (`favourite: false` removes)                                                                         |
 | Sharing     | `jira_filter_share_list`, `jira_filter_share_add` (`project` with an optional `role`, `group`, `group_id`, `account_id`, `authenticated` or `global`), `jira_filter_share_remove`, `jira_filter_share_default`; `edit: true` for editors                                   |
+| Dashboards  | `jira_dashboard_list` (`mine`, `favourite`, `name`, `owner_account_id`, `limit`), `jira_dashboard_get` (metadata, shares and gadgets), `jira_dashboard_gadgets` (gadgets with position, colour and module key; Jira Cloud only)                                            |
 
 `jira_board_list` filters as `jiraiya jira board list` does. `project` (a key or
 an ID) lists the boards relevant to the project, which Jira decides: those whose

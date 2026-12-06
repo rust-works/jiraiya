@@ -311,7 +311,7 @@ results left, the table ends with a line saying so, and YAML or JSON output has
 | `jira search`, `jira board list`, `jira board issues`, `jira board backlog`         | 50                |
 | `jira sprint list`, `jira sprint issues`, `jira project list`, `jira worklog list`  | 50                |
 | `jira changelog` (entries per issue)                                                | 50                |
-| `jira filter list`                                                                  | 50                |
+| `jira filter list`, `jira dashboard list`                                           | 50                |
 | `jira comment list`                                                                 | 0 (everything)    |
 | `jira user search`, `jira user assignable`                                          | 25                |
 | `confluence search`, `confluence user search`, `confluence group search`            | 25                |
@@ -936,6 +936,25 @@ jiraiya jira filter share default --set private                     # or authent
 - `update` changes only the fields given and keeps the others;
   `--description ""` clears the description. Only the owner can update a
   filter, and only the owner or a Jira administrator can delete one.
+
+### Dashboards
+
+```bash
+jiraiya jira dashboard list                      # every dashboard you can see
+jiraiya jira dashboard list --name sprint        # names containing "sprint"; also --owner ACCOUNT_ID
+jiraiya jira dashboard list --mine               # or --favourite
+jiraiya jira dashboard show 10000                # metadata, shares, editors and gadgets
+jiraiya jira dashboard gadgets 10000             # gadgets on the dashboard as a table
+```
+
+- `list` shows ID, name, owner, a `*` for your favourites, and description.
+  `--mine`, `--favourite` and `--name`/`--owner` choose different lists and
+  cannot be combined. `--owner` takes an account ID, which
+  [`jira user search`](#users) finds.
+- `show` and `gadgets` accept a dashboard's web URL
+  (`https://<site>/jira/dashboards/<id>` or
+  `https://<site>/secure/Dashboard.jspa?selectPageId=<id>`) as well as its ID.
+- Jira Cloud only.
 
 ### Creating issues
 
@@ -2243,7 +2262,7 @@ These are refused until each gets its Server/Data Center form:
 - **Cloud-only endpoints**: `read` with several keys (MCP `jira_read_many`),
   `field options`, `jql check`, `filter list` and
   `filter list --mine` (Server and Data Center list only favourite filters:
-  use `--favourite`), `move` and every `bulk` command (the bulk endpoints are
+  use `--favourite`), `dashboard` (`list`, `show` and `gadgets`), `move` and every `bulk` command (the bulk endpoints are
   Cloud-only, even when the issues are picked with `--jql`).
 - **A field only Cloud lets an edit set**: `link parent`.
 - **Account and group IDs**: `assign`, a user field set on `transition

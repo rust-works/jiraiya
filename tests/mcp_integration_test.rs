@@ -4094,3 +4094,89 @@ async fn jira_version_release_move_and_merge_over_mcp() -> Result<()> {
     assert_eq!(r4["status"].as_str(), Some("ok"));
     Ok(())
 }
+
+/// Drives `jira_dashboard_list`, `jira_dashboard_get` (with a pasted URL) and
+/// `jira_dashboard_gadgets` end-to-end through the real MCP transport.
+#[tokio::test]
+async fn jira_dashboard_tools_round_trip_through_wiremock() -> Result<()> {
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/rest/api/3/dashboard/search"))
+        .and(query_param("dashboardName", "System"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "isLast": true,
+            "values": [{"id": "10000", "name": "System Dashboard"}]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/rest/api/3/dashboard/10000"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "10000",
+            "name": "System Dashboard",
+            "isFavourite": false
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/rest/api/3/dashboard/10000/gadget"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "gadgets": [{
+                "id": 20001,
+                "title": "Introduction",
+                "position": {"row": 0, "column": 0}
+            }]
+        })))
+        .mount(&server)
+        .await;
+
+    let uri = server.uri();
+    let pasted = format!("{uri}/jira/dashboards/10000");
+    let calls = [
+        ("jira_dashboard_list", serde_json::json!({"name": "System"})),
+        (
+            "jira_dashboard_get",
+            serde_json::json!({"dashboard_id": pasted}),
+        ),
+        (
+            "jira_dashboard_gadgets",
+            serde_json::json!({"dashboard_id": "10000"}),
+        ),
+    ];
+    let (results, _stderr) = run_mcp(
+        None,
+        None,
+        &[
+            ("ATLASSIAN_INSTANCE_URL", &uri),
+            ("ATLASSIAN_EMAIL", "user@example.com"),
+            ("ATLASSIAN_API_TOKEN", "test-token"),
+        ],
+        &calls,
+    )
+    .await?;
+
+    assert_ne!(results[0]["isError"], true, "{:?}", results[0]);
+    let list: serde_norway::Value =
+        serde_norway::from_str(results[0]["content"][0]["text"].as_str().unwrap())?;
+    assert_eq!(list["total"].as_u64(), Some(1));
+    assert_eq!(
+        list["dashboards"][0]["name"].as_str(),
+        Some("System Dashboard")
+    );
+
+    assert_ne!(results[1]["isError"], true, "{:?}", results[1]);
+    let detail: serde_norway::Value =
+        serde_norway::from_str(results[1]["content"][0]["text"].as_str().unwrap())?;
+    assert_eq!(detail["id"].as_str(), Some("10000"));
+    assert_eq!(detail["gadgets"][0]["title"].as_str(), Some("Introduction"));
+
+    assert_ne!(results[2]["isError"], true, "{:?}", results[2]);
+    let gadgets: serde_norway::Value =
+        serde_norway::from_str(results[2]["content"][0]["text"].as_str().unwrap())?;
+    assert_eq!(gadgets["total"].as_u64(), Some(1));
+    assert_eq!(gadgets["gadgets"][0]["id"].as_u64(), Some(20001));
+    Ok(())
+}

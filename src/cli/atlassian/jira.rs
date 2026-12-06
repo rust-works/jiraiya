@@ -11,6 +11,7 @@ pub(crate) mod comment;
 pub(crate) mod comment_audience;
 pub(crate) mod component;
 pub(crate) mod create;
+pub(crate) mod dashboard;
 pub(crate) mod delete;
 pub(crate) mod dev;
 pub(crate) mod edit;
@@ -242,6 +243,8 @@ pub enum JiraSubcommands {
     Component(component::ComponentCommand),
     /// Manages saved JIRA filters.
     Filter(filter::FilterCommand),
+    /// Lists, searches and inspects JIRA Cloud dashboards and their gadgets.
+    Dashboard(dashboard::DashboardCommand),
 }
 
 impl JiraCommand {
@@ -287,6 +290,7 @@ impl JiraCommand {
             JiraSubcommands::Version(cmd) => cmd.execute().await,
             JiraSubcommands::Component(cmd) => cmd.execute().await,
             JiraSubcommands::Filter(cmd) => cmd.execute().await,
+            JiraSubcommands::Dashboard(cmd) => cmd.execute().await,
         }
     }
 }
@@ -999,5 +1003,55 @@ mod tests {
         let cmd =
             JiraCommand::try_parse_from(["jira", "edit-meta", "PROJ-1", "-o", "yaml"]).unwrap();
         cmd.execute().await.unwrap();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn jira_command_execute_dashboard_arm() {
+        use crate::atlassian::auth::test_util::EnvGuard;
+
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/dashboard/search"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "isLast": true,
+                    "values": [{"id": "10000", "name": "System Dashboard"}]
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/dashboard/10000"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "10000", "name": "System Dashboard"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/dashboard/10000/gadget",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"gadgets": []})),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let guard = EnvGuard::take();
+        let _home = guard.set_credentials(&server.uri());
+        for args in [
+            vec!["jira", "dashboard", "list", "-o", "yaml"],
+            vec!["jira", "dashboard", "show", "10000", "-o", "json"],
+            vec!["jira", "dashboard", "gadgets", "10000", "-o", "yaml"],
+        ] {
+            let cmd = JiraCommand::try_parse_from(args).unwrap();
+            cmd.execute().await.unwrap();
+        }
     }
 }
