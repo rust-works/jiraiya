@@ -1694,11 +1694,21 @@ Custom fields have IDs such as `customfield_10016`; the names in the web UI are
 labels.
 
 ```bash
+jiraiya jira edit-meta PROJ-123                                # fields on PROJ-123's edit screen
+jiraiya jira edit-meta PROJ-123 --search "severity"            # filter by field name or ID
 jiraiya jira field list
 jiraiya jira field list --search "story"                       # part of a name, any case
 jiraiya jira field options --field-id customfield_10042
 jiraiya jira field options --field-id customfield_10042 --context-id 10100
 ```
+
+`edit-meta` lists the fields that one issue's edit screen accepts — whether each
+is required, its field ID, type, name and allowed values, sorted required-first
+then by name. Use `--search TEXT` to match field names or IDs in any case (a
+blank value filters nothing), and `-o yaml` or `-o json` for the full records,
+including supported update operations (`set`, `add`, `remove`), option IDs,
+cascading-select children and default values. For creating a new issue, use
+[`project create-meta`](#projects).
 
 A field can have different options in different contexts. Without
 `--context-id`, a field with one context shows its options, and a field with
@@ -1712,9 +1722,8 @@ the table gains a `PARENT` column naming each child option's parent (`csv` and
 To set a field on an issue:
 
 ```bash
-jiraiya jira field list --search "severity"                    # 1. find the field
-jiraiya jira field options --field-id customfield_10042        # 2. see its values
-jiraiya jira write PROJ-123 --set-field "Severity=High"        # 3. set it
+jiraiya jira edit-meta PROJ-123 --search "severity"            # 1. see the issue's editable field and values
+jiraiya jira write PROJ-123 --set-field "Severity=High"        # 2. set it
 ```
 
 ### Boards and sprints
@@ -2208,7 +2217,7 @@ These commands, and their MCP tools, work with a personal access token:
 
 | Area                    | Commands                                                                                                                                                                                       |
 |-------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| Issues                  | `search` (and `--count`), `changelog`, `delete`, `label add/remove`, `link create` (without a comment), `link list/remove/types`, `link remote create/list/delete`                             |
+| Issues                  | `search` (and `--count`), `edit-meta`, `changelog`, `delete`, `label add/remove`, `link create` (without a comment), `link list/remove/types`, `link remote create/list/delete`                 |
 | Transitions             | `transition list`, and `transition execute` without a comment, a rich-text field or a user field                                                                                               |
 | Comments and worklogs   | `comment delete`, `worklog add` and `worklog edit` without a comment (the reply shows none), `worklog delete`                                                                                  |
 | Notifications           | `notify` without `--user` (`--to` and `--group`)                                                                                                                                               |
