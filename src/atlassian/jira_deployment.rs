@@ -870,6 +870,13 @@ mod tests {
         refused!(s, |c| c.get_worklogs_in_window("PROJ-1", None, None), gap);
         refused!(
             s,
+            |c| c.get_timesheet(&crate::atlassian::jira_timesheet::TimesheetQuery::new(
+                jiff::civil::date(2026, 4, 1)
+            )),
+            gap
+        );
+        refused!(
+            s,
             |c| c.add_worklog("PROJ-1", "1h", None, Some(&body), &options),
             gap
         );
