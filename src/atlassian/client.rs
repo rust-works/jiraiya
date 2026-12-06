@@ -17686,7 +17686,7 @@ impl AtlassianClient {
     /// `POST /rest/api/3/search/approximate-count` on Jira Cloud, without
     /// checking the query: [`Self::count_issues`] checks it first, and a
     /// search that already checked it counts with this.
-    async fn approximate_count(&self, jql: &str) -> Result<JiraIssueCount> {
+    pub(crate) async fn approximate_count(&self, jql: &str) -> Result<JiraIssueCount> {
         let url = format!("{}/rest/api/3/search/approximate-count", self.instance_url);
         let response = self
             .post_json(&url, &serde_json::json!({ "jql": jql }))

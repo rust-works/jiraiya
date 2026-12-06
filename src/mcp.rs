@@ -28,6 +28,7 @@ pub mod jira_bulk_tools;
 pub mod jira_clone_tools;
 pub mod jira_core_tools;
 pub mod jira_dashboard_tools;
+pub mod jira_epic_tools;
 pub mod jira_filter_share_tools;
 pub mod jira_filter_tools;
 pub mod jira_group_role_tools;

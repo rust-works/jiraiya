@@ -489,7 +489,7 @@ impl JiraSearchResult {
 /// The line a table of `shown` listed `noun` ends with when it does not show
 /// every match (`has_more`, or a `total` above `shown`), or `None` when it
 /// does.
-fn listing_note(shown: usize, total: u32, has_more: bool, noun: &str) -> Option<String> {
+pub(crate) fn listing_note(shown: usize, total: u32, has_more: bool, noun: &str) -> Option<String> {
     let total = total as usize;
     if has_more && total > shown {
         Some(format!(

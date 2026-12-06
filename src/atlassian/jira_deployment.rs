@@ -897,6 +897,14 @@ mod tests {
         let keys = ["PROJ-1".to_string()];
 
         refused!(s, |c| c.get_field_contexts("customfield_10010"), gap);
+        refused!(
+            s,
+            |c| c.get_epic_hierarchy(
+                &crate::atlassian::jira_epic::EpicTarget::Keys(keys.to_vec()),
+                &crate::atlassian::jira_epic::EpicProgressOptions::default(),
+            ),
+            gap
+        );
         refused!(s, |c| c.get_field_options("customfield_10010", None), gap);
         refused!(
             s,

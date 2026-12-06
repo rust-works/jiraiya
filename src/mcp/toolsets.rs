@@ -119,7 +119,7 @@ pub const TOOLSETS: &[Toolset] = &[
     },
     Toolset {
         name: "jira-agile",
-        description: "Boards, sprints, the backlog and ranking",
+        description: "Boards, epics, sprints, the backlog and ranking",
         tools: &[
             "jira_board_list",
             "jira_board_issues",
@@ -127,6 +127,7 @@ pub const TOOLSETS: &[Toolset] = &[
             "jira_board_config",
             "jira_board_epics",
             "jira_board_add",
+            "jira_epic_progress",
             "jira_backlog_add",
             "jira_issue_rank",
             "jira_sprint_read",
