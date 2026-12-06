@@ -38,6 +38,7 @@ pub(crate) mod resolution;
 pub(crate) mod screen;
 pub(crate) mod search;
 pub(crate) mod sprint;
+pub(crate) mod time_in_status;
 pub(crate) mod transition;
 pub(crate) mod user;
 pub(crate) mod version;
@@ -250,6 +251,24 @@ pub enum JiraSubcommands {
     /// that would fail every key alike (rejected credentials, an unreachable
     /// site, a server error) stops at that key.
     Changelog(changelog::ChangelogCommand),
+    /// Computes time in status, cycle time and lead time from JIRA issue changelogs (mirrors the `jira_time_in_status` MCP tool).
+    ///
+    /// Pass one or more issue keys (space- or comma-separated, or issue URLs)
+    /// or `--jql` to select issues by query. Uses Jira Cloud's bulk issue and
+    /// status-filtered changelog endpoints rather than one request per issue.
+    ///
+    /// Lead time runs from issue creation to entering the final contiguous
+    /// "Done" stretch (`done` status category). Cycle time runs from the first
+    /// entry into an "In Progress" (`indeterminate`) status to completion.
+    /// Pass `--start-status` or `--done-status` (status names or IDs) to
+    /// override those boundaries. Reopened issues that are not currently done
+    /// have no completion time under the default category rule.
+    ///
+    /// Multi-issue selections include a cohort summary with min, median, p85,
+    /// mean and max lead and cycle times plus per-status totals, means and
+    /// medians. Unreadable or missing keys are reported in `errors` without
+    /// stopping the rest, and the command exits non-zero. Jira Cloud only.
+    TimeInStatus(time_in_status::TimeInStatusCommand),
     /// Lists, uploads, downloads and deletes JIRA issue attachments.
     Attachment(attachment::AttachmentCommand),
     /// Manages watchers on a JIRA issue.
@@ -321,6 +340,7 @@ impl JiraCommand {
             JiraSubcommands::Link(cmd) => cmd.execute().await,
             JiraSubcommands::Label(cmd) => cmd.execute().await,
             JiraSubcommands::Changelog(cmd) => cmd.execute().await,
+            JiraSubcommands::TimeInStatus(cmd) => cmd.execute().await,
             JiraSubcommands::Attachment(cmd) => cmd.execute().await,
             JiraSubcommands::Watcher(cmd) => cmd.execute().await,
             JiraSubcommands::Vote(cmd) => cmd.execute().await,
@@ -1142,6 +1162,53 @@ mod tests {
         let guard = EnvGuard::take();
         let _home = guard.set_credentials(&server.uri());
         let cmd = JiraCommand::try_parse_from(["jira", "epic", "progress", "PROJ-1", "-o", "yaml"])
+            .unwrap();
+        cmd.execute().await.unwrap();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn jira_command_execute_time_in_status_arm() {
+        use crate::atlassian::auth::test_util::EnvGuard;
+
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/bulkfetch"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "issues": [{
+                        "id": "10001",
+                        "key": "PROJ-1",
+                        "fields": {
+                            "summary": "Check",
+                            "created": "2026-04-01T00:00:00.000+0000",
+                            "status": {"id": "1", "name": "To Do", "statusCategory": {"key": "new"}}
+                        }
+                    }]
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/changelog/bulkfetch"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"issueChangeLogs": []})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/status"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let guard = EnvGuard::take();
+        let _home = guard.set_credentials(&server.uri());
+        let cmd = JiraCommand::try_parse_from(["jira", "time-in-status", "PROJ-1", "-o", "json"])
             .unwrap();
         cmd.execute().await.unwrap();
     }

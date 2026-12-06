@@ -1,5 +1,6 @@
 ---
 source: tests/integration_test.rs
+assertion_line: 19
 expression: help_output
 ---
 jiraiya - CLI and MCP server for Jira and Confluence, reading and writing them as JFM markdown.
@@ -2809,52 +2810,53 @@ JIRA issue management, search, agile boards, and more
 Usage: jira [OPTIONS] <COMMAND>
 
 Commands:
-  read         Fetches JIRA issues and outputs them as JFM markdown or ADF JSON (mirrors the `jira_read` and `jira_read_many` MCP tools)
-  open         Opens a JIRA issue in the web browser, or prints its URL
-  write        Pushes content to a JIRA issue (mirrors the `jira_write` MCP tool)
-  patch        Edits one section of a JIRA issue's description or rich-text field in place (mirrors the `jira_patch` MCP tool)
-  edit         Interactive fetch-edit-push cycle for a JIRA issue
-  edit-meta    Shows the edit-screen fields and allowed values for a JIRA issue (mirrors the `jira_edit_meta` MCP tool)
-  search       Searches JIRA issues using JQL (mirrors the `jira_search` MCP tool)
-  pick         Suggests JIRA Cloud issues from partial text or a key (mirrors the `jira_pick` MCP tool)
-  jql          Checks JQL queries and looks up their fields, functions and values
-  create       Creates a new JIRA issue (mirrors the `jira_create` MCP tool)
-  clone        Clones a JIRA issue, optionally with its sub-tasks, links and attachments (mirrors the `jira_clone` MCP tool)
-  transition   Lists or executes workflow transitions on a JIRA issue
-  assign       Assigns a JIRA issue, unassigns it, or gives it the project's default assignee (mirrors the `jira_assign` MCP tool)
-  comment      Manages comments on a JIRA issue
-  notify       Emails people about a JIRA issue without adding a comment (mirrors the `jira_notify` MCP tool)
-  delete       Deletes a JIRA issue (mirrors the `jira_delete` MCP tool)
-  move         Moves issues to another project, issue type or parent (mirrors the `jira_move` MCP tool)
-  bulk         Applies one transition or field edit to many issues, and creates issues in bulk
-  dev          Shows development status (linked PRs, branches, repositories) for a JIRA issue (mirrors the `jira_dev` MCP tool)
-  project      Lists JIRA projects and shows one project's details, issue types, statuses and create screen
-  property     Manages JIRA entity properties on issues, projects, comments and users
-  priority     Lists JIRA issue priorities
-  resolution   Lists JIRA issue resolutions
-  field        Manages JIRA field definitions and options
-  workflow     Lists, searches and inspects JIRA Cloud workflows (statuses and transitions)
-  screen       Lists, searches and inspects JIRA Cloud screens (tabs and fields)
-  board        Manages JIRA agile boards
-  epic         Shows JIRA Cloud epic progress, hierarchy and cross-project dependencies
-  sprint       Manages JIRA agile sprints
-  backlog      Manages the JIRA Software backlog
-  rank         Ranks issues before or after another issue (mirrors the `jira_issue_rank` MCP tool)
-  link         Manages JIRA issue links
-  label        Lists site labels, and adds or removes labels on a JIRA issue incrementally
-  changelog    Shows change history for JIRA issues (mirrors the `jira_changelog` and `jira_changelog_many` MCP tools)
-  attachment   Lists, uploads, downloads and deletes JIRA issue attachments
-  watcher      Manages watchers on a JIRA issue
-  vote         Reads, adds and withdraws your vote on a JIRA issue
-  worklog      Manages worklogs (time tracking) on JIRA issues and cross-issue timesheets
-  user         JIRA user operations (search by name or email)
-  group        Lists and searches JIRA Cloud groups and their members
-  version      Manages JIRA project versions (release versions)
-  component    Manages JIRA project components
-  filter       Manages saved JIRA filters
-  dashboard    Lists, searches and inspects JIRA Cloud dashboards and their gadgets
-  permissions  Checks the authenticated user's JIRA permissions globally, on a project, or on an issue (mirrors the `jira_permissions` MCP tool)
-  help         Print this message or the help of the given subcommand(s)
+  read            Fetches JIRA issues and outputs them as JFM markdown or ADF JSON (mirrors the `jira_read` and `jira_read_many` MCP tools)
+  open            Opens a JIRA issue in the web browser, or prints its URL
+  write           Pushes content to a JIRA issue (mirrors the `jira_write` MCP tool)
+  patch           Edits one section of a JIRA issue's description or rich-text field in place (mirrors the `jira_patch` MCP tool)
+  edit            Interactive fetch-edit-push cycle for a JIRA issue
+  edit-meta       Shows the edit-screen fields and allowed values for a JIRA issue (mirrors the `jira_edit_meta` MCP tool)
+  search          Searches JIRA issues using JQL (mirrors the `jira_search` MCP tool)
+  pick            Suggests JIRA Cloud issues from partial text or a key (mirrors the `jira_pick` MCP tool)
+  jql             Checks JQL queries and looks up their fields, functions and values
+  create          Creates a new JIRA issue (mirrors the `jira_create` MCP tool)
+  clone           Clones a JIRA issue, optionally with its sub-tasks, links and attachments (mirrors the `jira_clone` MCP tool)
+  transition      Lists or executes workflow transitions on a JIRA issue
+  assign          Assigns a JIRA issue, unassigns it, or gives it the project's default assignee (mirrors the `jira_assign` MCP tool)
+  comment         Manages comments on a JIRA issue
+  notify          Emails people about a JIRA issue without adding a comment (mirrors the `jira_notify` MCP tool)
+  delete          Deletes a JIRA issue (mirrors the `jira_delete` MCP tool)
+  move            Moves issues to another project, issue type or parent (mirrors the `jira_move` MCP tool)
+  bulk            Applies one transition or field edit to many issues, and creates issues in bulk
+  dev             Shows development status (linked PRs, branches, repositories) for a JIRA issue (mirrors the `jira_dev` MCP tool)
+  project         Lists JIRA projects and shows one project's details, issue types, statuses and create screen
+  property        Manages JIRA entity properties on issues, projects, comments and users
+  priority        Lists JIRA issue priorities
+  resolution      Lists JIRA issue resolutions
+  field           Manages JIRA field definitions and options
+  workflow        Lists, searches and inspects JIRA Cloud workflows (statuses and transitions)
+  screen          Lists, searches and inspects JIRA Cloud screens (tabs and fields)
+  board           Manages JIRA agile boards
+  epic            Shows JIRA Cloud epic progress, hierarchy and cross-project dependencies
+  sprint          Manages JIRA agile sprints
+  backlog         Manages the JIRA Software backlog
+  rank            Ranks issues before or after another issue (mirrors the `jira_issue_rank` MCP tool)
+  link            Manages JIRA issue links
+  label           Lists site labels, and adds or removes labels on a JIRA issue incrementally
+  changelog       Shows change history for JIRA issues (mirrors the `jira_changelog` and `jira_changelog_many` MCP tools)
+  time-in-status  Computes time in status, cycle time and lead time from JIRA issue changelogs (mirrors the `jira_time_in_status` MCP tool)
+  attachment      Lists, uploads, downloads and deletes JIRA issue attachments
+  watcher         Manages watchers on a JIRA issue
+  vote            Reads, adds and withdraws your vote on a JIRA issue
+  worklog         Manages worklogs (time tracking) on JIRA issues and cross-issue timesheets
+  user            JIRA user operations (search by name or email)
+  group           Lists and searches JIRA Cloud groups and their members
+  version         Manages JIRA project versions (release versions)
+  component       Manages JIRA project components
+  filter          Manages saved JIRA filters
+  dashboard       Lists, searches and inspects JIRA Cloud dashboards and their gadgets
+  permissions     Checks the authenticated user's JIRA permissions globally, on a project, or on an issue (mirrors the `jira_permissions` MCP tool)
+  help            Print this message or the help of the given subcommand(s)
 
 Options:
       --instance <URL>  Overrides the Atlassian instance URL (e.g. `https://org.atlassian.net`) for this JIRA/Confluence command
@@ -5242,6 +5244,26 @@ Options:
       --end-date <END_DATE>      New end date (ISO 8601)
       --goal <GOAL>              New sprint goal
   -h, --help                     Print help
+
+
+================================================================================
+
+jiraiya jira time-in-status - Computes time in status, cycle time and lead time from JIRA issue changelogs (mirrors the `jira_time_in_status` MCP tool)
+
+Computes time in status, cycle time and lead time from JIRA issue changelogs (mirrors the `jira_time_in_status` MCP tool)
+
+Usage: time-in-status [OPTIONS] [KEY]...
+
+Arguments:
+  [KEY]...  JIRA issue keys (e.g., PROJ-1 PROJ-2 or PROJ-1,PROJ-2). Omit to use `--jql`. Each also takes the issue's URL
+
+Options:
+      --jql <JQL>              Select issues by JQL instead of named keys
+      --limit <LIMIT>          Maximum number of issues to fetch with `--jql`, 0 for unlimited (default: 50) [default: 50]
+      --start-status <STATUS>  Status name(s) or ID(s) that start cycle time (repeatable or comma-separated). Defaults to Jira's "In Progress" (`indeterminate`) category
+      --done-status <STATUS>   Status name(s) or ID(s) that complete lead and cycle time (repeatable or comma-separated). Defaults to Jira's "Done" (`done`) category
+  -o, --output <OUTPUT>        Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help                   Print help (see more with '--help')
 
 
 ================================================================================

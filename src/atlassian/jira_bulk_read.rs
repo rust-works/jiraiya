@@ -162,19 +162,65 @@ struct BulkChange {
     items: Vec<JiraChangelogItemResponse>,
 }
 
+/// One status transition item extracted from a Jira changelog entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StatusChangeRaw {
+    /// When the status change occurred.
+    pub(crate) at: jiff::Timestamp,
+    /// Previous status ID (`from`), when Jira gives one.
+    pub(crate) from_id: Option<String>,
+    /// Previous status name (`fromString`), when Jira gives one.
+    pub(crate) from_name: Option<String>,
+    /// New status ID (`to`), when Jira gives one.
+    pub(crate) to_id: Option<String>,
+    /// New status name (`toString`), when Jira gives one.
+    pub(crate) to_name: Option<String>,
+}
+
 impl BulkChange {
-    /// The time of the change in epoch milliseconds, when Jira gave it so.
-    fn created_millis(&self) -> Option<i64> {
-        self.created.as_ref().and_then(serde_json::Value::as_i64)
+    /// The time of the change as a [`jiff::Timestamp`], whether Jira gave
+    /// epoch milliseconds or an ISO 8601 string.
+    fn created_timestamp(&self) -> Option<jiff::Timestamp> {
+        match self.created.as_ref()? {
+            serde_json::Value::Number(n) => n
+                .as_i64()
+                .and_then(|millis| jiff::Timestamp::from_millisecond(millis).ok()),
+            serde_json::Value::String(s) => crate::atlassian::search::parse_timestamp(s),
+            _ => None,
+        }
     }
 
     /// Orders an issue's changes oldest first: by time, then by ID.
     fn order_key(&self) -> (Option<i64>, u64, String) {
         (
-            self.created_millis(),
+            self.created_timestamp()
+                .map(jiff::Timestamp::as_millisecond),
             self.id.parse().unwrap_or(u64::MAX),
             self.id.clone(),
         )
+    }
+
+    /// Extracts status transition items from this change, oldest-order ready.
+    fn into_status_changes(self) -> Vec<StatusChangeRaw> {
+        let Some(at) = self.created_timestamp() else {
+            return Vec::new();
+        };
+        self.items
+            .into_iter()
+            .filter(|item| {
+                item.field_id
+                    .as_deref()
+                    .is_some_and(|id| id.eq_ignore_ascii_case("status"))
+                    || item.field.eq_ignore_ascii_case("status")
+            })
+            .map(|item| StatusChangeRaw {
+                at,
+                from_id: item.from,
+                from_name: item.from_string,
+                to_id: item.to,
+                to_name: item.to_string,
+            })
+            .collect()
     }
 
     /// The change as the CLI and MCP report it, its time as RFC 3339 in UTC.
@@ -689,7 +735,7 @@ impl AtlassianClient {
         }
         let mut changes: HashMap<String, HashMap<String, BulkChange>> = HashMap::new();
         for chunk in ids.chunks(BULK_FETCH_CHANGELOGS_MAX) {
-            self.read_changelog_pages(chunk, &mut changes).await?;
+            self.read_changelog_pages(chunk, None, &mut changes).await?;
         }
 
         let limit = if limit == 0 {
@@ -818,12 +864,70 @@ impl AtlassianClient {
         .await
     }
 
+    /// Reads raw [`JiraIssueEnvelope`]s for `keys` (keys or IDs) with `fields`,
+    /// preserving request order and resolving moved keys / case differences via
+    /// [`Self::match_chunk`], reporting unreadable keys as
+    /// [`BulkOutcome::Failed`].
+    pub(crate) async fn bulk_fetch_issue_envelopes(
+        &self,
+        keys: &[String],
+        fields: &[String],
+    ) -> Result<Vec<BulkEntry<JiraIssueEnvelope>>> {
+        self.require_jira_cloud("Reading Jira issues in bulk", ServerDcGap::CloudOnly)?;
+        let mut entries = Vec::with_capacity(keys.len());
+        for chunk in keys.chunks(BULK_FETCH_ISSUES_MAX) {
+            let response = self.post_issue_bulkfetch(chunk, fields, false).await?;
+            let fetched = response
+                .issues
+                .into_iter()
+                .map(|envelope| Fetched {
+                    id: envelope.id.clone(),
+                    key: envelope.key.clone(),
+                    value: envelope,
+                })
+                .collect();
+            let (matched, _) = self
+                .match_chunk(chunk, fetched, response.issue_errors)
+                .await;
+            entries.extend(matched);
+        }
+        Ok(entries)
+    }
+
+    /// Reads status-only changelogs for `issue_ids` via
+    /// `POST /rest/api/3/changelog/bulkfetch` (`fieldIds: ["status"]`),
+    /// deduplicated by change ID and ordered oldest first.
+    pub(crate) async fn bulk_fetch_status_changelogs(
+        &self,
+        issue_ids: &[String],
+    ) -> Result<HashMap<String, Vec<StatusChangeRaw>>> {
+        self.require_jira_cloud("Reading Jira changelogs in bulk", ServerDcGap::CloudOnly)?;
+        let mut changes: HashMap<String, HashMap<String, BulkChange>> = HashMap::new();
+        for chunk in issue_ids.chunks(BULK_FETCH_CHANGELOGS_MAX) {
+            self.read_changelog_pages(chunk, Some(&["status"]), &mut changes)
+                .await?;
+        }
+        Ok(changes
+            .into_iter()
+            .map(|(id, by_id)| {
+                let mut list: Vec<BulkChange> = by_id.into_values().collect();
+                list.sort_by_key(BulkChange::order_key);
+                let items = list
+                    .into_iter()
+                    .flat_map(BulkChange::into_status_changes)
+                    .collect();
+                (id, items)
+            })
+            .collect())
+    }
+
     /// Reads every page of `POST /rest/api/3/changelog/bulkfetch` for the
     /// issue `ids` into `changes`, by issue ID and then change ID, so a
     /// change repeated on a later page is kept once.
     async fn read_changelog_pages(
         &self,
         ids: &[String],
+        field_ids: Option<&[&str]>,
         changes: &mut HashMap<String, HashMap<String, BulkChange>>,
     ) -> Result<()> {
         let url = self.jira_api_url("changelog/bulkfetch");
@@ -834,6 +938,9 @@ impl AtlassianClient {
                 "issueIdsOrKeys": ids,
                 "maxResults": CHANGELOG_PAGE_SIZE,
             });
+            if let Some(fields) = field_ids.filter(|f| !f.is_empty()) {
+                body["fieldIds"] = serde_json::json!(fields);
+            }
             if let Some(token) = &token {
                 body["nextPageToken"] = serde_json::json!(token);
             }
@@ -2038,5 +2145,51 @@ mod tests {
         .into_entry();
         assert_eq!(entry.created, "");
         assert_eq!(entry.author, "");
+    }
+
+    #[test]
+    fn status_change_extraction_handles_missing_timestamp_and_field_variants() {
+        let no_time = BulkChange {
+            id: "1".to_string(),
+            author: None,
+            created: Some(json!(null)),
+            items: vec![JiraChangelogItemResponse {
+                field: "status".to_string(),
+                field_id: None,
+                from: Some("1".to_string()),
+                from_string: Some("To Do".to_string()),
+                to: Some("3".to_string()),
+                to_string: Some("In Progress".to_string()),
+            }],
+        };
+        assert!(no_time.into_status_changes().is_empty());
+
+        let with_string_time = BulkChange {
+            id: "2".to_string(),
+            author: None,
+            created: Some(json!("2026-04-01T10:00:00.000+0000")),
+            items: vec![
+                JiraChangelogItemResponse {
+                    field: "assignee".to_string(),
+                    field_id: Some("assignee".to_string()),
+                    from: None,
+                    from_string: None,
+                    to: Some("u".to_string()),
+                    to_string: Some("Alice".to_string()),
+                },
+                JiraChangelogItemResponse {
+                    field: "Status".to_string(),
+                    field_id: None,
+                    from: Some("1".to_string()),
+                    from_string: Some("To Do".to_string()),
+                    to: Some("3".to_string()),
+                    to_string: Some("In Progress".to_string()),
+                },
+            ],
+        };
+        let changes = with_string_time.into_status_changes();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].from_id.as_deref(), Some("1"));
+        assert_eq!(changes[0].to_name.as_deref(), Some("In Progress"));
     }
 }

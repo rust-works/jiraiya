@@ -19484,7 +19484,9 @@ impl AtlassianClient {
     /// Jira Cloud serves it at `GET /rest/api/3/status`; Server and Data
     /// Center (a personal access token) serve only `/rest/api/2/status`, with
     /// the same shape.
-    async fn status_lookup(&self) -> Result<HashMap<String, (Option<String>, Option<String>)>> {
+    pub(crate) async fn status_lookup(
+        &self,
+    ) -> Result<HashMap<String, (Option<String>, Option<String>)>> {
         let url = self.jira_api_url("status");
         let response = self.get_json(&url).await?;
         let entries: Vec<JiraStatusEntry> = Self::parse_json(

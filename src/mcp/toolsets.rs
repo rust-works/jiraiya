@@ -79,6 +79,7 @@ pub const TOOLSETS: &[Toolset] = &[
             "jira_delete",
             "jira_changelog",
             "jira_changelog_many",
+            "jira_time_in_status",
             "jira_dev",
             "jira_label_list",
             "jira_label_add",

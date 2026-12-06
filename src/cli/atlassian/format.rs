@@ -57,6 +57,7 @@ use crate::atlassian::jira_permissions::JiraPermissionsCheck;
 use crate::atlassian::jira_picker::IssuePickerResult;
 use crate::atlassian::jira_property::JiraEntityProperty;
 use crate::atlassian::jira_release_notes::JiraVersionRelatedWorkList;
+use crate::atlassian::jira_time_in_status::TimeInStatusReport;
 use crate::atlassian::jira_timesheet::JiraTimesheet;
 use crate::atlassian::jira_types::{
     AgileBoardConfig, AgileBoardList, AgileEpicList, AgileIssueResults, AgileSprint,
@@ -959,6 +960,12 @@ impl JsonlSerialize for ConfluencePermissionsCheck {
 impl JsonlSerialize for ConfluenceLikes {
     fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
         write_scalar_jsonl(self, out)
+    }
+}
+
+impl JsonlSerialize for TimeInStatusReport {
+    fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
+        write_items_jsonl(self.issues.iter(), out)
     }
 }
 

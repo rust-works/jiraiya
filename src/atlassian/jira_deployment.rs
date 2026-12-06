@@ -994,6 +994,14 @@ mod tests {
             ),
             gap
         );
+        refused!(
+            s,
+            |c| c.get_time_in_status(
+                &crate::atlassian::jira_time_in_status::TimeInStatusSelection::Keys(keys.to_vec()),
+                &crate::atlassian::jira_time_in_status::TimeInStatusOptions::default(),
+            ),
+            gap
+        );
 
         let gap = ServerDcGap::CloudOnlyField;
         refused!(s, |c| c.set_issue_parent("PROJ-1", "PROJ-2"), gap);
