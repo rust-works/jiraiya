@@ -16,6 +16,7 @@ pub(crate) mod delete;
 pub(crate) mod dev;
 pub(crate) mod edit;
 pub(crate) mod edit_meta;
+pub(crate) mod epic;
 pub(crate) mod field;
 pub(crate) mod filter;
 pub(crate) mod group;
@@ -207,6 +208,8 @@ pub enum JiraSubcommands {
     Field(field::FieldCommand),
     /// Manages JIRA agile boards.
     Board(board::BoardCommand),
+    /// Shows JIRA Cloud epic progress, hierarchy and cross-project dependencies.
+    Epic(epic::EpicCommand),
     /// Manages JIRA agile sprints.
     Sprint(sprint::SprintCommand),
     /// Manages the JIRA Software backlog.
@@ -293,6 +296,7 @@ impl JiraCommand {
             JiraSubcommands::Resolution(cmd) => cmd.execute().await,
             JiraSubcommands::Field(cmd) => cmd.execute().await,
             JiraSubcommands::Board(cmd) => cmd.execute().await,
+            JiraSubcommands::Epic(cmd) => cmd.execute().await,
             JiraSubcommands::Sprint(cmd) => cmd.execute().await,
             JiraSubcommands::Backlog(cmd) => cmd.execute().await,
             JiraSubcommands::Rank(cmd) => cmd.execute().await,
@@ -1073,5 +1077,54 @@ mod tests {
             let cmd = JiraCommand::try_parse_from(args).unwrap();
             cmd.execute().await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn jira_command_execute_epic_arm() {
+        use crate::atlassian::auth::test_util::EnvGuard;
+
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/field"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/bulkfetch"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "issues": [
+                        {
+                            "id": "10",
+                            "key": "PROJ-1",
+                            "fields": {
+                                "summary": "Epic one",
+                                "project": {"key": "PROJ"},
+                                "status": {"name": "To Do", "statusCategory": {"key": "new"}}
+                            }
+                        }
+                    ]
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/search/jql"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"issues": []})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let guard = EnvGuard::take();
+        let _home = guard.set_credentials(&server.uri());
+        let cmd = JiraCommand::try_parse_from(["jira", "epic", "progress", "PROJ-1", "-o", "yaml"])
+            .unwrap();
+        cmd.execute().await.unwrap();
     }
 }
