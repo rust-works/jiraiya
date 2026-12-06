@@ -76,6 +76,7 @@ pub mod jira_picker;
 pub mod jira_property;
 pub mod jira_timesheet;
 pub mod jira_types;
+pub mod jira_workflow_screen;
 pub mod jira_write;
 pub mod jql_check;
 pub mod jql_reference;

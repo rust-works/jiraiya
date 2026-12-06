@@ -4716,3 +4716,153 @@ async fn jira_field_and_comment_section_tools_work_over_mcp() -> Result<()> {
     assert_eq!(comment_patch["updated"].as_bool(), Some(true));
     Ok(())
 }
+
+/// Drives `jira_workflow_list` (with a pasted project URL), `jira_workflow_get`,
+/// `jira_screen_list` and `jira_screen_get` end-to-end through the real MCP
+/// transport.
+#[tokio::test]
+async fn jira_workflow_and_screen_tools_round_trip_through_wiremock() -> Result<()> {
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/rest/api/3/project/PROJ"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "10042",
+            "key": "PROJ",
+            "name": "Project",
+            "projectTypeKey": "software",
+            "issueTypes": [{ "id": "10001", "name": "Task", "subtask": false }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/rest/api/3/workflows/search"))
+        .and(query_param("projectId", "10042"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "startAt": 0,
+            "maxResults": 50,
+            "total": 1,
+            "isLast": true,
+            "statuses": [{ "id": "1", "name": "To Do", "statusCategory": "TODO", "statusReference": "s1" }],
+            "values": [{
+                "id": "wf-1",
+                "name": "Software Workflow",
+                "scope": { "type": "GLOBAL" },
+                "statuses": [{ "statusReference": "s1" }]
+            }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rest/api/3/workflows"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "statuses": [
+                { "id": "1", "name": "To Do", "statusCategory": "TODO", "statusReference": "s1" },
+                { "id": "2", "name": "Done", "statusCategory": "DONE", "statusReference": "s2" }
+            ],
+            "workflows": [{
+                "id": "wf-1",
+                "name": "Software Workflow",
+                "statuses": [{ "statusReference": "s1" }, { "statusReference": "s2" }],
+                "transitions": [{
+                    "id": "11",
+                    "name": "Finish",
+                    "type": "DIRECTED",
+                    "links": [{ "fromStatusReference": "s1" }],
+                    "toStatusReference": "s2"
+                }]
+            }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/rest/api/3/screens"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "startAt": 0,
+            "maxResults": 50,
+            "total": 1,
+            "isLast": true,
+            "values": [{ "id": 1, "name": "Default Screen", "scope": { "type": "GLOBAL" } }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/rest/api/3/screens/1/tabs"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            { "id": 10, "name": "Field Tab" }
+        ])))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/rest/api/3/screens/1/tabs/10/fields"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            { "id": "summary", "name": "Summary" }
+        ])))
+        .mount(&server)
+        .await;
+
+    let uri = server.uri();
+    let pasted_project = format!("{uri}/jira/software/projects/PROJ/boards");
+    let calls = [
+        (
+            "jira_workflow_list",
+            serde_json::json!({"project": pasted_project}),
+        ),
+        (
+            "jira_workflow_get",
+            serde_json::json!({"workflow": "Software Workflow"}),
+        ),
+        ("jira_screen_list", serde_json::json!({"query": "Default"})),
+        (
+            "jira_screen_get",
+            serde_json::json!({"screen_id": 1, "tab": "Field Tab"}),
+        ),
+    ];
+    let (results, _stderr) = run_mcp(
+        None,
+        None,
+        &[
+            ("ATLASSIAN_INSTANCE_URL", &uri),
+            ("ATLASSIAN_EMAIL", "user@example.com"),
+            ("ATLASSIAN_API_TOKEN", "test-token"),
+        ],
+        &calls,
+    )
+    .await?;
+
+    assert_ne!(results[0]["isError"], true, "{:?}", results[0]);
+    let wfs: serde_norway::Value =
+        serde_norway::from_str(results[0]["content"][0]["text"].as_str().unwrap())?;
+    assert_eq!(wfs["total"].as_u64(), Some(1));
+    assert_eq!(
+        wfs["workflows"][0]["name"].as_str(),
+        Some("Software Workflow")
+    );
+
+    assert_ne!(results[1]["isError"], true, "{:?}", results[1]);
+    let wf: serde_norway::Value =
+        serde_norway::from_str(results[1]["content"][0]["text"].as_str().unwrap())?;
+    assert_eq!(wf["transitions"][0]["name"].as_str(), Some("Finish"));
+    assert_eq!(
+        wf["transitions"][0]["to_status"]["name"].as_str(),
+        Some("Done")
+    );
+
+    assert_ne!(results[2]["isError"], true, "{:?}", results[2]);
+    let screens: serde_norway::Value =
+        serde_norway::from_str(results[2]["content"][0]["text"].as_str().unwrap())?;
+    assert_eq!(screens["total"].as_u64(), Some(1));
+    assert_eq!(screens["screens"][0]["id"].as_u64(), Some(1));
+
+    assert_ne!(results[3]["isError"], true, "{:?}", results[3]);
+    let screen: serde_norway::Value =
+        serde_norway::from_str(results[3]["content"][0]["text"].as_str().unwrap())?;
+    assert_eq!(screen["tabs"][0]["name"].as_str(), Some("Field Tab"));
+    assert_eq!(
+        screen["tabs"][0]["fields"][0]["id"].as_str(),
+        Some("summary")
+    );
+    Ok(())
+}

@@ -117,6 +117,9 @@ jira-platform	GET	/rest/api/3/project/{projectIdOrKey}/statuses	read:jira-work	s
 jira-platform	GET	/rest/api/3/project/{projectIdOrKey}/versions	read:jira-work	spec
 jira-platform	GET	/rest/api/3/resolution/search	read:jira-work	spec
 jira-platform	GET	/rest/api/3/role	manage:jira-configuration	spec
+jira-platform	GET	/rest/api/3/screens	manage:jira-project	spec
+jira-platform	GET	/rest/api/3/screens/{screenId}/tabs	manage:jira-project	spec
+jira-platform	GET	/rest/api/3/screens/{screenId}/tabs/{tabId}/fields	manage:jira-project	spec
 jira-platform	POST	/rest/api/3/search/approximate-count	read:jira-work	spec
 jira-platform	POST	/rest/api/3/search/jql	read:jira-work	spec
 jira-platform	GET	/rest/api/3/status	read:jira-work	spec
@@ -135,6 +138,8 @@ jira-platform	PUT	/rest/api/3/version/{id}/mergeto/{moveIssuesTo}	manage:jira-pr
 jira-platform	GET	/rest/api/3/version/{id}/relatedIssueCounts	read:jira-work	spec
 jira-platform	POST	/rest/api/3/version/{id}/removeAndSwap	manage:jira-project	spec
 jira-platform	GET	/rest/api/3/version/{id}/unresolvedIssueCount	read:jira-work	spec
+jira-platform	POST	/rest/api/3/workflows	manage:jira-configuration	spec
+jira-platform	GET	/rest/api/3/workflows/search	manage:jira-configuration	spec
 jira-platform	GET	/rest/dev-status/1.0/issue/detail	read:jira-work	assumed: not in the published spec (an undocumented endpoint); listed with the work scope, and not supported with OAuth (see summary)
 jira-platform	GET	/rest/dev-status/1.0/issue/summary	read:jira-work	assumed: not in the published spec (an undocumented endpoint); listed with the work scope, but a token holding it was refused
 jira-software	POST	/rest/agile/1.0/backlog/issue	write:board-scope:jira-software	spec

@@ -2833,6 +2833,8 @@ Commands:
   priority     Lists JIRA issue priorities
   resolution   Lists JIRA issue resolutions
   field        Manages JIRA field definitions and options
+  workflow     Lists, searches and inspects JIRA Cloud workflows (statuses and transitions)
+  screen       Lists, searches and inspects JIRA Cloud screens (tabs and fields)
   board        Manages JIRA agile boards
   epic         Shows JIRA Cloud epic progress, hierarchy and cross-project dependencies
   sprint       Manages JIRA agile sprints
@@ -5036,6 +5038,57 @@ Options:
 
 ================================================================================
 
+jiraiya jira screen - Lists, searches and inspects JIRA Cloud screens (tabs and fields)
+
+Lists, searches and inspects JIRA Cloud screens (tabs and fields)
+
+Usage: screen <COMMAND>
+
+Commands:
+  list  Lists or searches JIRA Cloud screens (mirrors the `jira_screen_list` MCP tool)
+  show  Shows one JIRA Cloud screen with its tabs and fields (mirrors the `jira_screen_get` MCP tool)
+  help  Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+
+
+================================================================================
+
+jiraiya jira screen list - Lists or searches JIRA Cloud screens (mirrors the `jira_screen_list` MCP tool)
+
+Lists or searches JIRA Cloud screens (mirrors the `jira_screen_list` MCP tool)
+
+Usage: list [OPTIONS]
+
+Options:
+      --query <TEXT>     Substring to match anywhere in a screen name, ignoring case
+      --scope <SCOPE>    Filter by screen scope (`global`, `project`, or `template`) [possible values: global, project, template]
+      --limit <LIMIT>    Maximum number of results, 0 for unlimited (default: 50) [default: 50]
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira screen show - Shows one JIRA Cloud screen with its tabs and fields (mirrors the `jira_screen_get` MCP tool)
+
+Shows one JIRA Cloud screen with its tabs and fields (mirrors the `jira_screen_get` MCP tool)
+
+Usage: show [OPTIONS] <SCREEN_ID>
+
+Arguments:
+  <SCREEN_ID>  Numeric screen ID (from `jira screen list`)
+
+Options:
+      --project <PROJECT>  Project key or URL for project-admin permission checks (`projectKey`)
+      --tab <TAB>          Filter to a single tab by numeric ID or name (matched ignoring case)
+  -o, --output <OUTPUT>    Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help               Print help (see more with '--help')
+
+
+================================================================================
+
 jiraiya jira search - Searches JIRA issues using JQL (mirrors the `jira_search` MCP tool)
 
 Searches JIRA issues using JQL (mirrors the `jira_search` MCP tool)
@@ -5681,6 +5734,61 @@ Options:
       --force        Skips the confirmation prompt
       --dry-run      Prints what would be removed without removing it. Reads the issue's watchers
   -h, --help         Print help
+
+
+================================================================================
+
+jiraiya jira workflow - Lists, searches and inspects JIRA Cloud workflows (statuses and transitions)
+
+Lists, searches and inspects JIRA Cloud workflows (statuses and transitions)
+
+Usage: workflow <COMMAND>
+
+Commands:
+  list  Lists or searches JIRA Cloud workflows (mirrors the `jira_workflow_list` MCP tool)
+  show  Shows one JIRA Cloud workflow with its statuses and transitions (mirrors the `jira_workflow_get` MCP tool)
+  help  Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+
+
+================================================================================
+
+jiraiya jira workflow list - Lists or searches JIRA Cloud workflows (mirrors the `jira_workflow_list` MCP tool)
+
+Lists or searches JIRA Cloud workflows (mirrors the `jira_workflow_list` MCP tool)
+
+Usage: list [OPTIONS]
+
+Options:
+      --query <TEXT>       Substring to match anywhere in a workflow name, ignoring case
+      --project <PROJECT>  Filter to workflows associated with this project (key, numeric ID, or URL)
+      --scope <SCOPE>      Filter by workflow scope (`global` or `project`) [possible values: global, project]
+      --active             Include only active workflows
+      --inactive           Include only inactive workflows
+      --transitions        Expand transitions on each workflow in the response
+      --limit <LIMIT>      Maximum number of results, 0 for unlimited (default: 50) [default: 50]
+  -o, --output <OUTPUT>    Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help               Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira workflow show - Shows one JIRA Cloud workflow with its statuses and transitions (mirrors the `jira_workflow_get` MCP tool)
+
+Shows one JIRA Cloud workflow with its statuses and transitions (mirrors the `jira_workflow_get` MCP tool)
+
+Usage: show [OPTIONS] <WORKFLOW|--project <PROJECT>>
+
+Arguments:
+  [WORKFLOW]  Workflow name or UUID (from `jira workflow list`). Mutually exclusive with `--project`
+
+Options:
+      --project <PROJECT>  Project key, numeric ID, or URL. Must be paired with `--issue-type`
+      --issue-type <TYPE>  Issue type ID or name in `--project` (e.g. `Task`). Must be paired with `--project`
+  -o, --output <OUTPUT>    Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help               Print help (see more with '--help')
 
 
 ================================================================================
