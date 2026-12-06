@@ -326,7 +326,7 @@ Every tool is in at least one toolset.
 | `jira-attachments`        | 5     | Issue attachments                                                                                                      |
 | `jira-worklogs`           | 5     | Work logged on issues                                                                                                  |
 | `jira-watchers`           | 6     | Issue watchers and votes                                                                                               |
-| `jira-projects`           | 11    | Projects, roles, issue types, statuses, fields, priorities and resolutions                                             |
+| `jira-projects`           | 15    | Projects, roles, workflows, screens, issue types, statuses, fields, priorities and resolutions                         |
 | `jira-admin`              | 15    | Project versions and components                                                                                        |
 | `jira-filters`            | 10    | Saved filters and their sharing                                                                                        |
 | `jira-dashboards`         | 3     | Dashboards and their gadgets                                                                                           |
@@ -397,7 +397,7 @@ the query with Jira's JQL parser first, so a query that names an unknown field,
 project or value is an error with Jira's message (`Jira rejected the JQL query:
 ...`), not an empty result. See [Searching](user-guide.md#searching).
 
-### Jira: everything else (105 tools)
+### Jira: everything else (109 tools)
 
 | Family      | Tools                                                                                                                                                                                                                                                                      |
 |-------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -407,6 +407,8 @@ project or value is an error with Jira's message (`Jira rejected the JQL query:
 | Priorities  | `jira_priority_list` (all, or one `project`'s)                                                                                                                                                                                                                             |
 | Resolutions | `jira_resolution_list`                                                                                                                                                                                                                                                     |
 | Fields      | `jira_field_list`, `jira_field_options` (each option's `disabled`, and a cascading child's `parent_id`/`parent_value`)                                                                                                                                                     |
+| Workflows   | `jira_workflow_list` (`query`, `project`, `scope`, `active`, `include_transitions`, `limit`; Cloud only), `jira_workflow_get` (`workflow` by name or UUID, or `project` + `issue_type`; resolved statuses and transitions; Cloud only)                                     |
+| Screens     | `jira_screen_list` (`query`, `scope`, `limit`; Administer Jira; Cloud only), `jira_screen_get` (`screen_id`, optional `project` and `tab`; tabs and ordered fields; Cloud only)                                                                                            |
 | JQL         | `jira_jql_check` (`valid`, `errors`, `warnings`), `jira_jql_fields` (`search`; `total`, `has_more`), `jira_jql_functions`, `jira_jql_suggest`. See [Writing JQL](user-guide.md#writing-jql)                                                                                |
 | Properties  | `jira_property_list`, `jira_property_get`, `jira_property_set` (`dry_run`), `jira_property_delete` (`confirm`, `dry_run`) on `issue`, `project`, `comment` and `user` (`me` on Cloud). See [Entity properties](user-guide.md#entity-properties)                            |
 | Boards      | `jira_board_list` (`total`, `has_more`), `jira_board_issues` (`fields` adds issue fields), `jira_board_backlog` (rank order), `jira_board_config` (columns, filter, estimation, rank field), `jira_board_epics`, `jira_board_add` (backlog to board)                       |
