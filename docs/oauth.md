@@ -388,7 +388,9 @@ set need not have them:
   folder or space that holds one, and moving one are not meant to need these
   scopes: a move that is refused this read takes the title and parent from its
   other reads, and warns if it cannot. The two `read:` scopes of whiteboards and
-  databases are also what `confluence access` needs to read theirs.
+  databases are also what `confluence access` needs to read theirs, and all
+  three are what `confluence permissions` needs to check permitted operations
+  on them.
 - `write:whiteboard:confluence` and `write:database:confluence`, used only by
   `confluence access set`, `grant` and `revoke` (MCP: `confluence_access_*`) on a
   whiteboard or database. Pages, blog posts and folders need no scope beyond the

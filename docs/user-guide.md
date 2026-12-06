@@ -2273,6 +2273,26 @@ apply `--limit` to it, keeping the oldest changes, as Cloud's paging does.
 or Bitbucket. It is not supported with an [OAuth login](oauth.md#what-oauth-cannot-do):
 use an API token.
 
+### Checking permissions
+
+`jira permissions` checks what the authenticated user is allowed to do before
+trying an action (`GET /rest/api/3/mypermissions`, Jira Cloud only):
+
+```bash
+jiraiya jira permissions                                      # global / any-project permissions
+jiraiya jira permissions --project PROJ                       # standard project/issue permissions
+jiraiya jira permissions --issue PROJ-123                     # permissions on one issue
+jiraiya jira permissions --issue PROJ-123 -p EDIT_ISSUES,DELETE_ISSUES
+jiraiya jira permissions --project PROJ -o yaml
+```
+
+Pass `--project` or `--issue` (keys, numeric IDs, or pasted URLs), not both, or
+omit both for a global check. `--permission` (`-p`) is repeatable and
+comma-separated; omitting it checks a curated set of standard Jira Cloud
+permissions for the chosen scope. Structured output (`-o yaml` or `-o json`)
+includes `all_allowed` alongside each permission's `key`, `name`, `type`,
+optional `description`, and `have_permission`.
+
 ### Jira Server and Data Center
 
 With a personal access token (`--auth-mode bearer`, `ATLASSIAN_PAT`), jiraiya
@@ -2313,7 +2333,7 @@ These are refused until each gets its Server/Data Center form:
   `create`, `clone`, `comment list/add/edit`, `worklog list`, and a comment on
   `link create`, `transition execute`, `worklog add` or `worklog edit`.
 - **Cloud-only endpoints**: `read` with several keys (MCP `jira_read_many`),
-  `field options`, `jql check`, `filter list` and
+  `permissions`, `field options`, `jql check`, `filter list` and
   `filter list --mine` (Server and Data Center list only favourite filters:
   use `--favourite`), `dashboard` (`list`, `show` and `gadgets`), `group`
   (`search` and `members`), `project roles` and `project role`, `move` and every
@@ -3907,6 +3927,30 @@ restrictions need Confluence Standard or higher. With an OAuth login, a
 whiteboard or database needs scopes [the default set leaves
 out](oauth.md#scopes-the-default-set-leaves-out).
 
+#### Checking permitted operations
+
+`confluence permissions` checks what the authenticated user is permitted to do
+on a Confluence page, blog post, folder, whiteboard, database, Smart Link
+(embed), or space (`GET /wiki/api/v2/{collection}/{id}/operations` and
+`GET /wiki/api/v2/spaces/{id}/operations`, Confluence Cloud only):
+
+```bash
+jiraiya confluence permissions 12345678                       # all permitted operations on content
+jiraiya confluence permissions 12345678 --operation update,delete
+jiraiya confluence permissions --space ENG                    # permitted operations in a space
+jiraiya confluence permissions --space ENG --operation create:page -o yaml
+```
+
+Give either a content ID (or page/blog post URL) or `--space` (key, numeric ID,
+or space URL), not both. `--operation` is repeatable and comma-separated, and
+accepts either `<operation>` (such as `update`, matching any target type) or
+`<operation>:<target_type>` (such as `create:page`). When `--operation` is
+given, the table reports each requested check (`yes` or `-`) and structured
+output (`-o yaml` or `-o json`) includes `all_allowed` and `checks` alongside
+the full `operations` list Confluence returned. With an OAuth login, checking a
+whiteboard, database, or Smart Link needs scopes [the default set leaves
+out](oauth.md#scopes-the-default-set-leaves-out).
+
 ### Bulk changes by CQL
 
 `confluence bulk` makes one change to every page and blog post a CQL query
@@ -4372,8 +4416,8 @@ These are refused until each gets its Server/Data Center form:
 - **Cloud-only endpoints**: `delete --recursive`, `move`, `copy`,
   `restore --version`, `archive`, `views`, `stale`, every `folder`, `status` and
   `task` command, `comment resolve/reopen`, `restriction get/grant/revoke`,
-  `access get/set/grant/revoke`, `group search`, `user search`, and `watcher` on
-  a label.
+  `access get/set/grant/revoke`, `permissions`, `group search`, `user search`,
+  and `watcher` on a label.
 - **A different request or response**: `search`, `space create/update/delete`,
   `property`, `long-task status` and `watcher list`.
 - **Account IDs**: `user get`, `set-owner`, and `watcher` with `--account-id`.
