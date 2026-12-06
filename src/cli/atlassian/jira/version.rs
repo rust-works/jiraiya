@@ -1076,7 +1076,7 @@ fn related_work_listing(list: &JiraVersionRelatedWorkList) -> Listing {
     let rows = list.items.iter().map(|item| {
         let issue_id = item.issue_id.map(|id| id.to_string());
         vec![
-            Cell::new(&item.related_work_id),
+            Cell::optional(item.related_work_id.as_deref()),
             Cell::new(&item.category),
             Cell::optional(item.title.as_deref()),
             Cell::optional(item.url.as_deref()),
@@ -2891,6 +2891,12 @@ mod tests {
                         "title": "Release Guide",
                         "url": "https://example.atlassian.net/wiki/spaces/DOCS/pages/1",
                         "issueId": 10055
+                    },
+                    {
+                        "relatedWorkId": null,
+                        "category": "Communication",
+                        "title": "Release notes",
+                        "url": null
                     }
                 ])),
             )
@@ -3061,5 +3067,32 @@ mod tests {
         .execute_with(Err(anyhow::anyhow!("no credentials")))
         .await
         .is_err());
+
+        // Exercise `VersionCommand::execute` -> `{RelatedWork,ReleaseNotes}Command::execute`.
+        let guard = crate::atlassian::auth::test_util::EnvGuard::take();
+        let _home = guard.set_credentials(&server.uri());
+        VersionCommand {
+            command: VersionSubcommands::RelatedWork(RelatedWorkCommand {
+                version_id: "10000".to_string(),
+                output: OutputFormat::Yaml,
+            }),
+        }
+        .execute()
+        .await
+        .unwrap();
+        VersionCommand {
+            command: VersionSubcommands::ReleaseNotes(ReleaseNotesCommand {
+                version_id: "10000".to_string(),
+                group_by: ReleaseNotesGroupBy::Type,
+                resolved_only: false,
+                no_related_work: true,
+                limit: 0,
+                format: ReleaseNotesFormat::Jfm,
+                out_file: None,
+            }),
+        }
+        .execute()
+        .await
+        .unwrap();
     }
 }

@@ -1190,10 +1190,11 @@ pub(crate) async fn version_related_work_yaml(
     serde_norway::to_string(&list).context("Failed to serialize version related work as YAML")
 }
 
-pub(crate) async fn version_release_notes_text(
-    client: &AtlassianClient,
+/// Parses `group_by` and `format` for `jira_version_release_notes` without
+/// touching credentials so invalid inputs fail fast.
+fn parse_release_notes_request(
     params: &VersionReleaseNotesParams,
-) -> Result<String> {
+) -> Result<(ReleaseNotesOptions, bool)> {
     let group_by = match params.group_by.as_deref() {
         Some(raw) => ReleaseNotesGroupBy::parse(raw)?,
         None => ReleaseNotesGroupBy::Type,
@@ -1208,14 +1209,25 @@ pub(crate) async fn version_release_notes_text(
             ));
         }
     };
-    let options = ReleaseNotesOptions {
-        group_by,
-        resolved_only: params.resolved_only,
-        include_related_work: params.include_related_work.unwrap_or(true),
-        limit: params.limit.unwrap_or(0),
-    };
+    Ok((
+        ReleaseNotesOptions {
+            group_by,
+            resolved_only: params.resolved_only,
+            include_related_work: params.include_related_work.unwrap_or(true),
+            limit: params.limit.unwrap_or(0),
+        },
+        as_yaml,
+    ))
+}
+
+pub(crate) async fn version_release_notes_text(
+    client: &AtlassianClient,
+    version_id: &str,
+    options: ReleaseNotesOptions,
+    as_yaml: bool,
+) -> Result<String> {
     let notes = client
-        .get_version_release_notes(&params.version_id, options)
+        .get_version_release_notes(version_id, options)
         .await?;
     if as_yaml {
         serde_norway::to_string(&notes).context("Failed to serialize release notes as YAML")
@@ -4048,9 +4060,10 @@ impl JiraiyaServer {
         &self,
         Parameters(params): Parameters<VersionReleaseNotesParams>,
     ) -> Result<CallToolResult, McpError> {
+        let (options, as_yaml) = parse_release_notes_request(&params).map_err(tool_error)?;
         let text = (async {
             let (client, _) = create_client()?;
-            version_release_notes_text(&client, &params).await
+            version_release_notes_text(&client, &params.version_id, options, as_yaml).await
         })
         .await
         .map_err(tool_error)?;
@@ -12123,7 +12136,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let (_g, _home) = handler_env(&server);
+        let (guard, _home) = handler_env(&server);
         let handle = JiraiyaServer::new();
 
         let rw = handle
@@ -12219,6 +12232,24 @@ mod tests {
         assert!(
             bad_format.message.contains("Invalid format"),
             "{bad_format:?}"
+        );
+
+        // Invalid parameters fail before reading credentials.
+        let _empty = guard.clear_credentials();
+        let bad_without_creds = handle
+            .jira_version_release_notes(Parameters(VersionReleaseNotesParams {
+                version_id: "10000".to_string(),
+                group_by: Some("bad".to_string()),
+                resolved_only: false,
+                include_related_work: None,
+                limit: None,
+                format: None,
+            }))
+            .await
+            .unwrap_err();
+        assert!(
+            bad_without_creds.message.contains("Invalid group_by"),
+            "{bad_without_creds:?}"
         );
     }
 
