@@ -73,6 +73,7 @@ impl JiraiyaServer {
             + Self::patch_tool_router()
             + Self::atlassian_tool_router()
             + Self::atlassian_search_tool_router()
+            + Self::atlassian_activity_tool_router()
             + Self::config_tool_router()
             + Self::log_tool_router();
         // Every Jira and Confluence tool takes `profile` and `instance`
@@ -1176,6 +1177,7 @@ mod tests {
             "confluence_children",
             "atlassian_convert",
             "atlassian_search",
+            "atlassian_activity",
             "atlassian_auth_status",
             "log_search",
         ] {
@@ -1317,6 +1319,7 @@ mod tests {
             "confluence_stale_pages",
             "atlassian_convert",
             "atlassian_search",
+            "atlassian_activity",
         ] {
             assert!(server.tool_router.has_route(name), "missing: {name}");
         }

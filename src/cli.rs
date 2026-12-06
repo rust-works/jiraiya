@@ -69,6 +69,17 @@ pub enum Commands {
     /// `--project` or `--space` to scope within Jira or Confluence, and
     /// `--sort date` to sort newest first across both products.
     Search(atlassian::search::SearchCommand),
+    /// Generates a standup / user activity report across Jira and Confluence (mirrors the `atlassian_activity` MCP tool).
+    ///
+    /// Summarizes Jira issues the user changed or created (enriched with field
+    /// changelogs via bulk fetch), Jira worklogs with total time spent, and
+    /// Confluence content the user contributed to inside a time window
+    /// (default: last `1d`). Use `--since` / `--until` to adjust the window,
+    /// `--source` to narrow to one product, `--account-id` to report on
+    /// another user, and `--project` or `--space` to scope within Jira or
+    /// Confluence.
+    #[command(visible_alias = "standup")]
+    Activity(atlassian::activity::ActivityCommand),
     /// Converts between JFM markdown and ADF JSON.
     Convert(atlassian::convert::ConvertCommand),
     /// Signs in to Atlassian Cloud with OAuth 2.0 in the browser.
@@ -209,12 +220,13 @@ impl Cli {
 
 impl Commands {
     /// The `--instance` flag of the commands that take one (`jira`,
-    /// `confluence`, `search` and `auth status`), if it was given.
+    /// `confluence`, `search`, `activity` and `auth status`), if it was given.
     fn instance_flag(&self) -> Option<&str> {
         let instance = match self {
             Self::Jira(cmd) => &cmd.instance,
             Self::Confluence(cmd) => &cmd.instance,
             Self::Search(cmd) => &cmd.instance,
+            Self::Activity(cmd) => &cmd.instance,
             Self::Auth(atlassian::auth::AuthCommand {
                 command: atlassian::auth::AuthSubcommands::Status(cmd),
             }) => &cmd.instance,
@@ -230,6 +242,7 @@ impl Commands {
             Self::Jira(cmd) => cmd.execute().await, // patchcov: coverage ignore-line reason="process-bound: the command opens a real network connection, or reads the real stdin and credentials, so a test cannot dispatch it; each command is covered through its own run_* seams"
             Self::Confluence(cmd) => cmd.execute().await, // patchcov: coverage ignore-line reason="process-bound: the command opens a real network connection, or reads the real stdin and credentials, so a test cannot dispatch it; each command is covered through its own run_* seams"
             Self::Search(cmd) => cmd.execute().await, // patchcov: coverage ignore-line reason="process-bound: the command opens a real network connection, or reads the real stdin and credentials, so a test cannot dispatch it; each command is covered through its own run_* seams"
+            Self::Activity(cmd) => cmd.execute().await, // patchcov: coverage ignore-line reason="process-bound: the command opens a real network connection, or reads the real stdin and credentials, so a test cannot dispatch it; each command is covered through its own run_* seams"
             Self::Convert(cmd) => cmd.execute(),
             Self::Login(cmd) => cmd.execute().await, // patchcov: coverage ignore-line reason="process-bound: the command opens a real network connection, or reads the real stdin and credentials, so a test cannot dispatch it; each command is covered through its own run_* seams"
             Self::Logout(cmd) => cmd.run().await, // patchcov: coverage ignore-line reason="process-bound: the command opens a real network connection, or reads the real stdin and credentials, so a test cannot dispatch it; each command is covered through its own run_* seams"
@@ -289,7 +302,7 @@ mod tests {
         };
         let expected: [(&str, Vec<&str>); 1] = [(
             "instance",
-            vec!["jira", "confluence", "search", "auth status"],
+            vec!["jira", "confluence", "search", "activity", "auth status"],
         )];
 
         for (flag, owners) in &expected {
@@ -341,6 +354,7 @@ mod tests {
             "jiraiya jira --instance",
             "jiraiya confluence --instance",
             "jiraiya search --instance",
+            "jiraiya activity --instance",
             "jiraiya auth status --instance",
         ]
         .into_iter()
@@ -711,6 +725,23 @@ mod tests {
                     "--instance",
                     url,
                 ],
+                Some(url),
+            ),
+            (
+                &[
+                    "jiraiya",
+                    "--profile",
+                    "work",
+                    "activity",
+                    "--since",
+                    "2d",
+                    "--instance",
+                    url,
+                ],
+                Some(url),
+            ),
+            (
+                &["jiraiya", "--profile", "work", "standup", "--instance", url],
                 Some(url),
             ),
             (

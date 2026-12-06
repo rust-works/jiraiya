@@ -860,6 +860,7 @@ mod tests {
         );
         refused!(s, |c| c.update_comment("PROJ-1", "10", &body, None), gap);
         refused!(s, |c| c.get_worklogs("PROJ-1", 1), gap);
+        refused!(s, |c| c.get_worklogs_in_window("PROJ-1", None, None), gap);
         refused!(
             s,
             |c| c.add_worklog("PROJ-1", "1h", None, Some(&body), &options),
@@ -931,6 +932,22 @@ mod tests {
             |c| c.get_my_permissions(
                 &crate::atlassian::jira_permissions::JiraPermissionTarget::Global,
                 &[]
+            ),
+            gap
+        );
+        refused!(
+            s,
+            |c| crate::atlassian::activity::fetch_activity(
+                c,
+                &crate::atlassian::activity::ActivityOptions {
+                    since: None,
+                    until: None,
+                    sources: &[],
+                    account_id: None,
+                    project: None,
+                    space: None,
+                    limit: 10,
+                }
             ),
             gap
         );

@@ -14243,6 +14243,116 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn get_worklogs_in_window_sends_bounds_and_pages() {
+        let server = wiremock::MockServer::start().await;
+
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1/worklog"))
+            .and(wiremock::matchers::query_param("startAt", "0"))
+            .and(wiremock::matchers::query_param(
+                "startedAfter",
+                "1700000000000",
+            ))
+            .and(wiremock::matchers::query_param(
+                "startedBefore",
+                "1700086400000",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "total": 2,
+                    "worklogs": [{
+                        "id": "101",
+                        "author": {"displayName": "Alice", "accountId": "0123456789abcdef01234567"},
+                        "timeSpent": "1h",
+                        "timeSpentSeconds": 3600,
+                        "started": "2026-11-30T09:00:00.000+0000"
+                    }]
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1/worklog"))
+            .and(wiremock::matchers::query_param("startAt", "1"))
+            .and(wiremock::matchers::query_param(
+                "startedAfter",
+                "1700000000000",
+            ))
+            .and(wiremock::matchers::query_param(
+                "startedBefore",
+                "1700086400000",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "total": 2,
+                    "worklogs": [{
+                        "id": "102",
+                        "author": {"displayName": "Bob", "accountId": "fedcba9876543210fedcba98"},
+                        "timeSpent": "30m",
+                        "timeSpentSeconds": 1800,
+                        "started": "2026-11-30T11:00:00.000+0000"
+                    }]
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let worklogs = client
+            .get_worklogs_in_window("PROJ-1", Some(1_700_000_000_000), Some(1_700_086_400_000))
+            .await
+            .unwrap();
+        assert_eq!(worklogs.len(), 2);
+        assert_eq!(worklogs[0].id, "101");
+        assert_eq!(worklogs[1].id, "102");
+    }
+
+    #[tokio::test]
+    async fn get_worklogs_in_window_handles_missing_total_and_refuses_pat() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-2/worklog"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "worklogs": [{
+                        "id": "201",
+                        "author": {"displayName": "Alice"},
+                        "timeSpent": "15m",
+                        "timeSpentSeconds": 900,
+                        "started": "2026-11-30T10:00:00.000+0000"
+                    }]
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let worklogs = client
+            .get_worklogs_in_window("PROJ-2", None, None)
+            .await
+            .unwrap();
+        assert_eq!(worklogs.len(), 1);
+        assert_eq!(worklogs[0].id, "201");
+
+        let pat = AtlassianClient::with_auth(
+            &server.uri(),
+            &AtlassianAuth::Bearer {
+                token: "pat".into(),
+            },
+        )
+        .unwrap();
+        let err = pat
+            .get_worklogs_in_window("PROJ-2", None, None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Server/Data Center"), "{err}");
+    }
+
+    #[tokio::test]
     async fn add_worklog_success() {
         let server = wiremock::MockServer::start().await;
 
@@ -16772,6 +16882,69 @@ impl AtlassianClient {
             total: resp.total,
             worklogs,
         })
+    }
+
+    /// Lists all worklogs for a JIRA issue within an optional start-time window
+    /// (`startedAfter` / `startedBefore`, UNIX epoch milliseconds), paging
+    /// through `startAt` until every matching worklog has been read.
+    ///
+    /// Used by the activity report ([`crate::atlassian::activity`]) to fetch
+    /// only worklogs overlapping the requested window.
+    pub async fn get_worklogs_in_window(
+        &self,
+        key: &str,
+        started_after_ms: Option<i64>,
+        started_before_ms: Option<i64>,
+    ) -> Result<Vec<JiraWorklog>> {
+        self.require_jira_cloud("Listing Jira worklogs", ServerDcGap::RichText)?;
+        const WORKLOG_PAGE_SIZE: usize = 1000;
+        let base = format!("{}/worklog", self.issue_url(key)?);
+        let after_str = started_after_ms.map(|ms| ms.to_string());
+        let before_str = started_before_ms.map(|ms| ms.to_string());
+        let page_size_str = WORKLOG_PAGE_SIZE.to_string();
+
+        let mut all_worklogs = Vec::new();
+        let mut start_at: usize = 0;
+
+        loop {
+            let start_str = start_at.to_string();
+            let mut params: Vec<(&str, &str)> = vec![
+                ("startAt", start_str.as_str()),
+                ("maxResults", page_size_str.as_str()),
+            ];
+            if let Some(ref after) = after_str {
+                params.push(("startedAfter", after.as_str()));
+            }
+            if let Some(ref before) = before_str {
+                params.push(("startedBefore", before.as_str()));
+            }
+            let url = reqwest::Url::parse_with_params(&base, &params)
+                .context("Failed to build worklog URL")?;
+
+            let response = self.get_json(url.as_str()).await?;
+            let resp: JiraWorklogResponse = Self::parse_json(
+                Self::ensure_success(response).await?,
+                "Failed to parse worklog response",
+            )
+            .await?;
+
+            let page_count = resp.worklogs.len();
+            all_worklogs.extend(
+                resp.worklogs
+                    .into_iter()
+                    .map(|w| Self::worklog_from_entry(key, w)),
+            );
+
+            if page_count == 0
+                || (resp.total > 0 && all_worklogs.len() >= resp.total as usize)
+                || (resp.total == 0 && page_count < WORKLOG_PAGE_SIZE)
+            {
+                break;
+            }
+            start_at = all_worklogs.len();
+        }
+
+        Ok(all_worklogs)
     }
 
     /// A worklog as the CLI and MCP report it, from Jira's worklog object on

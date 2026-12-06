@@ -5,6 +5,7 @@
 //! for JIRA and Confluence.
 
 pub(crate) mod account_id;
+pub mod activity;
 pub mod adf;
 pub mod adf_attr_schema;
 pub mod adf_compare;
