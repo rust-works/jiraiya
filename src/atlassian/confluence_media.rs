@@ -687,12 +687,12 @@ pub async fn resolve_write_media(
         .filter(|value| !value.is_null())
         .and_then(|value| serde_json::from_value::<AdfDocument>(value.clone()).ok());
     let Some(current_adf) = current_adf.filter(has_unknown_media) else {
-        check_unknown_media(body, write, content_type, target, on_unknown)?;
-        return Ok((Vec::new(), None));
+        return check_unknown_media(body, write, content_type, target, on_unknown)
+            .map(|warnings| (warnings, None));
     };
     let Some(storage) = api.get_storage_body(&current.id).await? else {
-        check_unknown_media(body, write, content_type, target, on_unknown)?;
-        return Ok((Vec::new(), None));
+        return check_unknown_media(body, write, content_type, target, on_unknown)
+            .map(|warnings| (warnings, None));
     };
     let rebuilt = plan_rebuilt_media(
         body,
@@ -728,14 +728,14 @@ pub fn plan_rebuilt_media(
         });
     }
     let Some(candidates) = aligned_candidates(current_adf, current_storage) else {
-        check_unknown_media(
+        return check_unknown_media(
             written,
             write,
             content_type,
             target,
             OnUnknownMedia::Refuse(hint),
-        )?;
-        return Ok(RebuiltMedia {
+        )
+        .map(|_| RebuiltMedia {
             attachments: Vec::new(),
         });
     };
@@ -859,24 +859,26 @@ fn collect_file_nodes_in(nodes: &[AdfNode], parent: &str, out: &mut Vec<FileNode
             _ => None,
         };
         if let Some((slot, kind)) = slot_and_kind {
-            if let Some(id) = text("id")
-                .filter(|id| !id.is_empty() && media_names_a_file(&node.node_type, text("type")))
-            {
-                let raw_file_name = text("__fileName")
-                    .filter(|name| !name.is_empty())
-                    .map(str::to_string);
-                let display_name = raw_file_name
-                    .as_deref()
-                    .filter(|name| *name != UNKNOWN_ATTACHMENT)
-                    .map(str::to_string);
-                out.push(FileNode {
-                    slot,
-                    kind,
-                    id: id.to_string(),
-                    raw_file_name,
-                    display_name,
-                    signature: media_signature(attrs),
-                });
+            if let Some(map) = attrs.and_then(Value::as_object) {
+                if let Some(id) = map.get("id").and_then(Value::as_str).filter(|id| {
+                    !id.is_empty() && media_names_a_file(&node.node_type, text("type"))
+                }) {
+                    let raw_file_name = text("__fileName")
+                        .filter(|name| !name.is_empty())
+                        .map(str::to_string);
+                    let display_name = raw_file_name
+                        .as_deref()
+                        .filter(|name| *name != UNKNOWN_ATTACHMENT)
+                        .map(str::to_string);
+                    out.push(FileNode {
+                        slot,
+                        kind,
+                        id: id.to_string(),
+                        raw_file_name,
+                        display_name,
+                        signature: media_signature(map),
+                    });
+                }
             }
         }
         if let Some(content) = &node.content {
@@ -885,16 +887,15 @@ fn collect_file_nodes_in(nodes: &[AdfNode], parent: &str, out: &mut Vec<FileNode
     }
 }
 
-/// Canonical non-editor attributes of a media node, ignoring `__*`, `null` and
-/// blank/nil `localId`s so a JFM round-trip matches the node it was read from.
-fn media_signature(attrs: Option<&Value>) -> Map<String, Value> {
-    let Some(Value::Object(map)) = attrs else {
-        return Map::new();
-    };
+/// Canonical non-editor attributes of a media node, ignoring `__*`, `null`,
+/// empty `alt` text and blank/nil `localId`s so a JFM round-trip matches the
+/// node it was read from.
+fn media_signature(map: &Map<String, Value>) -> Map<String, Value> {
     let mut sorted = BTreeMap::new();
     for (key, value) in map {
         let blank_local_id = key == "localId" && matches!(value.as_str(), Some("" | NIL_LOCAL_ID));
-        if is_editor_attr(key) || value.is_null() || blank_local_id {
+        let empty_alt = key == "alt" && value.as_str() == Some("");
+        if is_editor_attr(key) || value.is_null() || blank_local_id || empty_alt {
             continue;
         }
         sorted.insert(key.clone(), canonical_json(value));
@@ -1068,19 +1069,76 @@ fn build_ambiguous(
         .filter(|c| same(&c.node))
         .count()
         .max(valid.len());
-    let mut names = Vec::new();
+    let mut distinct: Vec<&Candidate> = Vec::new();
     for &i in valid {
-        let quoted = format!("{:?}", candidates[i].filename);
-        if !names.contains(&quoted) {
-            names.push(quoted);
+        let cand = &candidates[i];
+        if !distinct
+            .iter()
+            .any(|prev| prev.target_key == cand.target_key)
+        {
+            distinct.push(cand);
         }
     }
+    let names = distinct
+        .iter()
+        .map(|cand| {
+            let needs_locator = distinct
+                .iter()
+                .filter(|other| other.filename == cand.filename)
+                .count()
+                > 1;
+            describe_ambiguous_target(cand, needs_locator)
+        })
+        .collect();
     SubsequenceMatch::Ambiguous {
         kept,
         total,
         kind: sample.kind,
         names,
     }
+}
+
+/// Formats `cand`'s target for an ambiguity refusal, appending its cross-page
+/// locator when two candidates share `cand.filename`.
+fn describe_ambiguous_target(cand: &Candidate, needs_locator: bool) -> String {
+    let quoted = format!("{:?}", cand.filename);
+    if !needs_locator || cand.target_key.1.is_empty() {
+        return quoted;
+    }
+    let where_clauses: Vec<String> = cand.target_key.1.iter().map(format_locator).collect();
+    format!("{quoted} {}", where_clauses.join(" "))
+}
+
+/// Formats one child `ri:*` locator of `<ri:attachment>` in plain words.
+fn format_locator((tag, attrs): &AttachmentLocator) -> String {
+    let space = attrs
+        .get("ri:space-key")
+        .map(|s| format!(" in space {s:?}"))
+        .unwrap_or_default();
+    match tag.as_str() {
+        "ri:page" => {
+            if let Some(title) = attrs.get("ri:content-title") {
+                return format!("on page {title:?}{space}");
+            }
+        }
+        "ri:blog-post" => {
+            if let Some(title) = attrs.get("ri:content-title") {
+                let day = attrs
+                    .get("ri:posting-day")
+                    .map(|d| format!(" ({d})"))
+                    .unwrap_or_default();
+                return format!("on blog post {title:?}{day}{space}");
+            }
+        }
+        "ri:content-entity" => {
+            if let Some(id) = attrs.get("ri:content-id") {
+                return format!("on content {id}");
+            }
+        }
+        _ => {}
+    }
+    let pairs: Vec<String> = attrs.iter().map(|(k, v)| format!("{k}={v:?}")).collect();
+    format!("via <{tag} {}>", pairs.join(" "))
 }
 
 /// Finds a maximum-size order-preserving matching of `written` against
@@ -1148,8 +1206,8 @@ fn refuse_unmatched(
         &action,
         finding.into_iter().collect(),
         OnUnknownMedia::Refuse(hint),
-    )?;
-    Ok(RebuiltMedia {
+    )
+    .map(|_| RebuiltMedia {
         attachments: Vec::new(),
     })
 }
@@ -1174,11 +1232,11 @@ fn refuse_ambiguous(
         "an inline file" => "inline files",
         _ => "files",
     };
-    let choices = match names {
-        [one] => one.clone(),
-        [init @ .., last] => format!("{} or {last}", init.join(", ")),
-        [] => String::new(),
-    };
+    let choices = format!(
+        "{} or {}",
+        names[..names.len() - 1].join(", "),
+        names[names.len() - 1]
+    );
     let words = Words::of(kept);
     let hint = hint
         .map(|hint| format!(". To unlink {} anyway, {hint}", words.it))
@@ -2604,51 +2662,129 @@ mod tests {
         assert_eq!(rebuilt.attachments().len(), 1);
     }
 
+    #[test]
+    fn jfm_round_trip_with_empty_alt_and_same_name_cross_page_ambiguity() {
+        use crate::atlassian::convert::{adf_to_markdown, markdown_to_adf};
+
+        // Confluence ADF often includes `"alt": ""` on `media` inside `mediaSingle`,
+        // whereas JFM `![](){...}` omits empty `alt` on parse.
+        let stored_with_empty_alt = body(json!([{
+            "type": "mediaSingle",
+            "attrs": {"layout": "center"},
+            "content": [{
+                "type": "media",
+                "attrs": {
+                    "type": "file",
+                    "id": UNKNOWN_MEDIA_ID,
+                    "collection": "",
+                    "alt": ""
+                }
+            }]
+        }]));
+        let jfm = adf_to_markdown(&stored_with_empty_alt).unwrap();
+        let reparsed = markdown_to_adf(&jfm).unwrap();
+        let rebuilt = plan_rebuilt_media(
+            &reparsed,
+            &stored_with_empty_alt,
+            "<ac:image><ri:attachment ri:filename=\"&lt;a&gt;&quot;&apos;&#x2F;.png\" /></ac:image>",
+            BodyWrite::Document,
+            ConfluenceContentType::Page,
+            "12345",
+            None,
+        )
+        .unwrap();
+        assert_eq!(rebuilt.attachments().len(), 1);
+
+        // Two images sharing `diagram.png` on different pages format distinct locators.
+        let two_images = body(json!([trashed_image(), trashed_image()]));
+        let one_image = body(json!([trashed_image()]));
+        let cross_storage = concat!(
+            "<ac:image><ri:attachment ri:filename=\"diagram.png\" /></ac:image>",
+            "<ac:image><ri:attachment ri:filename=\"diagram.png\"><ri:page ri:space-key=\"ENG\" ri:content-title=\"Specs\" /></ri:attachment></ac:image>",
+        );
+        let err = plan_rebuilt_media(
+            &one_image,
+            &two_images,
+            cross_storage,
+            BodyWrite::Document,
+            ConfluenceContentType::Page,
+            "12345",
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("(\"diagram.png\" or \"diagram.png\" on page \"Specs\" in space \"ENG\")"),
+            "{err}"
+        );
+
+        // Ambiguous `mediaGroup` files exercise `files` plural and blog-post / content-entity locators.
+        let group_node = || {
+            json!({
+                "type": "mediaGroup",
+                "content": [{
+                    "type": "media",
+                    "attrs": {"type": "file", "id": UNKNOWN_MEDIA_ID, "collection": ""}
+                }]
+            })
+        };
+        let two_groups = body(json!([group_node(), group_node(), group_node()]));
+        let one_group = body(json!([group_node()]));
+        let group_storage = concat!(
+            "<p><ri:attachment ri:filename=\"card.pdf\"><ri:blog-post ri:content-title=\"News\" ri:posting-day=\"2026/05/01\" /></ri:attachment></p>",
+            "<p><ri:attachment ri:filename=\"card.pdf\"><ri:content-entity ri:content-id=\"99\" /></ri:attachment></p>",
+            "<p><ri:attachment ri:filename=\"card.pdf\"><ri:space ri:space-key=\"ENG\" /></ri:attachment></p>",
+        );
+        let group_err = plan_rebuilt_media(
+            &one_group,
+            &two_groups,
+            group_storage,
+            BodyWrite::Document,
+            ConfluenceContentType::Page,
+            "12345",
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            group_err.contains("keeps 1 of 3 unresolved files")
+                && group_err.contains(
+                    "(\"card.pdf\" on blog post \"News\" (2026/05/01), \"card.pdf\" on content 99 or \"card.pdf\" via <ri:space ri:space-key=\"ENG\">)"
+                ),
+            "{group_err}"
+        );
+    }
+
     #[tokio::test]
     async fn resolve_write_media_only_fetches_storage_when_both_sides_hold_unknown_media() {
-        use crate::atlassian::adf_validated::ValidatedAdfDocument;
         use crate::atlassian::api::ContentMetadata;
-        use std::future::Future;
-        use std::pin::Pin;
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use crate::atlassian::client::AtlassianClient;
+        use crate::atlassian::confluence_api::ConfluenceApi;
+        use crate::atlassian::jira_api::JiraApi;
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
 
-        struct FakeApi {
-            storage: Option<String>,
-            calls: AtomicUsize,
-        }
-        impl AtlassianApi for FakeApi {
-            fn get_content<'a>(
-                &'a self,
-                _id: &'a str,
-            ) -> Pin<Box<dyn Future<Output = Result<ContentItem>> + Send + 'a>> {
-                unreachable!()
-            }
-            fn update_content<'a>(
-                &'a self,
-                _id: &'a str,
-                _body_adf: &'a ValidatedAdfDocument,
-                _title: Option<&'a str>,
-                _base_version: Option<u32>,
-            ) -> Pin<Box<dyn Future<Output = Result<Option<u32>>> + Send + 'a>> {
-                unreachable!()
-            }
-            fn verify_auth<'a>(
-                &'a self,
-            ) -> Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>> {
-                unreachable!()
-            }
-            fn backend_name(&self) -> &'static str {
-                "confluence"
-            }
-            fn get_storage_body<'a>(
-                &'a self,
-                _id: &'a str,
-            ) -> Pin<Box<dyn Future<Output = Result<Option<String>>> + Send + 'a>> {
-                self.calls.fetch_add(1, Ordering::SeqCst);
-                let out = self.storage.clone();
-                Box::pin(async move { Ok(out) })
-            }
-        }
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/12345"))
+            .and(query_param("body-format", "storage"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "12345",
+                "title": "T",
+                "spaceId": "10",
+                "status": "current",
+                "version": {"number": 1},
+                "body": {"storage": {
+                    "representation": "storage",
+                    "value": "<ac:image><ri:attachment ri:filename=\"pic.png\" /></ac:image>"
+                }}
+            })))
+            .mount(&server)
+            .await;
+
+        let mk_client = || AtlassianClient::new(&server.uri(), "user@example.com", "tok").unwrap();
+        let api = ConfluenceApi::new(mk_client());
+        let no_storage = JiraApi::new(mk_client());
 
         let item_with = |body_adf: Option<Value>| ContentItem {
             id: "12345".to_string(),
@@ -2665,12 +2801,6 @@ mod tests {
         };
         let healthy = body(json!([{"type": "paragraph", "content": []}]));
         let unknown = body(json!([trashed_image()]));
-        let api = FakeApi {
-            storage: Some(
-                "<ac:image><ri:attachment ri:filename=\"pic.png\" /></ac:image>".to_string(),
-            ),
-            calls: AtomicUsize::new(0),
-        };
 
         // Healthy written body: 0 storage calls.
         let (warnings, rebuilt) = resolve_write_media(
@@ -2685,7 +2815,7 @@ mod tests {
         .await
         .unwrap();
         assert!(warnings.is_empty() && rebuilt.is_none());
-        assert_eq!(api.calls.load(Ordering::SeqCst), 0);
+        assert!(server.received_requests().await.unwrap().is_empty());
 
         // Unlink mode: returns warning with 0 storage calls.
         let (warnings, rebuilt) = resolve_write_media(
@@ -2701,7 +2831,7 @@ mod tests {
         .unwrap();
         assert_eq!(warnings.len(), 1);
         assert!(rebuilt.is_none());
-        assert_eq!(api.calls.load(Ordering::SeqCst), 0);
+        assert!(server.received_requests().await.unwrap().is_empty());
 
         // Current page has no unknown media: refuses with 0 storage calls.
         assert!(resolve_write_media(
@@ -2715,7 +2845,7 @@ mod tests {
         )
         .await
         .is_err());
-        assert_eq!(api.calls.load(Ordering::SeqCst), 0);
+        assert!(server.received_requests().await.unwrap().is_empty());
 
         // Both sides hold unknown media and storage matches: 1 storage call, returns rebuilt.
         let (warnings, rebuilt) = resolve_write_media(
@@ -2731,13 +2861,9 @@ mod tests {
         .unwrap();
         assert!(warnings.is_empty());
         assert_eq!(rebuilt.unwrap().attachments().len(), 1);
-        assert_eq!(api.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
 
         // Backend without storage (`None`): refuses cleanly.
-        let no_storage = FakeApi {
-            storage: None,
-            calls: AtomicUsize::new(0),
-        };
         assert!(resolve_write_media(
             &no_storage,
             &item_with(serde_json::to_value(&unknown).ok()),
@@ -2749,6 +2875,5 @@ mod tests {
         )
         .await
         .is_err());
-        assert_eq!(no_storage.calls.load(Ordering::SeqCst), 1);
     }
 }

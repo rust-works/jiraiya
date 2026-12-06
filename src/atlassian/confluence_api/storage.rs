@@ -464,5 +464,23 @@ mod tests {
                 .unwrap_err();
             assert!(err.to_string().contains(expected), "{expected}: {err}");
         }
+
+        // Cancelled before polling fails with `Cancelled`.
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/wiki/rest/api/contentbody/convert/async/storage"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"asyncId": "id-cancel"})),
+            )
+            .mount(&s)
+            .await;
+        let cancel_err = interrupt::scope(
+            interrupt::test_support::cancelled(),
+            api(&s).convert_adf_to_storage("12345", &AdfDocument::new()),
+        )
+        .await
+        .unwrap_err();
+        assert!(cancel_err.is::<Cancelled>(), "{cancel_err:?}");
     }
 }

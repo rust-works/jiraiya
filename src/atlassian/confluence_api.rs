@@ -9501,6 +9501,118 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn atlassian_api_trait_reads_and_updates_rebuilt_storage() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/spaces/10"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "10", "key": "ENG"})),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+            .and(wiremock::matchers::query_param("body-format", "storage"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "12345",
+                    "title": "Page",
+                    "spaceId": "10",
+                    "status": "current",
+                    "version": {"number": 2},
+                    "body": {"storage": {"representation": "storage", "value": "<p>hi</p>"}}
+                })),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "12345",
+                    "title": "Page",
+                    "spaceId": "10",
+                    "status": "current",
+                    "version": {"number": 2}
+                })),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/wiki/rest/api/contentbody/convert/async/storage",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"asyncId": "job-1"})),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/wiki/rest/api/contentbody/convert/async/job-1",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "status": "COMPLETED",
+                    "representation": "storage",
+                    "value": "<p><ri:attachment ri:filename=\"UNKNOWN_ATTACHMENT\" /></p>"
+                })),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "12345", "version": {"number": 3}})),
+            )
+            .mount(&server)
+            .await;
+
+        let api = mock_confluence_api(&server);
+        assert_eq!(
+            AtlassianApi::get_storage_body(&api, "12345")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("<p>hi</p>")
+        );
+        let adf: AdfDocument = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "type": "doc",
+            "content": [{"type": "paragraph", "content": [{
+                "type": "mediaInline",
+                "attrs": {"id": "UNKNOWN_MEDIA_ID", "collection": ""}
+            }]}]
+        }))
+        .unwrap();
+        let rebuilt = crate::atlassian::confluence_media::plan_rebuilt_media(
+            &adf,
+            &adf,
+            "<p><ri:attachment ri:filename=\"doc.pdf\" /></p>",
+            BodyWrite::Document,
+            ConfluenceContentType::Page,
+            "12345",
+            None,
+        )
+        .unwrap();
+        let validated = ValidatedAdfDocument::try_new(adf).unwrap();
+        let ver = AtlassianApi::update_rebuilt_content(
+            &api,
+            "12345",
+            &validated,
+            &rebuilt,
+            None,
+            Some(2),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ver, None);
+    }
+
+    #[tokio::test]
     async fn get_page_comments_footer_has_no_inline_properties() {
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))

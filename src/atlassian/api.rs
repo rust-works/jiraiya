@@ -311,6 +311,9 @@ mod tests {
         }
 
         let api = StubApi;
+        assert_eq!(api.backend_name(), "jira");
+        assert_eq!(api.verify_auth().await.unwrap(), "ok");
+        assert_eq!(api.get_content("PROJ-1").await.unwrap().id, "PROJ-1");
         assert!(api.get_storage_body("PROJ-1").await.unwrap().is_none());
         let doc = crate::atlassian::adf::AdfDocument::new();
         let rebuilt = crate::atlassian::confluence_media::plan_rebuilt_media(
