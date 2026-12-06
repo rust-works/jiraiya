@@ -985,6 +985,15 @@ mod tests {
             ),
             gap
         );
+        refused!(s, |c| c.get_version_related_work("10000"), gap);
+        refused!(
+            s,
+            |c| c.get_version_release_notes(
+                "10000",
+                crate::atlassian::jira_release_notes::ReleaseNotesOptions::default()
+            ),
+            gap
+        );
 
         let gap = ServerDcGap::CloudOnlyField;
         refused!(s, |c| c.set_issue_parent("PROJ-1", "PROJ-2"), gap);

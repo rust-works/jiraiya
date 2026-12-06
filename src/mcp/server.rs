@@ -1266,6 +1266,8 @@ mod tests {
             "jira_version_merge",
             "jira_version_delete",
             "jira_version_get",
+            "jira_version_related_work",
+            "jira_version_release_notes",
             "jira_version_edit",
             "jira_version_unrelease",
             "jira_version_unarchive",

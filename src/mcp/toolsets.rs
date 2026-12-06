@@ -217,6 +217,8 @@ pub const TOOLSETS: &[Toolset] = &[
         tools: &[
             "jira_version_list",
             "jira_version_get",
+            "jira_version_related_work",
+            "jira_version_release_notes",
             "jira_version_create",
             "jira_version_edit",
             "jira_version_rename",
