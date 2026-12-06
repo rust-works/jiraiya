@@ -4412,3 +4412,153 @@ async fn jira_group_role_tools_round_trip_through_wiremock() -> Result<()> {
     assert_eq!(role["actors"][0]["account_id"].as_str(), Some("acc-1"));
     Ok(())
 }
+
+#[tokio::test]
+async fn jira_field_and_comment_section_tools_work_over_mcp() -> Result<()> {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const TEXTAREA: &str = "com.atlassian.jira.plugin.system.customfieldtypes:textarea";
+    let body = serde_json::json!({
+        "version": 1,
+        "type": "doc",
+        "content": [
+            {"type": "heading", "attrs": {"level": 2}, "content": [{"type": "text", "text": "Steps"}]},
+            {"type": "paragraph", "content": [{"type": "text", "text": "First step."}]},
+            {"type": "heading", "attrs": {"level": 2}, "content": [{"type": "text", "text": "Notes"}]},
+            {"type": "paragraph", "content": [{"type": "text", "text": "Keep me."}]}
+        ]
+    });
+
+    let mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/rest/api/3/field"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                "id": "customfield_10088",
+                "name": "Acceptance Criteria",
+                "custom": true,
+                "schema": {"type": "string", "custom": TEXTAREA}
+            }])),
+        )
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/rest/api/3/issue/PROJ-1/editmeta"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "fields": {
+                "customfield_10088": {
+                    "name": "Acceptance Criteria",
+                    "schema": {"type": "string", "custom": TEXTAREA}
+                }
+            }
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/rest/api/3/issue/PROJ-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "key": "PROJ-1",
+            "fields": {"customfield_10088": body}
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/rest/api/3/issue/PROJ-1"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&mock)
+        .await;
+
+    let comment = serde_json::json!({
+        "id": "10010",
+        "author": {"displayName": "Alice", "accountId": "acc-1"},
+        "created": "2026-01-01T00:00:00.000+0000",
+        "body": body
+    });
+    Mock::given(method("GET"))
+        .and(path("/rest/api/3/issue/PROJ-1/comment/10010"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(comment.clone()))
+        .mount(&mock)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/rest/api/3/issue/PROJ-1/comment/10010"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(comment))
+        .mount(&mock)
+        .await;
+
+    let uri = mock.uri();
+    let calls = [
+        (
+            "jira_read",
+            serde_json::json!({
+                "key": format!("{uri}/browse/PROJ-1"),
+                "field": "Acceptance Criteria",
+                "section": "Steps"
+            }),
+        ),
+        (
+            "jira_patch",
+            serde_json::json!({
+                "key": "PROJ-1",
+                "field": "Acceptance Criteria",
+                "section": "Steps",
+                "content": "Updated step."
+            }),
+        ),
+        (
+            "jira_comment_read",
+            serde_json::json!({
+                "key": format!("{uri}/browse/PROJ-1"),
+                "comment_id": "10010",
+                "section": "Steps"
+            }),
+        ),
+        (
+            "jira_comment_patch",
+            serde_json::json!({
+                "key": format!("{uri}/browse/PROJ-1"),
+                "comment_id": "10010",
+                "find": "First",
+                "replace": "Second"
+            }),
+        ),
+    ];
+    let (results, _stderr) = run_mcp(
+        None,
+        None,
+        &[
+            ("ATLASSIAN_INSTANCE_URL", &uri),
+            ("ATLASSIAN_EMAIL", "user@example.com"),
+            ("ATLASSIAN_API_TOKEN", "test-token"),
+        ],
+        &calls,
+    )
+    .await?;
+
+    for result in &results {
+        assert_ne!(result["isError"], true, "{result:?}");
+    }
+    let field_read = results[0]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        field_read.contains("field: customfield_10088\n"),
+        "{field_read}"
+    );
+
+    let field_patch: serde_norway::Value =
+        serde_norway::from_str(results[1]["content"][0]["text"].as_str().unwrap())?;
+    assert_eq!(field_patch["field"].as_str(), Some("customfield_10088"));
+    assert_eq!(field_patch["updated"].as_bool(), Some(true));
+
+    let comment_read = results[2]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        comment_read.contains("comment_id: '10010'\n"),
+        "{comment_read}"
+    );
+
+    let comment_patch: serde_norway::Value =
+        serde_norway::from_str(results[3]["content"][0]["text"].as_str().unwrap())?;
+    assert_eq!(comment_patch["id"].as_str(), Some("10010"));
+    assert_eq!(comment_patch["key"].as_str(), Some("PROJ-1"));
+    assert_eq!(comment_patch["updated"].as_bool(), Some(true));
+    Ok(())
+}

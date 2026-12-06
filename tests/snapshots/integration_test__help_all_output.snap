@@ -2541,7 +2541,7 @@ Commands:
   read         Fetches JIRA issues and outputs them as JFM markdown or ADF JSON (mirrors the `jira_read` and `jira_read_many` MCP tools)
   open         Opens a JIRA issue in the web browser, or prints its URL
   write        Pushes content to a JIRA issue (mirrors the `jira_write` MCP tool)
-  patch        Edits one section of a JIRA issue's description in place (mirrors the `jira_patch` MCP tool)
+  patch        Edits one section of a JIRA issue's description or rich-text field in place (mirrors the `jira_patch` MCP tool)
   edit         Interactive fetch-edit-push cycle for a JIRA issue
   edit-meta    Shows the edit-screen fields and allowed values for a JIRA issue (mirrors the `jira_edit_meta` MCP tool)
   search       Searches JIRA issues using JQL (mirrors the `jira_search` MCP tool)
@@ -3140,8 +3140,10 @@ Usage: comment <COMMAND>
 
 Commands:
   list    Lists comments on a JIRA issue (mirrors the `jira_comment` MCP tool with `action: list`)
+  read    Reads a comment on a JIRA issue as JFM markdown or ADF JSON (mirrors the `jira_comment_read` MCP tool)
   add     Adds a comment to a JIRA issue (mirrors the `jira_comment` MCP tool with `action: add`)
   edit    Edits an existing comment on a JIRA issue (mirrors the `jira_comment_edit` MCP tool)
+  patch   Edits one section of a comment on a JIRA issue in place (mirrors the `jira_comment_patch` MCP tool)
   delete  Deletes a comment from a JIRA issue (mirrors the `jira_comment_delete` MCP tool)
   help    Print this message or the help of the given subcommand(s)
 
@@ -3239,6 +3241,56 @@ Options:
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
       --limit <LIMIT>    Maximum number of comments to return. Use 0 for unlimited [default: 0]
   -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira comment patch - Edits one section of a comment on a JIRA issue in place (mirrors the `jira_comment_patch` MCP tool)
+
+Edits one section of a comment on a JIRA issue in place (mirrors the `jira_comment_patch` MCP tool)
+
+Usage: patch [OPTIONS] <KEY> <COMMENT_ID> [FILE]
+
+Arguments:
+  <KEY>         JIRA issue key (e.g., PROJ-123). Also takes the issue's URL
+  <COMMENT_ID>  Comment ID to edit
+  [FILE]        File holding the section's new content: JFM without frontmatter, or the section as `read --section` gives it, frontmatter and all (reads from stdin if omitted or "-"). Not read with `--find`
+
+Options:
+      --section <HEADING>          The heading of the section to edit, as `read` shows it or as plain text; a leading `##` gives its level. The section is the heading and what follows it, up to the next heading of its level or higher in the same container (the body, a layout column, an expand, a panel or a table cell). Its body is replaced, and the heading kept; with `--find`, only the section's body is searched
+      --level <LEVEL>              The level of the section's heading (1 to 6), to choose among headings of the same text
+      --occurrence <N>             Which of the headings that match to take, counting from 1 in document order. Without it, more than one match is refused
+      --append                     Adds the content at the end of the section, after any subsections, instead of replacing its body
+      --find <TEXT>                Replaces this text instead of a section's body. The match is literal and case-sensitive, in the text of the body (code included, but not link targets or macro parameters), and must lie within one run of formatting. The replacement keeps that formatting
+      --replace <TEXT>             The text that replaces `--find`. An empty one deletes the match
+      --all                        Replaces every match of `--find`. Without it or `--nth`, more than one match is refused, listing them
+      --nth <N>                    Replaces only match N of `--find`, counting from 1 in document order
+      --format <FORMAT>            Format of the new content: JFM markdown, or an ADF document whose blocks are the content [default: jfm] [possible values: jfm, adf]
+      --force                      Skips the confirmation prompt
+      --dry-run                    Shows the section or matches the edit applies to and the change as a diff, without writing
+      --overwrite-changed-section  Replaces a section with a read of it even though the section has changed since it was read, discarding what was changed. Without it such an edit (and its dry run) is refused
+  -h, --help                       Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira comment read - Reads a comment on a JIRA issue as JFM markdown or ADF JSON (mirrors the `jira_comment_read` MCP tool)
+
+Reads a comment on a JIRA issue as JFM markdown or ADF JSON (mirrors the `jira_comment_read` MCP tool)
+
+Usage: read [OPTIONS] <KEY> <COMMENT_ID>
+
+Arguments:
+  <KEY>         JIRA issue key (e.g., PROJ-123). Also takes the issue's URL
+  <COMMENT_ID>  Comment ID to read
+
+Options:
+      --out-file <PATH>    Output file (writes to stdout if omitted)
+      --format <FORMAT>    Output format [default: jfm] [possible values: jfm, adf]
+      --section <HEADING>  Outputs only the section under this heading, given as `read` shows it or as plain text; a leading `##` gives its level. The section is the heading and what follows it, up to the next heading of its level or higher in the same container, as for `patch --section`. The output is marked as one section: `edit` and `write` refuse it, and `patch --section` of the same heading takes it back, edited, as the section's new body. JFM only
+      --level <LEVEL>      The level of the section's heading (1 to 6), to choose among headings of the same text
+      --occurrence <N>     Which of the headings that match to take, counting from 1 in document order. Without it, more than one match is refused
+  -h, --help               Print help (see more with '--help')
 
 
 ================================================================================
@@ -4217,9 +4269,9 @@ Options:
 
 ================================================================================
 
-jiraiya jira patch - Edits one section of a JIRA issue's description in place (mirrors the `jira_patch` MCP tool)
+jiraiya jira patch - Edits one section of a JIRA issue's description or rich-text field in place (mirrors the `jira_patch` MCP tool)
 
-Edits one section of a JIRA issue's description in place (mirrors the `jira_patch` MCP tool)
+Edits one section of a JIRA issue's description or rich-text field in place (mirrors the `jira_patch` MCP tool)
 
 Usage: patch [OPTIONS] <KEY> [FILE]
 
@@ -4239,6 +4291,7 @@ Options:
       --format <FORMAT>            Format of the new content: JFM markdown, or an ADF document whose blocks are the content [default: jfm] [possible values: jfm, adf]
       --force                      Skips the confirmation prompt
       --dry-run                    Shows the section or matches the edit applies to and the change as a diff, without writing
+      --field <FIELD>              Rich-text field to edit instead of the description, by field ID (e.g. `customfield_10088`) or display name on the edit screen (e.g. `"Acceptance Criteria"`, `"Environment"`)
       --overwrite-changed-section  Replaces a section with a read of it even though the section has changed since it was read, discarding what was changed. Without it such an edit (and its dry run) is refused
   -h, --help                       Print help (see more with '--help')
 
@@ -4555,6 +4608,7 @@ Options:
       --format <FORMAT>    Output format [default: jfm] [possible values: jfm, adf]
       --fields <FIELDS>    Custom fields to include (comma-separated). Each entry may be a field ID (e.g. `customfield_10088`) or a human name (e.g. `"Acceptance Criteria"`)
       --all-fields         Include every custom field populated on the issue
+      --field <FIELD>      Rich-text field whose section `--section` reads instead of the description, by field ID (e.g. `customfield_10088`) or display name (e.g. `"Acceptance Criteria"`, `"Environment"`)
       --web                Opens the result in the web browser instead of outputting it. No request is sent; the URL is built from the instance URL
       --print              With `--web`, prints the URL instead of opening it. The URL is also printed when there is no display: an SSH session on macOS or Windows, or neither `DISPLAY` nor `WAYLAND_DISPLAY` set on Linux [alias: --no-browser]
       --section <HEADING>  Outputs only the section under this heading, given as `read` shows it or as plain text; a leading `##` gives its level. The section is the heading and what follows it, up to the next heading of its level or higher in the same container, as for `patch --section`. The output is marked as one section: `write` refuses it, and `patch --section` of the same heading takes it back, edited, as the section's new body. JFM only

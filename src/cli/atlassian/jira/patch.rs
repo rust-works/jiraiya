@@ -1,4 +1,5 @@
-//! CLI command for editing one section of a JIRA issue's description.
+//! CLI command for editing one section of a JIRA issue's description or
+//! rich-text field.
 
 use anyhow::Result;
 use clap::Parser;
@@ -6,16 +7,19 @@ use clap::Parser;
 use crate::atlassian::api::AtlassianApi;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_media::OnUnknownMedia;
-use crate::atlassian::content_patch::{hold_to_read, OnChangedSection, PatchChecks, PatchProduct};
+use crate::atlassian::content_patch::{
+    hold_to_read_for, OnChangedSection, PatchChecks, PatchProduct,
+};
+use crate::atlassian::custom_fields::resolve_rich_text_edit_field;
 use crate::atlassian::editor_draft::OnEditorDraft;
 use crate::atlassian::inline_comment::OnDetach;
-use crate::atlassian::jira_api::JiraApi;
+use crate::atlassian::jira_api::{JiraApi, JiraFieldApi};
 use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::cli::atlassian::helpers::{confirm_apply, create_client};
 use crate::cli::atlassian::pasted_url;
 use crate::cli::atlassian::patch::{run_patch, PatchArgs};
 
-/// Edits one section of a JIRA issue's description in place.
+/// Edits one section of a JIRA issue's description or rich-text field in place.
 #[derive(Parser)]
 pub struct PatchCommand {
     /// JIRA issue key (e.g., PROJ-123). Also takes the issue's URL.
@@ -26,6 +30,12 @@ pub struct PatchCommand {
     #[command(flatten)]
     pub args: PatchArgs,
 
+    /// Rich-text field to edit instead of the description, by field ID (e.g.
+    /// `customfield_10088`) or display name on the edit screen (e.g.
+    /// `"Acceptance Criteria"`, `"Environment"`).
+    #[arg(long, value_name = "FIELD")]
+    pub field: Option<String>,
+
     /// Replaces a section with a read of it even though the section has
     /// changed since it was read, discarding what was changed. Without it
     /// such an edit (and its dry run) is refused.
@@ -34,7 +44,7 @@ pub struct PatchCommand {
 }
 
 impl PatchCommand {
-    /// Edits the issue's description.
+    /// Edits the issue's description or rich-text field.
     pub async fn execute(self) -> Result<()> {
         self.dispatch(|| create_client().map(|(client, _)| client))
             .await
@@ -48,10 +58,7 @@ impl PatchCommand {
     {
         let (edit, read) = self.args.edit(PatchProduct::Jira)?;
         let client = make_client()?;
-        client.require_jira_cloud("Editing a Jira issue's description", ServerDcGap::RichText)?;
         let instance_url = client.instance_url().to_string();
-        let api = JiraApi::new(client);
-        let current = api.get_content(&self.key).await?;
         let checks = PatchChecks {
             expected_version: None,
             on_detach: OnDetach::Allow,
@@ -64,7 +71,43 @@ impl PatchCommand {
                 OnChangedSection::Refuse(Some("pass --overwrite-changed-section"))
             },
         };
-        let checks = hold_to_read(read.as_ref(), &current, &instance_url, &edit, checks)?;
+        if let Some(field_arg) = &self.field {
+            client.require_jira_cloud("Editing a Jira rich-text field", ServerDcGap::RichText)?;
+            let editmeta = client.get_editmeta(&self.key).await?;
+            let (field_id, field_name) =
+                resolve_rich_text_edit_field(&editmeta, field_arg, "--field")?;
+            let api = JiraFieldApi::new(client, field_id, field_name);
+            let current = api.get_content(&self.key).await?;
+            let checks = hold_to_read_for(
+                read.as_ref(),
+                &current,
+                &api.jira_target(),
+                &instance_url,
+                &edit,
+                checks,
+            )?;
+            return run_patch(
+                &api,
+                &current,
+                &edit,
+                checks,
+                "issue",
+                &self.args,
+                confirm_apply,
+            )
+            .await;
+        }
+        client.require_jira_cloud("Editing a Jira issue's description", ServerDcGap::RichText)?;
+        let api = JiraApi::new(client);
+        let current = api.get_content(&self.key).await?;
+        let checks = hold_to_read_for(
+            read.as_ref(),
+            &current,
+            &api.jira_target(),
+            &instance_url,
+            &edit,
+            checks,
+        )?;
         run_patch(
             &api,
             &current,
@@ -102,6 +145,7 @@ mod tests {
                 force: true,
                 dry_run: false,
             },
+            field: None,
             overwrite_changed_section: false,
         }
     }
@@ -247,5 +291,143 @@ mod tests {
                 .count();
             assert_eq!(reads, 1 + usize::from(agreed));
         }
+    }
+
+    async fn mount_rich_text_field_issue(server: &wiremock::MockServer) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        const TEXTAREA: &str = "com.atlassian.jira.plugin.system.customfieldtypes:textarea";
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/field"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                    "id": "customfield_10088",
+                    "name": "Acceptance Criteria",
+                    "custom": true,
+                    "schema": {"type": "string", "custom": TEXTAREA}
+                }])),
+            )
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/editmeta"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "fields": {
+                    "customfield_10088": {
+                        "name": "Acceptance Criteria",
+                        "schema": {"type": "string", "custom": TEXTAREA}
+                    }
+                }
+            })))
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "key": "PROJ-1",
+                "fields": {
+                    "summary": "Issue summary",
+                    "description": {"version": 1, "type": "doc", "content": []},
+                    "customfield_10088": sectioned_body()
+                }
+            })))
+            .mount(server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/PROJ-1"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_rich_text_field_section_is_read_and_patched_sending_only_that_field() {
+        use crate::atlassian::adf_patch::SectionSelector;
+        use crate::cli::atlassian::jira;
+
+        let server = wiremock::MockServer::start().await;
+        mount_rich_text_field_issue(&server).await;
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("field_section.md");
+        let file = out.to_str().unwrap();
+
+        jira::read::run_read_section(
+            AtlassianClient::new(&server.uri(), "u@t.com", "token").unwrap(),
+            "PROJ-1",
+            &SectionSelector {
+                heading: "Install".to_string(),
+                level: None,
+                occurrence: None,
+            },
+            Some("Acceptance Criteria"),
+            Some(file),
+            &server.uri(),
+        )
+        .await
+        .unwrap();
+
+        let document = std::fs::read_to_string(&out).unwrap();
+        assert!(
+            document.contains("key: PROJ-1\nfield: customfield_10088\nsection: '## Install'\n"),
+            "{document}"
+        );
+
+        // `jira patch` without `--field` refuses a field section read.
+        let err = PatchCommand::try_parse_from([
+            "patch",
+            "PROJ-1",
+            file,
+            "--section",
+            "Install",
+            "--force",
+        ])
+        .unwrap()
+        .dispatch(|| AtlassianClient::new(&server.uri(), "u@t.com", "token"))
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("field customfield_10088 of issue PROJ-1, not of the description"),
+            "{err}"
+        );
+        assert!(put_bodies(&server).await.is_empty());
+
+        std::fs::write(&out, document.replace("Run it.", "Verify it.")).unwrap();
+        PatchCommand::try_parse_from([
+            "patch",
+            "PROJ-1",
+            file,
+            "--field",
+            "Acceptance Criteria",
+            "--section",
+            "Install",
+            "--force",
+        ])
+        .unwrap()
+        .dispatch(|| AtlassianClient::new(&server.uri(), "u@t.com", "token"))
+        .await
+        .unwrap();
+
+        let mut expected = sectioned_body();
+        expected["content"][1]["content"][0]["text"] = serde_json::json!("Verify it.");
+        assert_eq!(
+            put_bodies(&server).await,
+            [serde_json::json!({"fields": {"customfield_10088": expected}})]
+        );
+
+        // PAT is refused before any request when `--field` is set too.
+        let pat_server = wiremock::MockServer::start().await;
+        let mut pat_cmd = command();
+        pat_cmd.field = Some("customfield_10088".to_string());
+        let err = pat_cmd
+            .dispatch(|| Ok(crate::test_support::pat_client(&pat_server.uri())))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("not supported on Jira Server/Data Center"),
+            "{err}"
+        );
+        assert!(pat_server.received_requests().await.unwrap().is_empty());
     }
 }

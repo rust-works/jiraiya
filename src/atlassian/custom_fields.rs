@@ -312,6 +312,165 @@ pub fn on_create_screen(err: anyhow::Error) -> anyhow::Error {
     UnknownFieldError::on_screen(err, "the create screen")
 }
 
+/// Resolves `field_arg` (a field ID or display name) against an issue's edit
+/// screen (`editmeta`), requiring a rich-text field other than `description`.
+///
+/// `omit_hint` names the flag or parameter to leave out when `field_arg`
+/// resolves to `description` (e.g. `"--field"` or `"`field`"`).
+///
+/// # Errors
+///
+/// Fails when `field_arg` is blank, unknown or ambiguous on the edit screen,
+/// names `description`, or is not a rich-text field.
+pub fn resolve_rich_text_edit_field(
+    editmeta: &EditMeta,
+    field_arg: &str,
+    omit_hint: &str,
+) -> Result<(String, String)> {
+    let key = field_arg.trim();
+    if key.is_empty() {
+        bail!("{omit_hint} cannot be empty");
+    }
+    let (id, field) = lookup_field(editmeta, key).map_err(on_edit_screen)?;
+    if id == "description" {
+        bail!(
+            "'{}' (`description`) is the issue's description: omit {omit_hint} to edit a section \
+             of the description",
+            field.name
+        );
+    }
+    if !field.is_adf_rich_text() {
+        bail!(
+            "Field '{}' ({id}) is not a rich-text field; section and find/replace edits apply \
+             only to rich-text fields",
+            field.name
+        );
+    }
+    Ok((id, field.name.clone()))
+}
+
+/// A rich-text field resolved and read for a section read.
+#[derive(Debug, Clone)]
+pub struct ResolvedReadField {
+    /// Canonical issue key returned by Jira.
+    pub issue_key: String,
+    /// Canonical field ID (e.g. `customfield_10088`, `environment`).
+    pub field_id: String,
+    /// Human-readable field name.
+    pub field_name: String,
+    /// Raw ADF JSON value on the issue (`None` when absent or `null`).
+    pub value: Option<serde_json::Value>,
+}
+
+/// Checks that `field` (from `GET /rest/api/3/field`) is a rich-text field
+/// other than `description`.
+fn check_jira_field_is_rich_text(field: &JiraField, omit_hint: &str) -> Result<()> {
+    if field.id == "description" {
+        bail!(
+            "'{}' (`description`) is the issue's description: omit {omit_hint} to read a section \
+             of the description",
+            field.name
+        );
+    }
+    let is_rich_text =
+        field.schema_type.as_deref() == Some("richtext") || field.id == "environment";
+    if !is_rich_text {
+        bail!(
+            "Field '{}' ({}) is not a rich-text field; section reads apply only to rich-text \
+             fields",
+            field.name,
+            field.id
+        );
+    }
+    Ok(())
+}
+
+/// Resolves `field_arg` (a field ID or display name) and fetches its raw value
+/// on `issue_key` for a section read.
+///
+/// Team-managed fields that share a display name across projects are
+/// disambiguated against the issue's project.
+///
+/// # Errors
+///
+/// Fails when `field_arg` is blank, unknown, still ambiguous on the issue's
+/// project, names `description`, or is not a rich-text field.
+pub async fn resolve_rich_text_read_field(
+    client: &AtlassianClient,
+    issue_key: &str,
+    field_arg: &str,
+    omit_hint: &str,
+) -> Result<ResolvedReadField> {
+    let key = field_arg.trim();
+    if key.is_empty() {
+        bail!("{omit_hint} cannot be empty");
+    }
+    let fields = client
+        .get_fields()
+        .await
+        .context("Failed to look up field names")?;
+    let candidates: Vec<&JiraField> = if let Some(exact) = fields.iter().find(|f| f.id == key) {
+        vec![exact]
+    } else {
+        let mut by_name: Vec<&JiraField> = fields.iter().filter(|f| f.name == key).collect();
+        if by_name.is_empty() {
+            let lower = key.to_lowercase();
+            by_name = fields
+                .iter()
+                .filter(|f| f.name.to_lowercase() == lower)
+                .collect();
+        }
+        by_name
+    };
+    match candidates.as_slice() {
+        [] => bail!(
+            "Unknown field `{key}`: it is neither a field ID nor a field name on this site \
+             (see `jiraiya jira field list`, MCP: `jira_field_list`)"
+        ),
+        [field] => {
+            check_jira_field_is_rich_text(field, omit_hint)?;
+            let (canonical_key, value) = client.get_issue_field_value(issue_key, &field.id).await?;
+            Ok(ResolvedReadField {
+                issue_key: canonical_key,
+                field_id: field.id.clone(),
+                field_name: field.name.clone(),
+                value,
+            })
+        }
+        several => {
+            let mut req_ids = Vec::with_capacity(1 + several.len());
+            req_ids.push("project");
+            req_ids.extend(several.iter().map(|f| f.id.as_str()));
+            let (canonical_key, mut raw_fields) =
+                client.get_issue_raw_fields(issue_key, &req_ids).await?;
+            let project_id = raw_fields
+                .get("project")
+                .and_then(|p| p.get("id"))
+                .and_then(serde_json::Value::as_str);
+            let applicable: Vec<&JiraField> = several
+                .iter()
+                .copied()
+                .filter(|f| f.project_id.is_none() || f.project_id.as_deref() == project_id)
+                .collect();
+            if let [field] = applicable.as_slice() {
+                check_jira_field_is_rich_text(field, omit_hint)?;
+                let value = raw_fields.remove(&field.id).filter(|v| !v.is_null());
+                return Ok(ResolvedReadField {
+                    issue_key: canonical_key,
+                    field_id: field.id.clone(),
+                    field_name: field.name.clone(),
+                    value,
+                });
+            }
+            let ids: Vec<_> = several.iter().map(|f| f.id.as_str()).collect();
+            bail!(
+                "Ambiguous field name `{key}` matches {}; pass the field ID instead",
+                ids.join(", ")
+            )
+        }
+    }
+}
+
 /// Resolves a body section's tag (which carries both name and id) against
 /// editmeta, trusting the id when both are present.
 pub(crate) fn resolve_section_field<'a>(
@@ -5951,5 +6110,236 @@ content:
         )
         .unwrap_err();
         assert!(format!("{err:#}").contains("non-closed sprints"), "{err:#}");
+    }
+
+    #[test]
+    fn resolve_rich_text_edit_field_validates_screen_and_schema() {
+        let mut screen = meta(&[
+            (
+                "customfield_10",
+                "Acceptance Criteria",
+                "string",
+                Some(CUSTOM_TEXTAREA),
+            ),
+            ("customfield_20", "Story Points", "number", None),
+        ]);
+        screen.fields.insert(
+            "description".to_string(),
+            EditMetaField {
+                name: "Description".to_string(),
+                schema: crate::atlassian::jira_types::EditMetaSchema {
+                    kind: "string".to_string(),
+                    custom: None,
+                    items: None,
+                    system: Some("description".to_string()),
+                },
+                allowed_values: Vec::new(),
+                allowed_options: Vec::new(),
+                cascading_options: Vec::new(),
+                required: false,
+                has_default: false,
+            },
+        );
+        screen.fields.insert(
+            "environment".to_string(),
+            EditMetaField {
+                name: "Environment".to_string(),
+                schema: crate::atlassian::jira_types::EditMetaSchema {
+                    kind: "string".to_string(),
+                    custom: None,
+                    items: None,
+                    system: Some("environment".to_string()),
+                },
+                allowed_values: Vec::new(),
+                allowed_options: Vec::new(),
+                cascading_options: Vec::new(),
+                required: false,
+                has_default: false,
+            },
+        );
+
+        assert_eq!(
+            resolve_rich_text_edit_field(&screen, "Acceptance Criteria", "--field").unwrap(),
+            (
+                "customfield_10".to_string(),
+                "Acceptance Criteria".to_string()
+            )
+        );
+        assert_eq!(
+            resolve_rich_text_edit_field(&screen, "customfield_10", "--field").unwrap(),
+            (
+                "customfield_10".to_string(),
+                "Acceptance Criteria".to_string()
+            )
+        );
+        assert_eq!(
+            resolve_rich_text_edit_field(&screen, "Environment", "--field").unwrap(),
+            ("environment".to_string(), "Environment".to_string())
+        );
+
+        let empty = resolve_rich_text_edit_field(&screen, "   ", "--field")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(empty, "--field cannot be empty");
+
+        for desc in ["description", "Description"] {
+            let err = resolve_rich_text_edit_field(&screen, desc, "--field")
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("omit --field"), "{err}");
+        }
+
+        let scalar = resolve_rich_text_edit_field(&screen, "Story Points", "--field")
+            .unwrap_err()
+            .to_string();
+        assert!(scalar.contains("is not a rich-text field"), "{scalar}");
+
+        let unknown = resolve_rich_text_edit_field(&screen, "Nope", "--field")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            unknown.contains("Unknown custom field 'Nope'.")
+                && unknown.contains("Fields on the edit screen:"),
+            "{unknown}"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_rich_text_read_field_handles_names_environment_and_team_managed_projects() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/field"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {
+                    "id": "description",
+                    "name": "Description",
+                    "custom": false,
+                    "schema": {"type": "string", "system": "description"}
+                },
+                {
+                    "id": "environment",
+                    "name": "Environment",
+                    "custom": false,
+                    "schema": {"type": "string", "system": "environment"}
+                },
+                {
+                    "id": "customfield_10",
+                    "name": "Acceptance Criteria",
+                    "custom": true,
+                    "schema": {"type": "string", "custom": CUSTOM_TEXTAREA},
+                    "scope": {"type": "PROJECT", "project": {"id": "10001"}}
+                },
+                {
+                    "id": "customfield_11",
+                    "name": "Acceptance Criteria",
+                    "custom": true,
+                    "schema": {"type": "string", "custom": CUSTOM_TEXTAREA},
+                    "scope": {"type": "PROJECT", "project": {"id": "10002"}}
+                },
+                {
+                    "id": "customfield_20",
+                    "name": "Duplicate Global",
+                    "custom": true,
+                    "schema": {"type": "string", "custom": CUSTOM_TEXTAREA}
+                },
+                {
+                    "id": "customfield_21",
+                    "name": "Duplicate Global",
+                    "custom": true,
+                    "schema": {"type": "string", "custom": CUSTOM_TEXTAREA}
+                },
+                {
+                    "id": "customfield_30",
+                    "name": "Story Points",
+                    "custom": true,
+                    "schema": {"type": "number"}
+                },
+                {
+                    "id": "customfield_40",
+                    "name": "Design Notes",
+                    "custom": true,
+                    "schema": {"type": "string", "custom": CUSTOM_TEXTAREA}
+                }
+            ])))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/proj-1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "key": "PROJ-1",
+                "fields": {
+                    "project": {"id": "10002"},
+                    "environment": {"version": 1, "type": "doc", "content": []},
+                    "customfield_11": {"version": 1, "type": "doc", "content": []},
+                    "customfield_40": null
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "u@t.com", "token").unwrap();
+
+        // Team-managed duplicate field names resolve to the issue's own project.
+        let resolved =
+            resolve_rich_text_read_field(&client, "proj-1", "Acceptance Criteria", "--field")
+                .await
+                .unwrap();
+        assert_eq!(resolved.issue_key, "PROJ-1");
+        assert_eq!(resolved.field_id, "customfield_11");
+        assert!(resolved.value.is_some());
+
+        // Case-insensitive single match and null value.
+        let notes = resolve_rich_text_read_field(&client, "proj-1", "design notes", "--field")
+            .await
+            .unwrap();
+        assert_eq!(notes.field_id, "customfield_40");
+        assert!(notes.value.is_none());
+
+        // System `environment` field.
+        let env_field = resolve_rich_text_read_field(&client, "proj-1", "Environment", "--field")
+            .await
+            .unwrap();
+        assert_eq!(env_field.field_id, "environment");
+
+        // Refusals: empty, description, non-rich-text, unknown, and global ambiguity.
+        assert_eq!(
+            resolve_rich_text_read_field(&client, "proj-1", " ", "--field")
+                .await
+                .unwrap_err()
+                .to_string(),
+            "--field cannot be empty"
+        );
+        assert!(
+            resolve_rich_text_read_field(&client, "proj-1", "Description", "--field")
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("omit --field")
+        );
+        assert!(
+            resolve_rich_text_read_field(&client, "proj-1", "Story Points", "--field")
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("is not a rich-text field")
+        );
+        assert!(
+            resolve_rich_text_read_field(&client, "proj-1", "Missing", "--field")
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("Unknown field `Missing`")
+        );
+        assert!(
+            resolve_rich_text_read_field(&client, "proj-1", "Duplicate Global", "--field")
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("Ambiguous field name `Duplicate Global`")
+        );
     }
 }

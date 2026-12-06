@@ -839,6 +839,12 @@ mod tests {
         let gap = ServerDcGap::RichText;
 
         refused!(s, |c| c.get_issue("PROJ-1"), gap);
+        refused!(
+            s,
+            |c| c.get_issue_raw_fields("PROJ-1", &["environment"]),
+            gap
+        );
+        refused!(s, |c| c.get_issue_field_value("PROJ-1", "environment"), gap);
         refused!(s, |c| c.update_issue("PROJ-1", &body, None), gap);
         refused!(
             s,
@@ -851,6 +857,7 @@ mod tests {
             gap
         );
         refused!(s, |c| c.get_comments("PROJ-1", 1), gap);
+        refused!(s, |c| c.get_comment("PROJ-1", "10"), gap);
         refused!(s, |c| c.get_newest_comments("PROJ-1", 1), gap);
         refused!(s, |c| c.add_comment("PROJ-1", &body, None), gap);
         refused!(

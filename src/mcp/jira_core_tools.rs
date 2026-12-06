@@ -27,6 +27,7 @@ use crate::atlassian::adf_validated::{
 use crate::atlassian::api::AtlassianApi;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::comment_body::{check_comment_body, render_comment_body_jfm};
+use crate::atlassian::convert::adf_to_markdown;
 use crate::atlassian::create::{
     create_planned_jira_issue, plan_create_fields, resolve_create_custom_fields,
     resolve_jira_create, summary_field,
@@ -34,9 +35,10 @@ use crate::atlassian::create::{
 use crate::atlassian::custom_fields::{
     apply_user_field_overrides, check_user_overrides, convert_textarea_string_values,
     ids_to_key_by, names_user_field, on_edit_screen, resolve_custom_fields,
+    resolve_rich_text_read_field,
 };
 use crate::atlassian::document::{issue_to_jfm_document_keyed, opens_frontmatter, strip_bom};
-use crate::atlassian::jira_api::JiraApi;
+use crate::atlassian::jira_api::{jira_content_item, JiraApi};
 use crate::atlassian::jira_bulk::{check_bulk_descriptions, run_bulk_create};
 pub use crate::atlassian::jira_bulk::{BulkIssueSpec, BulkLinkSpec};
 use crate::atlassian::jira_bulk_read::{BulkEntry, BulkOutcome};
@@ -55,7 +57,7 @@ use crate::atlassian::jira_write::{
     compare_description_field, plan_document_fields, DescriptionEffect, FieldPlan, JiraDocument,
 };
 use crate::atlassian::request_url::path_segment;
-use crate::atlassian::section_view::section_document;
+use crate::atlassian::section_view::{section_document, section_document_for, JiraSectionTarget};
 use crate::atlassian::transition_fields::resolve_transition_fields;
 use crate::cli::atlassian::helpers::{create_client, issue_fields_json};
 use crate::cli::atlassian::jira::comment::check_comment_edited;
@@ -97,8 +99,15 @@ pub struct JiraReadParams {
     /// with `fields`. Mirrors `jiraiya jira read --all-fields`.
     #[serde(default)]
     pub all_fields: Option<bool>,
+    /// Rich-text field whose `section` to read instead of the description, by
+    /// field ID (e.g. `customfield_10088`) or display name (e.g.
+    /// `"Acceptance Criteria"`, `"Environment"`). Requires `section`; cannot
+    /// be combined with `fields` or `all_fields`. Omit to read a section of
+    /// the description. Mirrors `jiraiya jira read --field`.
+    #[serde(default)]
+    pub field: Option<String>,
     /// `section`, `level` and `occurrence`: return one section of the
-    /// description. Not with `fields` or `all_fields`.
+    /// description (or of `field`). Not with `fields` or `all_fields`.
     #[serde(flatten)]
     pub section: SectionReadParams,
 }
@@ -597,6 +606,24 @@ pub(crate) fn visibility_change(
     }
 }
 
+/// Parameters for the `jira_comment_read` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct JiraCommentReadParams {
+    /// JIRA issue key (e.g., `PROJ-123`).
+    pub key: String,
+    /// Comment ID to read (e.g., `"10010"`, from `jira_comment` with
+    /// `action = "list"`).
+    pub comment_id: String,
+    /// Output format — `"jfm"` (default) returns JFM markdown; `"adf"` returns
+    /// the raw ADF comment body as JSON. Not `"adf"` when `section` is set.
+    #[serde(default)]
+    pub format: Option<String>,
+    /// `section`, `level` and `occurrence`: return one section of the comment's
+    /// body as a marked `jira-section` document.
+    #[serde(flatten)]
+    pub section: SectionReadParams,
+}
+
 /// Parameters for the `jira_comment_edit` tool.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct JiraCommentEditParams {
@@ -767,21 +794,36 @@ async fn run_jira_read(
 }
 
 /// Fetches a JIRA issue and returns the section `selector` names of its
-/// description, or, when `output_file` is set, writes it there and returns a
-/// YAML summary.
+/// description (or of `field`), or, when `output_file` is set, writes it there
+/// and returns a YAML summary.
 async fn run_jira_read_section(
     client: AtlassianClient,
     instance_url: &str,
     key: &str,
     selector: &SectionSelector,
+    field: Option<&str>,
     output_file: Option<&OutputFile>,
 ) -> Result<String> {
-    client.require_jira_cloud(
-        "Reading one section of a Jira issue's description",
-        ServerDcGap::RichText,
-    )?;
-    let item = JiraApi::new(client).get_content(key).await?;
-    let rendered = section_document(&item, instance_url, selector)?;
+    let rendered = if let Some(field_arg) = field {
+        client.require_jira_cloud(
+            "Reading one section of a Jira rich-text field",
+            ServerDcGap::RichText,
+        )?;
+        let resolved = resolve_rich_text_read_field(&client, key, field_arg, "`field`").await?;
+        let item = jira_content_item(resolved.issue_key, resolved.value);
+        let target = JiraSectionTarget::Field {
+            id: resolved.field_id,
+            name: Some(resolved.field_name),
+        };
+        section_document_for(&item, instance_url, selector, &target)?
+    } else {
+        client.require_jira_cloud(
+            "Reading one section of a Jira issue's description",
+            ServerDcGap::RichText,
+        )?;
+        let item = JiraApi::new(client).get_content(key).await?;
+        section_document(&item, instance_url, selector)?
+    };
     match output_file {
         Some(output) => output.write_yaml(&rendered, ReadFormat::Jfm.label()),
         None => Ok(rendered),
@@ -1898,6 +1940,51 @@ async fn run_jira_comment(
     }
 }
 
+/// Reads a single comment on an issue as JFM markdown, raw ADF JSON, or a
+/// marked `jira-section` document when `selector` is set.
+async fn run_jira_comment_read(
+    client: &AtlassianClient,
+    instance_url: &str,
+    key: &str,
+    comment_id: &str,
+    format: ReadFormat,
+    selector: Option<&SectionSelector>,
+) -> Result<String> {
+    let comment = client.get_comment(key, comment_id).await?;
+    if let Some(selector) = selector {
+        let item = jira_content_item(key.to_string(), comment.body_adf);
+        let target = JiraSectionTarget::Comment {
+            comment_id: comment.id,
+        };
+        return section_document_for(&item, instance_url, selector, &target);
+    }
+    match format {
+        ReadFormat::Jfm => {
+            let mut text = match &comment.body_adf {
+                Some(value) if !value.is_null() => {
+                    let adf: AdfDocument =
+                        serde_json::from_value(value.clone()).with_context(|| {
+                            format!(
+                                "Failed to parse ADF body of comment {} on {key}",
+                                comment.id
+                            )
+                        })?;
+                    adf_to_markdown(&adf)?
+                }
+                _ => String::new(),
+            };
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            Ok(text)
+        }
+        ReadFormat::Adf => {
+            let adf = comment.body_adf.unwrap_or(serde_json::Value::Null);
+            serde_json::to_string_pretty(&adf).context("Failed to serialize ADF JSON")
+        }
+    }
+}
+
 /// Edits an existing comment on an issue, setting its restriction when
 /// `visibility` is given and removing it when `clear_visibility` is set.
 async fn run_jira_comment_edit(
@@ -2001,21 +2088,34 @@ async fn read_issue(params: &JiraReadParams, output_file: Option<&OutputFile>) -
     let format = ReadFormat::parse(params.format.as_deref())?;
     let selection = read_selection(params.fields.as_deref(), params.all_fields.unwrap_or(false))?;
     let section = params.section.selector()?;
+    if params.field.is_some() && section.is_none() {
+        anyhow::bail!(
+            "`field` selects the rich-text field whose `section` to read: pass `section` with it, \
+             or use `fields` to include fields on an issue read"
+        );
+    }
     if section.is_some() {
         if matches!(format, ReadFormat::Adf) {
             anyhow::bail!(SECTION_NOT_ADF);
         }
         if !matches!(selection, FieldSelection::Standard) {
             anyhow::bail!(
-                "`section` reads one section of the description: it cannot be combined with \
-                 `fields` or `all_fields`"
+                "`section` reads one section of the description (or of `field`): it cannot be \
+                 combined with `fields` or `all_fields`"
             );
         }
     }
     let (client, instance_url) = create_client()?;
     if let Some(selector) = section {
-        return run_jira_read_section(client, &instance_url, &params.key, &selector, output_file)
-            .await;
+        return run_jira_read_section(
+            client,
+            &instance_url,
+            &params.key,
+            &selector,
+            params.field.as_deref(),
+            output_file,
+        )
+        .await;
     }
     run_jira_read(
         &client,
@@ -2051,12 +2151,14 @@ impl JiraiyaServer {
                        `[\"Acceptance Criteria\", \"duedate\"]`) and `all_fields: true` \
                        adds every field with a value; with `format = \"adf\"` either returns a \
                        JSON object of the description and each field, keyed by field ID. \
-                       Pass `section` (a heading of the description, with `level`/`occurrence` \
-                       to choose among headings of the same text) to read only that section, \
-                       which costs far fewer tokens: `jira_patch` with the same `section` takes \
-                       it back, edited, as `content` (keep its frontmatter, whose `digest` has \
-                       it refused if the section has changed since), and `jira_write` refuses \
-                       it, since it is not the whole description. \
+                       Pass `section` (a heading of the description, or of `field` when `field` \
+                       names a rich-text field such as `\"Acceptance Criteria\"` or \
+                       `\"Environment\"`, with `level`/`occurrence` to choose among headings of \
+                       the same text) to read only that section, which costs far fewer tokens: \
+                       `jira_patch` with the same `section` (and `field`) takes it back, edited, \
+                       as `content` (keep its frontmatter, whose `digest` has it refused if the \
+                       section has changed since), and `jira_write` refuses it, since it is not \
+                       the whole body. \
                        To read several issues in one call, use `jira_read_many`. \
                        Mirrors `jiraiya jira read`.",
         annotations(
@@ -2117,7 +2219,7 @@ impl JiraiyaServer {
     /// Tool: fetch a JIRA issue into a local file.
     #[tool(
         description = "Fetch a JIRA issue as `jira_read` does (same `key`, `format`, `fields`, \
-                       `all_fields`, `section`, `level` and `occurrence`) and write \
+                       `all_fields`, `field`, `section`, `level` and `occurrence`) and write \
                        it to the local file `output_file` instead of returning it, for an issue too large to return inline. Returns a \
                        short YAML summary (path/bytes/format, with the absolute path written); \
                        the assistant can then read the file with offset/limit. A leading `~` \
@@ -2574,8 +2676,9 @@ impl JiraiyaServer {
                        Management project. `dry_run: true` returns the request without sending \
                        it, with the same warning. \
                        Each listed comment has its author's display name (`author`) and \
-                       account ID (`author_account_id`). To change the text of an existing comment use \
-                       `jira_comment_edit` (it needs the comment id from the `list` output).",
+                       account ID (`author_account_id`). To read one comment or a `section` of it \
+                       use `jira_comment_read`; to edit one section in place use \
+                       `jira_comment_patch`, or `jira_comment_edit` to replace the whole comment.",
         annotations(
             title = "List or add Jira comments",
             read_only_hint = false,
@@ -2616,11 +2719,60 @@ impl JiraiyaServer {
         ))
     }
 
+    /// Tool: read one JIRA comment (or one section of it) as JFM or ADF.
+    #[tool(
+        description = "Read a single JIRA issue comment (`key` + `comment_id`, e.g. `PROJ-123` \
+                       and `\"10010\"` from `jira_comment` with `action = \"list\"`). Returns \
+                       JFM markdown (default — see resource `jiraiya://specs/jfm`) or the raw \
+                       ADF comment body JSON when `format = \"adf\"`. Pass `section` (a heading \
+                       in the comment, with `level`/`occurrence` to choose among equal headings) \
+                       to return only that section as a marked `jira-section` document with a \
+                       `digest`: `jira_comment_patch` with the same `section` takes it back, \
+                       edited, as `content`, while `jira_comment_edit` refuses it so a single \
+                       section cannot overwrite the whole comment. To list all comments on an \
+                       issue or add a new one, use `jira_comment`. Mirrors `jiraiya jira \
+                       comment read`.",
+        annotations(
+            title = "Read Jira comment",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    pub async fn jira_comment_read(
+        &self,
+        Parameters(params): Parameters<JiraCommentReadParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let text = (async {
+            let format = ReadFormat::parse(params.format.as_deref())?;
+            let selector = params.section.selector()?;
+            if selector.is_some() && matches!(format, ReadFormat::Adf) {
+                anyhow::bail!(SECTION_NOT_ADF);
+            }
+            let (client, instance_url) = create_client()?;
+            run_jira_comment_read(
+                &client,
+                &instance_url,
+                &params.key,
+                &params.comment_id,
+                format,
+                selector.as_ref(),
+            )
+            .await
+        })
+        .await
+        .map_err(tool_error)?;
+        Ok(whole_document_result(text))
+    }
+
     /// Tool: edit an existing JIRA comment.
     #[tool(
         description = "Edit an existing JIRA comment (identified by `key` + `comment_id`; get \
                        the id from `jira_comment` with `action = \"list\"`). To add a new comment \
-                       or list comments use `jira_comment` instead. `body` is JFM markdown (see \
+                       or list comments use `jira_comment` instead; to edit one section or \
+                       find/replace text in place without sending the whole comment, use \
+                       `jira_comment_patch`. `body` is JFM markdown (see \
                        resource `jiraiya://specs/jfm`) and replaces the current comment text; \
                        supply it as `body` (inline) OR `body_path` (a filesystem path the server \
                        reads) — not both. \
@@ -3226,6 +3378,7 @@ mod tests {
                     format: None,
                     fields: None,
                     all_fields: None,
+                    field: None,
                     section: SectionReadParams::default(),
                 },
                 output_file: out_path.to_str().unwrap().to_string(),
@@ -3257,6 +3410,7 @@ mod tests {
             format: None,
             fields: None,
             all_fields: None,
+            field: None,
             section: SectionReadParams::default(),
         };
 
@@ -8994,6 +9148,7 @@ mod tests {
                 format: None,
                 fields: None,
                 all_fields: None,
+                field: None,
                 section: SectionReadParams::default(),
             }))
             .await
@@ -12312,5 +12467,88 @@ mod tests {
             .map_or("", |t| t.text.as_str());
         assert!(text.contains("project: PROJ"), "{text}");
         assert!(text.contains("all_allowed: true"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn run_jira_comment_read_and_field_section_handle_edge_cases() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/comment/10010"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "10010",
+                "body": null
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/comment/10011"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "10011",
+                "body": {"type": "doc", "content": "bad"}
+            })))
+            .mount(&server)
+            .await;
+
+        let client = mock_client(&server.uri());
+        let empty_jfm = run_jira_comment_read(
+            &client,
+            &server.uri(),
+            "PROJ-1",
+            "10010",
+            ReadFormat::Jfm,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(empty_jfm, "");
+
+        let empty_adf = run_jira_comment_read(
+            &client,
+            &server.uri(),
+            "PROJ-1",
+            "10010",
+            ReadFormat::Adf,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(empty_adf.trim(), "null");
+
+        let err = run_jira_comment_read(
+            &client,
+            &server.uri(),
+            "PROJ-1",
+            "10011",
+            ReadFormat::Jfm,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Failed to parse ADF body of comment 10011 on PROJ-1"),
+            "{err}"
+        );
+
+        let pat_err = run_jira_read_section(
+            crate::test_support::pat_client(&server.uri()),
+            &server.uri(),
+            "PROJ-1",
+            &SectionSelector {
+                heading: "Install".to_string(),
+                level: None,
+                occurrence: None,
+            },
+            Some("customfield_10088"),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            pat_err
+                .to_string()
+                .contains("not supported on Jira Server/Data Center"),
+            "{pat_err}"
+        );
     }
 }

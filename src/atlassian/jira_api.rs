@@ -1,5 +1,6 @@
 //! JIRA Cloud REST API v3 implementation of [`AtlassianApi`].
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 
@@ -8,6 +9,7 @@ use anyhow::{Context, Result};
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::api::{AtlassianApi, ContentItem, ContentMetadata};
 use crate::atlassian::client::AtlassianClient;
+use crate::atlassian::section_view::JiraSectionTarget;
 
 /// JIRA Cloud REST API v3 backend.
 pub struct JiraApi {
@@ -77,6 +79,158 @@ impl AtlassianApi for JiraApi {
 
     fn backend_name(&self) -> &'static str {
         "jira"
+    }
+}
+
+/// Builds a Jira [`ContentItem`] with empty issue-level metadata, for a
+/// rich-text field or comment whose section read or patch needs only the issue
+/// key and ADF body.
+pub(crate) fn jira_content_item(
+    issue_key: String,
+    body_adf: Option<serde_json::Value>,
+) -> ContentItem {
+    ContentItem {
+        id: issue_key,
+        title: String::new(),
+        body_adf,
+        metadata: ContentMetadata::Jira {
+            status: None,
+            issue_type: None,
+            assignee: None,
+            assignee_account_id: None,
+            reporter: None,
+            reporter_account_id: None,
+            priority: None,
+            labels: Vec::new(),
+            parent: None,
+        },
+    }
+}
+
+/// JIRA Cloud REST API v3 backend for a single rich-text field on an issue.
+pub struct JiraFieldApi {
+    client: AtlassianClient,
+    field_id: String,
+    field_name: String,
+}
+
+impl JiraFieldApi {
+    /// Creates a new backend targeting `field_id` (`field_name`) on an issue.
+    pub fn new(client: AtlassianClient, field_id: String, field_name: String) -> Self {
+        Self {
+            client,
+            field_id,
+            field_name,
+        }
+    }
+}
+
+impl AtlassianApi for JiraFieldApi {
+    fn get_content<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<ContentItem>> + Send + 'a>> {
+        Box::pin(async move {
+            let (canonical_key, value) = self
+                .client
+                .get_issue_field_value(id, &self.field_id)
+                .await?;
+            Ok(jira_content_item(canonical_key, value))
+        })
+    }
+
+    fn update_content<'a>(
+        &'a self,
+        id: &'a str,
+        body_adf: &'a ValidatedAdfDocument,
+        _title: Option<&'a str>,
+        _base_version: Option<u32>,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<u32>>> + Send + 'a>> {
+        Box::pin(async move {
+            let payload =
+                serde_json::to_value(body_adf).context("Failed to serialize ADF document")?;
+            let fields = BTreeMap::from([(self.field_id.clone(), payload)]);
+            self.client
+                .update_issue_with_custom_fields(id, None, None, &fields)
+                .await
+                .with_context(|| {
+                    format!(
+                        "Failed to update field '{}' ({}) on {id}",
+                        self.field_name, self.field_id
+                    )
+                })?;
+            Ok(None)
+        })
+    }
+
+    fn verify_auth<'a>(&'a self) -> Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>> {
+        Box::pin(async move { Ok(self.client.get_myself().await?.display_name) })
+    }
+
+    fn backend_name(&self) -> &'static str {
+        "jira"
+    }
+
+    fn jira_target(&self) -> JiraSectionTarget {
+        JiraSectionTarget::Field {
+            id: self.field_id.clone(),
+            name: Some(self.field_name.clone()),
+        }
+    }
+}
+
+/// JIRA Cloud REST API v3 backend for a single comment on an issue.
+pub struct JiraCommentApi {
+    client: AtlassianClient,
+    comment_id: String,
+}
+
+impl JiraCommentApi {
+    /// Creates a new backend targeting comment `comment_id` on an issue.
+    pub fn new(client: AtlassianClient, comment_id: String) -> Self {
+        Self { client, comment_id }
+    }
+}
+
+impl AtlassianApi for JiraCommentApi {
+    fn get_content<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<ContentItem>> + Send + 'a>> {
+        Box::pin(async move {
+            let comment = self.client.get_comment(id, &self.comment_id).await?;
+            Ok(jira_content_item(id.to_string(), comment.body_adf))
+        })
+    }
+
+    fn update_content<'a>(
+        &'a self,
+        id: &'a str,
+        body_adf: &'a ValidatedAdfDocument,
+        _title: Option<&'a str>,
+        _base_version: Option<u32>,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<u32>>> + Send + 'a>> {
+        Box::pin(async move {
+            self.client
+                .update_comment(id, &self.comment_id, body_adf, None)
+                .await
+                .with_context(|| format!("Failed to update comment {} on {id}", self.comment_id))?;
+            Ok(None)
+        })
+    }
+
+    fn verify_auth<'a>(&'a self) -> Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>> {
+        Box::pin(async move { Ok(self.client.get_myself().await?.display_name) })
+    }
+
+    fn backend_name(&self) -> &'static str {
+        "jira"
+    }
+
+    fn jira_target(&self) -> JiraSectionTarget {
+        JiraSectionTarget::Comment {
+            comment_id: self.comment_id.clone(),
+        }
     }
 }
 
@@ -230,5 +384,114 @@ mod tests {
         let api = JiraApi::new(client);
         let name = api.verify_auth().await.unwrap();
         assert_eq!(name, "Bob");
+    }
+
+    #[tokio::test]
+    async fn jira_field_and_comment_apis_read_and_update_their_targets() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/myself"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "displayName": "Bob",
+                    "accountId": "xyz789"
+                })),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-42"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "key": "PROJ-42",
+                "fields": {
+                    "customfield_10088": {
+                        "version": 1,
+                        "type": "doc",
+                        "content": [{"type": "paragraph", "content": [{"type": "text", "text": "AC"}]}]
+                    }
+                }
+            })))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-42"))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-42/comment/10010"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "10010",
+                "author": {"displayName": "Alice"},
+                "created": "2026-01-01T00:00:00.000+0000",
+                "body": {
+                    "version": 1,
+                    "type": "doc",
+                    "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Note"}]}]
+                }
+            })))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-42/comment/10010",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "10010",
+                    "author": {"displayName": "Alice"},
+                    "created": "2026-01-01T00:00:00.000+0000",
+                    "body": {"version": 1, "type": "doc", "content": []}
+                })),
+            )
+            .mount(&server)
+            .await;
+
+        let client = || AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let field_api = JiraFieldApi::new(
+            client(),
+            "customfield_10088".to_string(),
+            "Acceptance Criteria".to_string(),
+        );
+        assert_eq!(field_api.backend_name(), "jira");
+        assert_eq!(
+            field_api.jira_target(),
+            JiraSectionTarget::Field {
+                id: "customfield_10088".to_string(),
+                name: Some("Acceptance Criteria".to_string()),
+            }
+        );
+        assert_eq!(field_api.verify_auth().await.unwrap(), "Bob");
+        let item = field_api.get_content("PROJ-42").await.unwrap();
+        assert_eq!(item.id, "PROJ-42");
+        assert!(item.body_adf.is_some());
+        let adf = crate::atlassian::adf_validated::ValidatedAdfDocument::empty();
+        assert_eq!(
+            field_api
+                .update_content("PROJ-42", &adf, None, None)
+                .await
+                .unwrap(),
+            None
+        );
+
+        let comment_api = JiraCommentApi::new(client(), "10010".to_string());
+        assert_eq!(comment_api.backend_name(), "jira");
+        assert_eq!(
+            comment_api.jira_target(),
+            JiraSectionTarget::Comment {
+                comment_id: "10010".to_string(),
+            }
+        );
+        assert_eq!(comment_api.verify_auth().await.unwrap(), "Bob");
+        let comment_item = comment_api.get_content("PROJ-42").await.unwrap();
+        assert_eq!(comment_item.id, "PROJ-42");
+        assert!(comment_item.body_adf.is_some());
+        assert_eq!(
+            comment_api
+                .update_content("PROJ-42", &adf, None, None)
+                .await
+                .unwrap(),
+            None
+        );
     }
 }

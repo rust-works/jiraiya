@@ -15865,6 +15865,47 @@ impl AtlassianClient {
             .collect()
     }
 
+    /// Fetches specific raw field values of a JIRA issue by field IDs, along
+    /// with the issue's canonical key.
+    ///
+    /// `GET /rest/api/3/issue/{key}?fields={ids}`.
+    pub async fn get_issue_raw_fields(
+        &self,
+        key: &str,
+        field_ids: &[&str],
+    ) -> Result<(
+        String,
+        std::collections::BTreeMap<String, serde_json::Value>,
+    )> {
+        self.require_jira_cloud("Reading a Jira issue", ServerDcGap::RichText)?;
+        let fields_param = field_ids.join(",");
+        let base = self.issue_url(key)?;
+        let url = reqwest::Url::parse_with_params(&base, &[("fields", fields_param.as_str())])
+            .context("Failed to build JIRA issue URL")?;
+        let response = self
+            .get_json(url.as_str())
+            .await
+            .context("Failed to send request to JIRA API")?;
+        let envelope: JiraIssueEnvelope = Self::parse_json(
+            Self::ensure_success(response).await?,
+            "Failed to parse JIRA issue response",
+        )
+        .await?;
+        Ok((envelope.key, envelope.fields))
+    }
+
+    /// Fetches the raw JSON value of a single field on a JIRA issue, returning
+    /// the issue's canonical key and `None` when the field is absent or `null`.
+    pub async fn get_issue_field_value(
+        &self,
+        key: &str,
+        field_id: &str,
+    ) -> Result<(String, Option<serde_json::Value>)> {
+        let (canonical_key, mut fields) = self.get_issue_raw_fields(key, &[field_id]).await?;
+        let value = fields.remove(field_id).filter(|v| !v.is_null());
+        Ok((canonical_key, value))
+    }
+
     /// Updates a JIRA issue's description and optionally its summary.
     ///
     /// Thin shim over [`Self::update_issue_with_custom_fields`] that sends no
@@ -16693,6 +16734,21 @@ impl AtlassianClient {
             self.issue_url(key)?,
             path_segment("comment ID", comment_id)?
         ))
+    }
+
+    /// Reads a single comment on a JIRA issue.
+    ///
+    /// `GET /rest/api/3/issue/{key}/comment/{id}`.
+    pub async fn get_comment(&self, key: &str, comment_id: &str) -> Result<JiraComment> {
+        self.require_jira_cloud("Reading a Jira comment", ServerDcGap::RichText)?;
+        let url = self.issue_comment_url(key, comment_id)?;
+        let response = self.get_json(&url).await?;
+        let entry: JiraCommentEntry = Self::parse_json(
+            Self::ensure_success(response).await?,
+            "Failed to parse comment response",
+        )
+        .await?;
+        Ok(comment_from_entry(entry))
     }
 
     /// Updates an existing comment on a JIRA issue.

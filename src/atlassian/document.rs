@@ -770,8 +770,9 @@ pub(crate) fn deserialize_id<'de, D: serde::Deserializer<'de>>(
     Ok(deserializer.deserialize_any(IdVisitor)?.unwrap_or_default())
 }
 
-/// Deserializes `parent_id`: a string or an integer, `None` when null.
-fn deserialize_optional_id<'de, D: serde::Deserializer<'de>>(
+/// Deserializes an optional ID (`parent_id`, `comment_id`): a string or an
+/// integer, `None` when null.
+pub(crate) fn deserialize_optional_id<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<String>, D::Error> {
     deserializer.deserialize_any(IdVisitor)
