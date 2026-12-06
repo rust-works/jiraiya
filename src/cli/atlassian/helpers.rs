@@ -16,7 +16,9 @@ use crate::atlassian::auth;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_api::{ConfluenceApi, EDIT_CLI};
 use crate::atlassian::confluence_links::{body_losses, LinkWrite};
-use crate::atlassian::confluence_media::{check_unknown_media, BodyWrite, OnUnknownMedia};
+use crate::atlassian::confluence_media::{
+    check_unknown_media, has_unknown_media, resolve_write_media, BodyWrite, OnUnknownMedia,
+};
 use crate::atlassian::confluence_types::{ConfluenceContentType, PageStatus};
 use crate::atlassian::confluence_write::{
     draft_message_warning, no_new_version_message, plan_page_write, unchanged_edit_message,
@@ -847,13 +849,21 @@ async fn apply_page_edit(
             "quit and write the kept document with `jiraiya confluence write <ID> <FILE> --overwrite-editor-draft`",
         ),
     };
-    check_unknown_media(
-        &validated,
-        BodyWrite::Document,
-        content_type,
-        id,
-        OnUnknownMedia::Refuse(Some(media_hint)),
-    )?;
+    let original_had_unknown = original
+        .body_adf
+        .as_ref()
+        .filter(|value| !value.is_null())
+        .and_then(|value| serde_json::from_value::<AdfDocument>(value.clone()).ok())
+        .is_some_and(|doc| has_unknown_media(&doc));
+    if !untouched && !original_had_unknown {
+        check_unknown_media(
+            &validated,
+            BodyWrite::Document,
+            content_type,
+            id,
+            OnUnknownMedia::Refuse(Some(media_hint)),
+        )?;
+    }
     // The content is read now, as a comment may have been added, or a draft
     // saved, during the edit. What the edit leaves as it was is kept as it is
     // now, so a draft is compared only in what the edit replaces.
@@ -866,17 +876,25 @@ async fn apply_page_edit(
     // added since, which makes no version.
     if let Some(adf) = current.body_adf.as_ref().filter(|_| untouched) {
         validated = body_as_read(adf)?;
-        // It may hold media that the body the editor was given did not.
-        check_unknown_media(
-            &validated,
-            BodyWrite::Document,
-            content_type,
-            id,
-            OnUnknownMedia::Refuse(Some(
-                "quit, read it again, and write what you read with `--unlink-media`",
-            )),
-        )?;
     }
+    let on_unknown = if untouched && !original_had_unknown {
+        OnUnknownMedia::Refuse(Some(
+            "quit, read it again, and write what you read with `--unlink-media`",
+        ))
+    } else {
+        OnUnknownMedia::Refuse(Some(media_hint))
+    };
+    let (media_warnings, rebuilt) = resolve_write_media(
+        api,
+        &current,
+        &validated,
+        BodyWrite::Document,
+        content_type,
+        id,
+        on_unknown,
+    )
+    .await?;
+    plan.warnings.extend(media_warnings);
     plan.warnings.extend(
         check_write_of(
             api,
@@ -892,9 +910,22 @@ async fn apply_page_edit(
     plan.warnings
         .extend(draft_message_warning(api.version_message(), &current));
     print_write_warnings(&plan.warnings);
-    let kept = api
-        .update_content(id, &validated, plan.title.as_deref(), plan.base_version)
-        .await?;
+    let kept = match &rebuilt {
+        Some(rebuilt) => {
+            api.update_rebuilt_content(
+                id,
+                &validated,
+                rebuilt,
+                plan.title.as_deref(),
+                plan.base_version,
+            )
+            .await?
+        }
+        None => {
+            api.update_content(id, &validated, plan.title.as_deref(), plan.base_version)
+                .await?
+        }
+    };
     // The edit said something the content did not, and Confluence stored no
     // change: the document is the only copy of it.
     if let Some(version) = kept {
@@ -1160,6 +1191,10 @@ mod tests {
         kept_version: Option<u32>,
         /// The message each update stores with its version.
         version_message: Option<String>,
+        /// Storage XML returned by `get_storage_body`.
+        storage_body: Option<String>,
+        /// Rebuilt `<ri:attachment>` snippets passed to `update_rebuilt_content`.
+        rebuilt_attachments: std::sync::Mutex<Option<Vec<String>>>,
     }
 
     impl MockApi {
@@ -1188,6 +1223,8 @@ mod tests {
                 editor_draft: None,
                 kept_version: None,
                 version_message: None,
+                storage_body: None,
+                rebuilt_attachments: std::sync::Mutex::new(None),
             }
         }
 
@@ -1214,6 +1251,8 @@ mod tests {
                 editor_draft: None,
                 kept_version: None,
                 version_message: None,
+                storage_body: None,
+                rebuilt_attachments: std::sync::Mutex::new(None),
             }
         }
 
@@ -1276,6 +1315,30 @@ mod tests {
             Box<dyn std::future::Future<Output = Result<Option<EditorDraft>>> + Send + 'a>,
         > {
             Box::pin(async { Ok(self.editor_draft.clone()) })
+        }
+
+        fn get_storage_body<'a>(
+            &'a self,
+            _id: &'a str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<String>>> + Send + 'a>>
+        {
+            Box::pin(async { Ok(self.storage_body.clone()) })
+        }
+
+        fn update_rebuilt_content<'a>(
+            &'a self,
+            _id: &'a str,
+            body_adf: &'a ValidatedAdfDocument,
+            rebuilt: &'a crate::atlassian::confluence_media::RebuiltMedia,
+            _title: Option<&'a str>,
+            base_version: Option<u32>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<u32>>> + Send + 'a>>
+        {
+            *self.update_body.lock().unwrap() = serde_json::to_value(body_adf).ok();
+            *self.update_called.lock().unwrap() = true;
+            *self.update_base_version.lock().unwrap() = base_version;
+            *self.rebuilt_attachments.lock().unwrap() = Some(rebuilt.attachments().to_vec());
+            Box::pin(async { Ok(self.kept_version) })
         }
     }
 
@@ -4114,6 +4177,36 @@ mod tests {
                     "{err}"
                 );
                 assert!(!api.was_update_called());
+            }
+
+            // When storage format holds the original `<ri:attachment>`s, both
+            // title-only and body edits rebuild and keep them (issue #532).
+            api.storage_body = Some(concat!(
+                "<p>See <ac:structured-macro ac:name=\"view-file\"><ac:parameter ac:name=\"name\">",
+                "<ri:attachment ri:filename=\"notes.txt\"><ri:page ri:content-title=\"Specs\" /></ri:attachment>",
+                "</ac:parameter></ac:structured-macro></p>",
+                "<ac:image><ri:attachment ri:filename=\"diagram.png\" /></ac:image>",
+            ).to_string());
+            for edited in [
+                original.replace("title: Test Page", "title: Renamed"),
+                original.replace("See ", "Look at "),
+            ] {
+                *api.update_called.lock().unwrap() = false;
+                *api.rebuilt_attachments.lock().unwrap() = None;
+                apply_page_edit("12345", &api, SITE, &api.content, &edited)
+                    .await
+                    .unwrap();
+                assert!(api.was_update_called());
+                assert_eq!(
+                    api.rebuilt_attachments.lock().unwrap().as_deref(),
+                    Some(
+                        [
+                            "<ri:attachment ri:filename=\"notes.txt\"><ri:page ri:content-title=\"Specs\" /></ri:attachment>".to_string(),
+                            "<ri:attachment ri:filename=\"diagram.png\" />".to_string(),
+                        ]
+                        .as_slice()
+                    )
+                );
             }
         }
     }

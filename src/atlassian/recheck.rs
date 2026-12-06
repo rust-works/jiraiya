@@ -31,6 +31,9 @@ use crate::atlassian::confluence_api::{
     ensure_discardable, AttachmentDeleteTarget, ConfluenceApi, ContentRemoval, HeldContent,
     RemovalSubject,
 };
+use crate::atlassian::confluence_media::{
+    resolve_write_media, BodyWrite, OnUnknownMedia, RebuiltMedia,
+};
 use crate::atlassian::confluence_types::{
     ConfluenceContentType, ContentParent, PageStatus, PageUpdate, VersionRestore,
 };
@@ -70,6 +73,38 @@ pub async fn recheck_write(
 ) -> Result<Vec<String>> {
     let current = reread_for_write(api, read, Replaced::ALL).await?;
     check_write_of(api, &read.id, &current, new_body, on_detach, on_draft).await
+}
+
+/// [`recheck_write`], also re-matching any `id=UNKNOWN_MEDIA_ID` media in
+/// `new_body` against the re-read content's storage format when `on_unknown`
+/// refuses unlinking (rust-works/jiraiya#532).
+pub async fn recheck_write_with_media(
+    api: &dyn AtlassianApi,
+    read: &ContentItem,
+    new_body: &AdfDocument,
+    on_detach: OnDetach,
+    on_draft: OnEditorDraft,
+    on_unknown: OnUnknownMedia,
+) -> Result<(Vec<String>, Option<RebuiltMedia>)> {
+    let current = reread_for_write(api, read, Replaced::ALL).await?;
+    let rebuilt = match &current.metadata {
+        ContentMetadata::Confluence { content_type, .. } => {
+            let (_, rebuilt) = resolve_write_media(
+                api,
+                &current,
+                new_body,
+                BodyWrite::Document,
+                *content_type,
+                &read.id,
+                on_unknown,
+            )
+            .await?;
+            rebuilt
+        }
+        ContentMetadata::Jira { .. } => None,
+    };
+    let warnings = check_write_of(api, &read.id, &current, new_body, on_detach, on_draft).await?;
+    Ok((warnings, rebuilt))
 }
 
 /// Reads again the page or blog post that a write was planned on as `read`.

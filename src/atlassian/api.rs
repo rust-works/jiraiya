@@ -10,6 +10,7 @@ use std::pin::Pin;
 use anyhow::Result;
 
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
+use crate::atlassian::confluence_media::RebuiltMedia;
 use crate::atlassian::confluence_types::{
     ConfluenceComment, ConfluenceContentType, HISTORICAL_STATUS,
 };
@@ -158,6 +159,31 @@ pub trait AtlassianApi: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<Vec<ConfluenceComment>>> + Send + 'a>> {
         Box::pin(async { Ok(Vec::new()) })
     }
+
+    /// Reads the XHTML storage body of content `id`, so a write can rebuild
+    /// unresolved media references (`id=UNKNOWN_MEDIA_ID`) from their original
+    /// `<ri:attachment>` elements (rust-works/jiraiya#532). `None` for a
+    /// backend without storage format (JIRA).
+    fn get_storage_body<'a>(
+        &'a self,
+        _id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<String>>> + Send + 'a>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Updates content `id` like [`Self::update_content`], converting
+    /// `body_adf` to storage format and splicing `rebuilt`'s `<ri:attachment>`
+    /// elements onto its `id=UNKNOWN_MEDIA_ID` slots (rust-works/jiraiya#532).
+    fn update_rebuilt_content<'a>(
+        &'a self,
+        id: &'a str,
+        body_adf: &'a ValidatedAdfDocument,
+        _rebuilt: &'a RebuiltMedia,
+        title: Option<&'a str>,
+        base_version: Option<u32>,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<u32>>> + Send + 'a>> {
+        self.update_content(id, body_adf, title, base_version)
+    }
 }
 
 #[cfg(test)]
@@ -233,5 +259,80 @@ mod tests {
         assert_eq!(item.id, "PROJ-123");
         assert_eq!(item.title, "Fix the bug");
         assert!(item.body_adf.is_none());
+    }
+
+    #[tokio::test]
+    async fn default_storage_and_rebuilt_methods_delegate_cleanly() {
+        struct StubApi;
+        impl AtlassianApi for StubApi {
+            fn get_content<'a>(
+                &'a self,
+                id: &'a str,
+            ) -> Pin<Box<dyn Future<Output = Result<ContentItem>> + Send + 'a>> {
+                Box::pin(async move {
+                    Ok(ContentItem {
+                        id: id.to_string(),
+                        title: "T".to_string(),
+                        body_adf: None,
+                        metadata: ContentMetadata::Jira {
+                            status: None,
+                            issue_type: None,
+                            assignee: None,
+                            assignee_account_id: None,
+                            reporter: None,
+                            reporter_account_id: None,
+                            priority: None,
+                            labels: vec![],
+                            parent: None,
+                        },
+                    })
+                })
+            }
+
+            fn update_content<'a>(
+                &'a self,
+                _id: &'a str,
+                _body_adf: &'a ValidatedAdfDocument,
+                _title: Option<&'a str>,
+                base_version: Option<u32>,
+            ) -> Pin<Box<dyn Future<Output = Result<Option<u32>>> + Send + 'a>> {
+                Box::pin(async move { Ok(base_version) })
+            }
+
+            fn verify_auth<'a>(
+                &'a self,
+            ) -> Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>> {
+                Box::pin(async { Ok("ok".to_string()) })
+            }
+
+            fn backend_name(&self) -> &'static str {
+                "jira"
+            }
+        }
+
+        let api = StubApi;
+        assert!(api.get_storage_body("PROJ-1").await.unwrap().is_none());
+        let doc = crate::atlassian::adf::AdfDocument::new();
+        let rebuilt = crate::atlassian::confluence_media::plan_rebuilt_media(
+            &doc,
+            &doc,
+            "",
+            crate::atlassian::confluence_media::BodyWrite::Document,
+            ConfluenceContentType::Page,
+            "1",
+            None,
+        )
+        .unwrap();
+        let kept = api
+            .update_rebuilt_content(
+                "PROJ-1",
+                &ValidatedAdfDocument::empty(),
+                &rebuilt,
+                None,
+                Some(7),
+            )
+            .await
+            .unwrap();
+        assert_eq!(kept, Some(7));
     }
 }
