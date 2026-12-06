@@ -736,6 +736,16 @@ mod tests {
         let issue = reread_for_write(&api, &read, Replaced::ALL).await.unwrap();
         assert_eq!(issue.title, "S");
         assert_eq!(server.received_requests().await.unwrap().len(), 2);
+        let warnings = recheck_write(
+            &api,
+            &read,
+            &AdfDocument::new(),
+            OnDetach::Refuse(None),
+            OnEditorDraft::Refuse(None),
+        )
+        .await
+        .unwrap();
+        assert!(warnings.is_empty());
     }
 
     /// Page 12345 as read, in `status` at `version`, titled `title` and
