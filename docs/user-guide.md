@@ -1183,6 +1183,7 @@ transition, it does not ask first. The MCP `jira_assign` tool takes `key`,
 
 ```bash
 jiraiya jira transition list PROJ-123
+jiraiya jira transition list PROJ-123 --include-fields   # screen fields, required flags, allowed values
 jiraiya jira transition execute PROJ-123 "In Progress"   # name, any case
 jiraiya jira transition execute PROJ-123 21              # or ID
 jiraiya jira transition execute PROJ-123 Done \
@@ -1190,6 +1191,13 @@ jiraiya jira transition execute PROJ-123 Done \
 jiraiya jira transition execute PROJ-123 Done --comment "Note for admins" \
   --visibility-type role --visibility-value Administrators
 ```
+
+`transition list --include-fields` expands each transition's screen
+(`expand=transitions.fields`) and shows its fields, `required` flags, schema
+types and allowed values (and `operations` and `default_value` in `-o json`,
+`-o yaml` and `-o jsonl`), sorted required-first; transitions without screen
+fields still appear so every available transition stays visible. The MCP
+`jira_transition_list` tool takes `include_fields: true` for the same data.
 
 On an issue of a Service Management project a transition's comment is public,
 and no restriction is known to change that: see [comments on a Service
