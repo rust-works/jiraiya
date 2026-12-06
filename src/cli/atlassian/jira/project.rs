@@ -435,8 +435,12 @@ impl RolesCommand {
     /// Fetches and prints the roles.
     pub async fn execute(self) -> Result<()> {
         let (client, _instance_url) = create_client()?;
+        self.execute_with(&client).await
+    }
+
+    async fn execute_with(&self, client: &AtlassianClient) -> Result<()> {
         run_roles(
-            &client,
+            client,
             self.project.as_deref(),
             self.global,
             &self.output,
@@ -531,8 +535,12 @@ impl RoleCommand {
     /// Fetches and prints the project role and its actors.
     pub async fn execute(self) -> Result<()> {
         let (client, _instance_url) = create_client()?;
+        self.execute_with(&client).await
+    }
+
+    async fn execute_with(&self, client: &AtlassianClient) -> Result<()> {
         run_project_role(
-            &client,
+            client,
             &self.project,
             &self.role,
             self.exclude_inactive,
@@ -1549,5 +1557,70 @@ mod tests {
         assert!(String::from_utf8(csv_out)
             .unwrap()
             .contains("Bot (custom-actor)"));
+    }
+
+    #[tokio::test]
+    async fn role_commands_execute_with_dispatches_through_client() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/project/PROJ/role"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/project/PROJ/role/10002",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": 10002,
+                    "name": "Developers",
+                    "actors": []
+                })),
+            )
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
+        let roles_cmd = RolesCommand {
+            project: Some("PROJ".to_string()),
+            global: false,
+            output: OutputFormat::Json,
+        };
+        assert!(roles_cmd.execute_with(&client).await.is_ok());
+
+        let role_cmd = RoleCommand {
+            project: "PROJ".to_string(),
+            role: "10002".to_string(),
+            exclude_inactive: false,
+            output: OutputFormat::Json,
+        };
+        assert!(role_cmd.execute_with(&client).await.is_ok());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[allow(clippy::await_holding_lock)]
+    async fn project_command_execute_roles_propagates_create_client_error() {
+        let guard = EnvGuard::take();
+        let _home = guard.clear_credentials();
+
+        let roles = ProjectCommand {
+            command: ProjectSubcommands::Roles(RolesCommand {
+                project: Some("PROJ".to_string()),
+                global: false,
+                output: OutputFormat::Json,
+            }),
+        };
+        assert!(roles.execute().await.is_err());
+
+        let role = ProjectCommand {
+            command: ProjectSubcommands::Role(RoleCommand {
+                project: "PROJ".to_string(),
+                role: "10002".to_string(),
+                exclude_inactive: false,
+                output: OutputFormat::Json,
+            }),
+        };
+        assert!(role.execute().await.is_err());
     }
 }

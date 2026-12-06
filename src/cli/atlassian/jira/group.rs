@@ -70,8 +70,12 @@ impl GroupSearchCommand {
     /// Fetches and prints matching groups.
     pub async fn execute(self) -> Result<()> {
         let (client, _instance_url) = create_client()?;
+        self.execute_with(&client).await
+    }
+
+    async fn execute_with(&self, client: &AtlassianClient) -> Result<()> {
         run_group_search(
-            &client,
+            client,
             self.query.as_deref(),
             self.limit,
             &self.output,
@@ -114,9 +118,13 @@ impl GroupMembersCommand {
     /// Fetches and prints the group's members.
     pub async fn execute(self) -> Result<()> {
         let (client, _instance_url) = create_client()?;
+        self.execute_with(&client).await
+    }
+
+    async fn execute_with(&self, client: &AtlassianClient) -> Result<()> {
         let selector = self.selector()?;
         run_group_members(
-            &client,
+            client,
             &selector,
             self.include_inactive,
             self.limit,
@@ -419,5 +427,73 @@ mod tests {
             output: OutputFormat::Table,
         };
         assert!(both.selector().is_err());
+    }
+
+    #[tokio::test]
+    async fn group_commands_execute_with_dispatches_through_client() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/groups/picker"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "total": 0,
+                "groups": []
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/group/member"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "startAt": 0,
+                "maxResults": 50,
+                "total": 0,
+                "isLast": true,
+                "values": []
+            })))
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
+        let search_cmd = GroupSearchCommand {
+            query: None,
+            limit: 50,
+            output: OutputFormat::Json,
+        };
+        assert!(search_cmd.execute_with(&client).await.is_ok());
+
+        let members_cmd = GroupMembersCommand {
+            group: Some("devs".to_string()),
+            group_id: None,
+            include_inactive: false,
+            limit: 50,
+            output: OutputFormat::Json,
+        };
+        assert!(members_cmd.execute_with(&client).await.is_ok());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[allow(clippy::await_holding_lock)]
+    async fn group_command_execute_propagates_create_client_error() {
+        let guard = crate::atlassian::auth::test_util::EnvGuard::take();
+        let _home = guard.clear_credentials();
+
+        let search = GroupCommand {
+            command: GroupSubcommands::Search(GroupSearchCommand {
+                query: None,
+                limit: 50,
+                output: OutputFormat::Json,
+            }),
+        };
+        assert!(search.execute().await.is_err());
+
+        let members = GroupCommand {
+            command: GroupSubcommands::Members(GroupMembersCommand {
+                group: Some("devs".to_string()),
+                group_id: None,
+                include_inactive: false,
+                limit: 50,
+                output: OutputFormat::Json,
+            }),
+        };
+        assert!(members.execute().await.is_err());
     }
 }
