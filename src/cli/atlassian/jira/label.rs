@@ -560,7 +560,7 @@ mod tests {
         assert_eq!(labels_listing(&empty).table_view(), "No labels found.\n");
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn list_execute_drives_create_client_and_outputs() {
         use crate::test_support::atlassian_env::AtlassianEnvGuard;
         let server = wiremock::MockServer::start().await;

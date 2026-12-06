@@ -172,7 +172,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn pick_execute_drives_create_client_and_outputs() {
         use crate::test_support::atlassian_env::AtlassianEnvGuard;
         let server = wiremock::MockServer::start().await;
@@ -197,14 +197,17 @@ mod tests {
             .await;
 
         let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
-        PickCommand {
-            query: Some("login".to_string()),
-            jql: None,
-            exclude_issue: None,
-            project: None,
-            no_subtasks: false,
-            no_subtask_parent: false,
-            output: OutputFormat::Table,
+        crate::cli::atlassian::jira::JiraCommand {
+            command: crate::cli::atlassian::jira::JiraSubcommands::Pick(PickCommand {
+                query: Some("login".to_string()),
+                jql: None,
+                exclude_issue: None,
+                project: None,
+                no_subtasks: false,
+                no_subtask_parent: false,
+                output: OutputFormat::Table,
+            }),
+            instance: Default::default(),
         }
         .execute()
         .await

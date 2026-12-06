@@ -94,8 +94,8 @@ fn item_definition<'a>(schema: &'a JsonObject, param: &str) -> Option<&'a str> {
 pub fn kind_of(tool: &str, param: &str) -> Option<RefKind> {
     if tool.starts_with("jira_") {
         return match param {
-            "key" | "keys" | "issue" | "issue_keys" | "parent" | "child" | "inward" | "outward"
-            | "before" | "after" => Some(RefKind::Issue),
+            "key" | "keys" | "issue" | "issue_keys" | "current_issue_key" | "parent" | "child"
+            | "inward" | "outward" | "before" | "after" => Some(RefKind::Issue),
             "board_id" => Some(RefKind::Board),
             "sprint_id" => Some(RefKind::Sprint),
             "filter_id" => Some(RefKind::Filter),
@@ -674,5 +674,29 @@ mod tests {
             "{message}"
         );
         assert!(message.contains("names no page ID"), "{message}");
+    }
+
+    #[test]
+    fn jira_pick_resolves_current_issue_key_and_project_urls() {
+        assert_eq!(
+            kind_of("jira_pick", "current_issue_key"),
+            Some(RefKind::Issue)
+        );
+        assert_eq!(kind_of("jira_pick", "project"), Some(RefKind::Project));
+
+        let schema = JsonObject::new();
+        let mut arguments = object(json!({
+            "current_issue_key": "https://example.atlassian.net/browse/PROJ-42",
+            "project": "https://example.atlassian.net/jira/software/projects/PROJ/boards/1",
+        }));
+        let urls = resolve_arguments("jira_pick", &schema, Some(&mut arguments)).unwrap();
+        assert_eq!(
+            Value::Object(arguments),
+            json!({
+                "current_issue_key": "PROJ-42",
+                "project": "PROJ",
+            })
+        );
+        assert_eq!(urls.len(), 2);
     }
 }

@@ -302,7 +302,7 @@ running. The URL is printed to standard output instead:
 
 Commands fetch as many pages of results as `--limit` needs. `--limit 0` fetches
 everything. When `search`, `jira search`, `jira board list`, `jira board issues`,
-`jira sprint list`, `jira sprint issues`, `jira project list`,
+`jira sprint list`, `jira sprint issues`, `jira project list`, `jira label list`,
 `confluence search`, `confluence group search` or `confluence property list` stops at the limit with more
 results left, the table ends with a line saying so, and YAML or JSON output has
 `has_more: true`.
@@ -313,7 +313,7 @@ results left, the table ends with a line saying so, and YAML or JSON output has
 | `jira search`, `jira board list`, `jira board issues`, `jira board backlog`         | 50                |
 | `jira sprint list`, `jira sprint issues`, `jira project list`, `jira worklog list`  | 50                |
 | `jira changelog` (entries per issue)                                                | 50                |
-| `jira filter list`, `jira dashboard list`, `jira epic progress`                     | 50                |
+| `jira filter list`, `jira dashboard list`, `jira epic progress`, `jira label list`  | 50                |
 | `jira group search`, `jira group members`                                           | 50                |
 | `jira comment list`                                                                 | 0 (everything)    |
 | `jira user search`, `jira user assignable`                                          | 25                |

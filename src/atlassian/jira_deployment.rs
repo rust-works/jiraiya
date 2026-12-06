@@ -905,6 +905,12 @@ mod tests {
             ),
             gap
         );
+        refused!(s, |c| c.list_labels(None, 50), gap);
+        refused!(
+            s,
+            |c| c.pick_issues(&crate::atlassian::jira_picker::IssuePickerOptions::default()),
+            gap
+        );
         refused!(s, |c| c.get_field_options("customfield_10010", None), gap);
         refused!(
             s,
