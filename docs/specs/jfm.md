@@ -874,7 +874,8 @@ field of the whole site, or of the same team-managed project), whether or not
 the issue holds it. Keyed by name, a create from the document could put the
 value into that other field. To tell, such a read also reads the site's field
 list; when it cannot, it warns and keys by name. An option reads as its
-value, a user as their display name and account ID (below), an issue (an
+value (a cascading select with a child as `{value, child}`), a user as their
+display name and account ID (below), an issue (an
 issue-link field) as its key, and each component or version in a list as its
 name (below). The parent is always read, as the `parent` frontmatter key, and
 never appears in `custom_fields:`.
@@ -938,8 +939,8 @@ request to quote it:
 
 - components, versions and version pickers: a name, an ID, or a mapping's
   `name` or `id`;
-- options, radio buttons, labels and other lists of strings;
-- text fields;
+- options, cascading selects, radio buttons, labels and other lists of strings;
+- text fields and time tracking estimates;
 - the `key` or `id` of a parent or issue-link mapping.
 
 This holds in a document's `custom_fields:`, in the MCP field maps
@@ -1292,9 +1293,16 @@ name or ID:
 Each is reported with a warning. A changed
 `custom_fields` value for a field that is not on the edit screen, or whose type a
 document cannot express (comments, worklogs, attachments, issue links, the
-assignee or reporter under `custom_fields:`, time tracking and similar), is
+assignee or reporter under `custom_fields:`, and similar), is
 skipped with a warning. An unknown field name is
-an error.
+an error. Time tracking estimates (`{originalEstimate, remainingEstimate}`, or
+snake_case), cascading selects (a parent value, `{value, child}`,
+`{value, child: {value}}`, or option IDs) and the Sprint field (a positive
+numeric sprint ID, or a read sprint list holding an active or future sprint;
+`null` or `[]` clears it) can all be set from a document, `--set-field` and MCP
+field maps. On a create or clone, a time tracking entry with only read-only
+`timeSpent` is omitted, and a sprint list holding only closed sprints is skipped
+with a warning.
 
 Values are checked before anything is sent, so a dry run fails where the write
 would. A label must not be empty or contain whitespace. A changed `priority`
