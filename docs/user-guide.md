@@ -2078,6 +2078,10 @@ jiraiya jira component delete 10000 --move-issues-to 10001
 
 jiraiya jira version list --project PROJ --unreleased      # also --released, --archived, --unarchived
 jiraiya jira version show 10000                            # with its issue counts
+jiraiya jira version related-work 10000                    # linked docs, designs, issues (Cloud)
+jiraiya jira version release-notes 10000                   # JFM release notes grouped by issue type
+jiraiya jira version release-notes 10000 --group-by status --resolved-only --out-file release.md
+jiraiya jira version release-notes 10000 | jiraiya confluence create --space DOCS --title "Release 1.0.0"
 jiraiya jira version create --project PROJ --name 1.0.0 --release-date 2027-02-01
 jiraiya jira version edit 10000 --start-date 2027-01-04 --description "First release"
 jiraiya jira version edit 10000 --clear-release-date       # also --clear-start-date
@@ -2127,7 +2131,17 @@ command fails and says so.
 `version show` lists how many issues have the version in Fix versions
 (`fixed`), in Affects versions (`affected`) and in version-picker custom fields
 (`in_custom_fields`, then one line per field), and how many of the version's
-issues are unresolved. `version release` counts the unresolved issues first:
+issues are unresolved. `version related-work` lists the related work links
+attached to a Jira Cloud version (documentation, designs, linked issues).
+`version release-notes` fetches the version, its issues (`fixVersion =
+VERSION_ID ORDER BY key ASC`) and its related work, and renders JFM markdown
+release notes ready to read, save (`--out-file`) or pipe into `confluence
+create`. Pass `--group-by type|status|priority|none` to choose the section
+grouping (default `type`), `--resolved-only` to include only resolved issues,
+`--no-related-work` to skip the `/relatedwork` request, `--limit N` to cap the
+number of issues (`0` for all), and `--format jfm|yaml|json` for structured
+output alongside the rendered markdown. Both `related-work` and `release-notes`
+are Jira Cloud only. `version release` counts the unresolved issues first:
 `--move-unfixed-issues-to VERSION_ID` moves them to another version as part of
 the release, `--require-resolved` refuses the release and changes nothing while
 any remain, and without either the command releases the version and warns on
@@ -2466,7 +2480,7 @@ These commands, and their MCP tools, work with a personal access token:
 | Attachments             | `attachment list/upload/download/delete`                                                                                                                                                       |
 | Projects and fields     | `project list`, `project read`, `project issue-types`, `project statuses`, `project create-meta`, `field list`, `priority list` (`--project` needs Data Center 9 or later), `resolution list`  |
 | JQL                     | `jql fields`, `jql functions`, `jql suggest`                                                                                                                                                   |
-| Versions and components | every `version` and `component` command                                                                                                                                                        |
+| Versions and components | `version` (`list`, `show`, `create`, `edit`, `release`, `unrelease`, `archive`, `unarchive`, `rename`, `merge`, `delete`) and every `component` command                                        |
 | Boards and sprints      | every `board`, `sprint`, `backlog` and `rank` command (agile 1.0)                                                                                                                              |
 | Filters                 | `filter show/create/update/delete` without shares or editors, `filter list --favourite`, `filter favourite/unfavourite`, `filter share list/add/remove` (and `--edit`), `filter share default` |
 | Other                   | `auth status`                                                                                                                                                                                  |
@@ -2490,7 +2504,8 @@ These are refused until each gets its Server/Data Center form:
   `filter list --mine` (Server and Data Center list only favourite filters:
   use `--favourite`), `dashboard` (`list`, `show` and `gadgets`), `group`
   (`search` and `members`), `project roles` and `project role`, `workflow`
-  (`list` and `show`), `screen` (`list` and `show`), `move` and every
+  (`list` and `show`), `screen` (`list` and `show`), `version related-work`,
+  `version release-notes`, `move` and every
   `bulk` command (the bulk endpoints are
   Cloud-only, even when the issues are picked with `--jql`).
 - **A field only Cloud lets an edit set**: `link parent`.
