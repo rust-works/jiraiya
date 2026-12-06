@@ -187,6 +187,7 @@ mod tests {
             name: name.to_string(),
             to_status: None,
             has_screen,
+            fields: vec![],
         }
     }
 

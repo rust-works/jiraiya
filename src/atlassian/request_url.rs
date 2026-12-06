@@ -508,6 +508,11 @@ mod builder_tests {
         );
         sends!(
             s,
+            c.get_transitions_with_screen_fields(RAW),
+            format!("GET {issue}/transitions?expand=transitions.fields")
+        );
+        sends!(
+            s,
             c.do_transition(RAW, "1"),
             format!("POST {issue}/transitions")
         );
@@ -646,6 +651,7 @@ mod builder_tests {
             );
             rejects!(s, bad, c.get_transitions(bad));
             rejects!(s, bad, c.get_transitions_with_fields(bad));
+            rejects!(s, bad, c.get_transitions_with_screen_fields(bad));
             rejects!(s, bad, c.do_transition(bad, "1"));
             rejects!(s, bad, c.get_issue_links(bad));
             rejects!(s, bad, c.get_remote_issue_links(bad));

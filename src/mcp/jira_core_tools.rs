@@ -469,6 +469,11 @@ pub struct JiraTransitionParams {
 pub struct JiraTransitionListParams {
     /// JIRA issue key (e.g., `PROJ-123`).
     pub key: String,
+    /// If true, include each transition's screen fields (`field_id`, `name`,
+    /// `required`, `schema_type`, `operations`, `allowed_values`,
+    /// `default_value`) via `expand=transitions.fields`. Defaults to `false`.
+    #[serde(default)]
+    pub include_fields: bool,
 }
 
 /// Parameters for the `jira_comment` tool.
@@ -1757,8 +1762,16 @@ async fn run_jira_permissions(
 }
 
 /// Lists available transitions for an issue and returns them as YAML.
-async fn run_jira_transition_list(client: &AtlassianClient, key: &str) -> Result<String> {
-    let transitions = client.get_transitions(key).await?;
+async fn run_jira_transition_list(
+    client: &AtlassianClient,
+    key: &str,
+    include_fields: bool,
+) -> Result<String> {
+    let transitions = if include_fields {
+        client.get_transitions_with_screen_fields(key).await?
+    } else {
+        client.get_transitions(key).await?
+    };
     yaml_result(&transitions)
 }
 
@@ -2629,6 +2642,9 @@ impl JiraiyaServer {
     #[tool(
         description = "List the workflow transitions available from a JIRA issue's current status. \
                        Returns YAML with `{id, name, to_status, has_screen}` for each transition. \
+                       Pass `include_fields = true` to expand each transition's screen fields \
+                       (`field_id`, `name`, `required`, `schema_type`, `operations`, \
+                       `allowed_values`, `default_value`) sorted required-first. \
                        Faster and lighter than `jira_read` when you only need the transition ids \
                        and names to feed into `jira_transition`. Equivalent to `jira_transition` \
                        with `list = true`, but exposed as a single-purpose tool for discoverability.",
@@ -2645,7 +2661,7 @@ impl JiraiyaServer {
         Parameters(params): Parameters<JiraTransitionListParams>,
     ) -> Result<CallToolResult, McpError> {
         let (client, _instance_url) = create_client().map_err(tool_error)?;
-        let text = run_jira_transition_list(&client, &params.key)
+        let text = run_jira_transition_list(&client, &params.key, params.include_fields)
             .await
             .map_err(tool_error)?;
         ok_text(text)
@@ -8453,13 +8469,62 @@ mod tests {
         .await;
 
         let client = mock_client(&server.uri());
-        let yaml = run_jira_transition_list(&client, "PROJ-1").await.unwrap();
+        let yaml = run_jira_transition_list(&client, "PROJ-1", false)
+            .await
+            .unwrap();
         assert!(yaml.contains("In Progress"));
         assert!(yaml.contains("Done"));
         assert!(yaml.contains("to_status:"));
         assert!(yaml.contains("category: indeterminate"));
         assert!(yaml.contains("category: done"));
         assert!(yaml.contains("has_screen: false"));
+        assert!(!yaml.contains("fields:"));
+    }
+
+    #[tokio::test]
+    async fn run_jira_transition_list_include_fields() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/transitions"))
+            .and(query_param("expand", "transitions.fields"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "transitions": [
+                    {
+                        "id": "11",
+                        "name": "In Progress",
+                        "hasScreen": false
+                    },
+                    {
+                        "id": "21",
+                        "name": "Done",
+                        "hasScreen": true,
+                        "fields": {
+                            "resolution": {
+                                "name": "Resolution",
+                                "required": true,
+                                "schema": {"type": "resolution"},
+                                "operations": ["set"],
+                                "allowedValues": [
+                                    {"id": "10000", "name": "Done"},
+                                    {"id": "10001", "name": "Won't Do"}
+                                ]
+                            }
+                        }
+                    }
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = mock_client(&server.uri());
+        let yaml = run_jira_transition_list(&client, "PROJ-1", true)
+            .await
+            .unwrap();
+        assert!(yaml.contains("field_id: resolution"), "{yaml}");
+        assert!(yaml.contains("required: true"), "{yaml}");
+        assert!(yaml.contains("value: Done"), "{yaml}");
+        assert!(yaml.contains("Won't Do"), "{yaml}");
     }
 
     #[tokio::test]
@@ -8472,7 +8537,7 @@ mod tests {
             .await;
 
         let client = mock_client(&server.uri());
-        let err = run_jira_transition_list(&client, "NOPE-1")
+        let err = run_jira_transition_list(&client, "NOPE-1", false)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("404"));
@@ -8484,7 +8549,9 @@ mod tests {
         mount_transitions(&server, "PROJ-1", serde_json::json!({"transitions": []})).await;
 
         let client = mock_client(&server.uri());
-        let yaml = run_jira_transition_list(&client, "PROJ-1").await.unwrap();
+        let yaml = run_jira_transition_list(&client, "PROJ-1", false)
+            .await
+            .unwrap();
         assert_eq!(yaml, "[]\n");
     }
 
@@ -8496,6 +8563,7 @@ mod tests {
             name: name.to_string(),
             to_status: None,
             has_screen: None,
+            fields: vec![],
         }
     }
 
