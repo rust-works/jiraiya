@@ -62,6 +62,7 @@ pub mod jira_dashboard;
 pub mod jira_deployment;
 pub mod jira_filter;
 pub mod jira_filter_share;
+pub mod jira_group_role;
 pub mod jira_hierarchy;
 pub mod jira_label;
 pub mod jira_marks;

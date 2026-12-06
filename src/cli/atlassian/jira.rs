@@ -18,6 +18,7 @@ pub(crate) mod edit;
 pub(crate) mod edit_meta;
 pub(crate) mod field;
 pub(crate) mod filter;
+pub(crate) mod group;
 pub(crate) mod jql;
 pub(crate) mod label;
 pub(crate) mod link;
@@ -237,6 +238,8 @@ pub enum JiraSubcommands {
     Worklog(worklog::WorklogCommand),
     /// JIRA user operations (search by name or email).
     User(user::UserCommand),
+    /// Lists and searches JIRA Cloud groups and their members.
+    Group(group::GroupCommand),
     /// Manages JIRA project versions (release versions).
     Version(version::VersionCommand),
     /// Manages JIRA project components.
@@ -287,6 +290,7 @@ impl JiraCommand {
             JiraSubcommands::Vote(cmd) => cmd.execute().await,
             JiraSubcommands::Worklog(cmd) => cmd.execute().await,
             JiraSubcommands::User(cmd) => cmd.execute().await,
+            JiraSubcommands::Group(cmd) => cmd.execute().await,
             JiraSubcommands::Version(cmd) => cmd.execute().await,
             JiraSubcommands::Component(cmd) => cmd.execute().await,
             JiraSubcommands::Filter(cmd) => cmd.execute().await,

@@ -311,7 +311,7 @@ results left, the table ends with a line saying so, and YAML or JSON output has
 | `jira search`, `jira board list`, `jira board issues`, `jira board backlog`         | 50                |
 | `jira sprint list`, `jira sprint issues`, `jira project list`, `jira worklog list`  | 50                |
 | `jira changelog` (entries per issue)                                                | 50                |
-| `jira filter list`, `jira dashboard list`                                           | 50                |
+| `jira filter list`, `jira dashboard list`, `jira group search`, `jira group members` | 50                |
 | `jira comment list`                                                                 | 0 (everything)    |
 | `jira user search`, `jira user assignable`                                          | 25                |
 | `confluence search`, `confluence user search`, `confluence group search`            | 25                |
@@ -1687,6 +1687,9 @@ jiraiya jira project read PROJ
 jiraiya jira project issue-types PROJ
 jiraiya jira project statuses PROJ
 jiraiya jira project create-meta --project PROJ --issue-type Task
+jiraiya jira project roles PROJ
+jiraiya jira project roles --global
+jiraiya jira project role PROJ Developers
 ```
 
 - `list --query TEXT` keeps the projects whose key or name contains the text,
@@ -1710,6 +1713,13 @@ jiraiya jira project create-meta --project PROJ --issue-type Task
   before `jira create` when a project requires custom fields. The issue type
   name is case-sensitive; one the project does not have fails and lists the
   ones it has.
+- `roles` lists the roles available in a project (each role's numeric ID and
+  name), or all global project roles across the site with `--global` (requires
+  the *Administer Jira* global permission). Jira Cloud only.
+- `role` shows one project role's metadata and actors (users and groups) in a
+  project; `ROLE` accepts either a numeric role ID or a role name (matched
+  ignoring case). Pass `--exclude-inactive` to omit inactive user accounts.
+  Jira Cloud only.
 - On Jira Server and Data Center, `issue-types` and `create-meta` need Jira 8.4
   or later, which added the per-project create-screen endpoints.
 
@@ -2196,6 +2206,25 @@ among the users who can be assigned the issue on `jira write`, and among those
 who can be assigned issues in the project on `jira create`. An email matches only
 where Jira shows it to you; for a user who hides theirs, give the account ID in
 `assignee_account_id:`.
+
+### Groups
+
+```bash
+jiraiya jira group search                      # list groups (up to --limit)
+jiraiya jira group search --query dev          # substring match, ignoring case
+jiraiya jira group members developers          # members of a group by name
+jiraiya jira group members --group-id GROUP_ID --include-inactive
+```
+
+- `group search` lists or searches Jira Cloud groups by substring, returning
+  each group's name and immutable `group_id` (usable with comment/worklog
+  `--visibility-type group`, `jira notify --group`, and filter shares).
+  `--limit 0` requests up to Jira's picker cap of 1000 groups.
+- `group members` lists the users in a group, selected by name or `--group-id`,
+  with pagination (`--limit 0` fetches all pages). Pass `--include-inactive` to
+  include deactivated accounts. Requires the *Administer Jira* global
+  permission.
+- Both commands are Jira Cloud only.
 [`jira assign`](#assigning-issues) resolves a name the same way. Since that list
 leaves out app accounts, a name that matches no one in it is looked up as
 `user search` does (among its first thousand users), each active account it

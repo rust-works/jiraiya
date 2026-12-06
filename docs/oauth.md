@@ -345,8 +345,10 @@ only read, because that is the scope Atlassian's description gives them. The
 default set includes these:
 
 - `manage:jira-configuration`: `GET /rest/api/3/priority/search` (`jira
-  priority list`) and `GET /rest/api/3/field/{fieldId}/context` with its
-  `/option` listing (`jira field options`);
+  priority list`), `GET /rest/api/3/field/{fieldId}/context` with its
+  `/option` listing (`jira field options`), `GET /rest/api/3/group/member`
+  (`jira group members`), and `GET /rest/api/3/role` (`jira project roles
+  --global`);
 - `manage:jira-project`: creating, changing, merging and deleting project
   components and versions, and setting or deleting project entity properties
   (`jira property set|delete --project`). These are writes, but a token with it

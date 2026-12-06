@@ -52,6 +52,8 @@ jira-platform	DELETE	/rest/api/3/filter/{id}/favourite	write:jira-work	spec
 jira-platform	GET	/rest/api/3/filter/{id}/permission	read:jira-work	spec
 jira-platform	POST	/rest/api/3/filter/{id}/permission	write:jira-work	spec
 jira-platform	DELETE	/rest/api/3/filter/{id}/permission/{permissionId}	write:jira-work	spec
+jira-platform	GET	/rest/api/3/group/member	manage:jira-configuration	spec
+jira-platform	GET	/rest/api/3/groups/picker	read:jira-user	spec
 jira-platform	POST	/rest/api/3/issue	write:jira-work	spec
 jira-platform	POST	/rest/api/3/issue/bulkfetch	read:jira-work	spec
 jira-platform	GET	/rest/api/3/issue/createmeta/{projectIdOrKey}/issuetypes	read:jira-work	spec
@@ -106,9 +108,12 @@ jira-platform	GET	/rest/api/3/project/{projectIdOrKey}/properties	read:jira-work
 jira-platform	GET	/rest/api/3/project/{projectIdOrKey}/properties/{propertyKey}	read:jira-work	spec
 jira-platform	PUT	/rest/api/3/project/{projectIdOrKey}/properties/{propertyKey}	manage:jira-project	spec
 jira-platform	DELETE	/rest/api/3/project/{projectIdOrKey}/properties/{propertyKey}	manage:jira-project	spec
+jira-platform	GET	/rest/api/3/project/{projectIdOrKey}/role	read:jira-work	spec
+jira-platform	GET	/rest/api/3/project/{projectIdOrKey}/role/{id}	read:jira-work	spec
 jira-platform	GET	/rest/api/3/project/{projectIdOrKey}/statuses	read:jira-work	spec
 jira-platform	GET	/rest/api/3/project/{projectIdOrKey}/versions	read:jira-work	spec
 jira-platform	GET	/rest/api/3/resolution/search	read:jira-work	spec
+jira-platform	GET	/rest/api/3/role	manage:jira-configuration	spec
 jira-platform	POST	/rest/api/3/search/approximate-count	read:jira-work	spec
 jira-platform	POST	/rest/api/3/search/jql	read:jira-work	spec
 jira-platform	GET	/rest/api/3/status	read:jira-work	spec

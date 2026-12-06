@@ -3236,6 +3236,8 @@ async fn toolsets_and_tool_lists_filter_the_list_and_the_calls() -> Result<()> {
         names,
         [
             "atlassian_convert",
+            "jira_group_members",
+            "jira_group_search",
             "jira_user_assignable",
             "jira_user_search"
         ]
@@ -4298,5 +4300,115 @@ async fn confluence_delete_recursive_dry_run_and_confirmed_over_mcp() -> Result<
         deletes,
         ["/wiki/api/v2/pages/200", "/wiki/api/v2/pages/100"]
     );
+    Ok(())
+}
+
+/// Drives `jira_group_search`, `jira_group_members`, `jira_project_roles` (with
+/// a pasted project URL) and `jira_project_role_get` end-to-end through the
+/// real MCP transport.
+#[tokio::test]
+async fn jira_group_role_tools_round_trip_through_wiremock() -> Result<()> {
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/rest/api/3/groups/picker"))
+        .and(query_param("query", "dev"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "total": 1,
+            "groups": [{ "name": "developers", "groupId": "grp-1" }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/rest/api/3/group/member"))
+        .and(query_param("groupname", "developers"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "startAt": 0,
+            "maxResults": 50,
+            "total": 1,
+            "isLast": true,
+            "values": [{
+                "accountId": "acc-1",
+                "displayName": "Alice",
+                "active": true
+            }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/rest/api/3/project/PROJ/role"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "Developers": "https://example.atlassian.net/rest/api/3/project/10000/role/10002"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/rest/api/3/project/PROJ/role/10002"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": 10002,
+            "name": "Developers",
+            "actors": [{
+                "displayName": "Alice",
+                "type": "atlassian-user-role-actor",
+                "actorUser": { "accountId": "acc-1" }
+            }]
+        })))
+        .mount(&server)
+        .await;
+
+    let uri = server.uri();
+    let pasted_project = format!("{uri}/jira/software/projects/PROJ/boards");
+    let calls = [
+        ("jira_group_search", serde_json::json!({"query": "dev"})),
+        (
+            "jira_group_members",
+            serde_json::json!({"group": "developers"}),
+        ),
+        (
+            "jira_project_roles",
+            serde_json::json!({"project": pasted_project}),
+        ),
+        (
+            "jira_project_role_get",
+            serde_json::json!({"project": "PROJ", "role": "developers"}),
+        ),
+    ];
+    let (results, _stderr) = run_mcp(
+        None,
+        None,
+        &[
+            ("ATLASSIAN_INSTANCE_URL", &uri),
+            ("ATLASSIAN_EMAIL", "user@example.com"),
+            ("ATLASSIAN_API_TOKEN", "test-token"),
+        ],
+        &calls,
+    )
+    .await?;
+
+    assert_ne!(results[0]["isError"], true, "{:?}", results[0]);
+    let groups: serde_norway::Value =
+        serde_norway::from_str(results[0]["content"][0]["text"].as_str().unwrap())?;
+    assert_eq!(groups["total"].as_u64(), Some(1));
+    assert_eq!(groups["groups"][0]["name"].as_str(), Some("developers"));
+
+    assert_ne!(results[1]["isError"], true, "{:?}", results[1]);
+    let members: serde_norway::Value =
+        serde_norway::from_str(results[1]["content"][0]["text"].as_str().unwrap())?;
+    assert_eq!(members["total"].as_u64(), Some(1));
+    assert_eq!(members["members"][0]["account_id"].as_str(), Some("acc-1"));
+
+    assert_ne!(results[2]["isError"], true, "{:?}", results[2]);
+    let roles: serde_norway::Value =
+        serde_norway::from_str(results[2]["content"][0]["text"].as_str().unwrap())?;
+    assert_eq!(roles["total"].as_u64(), Some(1));
+    assert_eq!(roles["roles"][0]["name"].as_str(), Some("Developers"));
+
+    assert_ne!(results[3]["isError"], true, "{:?}", results[3]);
+    let role: serde_norway::Value =
+        serde_norway::from_str(results[3]["content"][0]["text"].as_str().unwrap())?;
+    assert_eq!(role["id"].as_u64(), Some(10002));
+    assert_eq!(role["actors"][0]["account_id"].as_str(), Some("acc-1"));
     Ok(())
 }

@@ -1,14 +1,22 @@
 //! CLI commands for JIRA projects: listing them, and reading one project's
 //! details, issue types, statuses and create screen.
 
-use anyhow::Result;
+use std::io::{self, Write};
+
+use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
 
 use crate::atlassian::client::AtlassianClient;
+use crate::atlassian::jira_group_role::{
+    JiraGlobalRoleList, JiraProjectRole, JiraProjectRoleList, JiraRoleActor,
+};
 use crate::atlassian::jira_types::{
     CreateMeta, JiraIssueType, JiraIssueTypeStatuses, JiraProjectDetails, JiraProjectList,
 };
-use crate::cli::atlassian::format::{print_listing, Cell, Column, Listing, OutputFormat, Table};
+use crate::cli::atlassian::format::{
+    print_listing, write_items_jsonl, write_listing, write_scalar_jsonl, Cell, Column,
+    JsonlSerialize, Listing, OutputFormat, Table,
+};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
 use crate::utils::terminal;
@@ -38,6 +46,18 @@ pub enum ProjectSubcommands {
     /// the pre-flight alternative to attempting a create and recovering from the
     /// HTTP 400.
     CreateMeta(CreateMetaCommand),
+    /// Lists a project's roles or all global project roles (mirrors the `jira_project_roles` MCP tool).
+    ///
+    /// Pass a project key/URL to list the roles available in that project, or
+    /// `--global` to list all global project role definitions (requires the
+    /// Administer Jira global permission). Jira Cloud only.
+    Roles(RolesCommand),
+    /// Shows a project role's details and actors (mirrors the `jira_project_role_get` MCP tool).
+    ///
+    /// ROLE may be a numeric role ID or a role name (matched ignoring case).
+    /// Lists the user and group actors assigned to the role in that project.
+    /// Jira Cloud only.
+    Role(RoleCommand),
 }
 
 impl ProjectCommand {
@@ -49,6 +69,8 @@ impl ProjectCommand {
             ProjectSubcommands::IssueTypes(cmd) => cmd.execute().await,
             ProjectSubcommands::Statuses(cmd) => cmd.execute().await,
             ProjectSubcommands::CreateMeta(cmd) => cmd.execute().await,
+            ProjectSubcommands::Roles(cmd) => cmd.execute().await,
+            ProjectSubcommands::Role(cmd) => cmd.execute().await,
         }
     }
 }
@@ -384,6 +406,228 @@ pub(crate) fn allowed_values_cell(
         }
         _ => cell,
     }
+}
+
+/// Lists a project's roles or all global project roles.
+#[derive(Parser)]
+#[command(group(
+    clap::ArgGroup::new("role_scope")
+        .required(true)
+        .args(["project", "global"]),
+))]
+pub struct RolesCommand {
+    /// Project key (e.g., "PROJ"). Mutually exclusive with `--global`.
+    /// Also takes the project's URL.
+    #[arg(value_parser = pasted_url::project_key)]
+    pub project: Option<String>,
+
+    /// List all global project roles instead of one project's roles (requires
+    /// Administer Jira). Mutually exclusive with PROJECT.
+    #[arg(long)]
+    pub global: bool,
+
+    /// Output format.
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table)]
+    pub output: OutputFormat,
+}
+
+impl RolesCommand {
+    /// Fetches and prints the roles.
+    pub async fn execute(self) -> Result<()> {
+        let (client, _instance_url) = create_client()?;
+        run_roles(
+            &client,
+            self.project.as_deref(),
+            self.global,
+            &self.output,
+            &mut io::stdout(),
+        )
+        .await
+    }
+}
+
+impl JsonlSerialize for JiraProjectRoleList {
+    fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
+        write_items_jsonl(self.roles.iter(), out)
+    }
+}
+
+impl JsonlSerialize for JiraGlobalRoleList {
+    fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
+        write_items_jsonl(self.roles.iter(), out)
+    }
+}
+
+impl JsonlSerialize for JiraProjectRole {
+    fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
+        write_scalar_jsonl(self, out)
+    }
+}
+
+/// Fetches and writes either a project's roles or global roles.
+async fn run_roles(
+    client: &AtlassianClient,
+    project: Option<&str>,
+    global: bool,
+    output: &OutputFormat,
+    out: &mut (dyn Write + Send),
+) -> Result<()> {
+    match (project, global) {
+        (Some(project), false) => {
+            let result = client.list_project_roles(project).await?;
+            write_listing(&result, output, out, || project_roles_listing(&result))
+        }
+        (None, true) => {
+            let result = client.list_global_roles().await?;
+            write_listing(&result, output, out, || global_roles_listing(&result))
+        }
+        _ => bail!("Pass either PROJECT or `--global`, not both."),
+    }
+}
+
+/// Project roles as a listing.
+fn project_roles_listing(result: &JiraProjectRoleList) -> Listing {
+    let rows = result
+        .roles
+        .iter()
+        .map(|r| vec![Cell::new(r.id.to_string()), Cell::new(&r.name)]);
+    Listing::new(Table::new(["ID", "NAME"]).rows(rows)).empty_text("No project roles found.")
+}
+
+/// Global roles as a listing.
+fn global_roles_listing(result: &JiraGlobalRoleList) -> Listing {
+    let rows = result.roles.iter().map(|r| {
+        vec![
+            Cell::new(r.id.to_string()),
+            Cell::new(&r.name),
+            Cell::optional(r.description.as_deref()),
+        ]
+    });
+    Listing::new(Table::new(["ID", "NAME", "DESCRIPTION"]).rows(rows))
+        .empty_text("No global roles found.")
+}
+
+/// Shows one project role's details and actors.
+#[derive(Parser)]
+pub struct RoleCommand {
+    /// Project key (e.g., "PROJ").
+    /// Also takes the project's URL.
+    #[arg(value_parser = pasted_url::project_key)]
+    pub project: String,
+
+    /// Numeric role ID or role name (matched ignoring case).
+    pub role: String,
+
+    /// Exclude inactive user accounts from the actors list.
+    #[arg(long)]
+    pub exclude_inactive: bool,
+
+    /// Output format.
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table)]
+    pub output: OutputFormat,
+}
+
+impl RoleCommand {
+    /// Fetches and prints the project role and its actors.
+    pub async fn execute(self) -> Result<()> {
+        let (client, _instance_url) = create_client()?;
+        run_project_role(
+            &client,
+            &self.project,
+            &self.role,
+            self.exclude_inactive,
+            &self.output,
+            &mut io::stdout(),
+        )
+        .await
+    }
+}
+
+/// Fetches and writes one project role and its actors.
+async fn run_project_role(
+    client: &AtlassianClient,
+    project: &str,
+    role: &str,
+    exclude_inactive: bool,
+    output: &OutputFormat,
+    out: &mut (dyn Write + Send),
+) -> Result<()> {
+    let result = client
+        .resolve_project_role(project, role, exclude_inactive)
+        .await?;
+    write_listing(&result, output, out, || project_role_listing(&result))
+}
+
+/// Short actor type label for tables.
+fn actor_kind(actor: &JiraRoleActor) -> &str {
+    match actor.actor_type.as_str() {
+        "atlassian-user-role-actor" => "user",
+        "atlassian-group-role-actor" => "group",
+        other => other,
+    }
+}
+
+/// Identifier of an actor (account ID for a user, group ID or name for a group).
+fn actor_identifier(actor: &JiraRoleActor) -> Option<&str> {
+    actor
+        .account_id
+        .as_deref()
+        .or(actor.group_id.as_deref())
+        .or(actor.group_name.as_deref())
+}
+
+/// One project role: `table` shows its metadata and actors table; `csv` and
+/// `plain` show one row per field and one per actor.
+fn project_role_listing(role: &JiraProjectRole) -> Listing {
+    let id_str = role.id.to_string();
+    let scope_str = match (role.scope_type.as_deref(), role.scope_project.as_deref()) {
+        (Some(kind), Some(proj)) => Some(format!("{kind} ({proj})")),
+        (Some(kind), None) => Some(kind.to_string()),
+        _ => None,
+    };
+    let fields = [
+        ("ID", Some(id_str.as_str())),
+        ("Name", Some(role.name.as_str())),
+        ("Description", role.description.as_deref()),
+        ("Scope", scope_str.as_deref()),
+    ];
+    let mut text = String::new();
+    for (label, value) in fields {
+        let value = value.unwrap_or("-");
+        let value = if label == "Description" {
+            terminal::indented(value, 13)
+        } else {
+            terminal::line(value)
+        };
+        text.push_str(&format!("{:<13}{value}\n", format!("{label}:")));
+    }
+    text.push_str("\nActors:\n");
+    if role.actors.is_empty() {
+        text.push_str("No actors assigned.\n");
+    } else {
+        let actor_rows = role.actors.iter().map(|a| {
+            vec![
+                Cell::new(actor_kind(a)),
+                Cell::new(&a.display_name),
+                Cell::optional(actor_identifier(a)),
+            ]
+        });
+        text.push_str(
+            &Table::new(["TYPE", "NAME", "IDENTIFIER"])
+                .rows(actor_rows)
+                .text(),
+        );
+    }
+
+    let mut table = Table::fields(fields.map(|(label, value)| (label, Cell::optional(value))));
+    for actor in &role.actors {
+        let detail = match actor_identifier(actor) {
+            Some(id) => format!("{} ({}, {id})", actor.display_name, actor_kind(actor)),
+            None => format!("{} ({})", actor.display_name, actor_kind(actor)),
+        };
+        table.push(vec!["Actor".into(), detail.into()]);
+    }
+    Listing::new(table).text(text)
 }
 
 #[cfg(test)]
@@ -1097,5 +1341,213 @@ mod tests {
             }),
         };
         assert!(cmd.execute().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn run_roles_project_and_global_and_validation() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/project/PROJ/role"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "Developers": "https://example.atlassian.net/rest/api/3/project/10000/role/10002"
+                })),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/role"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                    { "id": 10001, "name": "Administrators", "description": "Admins" }
+                ])),
+            )
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
+
+        let mut proj_out = Vec::new();
+        run_roles(
+            &client,
+            Some("PROJ"),
+            false,
+            &OutputFormat::Table,
+            &mut proj_out,
+        )
+        .await
+        .unwrap();
+        let proj_text = String::from_utf8(proj_out).unwrap();
+        assert!(proj_text.contains("10002"));
+        assert!(proj_text.contains("Developers"));
+
+        let mut global_out = Vec::new();
+        run_roles(&client, None, true, &OutputFormat::Table, &mut global_out)
+            .await
+            .unwrap();
+        let global_text = String::from_utf8(global_out).unwrap();
+        assert!(global_text.contains("10001"));
+        assert!(global_text.contains("Administrators"));
+        assert!(global_text.contains("Admins"));
+
+        let mut proj_jsonl = Vec::new();
+        run_roles(
+            &client,
+            Some("PROJ"),
+            false,
+            &OutputFormat::Jsonl,
+            &mut proj_jsonl,
+        )
+        .await
+        .unwrap();
+        assert!(String::from_utf8(proj_jsonl)
+            .unwrap()
+            .contains("\"name\":\"Developers\""));
+
+        let mut global_jsonl = Vec::new();
+        run_roles(&client, None, true, &OutputFormat::Jsonl, &mut global_jsonl)
+            .await
+            .unwrap();
+        assert!(String::from_utf8(global_jsonl)
+            .unwrap()
+            .contains("\"name\":\"Administrators\""));
+
+        let mut err_out = Vec::new();
+        assert!(run_roles(
+            &client,
+            Some("PROJ"),
+            true,
+            &OutputFormat::Table,
+            &mut err_out
+        )
+        .await
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn run_project_role_renders_metadata_and_actors() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/project/PROJ/role/10002",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": 10002,
+                    "name": "Developers",
+                    "description": "Project devs",
+                    "scope": { "type": "PROJECT", "project": { "key": "PROJ" } },
+                    "actors": [
+                        {
+                            "id": 1,
+                            "displayName": "Alice",
+                            "type": "atlassian-user-role-actor",
+                            "actorUser": { "accountId": "acc-1" }
+                        },
+                        {
+                            "id": 2,
+                            "displayName": "jira-devs",
+                            "type": "atlassian-group-role-actor",
+                            "actorGroup": { "name": "jira-devs", "groupId": "grp-1" }
+                        }
+                    ]
+                })),
+            )
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
+        let mut out = Vec::new();
+        run_project_role(
+            &client,
+            "PROJ",
+            "10002",
+            false,
+            &OutputFormat::Table,
+            &mut out,
+        )
+        .await
+        .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Developers"));
+        assert!(text.contains("PROJECT (PROJ)"));
+        assert!(text.contains("user"));
+        assert!(text.contains("acc-1"));
+        assert!(text.contains("group"));
+        assert!(text.contains("grp-1"));
+
+        let mut csv_out = Vec::new();
+        run_project_role(
+            &client,
+            "PROJ",
+            "10002",
+            false,
+            &OutputFormat::Csv,
+            &mut csv_out,
+        )
+        .await
+        .unwrap();
+        let csv = String::from_utf8(csv_out).unwrap();
+        assert!(csv.contains("Actor"));
+        assert!(csv.contains("Alice (user, acc-1)"));
+
+        let mut jsonl_out = Vec::new();
+        run_project_role(
+            &client,
+            "PROJ",
+            "10002",
+            false,
+            &OutputFormat::Jsonl,
+            &mut jsonl_out,
+        )
+        .await
+        .unwrap();
+        assert!(String::from_utf8(jsonl_out)
+            .unwrap()
+            .contains("\"name\":\"Developers\""));
+    }
+
+    #[test]
+    fn project_role_listing_handles_empty_actors_and_unknown_actor_type() {
+        let empty = JiraProjectRole {
+            id: 1,
+            name: "Empty".to_string(),
+            description: None,
+            scope_type: Some("GLOBAL".to_string()),
+            scope_project: None,
+            actors: vec![],
+        };
+        let mut out = Vec::new();
+        write_listing(&empty, &OutputFormat::Table, &mut out, || {
+            project_role_listing(&empty)
+        })
+        .unwrap();
+        assert!(String::from_utf8(out)
+            .unwrap()
+            .contains("No actors assigned."));
+
+        let custom = JiraProjectRole {
+            id: 2,
+            name: "Custom".to_string(),
+            description: None,
+            scope_type: None,
+            scope_project: None,
+            actors: vec![JiraRoleActor {
+                id: None,
+                display_name: "Bot".to_string(),
+                actor_type: "custom-actor".to_string(),
+                account_id: None,
+                group_name: None,
+                group_id: None,
+            }],
+        };
+        let mut csv_out = Vec::new();
+        write_listing(&custom, &OutputFormat::Csv, &mut csv_out, || {
+            project_role_listing(&custom)
+        })
+        .unwrap();
+        assert!(String::from_utf8(csv_out)
+            .unwrap()
+            .contains("Bot (custom-actor)"));
     }
 }
