@@ -177,8 +177,8 @@ it: in other profiles and on other machines, and for the login just made if it i
 of the same account and app. Run `jiraiya login` again then.
 
 To have jiraiya ask Atlassian for the revocation first, run `jiraiya logout`
-before logging in again. How far that revocation reaches is [not
-verified](#what-is-not-verified).
+before logging in again. That [revokes only that login](#revoking-a-login) and
+leaves other logins of the same account and app working.
 
 ### Revoking a login
 
@@ -196,9 +196,16 @@ What Atlassian published, as read on 2026-12-05:
   revoke a user's access was ["Atlassian has not implemented that capability for
   apps"](https://community.developer.atlassian.com/t/revoke-access-refresh-token-from-3lo-app-on-behalf-of-user/73838).
 
-So `jiraiya logout` asks the endpoint the discovery document names and reports a
-refusal, and replacing a login asks for nothing: revoking the old token might end
-the new login, or others of the same grant, along with it.
+Verified against a real app (2026-12-06): `POST https://auth.atlassian.com/oauth/revoke`
+accepts the refresh token with `HTTP 200`, immediately invalidates that login's
+access token (Jira answers `401`, Confluence `404`) and refresh token
+(refreshing it fails with `HTTP 403: unauthorized_client: refresh_token is
+invalid`), and leaves another login of the same account and app working (both
+its access token and a later refresh succeed). So `jiraiya logout`, and a login
+that [could not be saved](#3-log-in) and revokes its new tokens, end only that
+login, not other profiles or machines. Replacing a login still asks for nothing
+and prints the note above; revoking the replaced token automatically is tracked
+as a follow-up.
 
 ## How requests are sent
 
@@ -229,7 +236,8 @@ the new login, or others of the same grant, along with it.
   ID and site in the file are those the client was made with: after a
   `jiraiya login` for another site, a client still running says the login
   changed. A refresh token that has expired (Atlassian's documentation gives 90 days of
-  disuse) or been revoked is answered `invalid_grant`: log in again.
+  disuse) or been revoked is answered `invalid_grant` or `403`
+  `unauthorized_client: refresh_token is invalid`: log in again.
 - A login is for one site. `--instance` and the MCP `instance` parameter must name
   that site; unlike an API token it does not reach the other sites of an account.
   Log in to another site in another profile.
@@ -388,15 +396,20 @@ set need not have them:
   (embed) by its ID (`confluence whiteboard|database|smart-link get` and
   `delete`; MCP: `confluence_{whiteboard,database,smart_link}_{get,delete}`).
   Without them `confluence download` (MCP: `confluence_download`) also cannot
-  take one as its root. It says what the ID is and names the scope, or, where it
-  cannot tell what the ID is (one that is no content's, say), names the scopes
-  of the types it could not ask about. A folder is still found.
-  `confluence children` of one, a download of a page, folder or space that holds
-  one, and moving one are not meant to need these scopes: a move that is refused
-  this read takes the title and parent from its other reads, and warns if it
-  cannot. The two `read:` scopes of whiteboards and databases are also what
-  `confluence access` needs to read theirs, and all three are what
-  `confluence permissions` needs to check permitted operations on them.
+  take one as its root. Because the v1 content fallback
+  (`GET /wiki/rest/api/content/{id}`) answers `410 Gone` under OAuth, jiraiya
+  cannot tell from it whether a non-page, non-folder, non-blog-post ID is a
+  whiteboard, database, Smart Link or nothing, and names all three scopes
+  (`read:whiteboard:confluence`, `read:database:confluence` and
+  `read:embed:confluence`). A folder is still found.
+  `confluence children` of a whiteboard, database or Smart Link works with the
+  default scopes (`read:hierarchical-content:confluence`), and a download of a
+  page, folder or space that holds one and moving one are not meant to need
+  these scopes: a move that is refused this read takes the title and parent from
+  its other reads, and warns if it cannot. The two `read:` scopes of whiteboards
+  and databases are also what `confluence access` needs to read theirs, and all
+  three are what `confluence permissions` needs to check permitted operations on
+  them.
 - `write:whiteboard:confluence`, `write:database:confluence` and
   `write:embed:confluence`, used to create whiteboards, databases and Smart
   Links (`confluence whiteboard|database|smart-link create`; MCP:
@@ -420,8 +433,10 @@ set need not have them:
   `confluence_watcher_list` with `space`): `GET
   /wiki/rest/api/space/{spaceKey}/watch`, for which Atlassian's reference names
   no classic scope. Listing a page's watchers, `--include-space` too, uses
-  `read:confluence-content.summary`, which the default set has. No OAuth login
-  has tried either.
+  `read:confluence-content.summary`, which the default set has. Under a real
+  default OAuth login, both page watcher listings succeed, and
+  `confluence watcher list --space` is refused with `401` naming
+  `read:watcher:confluence` and `read:user:confluence`.
 - `write:space:confluence` and `write:confluence-space`, used to create,
   update and delete Confluence spaces (`confluence space create`, `update` and
   `delete`; MCP: `confluence_space_create`, `confluence_space_update` and
@@ -472,48 +487,70 @@ them, and the `dev-status` endpoints of Jira are not described at all (listed
 with `read:jira-work`, though [they refuse an OAuth
 token](#what-oauth-cannot-do)). Nor are the endpoints of slides: their
 `ancestors` and `direct-children` listings are given the scopes of the same
-listings of other containers, and the read of a slide has no row. The two rows
-of page analytics (`confluence views` and `stale`) have the classic scope the
-REST reference page of each operation recommends, read on 2026-12-05; no OAuth
-login has tried them. The same holds of the two watcher listings of a page
-(`confluence watcher list`), and the listing of a space's watchers has the
-granular scopes its reference page gives, which names no classic one. When jiraiya still calls the content endpoints, and why,
-is in [Endpoints Atlassian does not
+listings of other containers, and the read of a slide has no row; under a real
+default OAuth login, both `GET /wiki/api/v2/slides/{id}` and
+`GET /wiki/api/v2/slides/{id}/direct-children` are refused with `401`. The two
+rows of page analytics (`confluence views` and `stale`) have the classic scope
+the REST reference page of each operation recommends, read on 2026-12-05, and
+`confluence views` succeeds under a real default OAuth login. The same holds of
+the two watcher listings of a page (`confluence watcher list`, with and without
+`--include-space`), and the listing of a space's watchers has the granular
+scopes its reference page gives, which names no classic one (refused with `401`
+under the default login). When jiraiya still calls the content endpoints, and
+why, is in [Endpoints Atlassian does not
 publish](user-guide.md#endpoints-atlassian-does-not-publish). Nothing compares the
 table with the published descriptions automatically.
 
 ## What is not verified
 
 The tests run against mock servers. By hand, against a real app and a test site,
-these worked: classic and granular scopes together in one app and one
-authorization request, `http://localhost:8976/callback` as the callback URL, the
-default set of scopes in one authorization URL, the Confluence gateway keeping
-`/wiki` in `/ex/confluence/{cloud ID}/wiki/...`, following the next-page links of
-a Confluence search, refreshing an expired access token, reads of Jira, Jira
-Software and Confluence, and a sample of writes (pages, blog posts, comments,
-labels, attachments, folders, transitions, watchers, sprints and versions).
+these worked:
+
+- Classic and granular scopes together in one app and one authorization request,
+  and the default set of 42 scopes in one authorization URL.
+- `http://localhost:8976/callback` as the callback URL, including when the
+  browser delivers the redirect over the IPv6 loopback `[::1]`.
+- The Confluence gateway keeping `/wiki` in `/ex/confluence/{cloud ID}/wiki/...`,
+  following `_links.next` across multiple pages in both Confluence v1 search and
+  Confluence REST v2 listings (`confluence space pages --limit 0` over three
+  pages, and `confluence space list --limit 1` with `--cursor`).
+- Refreshing an expired access token (rotating the refresh token and keeping
+  `settings.json` at `0600`).
+- Reads of Jira, Jira Software and Confluence (including `confluence views`,
+  `confluence watcher list` with and without `--include-space`, and
+  `confluence children` of whiteboards, databases and Smart Links), and a sample
+  of writes (pages, blog posts, comments, labels, attachments, folders,
+  transitions, watchers, sprints and versions).
+- A login narrowed with `--scope` (`read:jira-work offline_access`): in-scope
+  commands (`jira project list`, `jira search`) succeed, out-of-scope commands
+  (`auth status`, `jira create`, `jira board list`, `confluence space list`)
+  fail with `401` naming the missing scopes, and overwriting an earlier OAuth
+  login prints the replacement note on standard error.
+- **`jiraiya logout` and [revocation](#revoking-a-login)**:
+  `POST https://auth.atlassian.com/oauth/revoke` returns `200`, immediately
+  invalidates that login's access token (Jira `401`, Confluence `404`) and
+  refresh token (`403 unauthorized_client: refresh_token is invalid`), and
+  leaves another login of the same account and app working (both access and a
+  forced refresh succeed).
+- **Default OAuth login on whiteboards, databases, Smart Links, slides and v1
+  content reads**: `GET /wiki/api/v2/{whiteboards,databases,embeds,slides}/{id}`
+  and `GET /wiki/api/v2/slides/{id}/direct-children` return `401` (with scope
+  hints for the first three, and handled by `confluence children` for slides);
+  `GET /wiki/api/v2/{whiteboards,databases,embeds}/{id}/direct-children` return
+  `200`; `GET /wiki/rest/api/content/{id}` returns `410 Gone` (for whiteboards,
+  databases, Smart Links and unknown IDs alike), which `confluence download`
+  treats as not saying what the ID is and answers by naming
+  `read:whiteboard:confluence`, `read:database:confluence` and
+  `read:embed:confluence`. `confluence watcher list --space` returns `401`
+  naming `read:watcher:confluence` and `read:user:confluence`.
 
 Not settled:
 
 - Whether the published descriptions **match what the live gateway enforces** for
-  the operations that were not tried, including the assumed rows above.
-- What Atlassian answers for **whiteboards, databases, Smart Links and slides**:
-  no OAuth login has tried them. That includes whether the v1 content read, which
-  jiraiya uses to say what an ID is after such a read is refused, serves them. If
-  it answers [`410 Gone`](user-guide.md#endpoints-atlassian-does-not-publish),
-  jiraiya takes that as not saying.
-- The form of `_links.next` in **Confluence REST v2** listings. jiraiya keeps
-  only the path of a next-page link, drops any `/ex/<product>/<cloud ID>` prefix
-  and appends the rest to the site, which the client maps to the gateway again as
-  it sends the request.
-- How Atlassian treats `[::1]`; the listener serves both `127.0.0.1` and `[::1]`.
-- **[Revocation](#revoking-a-login)**: whether
-  `https://auth.atlassian.com/oauth/revoke`, which `jiraiya logout` posts to,
-  revokes anything, and whether revoking one token ends the whole grant. If it
-  does, a `logout`, or a login that [could not be saved](#3-log-in) and revokes
-  its tokens, may also end other logins of the same account and app. A refusal is
-  reported and the login is removed from the machine anyway. Remove the app at
-  <https://id.atlassian.com/manage-profile/apps> to be sure.
+  the operations that were not tried, including the remaining assumed rows
+  (`PUT` and `DELETE /wiki/rest/api/content/{id}`, the Jira Service Management
+  scope `write:servicedesk-request`, and the opt-in whiteboard, database, Smart
+  Link and space write/delete scopes when granted).
 - Whether an app that is not shared may be authorized by accounts other than its
   owner (the console's **Distribution** page).
 - **PKCE** is not used. Atlassian does not document it for 3LO, and the app is a
@@ -536,8 +573,8 @@ With an app registered as above and a test site:
    `jira read KEY-1`: it succeeds, `ATLASSIAN_OAUTH_REFRESH_TOKEN` has changed,
    and the file is still `0600`.
 5. Download a Jira attachment and a Confluence one; both work.
-6. `jiraiya logout`, then confirm the app no longer appears under
-   <https://id.atlassian.com/manage-profile/apps>, or that a refresh with the old token fails.
+6. `jiraiya logout`, then confirm a copy of the old login fails (both its access
+   token and a refresh) while another login of the same account and app still works.
 7. Repeat with `--scope read:jira-work offline_access` and `jira create ...`:
    the error names `write:jira-work` and says to add it and log in again.
 
@@ -556,6 +593,6 @@ With an app registered as above and a test site:
 | Page says `Request too large`                                         | Delete the browser's cookies for `localhost` and reload.                                                                        |
 | `the OAuth login in settings.json changed`                            | `jiraiya login` chose another site while this client ran. Run the command again.                                                |
 | `the OAuth login records no site`                                     | A cloud ID is set without `ATLASSIAN_INSTANCE_URL` beside it ([where the login lives](#where-the-login-lives)).                 |
-| `invalid_grant`, or `log in again`                                    | The refresh token expired or was revoked. Run `jiraiya login`.                                                                  |
+| `invalid_grant`, `refresh_token is invalid`, or `log in again`        | The refresh token expired or was revoked. Run `jiraiya login`.                                                                  |
 | `is set in the process environment, which outranks settings.json`    | Unset the exported variable (or use a profile; exported credentials are ignored there).                                        |
 | `an OAuth login ... conflicts with ATLASSIAN_API_TOKEN or ATLASSIAN_PAT` | Both kinds are configured in one place; `jiraiya login` or `jiraiya auth login` replaces the other.                         |
