@@ -13,6 +13,7 @@ format), the [MCP server](mcp.md), [troubleshooting](troubleshooting.md) and
 - [Jira](#jira)
 - [Confluence](#confluence)
 - [Combined search](#combined-search)
+- [Activity report](#activity-report)
 - [Offline conversion](#offline-conversion)
 
 ## Common behaviour
@@ -25,10 +26,10 @@ format), the [MCP server](mcp.md), [troubleshooting](troubleshooting.md) and
 - Listing commands accept `-o table|json|yaml|yamls|jsonl|csv|plain`. The
   default is `table`, except `confluence compare run`, which prints YAML. See
   [CSV and plain output](#csv-and-plain-output).
-- `--instance <URL>` on `jira`, `confluence`, `search` and `auth status` (or
-  `JIRAIYA_INSTANCE`) changes the site for one command. It can go after
-  `jira`/`confluence` or after the last subcommand. The credentials stay the
-  same.
+- `--instance <URL>` on `jira`, `confluence`, `search`, `activity` and
+  `auth status` (or `JIRAIYA_INSTANCE`) changes the site for one command. It can
+  go after `jira`/`confluence` or after the last subcommand. The credentials
+  stay the same.
 - `--profile <NAME>` selects a [credential profile](configuration.md#profiles).
 
 ### CSV and plain output
@@ -308,7 +309,7 @@ results left, the table ends with a line saying so, and YAML or JSON output has
 
 | Command                                                                             | Default `--limit` |
 |-------------------------------------------------------------------------------------|-------------------|
-| `search`                                                                            | 25                |
+| `search`, `activity` (per section)                                                  | 25                |
 | `jira search`, `jira board list`, `jira board issues`, `jira board backlog`         | 50                |
 | `jira sprint list`, `jira sprint issues`, `jira project list`, `jira worklog list`  | 50                |
 | `jira changelog` (entries per issue)                                                | 50                |
@@ -2334,7 +2335,8 @@ These are refused until each gets its Server/Data Center form:
   `create`, `clone`, `comment list/add/edit`, `worklog list`, and a comment on
   `link create`, `transition execute`, `worklog add` or `worklog edit`.
 - **Cloud-only endpoints**: `read` with several keys (MCP `jira_read_many`),
-  `permissions`, `field options`, `jql check`, `filter list` and
+  `activity` / `standup` (MCP `atlassian_activity`), `permissions`,
+  `field options`, `jql check`, `filter list` and
   `filter list --mine` (Server and Data Center list only favourite filters:
   use `--favourite`), `dashboard` (`list`, `show` and `gadgets`), `group`
   (`search` and `members`), `project roles` and `project role`, `move` and every
@@ -4502,6 +4504,56 @@ jiraiya search "oauth" --source confluence --excerpt none -o json
   results are still returned alongside a warning and `sources.<product>.error`
   in JSON/YAML output. If all requested products fail, the command exits with
   an error.
+
+## Activity report
+
+`jiraiya activity` (also aliased as `jiraiya standup`) builds a standup / user
+activity report across Jira and Confluence for a time window (mirrors the
+`atlassian_activity` MCP tool):
+
+1. **Jira issues** the user created or updated in the window (`updatedBy`),
+   enriched with their field-level changelog entries via bulk changelog fetch;
+2. **Jira worklogs** the user logged in the window (`worklogAuthor` +
+   per-issue worklog fetch), with summed `total_time_spent` /
+   `total_time_spent_seconds`;
+3. **Confluence content** (pages, blog posts, comments, etc.) the user
+   contributed to (`contributor`) that was modified in the window.
+
+```bash
+jiraiya activity                                    # last 24h (1d)
+jiraiya standup --since 7d                          # last 7 days
+jiraiya activity --since 2026-12-01 --until 2026-12-05
+jiraiya activity --project PROJ --space ENG --limit 50
+jiraiya activity --source confluence -o json
+jiraiya activity --account-id 557058:00000000-0000-0000-0000-000000000000
+```
+
+- `--since <DUR_OR_TS>` sets the inclusive start of the window (default: `1d`).
+  Accepts relative durations (`30m`, `2h`, `1d`, `2w`), dates (`YYYY-MM-DD`,
+  midnight UTC), or RFC 3339 timestamps.
+- `--until <DUR_OR_TS>` sets the inclusive end of the window (default: now).
+  A date-only `YYYY-MM-DD` runs through end-of-day UTC (`23:59:59.999Z`), so
+  `--since 2026-12-05 --until 2026-12-05` covers the full day.
+- `--source jira,confluence` narrows the report to one product (default: both).
+  `--source confluence` without `--account-id` queries Confluence directly with
+  `contributor = currentUser()` without contacting Jira.
+- `--account-id <ID>` reports on another Atlassian Cloud user instead of the
+  authenticated user.
+- `--project <KEY>` and `--space <KEY>` scope Jira and Confluence respectively
+  (both accept pasted project/space URLs) and are refused if their product is
+  excluded by `--source`.
+- `--limit <N>` caps each section independently (default `25`, `0` for all).
+- `-o table` prints grouped standup sections; `-o csv` and `-o plain` flatten
+  all activity into fixed columns (`SOURCE`, `KIND`, `ID`, `CONTAINER`,
+  `TIMESTAMP`, `TITLE`, `DETAIL`, `URL`).
+- If one product fails while both are queried, the other product's activity is
+  still returned alongside a warning and `sources.<product>.error`.
+- **Notes and caveats**: Cloud only (refused on Server and Data Center).
+  Confluence CQL `contributor` matches any content the user ever edited whose
+  last modification falls in the window, even if another user made the latest
+  edit. Jira issues where the user only added or edited a comment appear in
+  `jira_issues` with empty `changes` when their `updated` timestamp falls in
+  the window.
 
 ## Offline conversion
 
