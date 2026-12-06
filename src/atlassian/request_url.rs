@@ -686,6 +686,11 @@ mod builder_tests {
             c.delete_project_version(RAW, None, None, &[]),
             format!("POST /rest/api/3/version/{ENC}/removeAndSwap")
         );
+        sends!(
+            s,
+            c.merge_project_version(RAW, "10001"),
+            format!("PUT /rest/api/3/version/{ENC}/mergeto/10001")
+        );
         // A personal access token (Server or Data Center) keeps the query form,
         // on REST API v2.
         let pat = AtlassianClient::with_auth(
@@ -701,6 +706,11 @@ mod builder_tests {
             format!(
                 "DELETE /rest/api/2/version/{ENC}?moveFixIssuesTo=10001&moveAffectedIssuesTo=10002"
             )
+        );
+        sends!(
+            s,
+            pat.merge_project_version(RAW, "10001"),
+            format!("PUT /rest/api/2/version/{ENC}/mergeto/10001")
         );
         sends!(
             s,

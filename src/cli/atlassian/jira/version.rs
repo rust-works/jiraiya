@@ -574,10 +574,8 @@ impl MergeCommand {
         }
 
         client.merge_project_version(source_id, &target_id).await?;
-        safe_writeln!(
-            writer,
-            "Merged version {source_id} into version {target_id}."
-        )?;
+        let summary = format!("Merged version {source_id} into version {target_id}.");
+        safe_writeln!(writer, "{summary}")?;
 
         Ok(())
     }
@@ -761,12 +759,11 @@ async fn run_release_version(
         let body =
             serde_json::to_string_pretty(&preview.body).context("Failed to render the request")?;
         let body = terminal::json(&body);
-        safe_writeln!(
-            out,
+        let summary = format!(
             "Would release {}{clause}.\n\nPUT {}\n{body}",
-            preview.version,
-            preview.path
-        )?;
+            preview.version, preview.path
+        );
+        safe_writeln!(out, "{summary}")?;
         if let Some(warning) = preview.release.warning {
             safe_writeln!(err, "Warning: {warning}")?;
         }
@@ -2650,5 +2647,49 @@ mod tests {
             "{err}"
         );
         assert!(crate::test_support::writes_sent(&server).await.is_empty());
+
+        // Output write errors propagate on both dry-run release and merge.
+        struct FailingWriter;
+        impl std::io::Write for FailingWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("write failed"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let server = server_with_two_versions().await;
+        unresolved_mock(0).mount(&server).await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/version/10000/mergeto/10001",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        let (client, _) = create_client_from(mock_credentials(&server.uri())).unwrap();
+        let (mut bad_out, mut err_buf) = (FailingWriter, Vec::new());
+        assert!(run_release_version(
+            &client,
+            " 10000 ",
+            None,
+            false,
+            None,
+            true,
+            &mut bad_out,
+            &mut err_buf
+        )
+        .await
+        .is_err());
+        let mut input = std::io::Cursor::new(Vec::<u8>::new());
+        assert!(MergeCommand {
+            version_id: "10000".to_string(),
+            move_issues_to: "10001".to_string(),
+            force: true,
+            dry_run: false,
+        }
+        .execute_with_io(&client, &mut input, &mut FailingWriter)
+        .await
+        .is_err());
     }
 }

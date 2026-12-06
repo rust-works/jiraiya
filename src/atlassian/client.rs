@@ -6245,6 +6245,15 @@ mod tests {
             .unwrap_err();
 
         assert!(err.to_string().contains("404"), "{err}");
+
+        // Reserved characters in version_id are percent-encoded in the path.
+        assert_eq!(
+            client.version_merge_url("10000?x=1#y", "10001").unwrap(),
+            format!(
+                "{}/rest/api/3/version/10000%3Fx%3D1%23y/mergeto/10001",
+                server.uri()
+            )
+        );
     }
 
     #[test]
@@ -8747,6 +8756,15 @@ mod tests {
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let err = client.get_board_configuration(8).await.unwrap_err();
         assert!(err.to_string().contains("404"), "{err}");
+
+        // Reserved characters in version_id are percent-encoded in the path.
+        assert_eq!(
+            client.version_merge_url("10000?x=1#y", "10001").unwrap(),
+            format!(
+                "{}/rest/api/3/version/10000%3Fx%3D1%23y/mergeto/10001",
+                server.uri()
+            )
+        );
     }
 
     #[tokio::test]
@@ -8937,6 +8955,15 @@ mod tests {
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let err = client.get_board_epics(9, None, 50).await.unwrap_err();
         assert!(err.to_string().contains("404"), "{err}");
+
+        // Reserved characters in version_id are percent-encoded in the path.
+        assert_eq!(
+            client.version_merge_url("10000?x=1#y", "10001").unwrap(),
+            format!(
+                "{}/rest/api/3/version/10000%3Fx%3D1%23y/mergeto/10001",
+                server.uri()
+            )
+        );
     }
 
     #[tokio::test]
@@ -10833,6 +10860,15 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("404"), "{err}");
+
+        // Reserved characters in version_id are percent-encoded in the path.
+        assert_eq!(
+            client.version_merge_url("10000?x=1#y", "10001").unwrap(),
+            format!(
+                "{}/rest/api/3/version/10000%3Fx%3D1%23y/mergeto/10001",
+                server.uri()
+            )
+        );
     }
 
     #[tokio::test]
@@ -19049,6 +19085,7 @@ impl AtlassianClient {
         require_resolved: bool,
         move_unfixed_issues_to: Option<&str>,
     ) -> Result<JiraVersionReleasePreview> {
+        let version_id = version_id.trim();
         let (version, release, url, body) = self
             .prepare_release_project_version(
                 version_id,
@@ -19079,6 +19116,7 @@ impl AtlassianClient {
         String,
         serde_json::Value,
     )> {
+        let version_id = version_id.trim();
         validate_iso_date(release_date, "release_date")?;
         let url = self.version_url(version_id)?;
         if require_resolved && move_unfixed_issues_to.is_some() {
@@ -19090,9 +19128,8 @@ impl AtlassianClient {
         let move_target_id = match move_unfixed_issues_to {
             Some(to) => {
                 let num = numeric_version_id(to, "unfixed issues")?;
-                let id = version_id.trim();
-                if id == num.to_string() || id.parse::<u64>().ok() == Some(num) {
-                    anyhow::bail!("Cannot move unfixed issues of version {id} to itself");
+                if version_id == num.to_string() || version_id.parse::<u64>().ok() == Some(num) {
+                    anyhow::bail!("Cannot move unfixed issues of version {version_id} to itself");
                 }
                 Some(num.to_string())
             }
@@ -19214,14 +19251,15 @@ impl AtlassianClient {
         Ok((id, target))
     }
 
-    /// The URL of [`Self::merge_project_version`], with both IDs checked.
+    /// The URL of [`Self::merge_project_version`], with both IDs checked and
+    /// `version_id` percent-encoded as one path segment.
     pub(crate) fn version_merge_url(
         &self,
         version_id: &str,
         move_issues_to: &str,
     ) -> Result<String> {
         let (id, target) = self.check_version_merge(version_id, move_issues_to)?;
-        Ok(self.jira_api_url(&format!("version/{id}/mergeto/{target}")))
+        Ok(format!("{}/mergeto/{target}", self.version_url(id)?))
     }
 
     /// Merges `version_id` into `move_issues_to`
