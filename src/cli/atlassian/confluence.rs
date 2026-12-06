@@ -8,6 +8,7 @@ pub(crate) mod bulk;
 pub(crate) mod children;
 pub(crate) mod comment;
 pub(crate) mod compare;
+pub(crate) mod content_item;
 pub(crate) mod copy;
 pub(crate) mod create;
 pub(crate) mod delete;
@@ -274,6 +275,22 @@ pub enum ConfluenceSubcommands {
     Attachment(attachment::AttachmentCommand),
     /// Creates, reads, deletes and restores Confluence folders.
     Folder(folder::FolderCommand),
+    /// Creates, reads and deletes Confluence whiteboards.
+    ///
+    /// Confluence Cloud only. Deleting a whiteboard moves it to the space's
+    /// trash and never purges it.
+    Whiteboard(content_item::WhiteboardCommand),
+    /// Creates, reads and deletes Confluence databases.
+    ///
+    /// Confluence Cloud only. Deleting a database moves it to the space's
+    /// trash and never purges it.
+    Database(content_item::DatabaseCommand),
+    /// Creates, reads and deletes Confluence Smart Links (embeds) in the content tree.
+    ///
+    /// Confluence Cloud only. Deleting a Smart Link moves it to the space's
+    /// trash and never purges it.
+    #[command(visible_alias = "embed")]
+    SmartLink(content_item::SmartLinkCommand),
     /// Recursively downloads a Confluence page tree, or a blog post (mirrors the `confluence_download` MCP tool).
     ///
     /// Pages inside folders, whiteboards and databases are included. The command
@@ -421,6 +438,9 @@ impl ConfluenceCommand {
             ConfluenceSubcommands::LongTask(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Status(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Folder(cmd) => cmd.execute().await,
+            ConfluenceSubcommands::Whiteboard(cmd) => cmd.execute().await,
+            ConfluenceSubcommands::Database(cmd) => cmd.execute().await,
+            ConfluenceSubcommands::SmartLink(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Download(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Push(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Children(cmd) => cmd.execute().await,
@@ -1576,6 +1596,45 @@ mod tests {
         ] {
             let cmd = ConfluenceCommand::try_parse_from(args).unwrap();
             cmd.execute().await.unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[allow(clippy::unwrap_used)]
+    async fn confluence_command_execute_content_item_dispatches() {
+        use crate::test_support::atlassian_env::AtlassianEnvGuard;
+        use clap::Parser;
+        let server = wiremock::MockServer::start().await;
+        for (collection, kind, id) in [
+            ("whiteboards", "whiteboard", "701"),
+            ("databases", "database", "702"),
+            ("embeds", "embed", "703"),
+        ] {
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(format!(
+                    "/wiki/api/v2/{collection}/{id}"
+                )))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({
+                        "id": id, "type": kind, "title": "Demo", "status": "trashed", "spaceId": ""
+                    }),
+                ))
+                .mount(&server)
+                .await;
+        }
+
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        for args in [
+            ["confluence", "whiteboard", "get", "701", "-o", "json"],
+            ["confluence", "database", "get", "702", "-o", "json"],
+            ["confluence", "smart-link", "get", "703", "-o", "json"],
+            ["confluence", "embed", "get", "703", "-o", "json"],
+        ] {
+            ConfluenceCommand::try_parse_from(args)
+                .unwrap()
+                .execute()
+                .await
+                .unwrap();
         }
     }
 }

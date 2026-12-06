@@ -98,7 +98,8 @@ Formulas are not neutralised, so open `csv`, not `plain`, in a spreadsheet. Spli
 Where the table view is not one table, the rows are as below. A single item is
 what `jira project read`, `jira project role`, `jira sprint read`, `jira version show`, `jira filter
 show`, `jira bulk status`, `confluence space get`, `confluence space create`,
-`confluence space update`, `confluence folder get`,
+`confluence space update`, `confluence folder get`, `confluence whiteboard get`,
+`confluence database get`, `confluence smart-link get`,
 `confluence status get`, `confluence task get` and `confluence long-task status`
 show.
 
@@ -196,7 +197,7 @@ address a browser shows for it, so a link can be pasted as it is:
 | Argument                     | URL forms taken                                                                                                                                                                                                           |
 |------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | Issue key                    | `https://example.atlassian.net/browse/PROJ-123`; a board or search URL with `?selectedIssue=PROJ-123`; `.../issues/PROJ-123`                                                                                              |
-| Page or folder ID            | `https://example.atlassian.net/wiki/spaces/SPACE/pages/123456/Title`; `.../pages/edit-v2/123456`; `.../folder/123456`; `viewpage.action?pageId=123456`                                                                    |
+| Page, folder or content ID   | `https://example.atlassian.net/wiki/spaces/SPACE/pages/123456/Title`; `.../pages/edit-v2/123456`; `.../folder/123456`; `.../whiteboard/123456`; `.../database/123456`; `.../embed/123456`; `viewpage.action?pageId=123456` |
 | Blog post ID                 | `https://example.atlassian.net/wiki/spaces/SPACE/blog/2026/01/31/123456/Title`; `.../blog/edit-v2/123456`; `viewpage.action?pageId=123456`                                                                                |
 | Page, folder or blog post ID | a tiny link, `https://example.atlassian.net/wiki/x/AbCd` (`/x/AbCd` on Server/Data Center)                                                                                                                                |
 | Space key                    | `https://example.atlassian.net/wiki/spaces/SPACE`, or any page or blog post URL in it; `/display/SPACE/...`; `?spaceKey=SPACE`                                                                                            |
@@ -3265,7 +3266,8 @@ Error: 34567890 is a folder, not a page: use `confluence folder delete` for a fo
 | The ID is                              | What the error points to                                                                                   |
 |----------------------------------------|------------------------------------------------------------------------------------------------------------|
 | a folder                               | `confluence folder get`, `delete` or `restore`, or `confluence children`, as the command that failed needs |
-| a whiteboard, database, embed or slide | `confluence children`, as jiraiya cannot read, edit or delete one                                          |
+| a whiteboard, database or embed        | `confluence whiteboard|database|smart-link get` or `delete`, or `confluence children`                      |
+| a slide                                | `confluence children`, as jiraiya cannot read, edit or delete one                                          |
 | an attachment                          | `confluence attachment download` or `delete`                                                               |
 | a comment                              | `confluence comment replies`, `reply`, `edit` or `delete`                                                  |
 
@@ -3491,6 +3493,51 @@ without `--parent` goes, and every restored one. A folder that new and deeper in
 the space can still be missed, and so can one under the home page when
 Confluence refuses that listing: the page may not be viewed, or an OAuth token
 lacks `read:hierarchical-content:confluence`.
+
+### Whiteboards, databases and Smart Links
+
+```bash
+# Whiteboards
+jiraiya confluence whiteboard create --space ENG --title "Architecture"
+jiraiya confluence whiteboard create --space ENG --title "Sprint Retro" --parent 12345678 --private --template simple-retrospective --locale en-US
+jiraiya confluence whiteboard create --space ENG --title "Arch" --dry-run
+jiraiya confluence whiteboard get 23456789                              # -o json|yaml|jsonl|csv
+jiraiya confluence whiteboard delete 23456789 --dry-run
+jiraiya confluence whiteboard delete 23456789                           # to the trash; asks first
+
+# Databases
+jiraiya confluence database create --space ENG --title "Release Tracker"
+jiraiya confluence database create --space ENG --title "Private DB" --parent 12345678 --private
+jiraiya confluence database get 34567890
+jiraiya confluence database delete 34567890                             # to the trash; asks first
+
+# Smart Links (embeds) — `embed` is a visible alias for `smart-link`
+jiraiya confluence smart-link create --space ENG --title "Design Spec" --url https://example.com/spec
+jiraiya confluence smart-link get 45678901
+jiraiya confluence smart-link delete 45678901                           # to the trash; asks first
+```
+
+Confluence Cloud only. Whiteboards, databases and Smart Links (`type: embed` in
+`confluence children`) sit in the content tree alongside pages and folders.
+
+- Without `--parent`, Confluence places the new item under the space's home
+  page. `--private` (whiteboards and databases only) creates an item visible
+  only to you. `--template` (whiteboards only) applies a Confluence whiteboard
+  template key, with optional `--locale`. Smart Links require `--url` (an
+  `http://` or `https://` URL). `--dry-run` checks the space, parent and inputs
+  and prints the request without creating.
+- `get` shows the item's ID, type, title, status, space, parent, embedded URL
+  (for Smart Links), ancestors (from the top of the space down, when current)
+  and web link. Pasted whiteboard, database and Smart Link URLs are accepted
+  anywhere a content ID is taken.
+- `delete` moves a current item to the space's trash after asking (`--force`
+  skips the prompt; `--dry-run` previews it). Any child content under it moves
+  up to its parent rather than being deleted. An item already in the trash (or
+  in any status other than `current`) is refused: jiraiya never purges
+  whiteboards, databases or Smart Links. Restore or purge them in Confluence.
+- Under an [OAuth login](oauth.md#scopes-the-default-set-leaves-out), these
+  commands need the corresponding `read:`, `write:` and `delete:` scopes for
+  `whiteboard`, `database` or `embed`, which are not requested by default.
 
 ### Version history and comparison
 
@@ -4414,8 +4461,9 @@ These are refused until each gets its Server/Data Center form:
   `comment list/replies/add/add-inline/edit/reply/audit/reanchor`.
 - **Discarding a draft**: `delete --draft` and `blog delete --draft`.
 - **Cloud-only endpoints**: `delete --recursive`, `move`, `copy`,
-  `restore --version`, `archive`, `views`, `stale`, every `folder`, `status` and
-  `task` command, `comment resolve/reopen`, `restriction get/grant/revoke`,
+  `restore --version`, `archive`, `views`, `stale`, every `folder`,
+  `whiteboard`, `database`, `smart-link`, `status` and `task` command,
+  `comment resolve/reopen`, `restriction get/grant/revoke`,
   `access get/set/grant/revoke`, `permissions`, `group search`, `user search`,
   and `watcher` on a label.
 - **A different request or response**: `search`, `space create/update/delete`,

@@ -128,6 +128,9 @@ Commands:
   label        Manages labels on Confluence pages and blog posts
   attachment   Manages attachments on Confluence pages
   folder       Creates, reads, deletes and restores Confluence folders
+  whiteboard   Creates, reads and deletes Confluence whiteboards
+  database     Creates, reads and deletes Confluence databases
+  smart-link   Creates, reads and deletes Confluence Smart Links (embeds) in the content tree [alias: embed]
   download     Recursively downloads a Confluence page tree, or a blog post (mirrors the `confluence_download` MCP tool)
   push         Publishes a local Markdown folder as a Confluence page tree (mirrors the `confluence_push` MCP tool)
   children     Lists child pages of a Confluence page or top-level pages in a space (mirrors the `confluence_children` MCP tool)
@@ -1124,6 +1127,74 @@ Options:
 
 ================================================================================
 
+jiraiya confluence database - Creates, reads and deletes Confluence databases
+
+Creates, reads and deletes Confluence databases
+
+Usage: database <COMMAND>
+
+Commands:
+  create  Creates a database and prints its ID (mirrors the `confluence_database_create` MCP tool)
+  get     Shows a database: its title, status, space, parent, ancestors and web link (mirrors the `confluence_database_get` MCP tool)
+  delete  Moves a database to the trash (mirrors the `confluence_database_delete` MCP tool)
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya confluence database create - Creates a database and prints its ID (mirrors the `confluence_database_create` MCP tool)
+
+Creates a database and prints its ID (mirrors the `confluence_database_create` MCP tool)
+
+Usage: create [OPTIONS] --space <SPACE> --title <TITLE>
+
+Options:
+      --space <SPACE>    Space key (e.g., "ENG"). Also takes a URL in the space
+      --title <TITLE>    Database title. Must not be blank
+      --parent <PARENT>  ID of the parent page, folder or content item (e.g., 12345678). Also takes its URL
+      --private          Creates a private database that only you can view and edit
+      --dry-run          Shows what would be sent without creating. Makes the create's checks: reads the space and the parent
+  -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya confluence database delete - Moves a database to the trash (mirrors the `confluence_database_delete` MCP tool)
+
+Moves a database to the trash (mirrors the `confluence_database_delete` MCP tool)
+
+Usage: delete [OPTIONS] <ID>
+
+Arguments:
+  <ID>  Database ID (e.g., 12345678). Also takes its URL
+
+Options:
+      --force    Skips the confirmation prompt
+      --dry-run  Prints what the delete would do without doing it. Reads the database to name it and check its status
+  -h, --help     Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya confluence database get - Shows a database: its title, status, space, parent, ancestors and web link (mirrors the `confluence_database_get` MCP tool)
+
+Shows a database: its title, status, space, parent, ancestors and web link (mirrors the `confluence_database_get` MCP tool)
+
+Usage: get [OPTIONS] <ID>
+
+Arguments:
+  <ID>  Database ID (e.g., 12345678). Also takes its URL
+
+Options:
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
 jiraiya confluence delete - Deletes a Confluence page, alone or with its subtree, or discards a draft (mirrors the `confluence_delete` MCP tool)
 
 Deletes a Confluence page, alone or with its subtree, or discards a draft (mirrors the `confluence_delete` MCP tool)
@@ -1815,6 +1886,74 @@ Options:
 
 ================================================================================
 
+jiraiya confluence smart-link - Creates, reads and deletes Confluence Smart Links (embeds) in the content tree
+
+Creates, reads and deletes Confluence Smart Links (embeds) in the content tree
+
+Usage: smart-link <COMMAND>
+
+Commands:
+  create  Creates a Smart Link in the content tree and prints its ID (mirrors the `confluence_smart_link_create` MCP tool)
+  get     Shows a Smart Link: its title, status, space, parent, embedded URL, ancestors and web link (mirrors the `confluence_smart_link_get` MCP tool)
+  delete  Moves a Smart Link to the trash (mirrors the `confluence_smart_link_delete` MCP tool)
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya confluence smart-link create - Creates a Smart Link in the content tree and prints its ID (mirrors the `confluence_smart_link_create` MCP tool)
+
+Creates a Smart Link in the content tree and prints its ID (mirrors the `confluence_smart_link_create` MCP tool)
+
+Usage: create [OPTIONS] --space <SPACE> --title <TITLE> --url <URL>
+
+Options:
+      --space <SPACE>    Space key (e.g., "ENG"). Also takes a URL in the space
+      --title <TITLE>    Smart Link title. Must not be blank
+      --url <URL>        Target `http://` or `https://` URL the Smart Link embeds
+      --parent <PARENT>  ID of the parent page, folder or content item (e.g., 12345678). Also takes its URL
+      --dry-run          Shows what would be sent without creating. Makes the create's checks: reads the space and the parent
+  -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya confluence smart-link delete - Moves a Smart Link to the trash (mirrors the `confluence_smart_link_delete` MCP tool)
+
+Moves a Smart Link to the trash (mirrors the `confluence_smart_link_delete` MCP tool)
+
+Usage: delete [OPTIONS] <ID>
+
+Arguments:
+  <ID>  Smart Link ID (e.g., 12345678). Also takes its URL
+
+Options:
+      --force    Skips the confirmation prompt
+      --dry-run  Prints what the delete would do without doing it. Reads the Smart Link to name it and check its status
+  -h, --help     Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya confluence smart-link get - Shows a Smart Link: its title, status, space, parent, embedded URL, ancestors and web link (mirrors the `confluence_smart_link_get` MCP tool)
+
+Shows a Smart Link: its title, status, space, parent, embedded URL, ancestors and web link (mirrors the `confluence_smart_link_get` MCP tool)
+
+Usage: get [OPTIONS] <ID>
+
+Arguments:
+  <ID>  Smart Link ID (e.g., 12345678). Also takes its URL
+
+Options:
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
 jiraiya confluence space - Lists, reads, creates, updates and deletes Confluence spaces, and lists their pages
 
 Lists, reads, creates, updates and deletes Confluence spaces, and lists their pages
@@ -2439,6 +2578,76 @@ Options:
       --label <LABEL>            Name of a label, instead of a page
       --account-id <ACCOUNT_ID>  Atlassian `accountId` of the user. Defaults to the authenticated user
   -h, --help                     Print help
+
+
+================================================================================
+
+jiraiya confluence whiteboard - Creates, reads and deletes Confluence whiteboards
+
+Creates, reads and deletes Confluence whiteboards
+
+Usage: whiteboard <COMMAND>
+
+Commands:
+  create  Creates a whiteboard and prints its ID (mirrors the `confluence_whiteboard_create` MCP tool)
+  get     Shows a whiteboard: its title, status, space, parent, ancestors and web link (mirrors the `confluence_whiteboard_get` MCP tool)
+  delete  Moves a whiteboard to the trash (mirrors the `confluence_whiteboard_delete` MCP tool)
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya confluence whiteboard create - Creates a whiteboard and prints its ID (mirrors the `confluence_whiteboard_create` MCP tool)
+
+Creates a whiteboard and prints its ID (mirrors the `confluence_whiteboard_create` MCP tool)
+
+Usage: create [OPTIONS] --space <SPACE> --title <TITLE>
+
+Options:
+      --space <SPACE>    Space key (e.g., "ENG"). Also takes a URL in the space
+      --title <TITLE>    Whiteboard title. Must not be blank
+      --parent <PARENT>  ID of the parent page, folder or content item (e.g., 12345678). Also takes its URL
+      --private          Creates a private whiteboard that only you can view and edit
+      --template <KEY>   Whiteboard template key (e.g., "2x2-prioritization", "kanban-board")
+      --locale <LOCALE>  Locale for `--template` (e.g., "en-US", "de-DE"). Requires `--template`
+      --dry-run          Shows what would be sent without creating. Makes the create's checks: reads the space and the parent
+  -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya confluence whiteboard delete - Moves a whiteboard to the trash (mirrors the `confluence_whiteboard_delete` MCP tool)
+
+Moves a whiteboard to the trash (mirrors the `confluence_whiteboard_delete` MCP tool)
+
+Usage: delete [OPTIONS] <ID>
+
+Arguments:
+  <ID>  Whiteboard ID (e.g., 12345678). Also takes its URL
+
+Options:
+      --force    Skips the confirmation prompt
+      --dry-run  Prints what the delete would do without doing it. Reads the whiteboard to name it and check its status
+  -h, --help     Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya confluence whiteboard get - Shows a whiteboard: its title, status, space, parent, ancestors and web link (mirrors the `confluence_whiteboard_get` MCP tool)
+
+Shows a whiteboard: its title, status, space, parent, ancestors and web link (mirrors the `confluence_whiteboard_get` MCP tool)
+
+Usage: get [OPTIONS] <ID>
+
+Arguments:
+  <ID>  Whiteboard ID (e.g., 12345678). Also takes its URL
+
+Options:
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help             Print help (see more with '--help')
 
 
 ================================================================================
