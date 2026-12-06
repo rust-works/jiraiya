@@ -35,6 +35,7 @@ pub(crate) mod property;
 pub(crate) mod rank;
 pub(crate) mod read;
 pub(crate) mod resolution;
+pub(crate) mod screen;
 pub(crate) mod search;
 pub(crate) mod sprint;
 pub(crate) mod transition;
@@ -43,6 +44,7 @@ pub(crate) mod version;
 pub(crate) mod visibility;
 pub(crate) mod vote;
 pub(crate) mod watcher;
+pub(crate) mod workflow;
 pub(crate) mod worklog;
 pub(crate) mod write;
 
@@ -215,6 +217,10 @@ pub enum JiraSubcommands {
     Resolution(resolution::ResolutionCommand),
     /// Manages JIRA field definitions and options.
     Field(field::FieldCommand),
+    /// Lists, searches and inspects JIRA Cloud workflows (statuses and transitions).
+    Workflow(workflow::WorkflowCommand),
+    /// Lists, searches and inspects JIRA Cloud screens (tabs and fields).
+    Screen(screen::ScreenCommand),
     /// Manages JIRA agile boards.
     Board(board::BoardCommand),
     /// Shows JIRA Cloud epic progress, hierarchy and cross-project dependencies.
@@ -305,6 +311,8 @@ impl JiraCommand {
             JiraSubcommands::Priority(cmd) => cmd.execute().await,
             JiraSubcommands::Resolution(cmd) => cmd.execute().await,
             JiraSubcommands::Field(cmd) => cmd.execute().await,
+            JiraSubcommands::Workflow(cmd) => cmd.execute().await,
+            JiraSubcommands::Screen(cmd) => cmd.execute().await,
             JiraSubcommands::Board(cmd) => cmd.execute().await,
             JiraSubcommands::Epic(cmd) => cmd.execute().await,
             JiraSubcommands::Sprint(cmd) => cmd.execute().await,

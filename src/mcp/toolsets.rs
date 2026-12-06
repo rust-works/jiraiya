@@ -192,7 +192,7 @@ pub const TOOLSETS: &[Toolset] = &[
     },
     Toolset {
         name: "jira-projects",
-        description: "Projects, roles, issue types, statuses, fields, priorities and resolutions",
+        description: "Projects, roles, workflows, screens, issue types, statuses, fields, priorities and resolutions",
         tools: &[
             "jira_project_list",
             "jira_project_read",
@@ -205,6 +205,10 @@ pub const TOOLSETS: &[Toolset] = &[
             "jira_resolution_list",
             "jira_field_list",
             "jira_field_options",
+            "jira_workflow_list",
+            "jira_workflow_get",
+            "jira_screen_list",
+            "jira_screen_get",
         ],
     },
     Toolset {

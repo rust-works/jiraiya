@@ -62,6 +62,7 @@ impl JiraiyaServer {
             + Self::jira_jql_tool_router()
             + Self::jira_property_tool_router()
             + Self::jira_timesheet_tool_router()
+            + Self::jira_workflow_screen_tool_router()
             + Self::confluence_tool_router()
             + Self::confluence_analytics_tool_router()
             + Self::confluence_blog_tool_router()

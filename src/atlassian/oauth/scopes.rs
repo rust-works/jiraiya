@@ -904,4 +904,37 @@ mod tests {
             );
         }
     }
+
+    /// rust-works/jiraiya#473: Jira workflow and screen read endpoints use
+    /// existing classic scopes (`manage:jira-configuration` and
+    /// `manage:jira-project`) without widening the default login set.
+    #[test]
+    fn workflow_and_screen_endpoints_are_listed_with_expected_scopes() {
+        for (method, path, scope) in [
+            (
+                "GET",
+                "/rest/api/3/workflows/search",
+                "manage:jira-configuration",
+            ),
+            ("POST", "/rest/api/3/workflows", "manage:jira-configuration"),
+            ("GET", "/rest/api/3/screens", "manage:jira-project"),
+            (
+                "GET",
+                "/rest/api/3/screens/10001/tabs",
+                "manage:jira-project",
+            ),
+            (
+                "GET",
+                "/rest/api/3/screens/10001/tabs/10002/fields",
+                "manage:jira-project",
+            ),
+        ] {
+            assert_eq!(scopes_of(method, path), [scope], "{method} {path}");
+            assert!(is_published(scope), "{scope}");
+            assert!(
+                default_scopes().iter().any(|s| s == scope),
+                "{scope} should already be in default_scopes"
+            );
+        }
+    }
 }
