@@ -1735,3 +1735,41 @@ async fn a_declined_write_shows_the_change_without_control_characters() {
         "{sent:?}"
     );
 }
+
+#[test]
+fn confluence_push_offline_dry_run_validates_tree_without_credentials() {
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("index.md"), "# Team Handbook\n\nWelcome.\n").unwrap();
+    fs::create_dir_all(dir.path().join("sub")).unwrap();
+    fs::write(
+        dir.path().join("sub/index.md"),
+        "# Architecture\n\nSee [Home](../index.md).\n",
+    )
+    .unwrap();
+
+    let output = jiraiya_unlogged()
+        .args(["confluence", "push"])
+        .arg(dir.path())
+        .args(["--space", "ENG", "--dry-run"])
+        .output()
+        .expect("failed to run binary");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "stdout={stdout}\nstderr={stderr}");
+    assert!(
+        stderr.contains("warning: the site was not read"),
+        "{stderr}"
+    );
+    assert!(
+        stdout.contains("[create]    index.md -> \"Team Handbook\""),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("[create]    sub/index.md -> \"Architecture\""),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Plan: 2 to create, 0 to update, 0 unchanged."),
+        "{stdout}"
+    );
+}

@@ -447,7 +447,7 @@ fn childless_kind(kind: &str) -> Option<&'static str> {
 }
 
 /// The error for `title`, which `holder` already has in space `space_key`.
-fn title_taken(title: &str, space_key: &str, holder: &PageSummary) -> anyhow::Error {
+pub(crate) fn title_taken(title: &str, space_key: &str, holder: &PageSummary) -> anyhow::Error {
     anyhow::anyhow!(
         "The title {title:?} {}. Choose another title",
         held_by(space_key, holder)
@@ -1425,6 +1425,11 @@ impl ConfluenceApi {
     /// Creates a new Confluence API backend.
     pub fn new(client: AtlassianClient) -> Self {
         Self { client }
+    }
+
+    /// Base URL of the Confluence instance this client targets.
+    pub(crate) fn instance_url(&self) -> &str {
+        self.client.instance_url()
     }
 
     /// Refuses a call with no Server/Data Center form under a personal access
@@ -2442,12 +2447,38 @@ impl ConfluenceApi {
             .await?;
         check.unchecked.into_iter().for_each(warnings::report);
         let space_id = check.space_id;
+        self.post_new_content(
+            content_type,
+            space_key,
+            &space_id,
+            title,
+            body_adf,
+            parent_id,
+            status,
+            options,
+        )
+        .await
+    }
 
+    /// Sends the create request for content whose space, title and parent have
+    /// already been checked against `space_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn post_new_content(
+        &self,
+        content_type: ConfluenceContentType,
+        space_key: &str,
+        space_id: &str,
+        title: &str,
+        body_adf: &ValidatedAdfDocument,
+        parent_id: Option<&str>,
+        status: PageStatus,
+        options: NewContentOptions,
+    ) -> Result<String> {
         let adf_json =
             serde_json::to_string(body_adf).context("Failed to serialize ADF document")?;
 
         let request = ConfluenceCreateRequest {
-            space_id,
+            space_id: space_id.to_string(),
             title: title.to_string(),
             body: ConfluenceUpdateBody {
                 representation: "atlas_doc_format".to_string(),
@@ -2784,7 +2815,7 @@ impl ConfluenceApi {
     /// pages, comparing them without case and trailing space; drafts and
     /// trashed pages hold none. Its title filter ignores case but not space,
     /// so the title is trimmed first.
-    async fn title_holder(
+    pub(crate) async fn title_holder(
         &self,
         space_id: &str,
         title: &str,
@@ -2823,7 +2854,7 @@ impl ConfluenceApi {
     /// children (a blog post, comment or attachment). It is read as
     /// [`Self::read_v2_content`] reads content, and else with the v1 content
     /// resource, which serves every kind.
-    async fn check_parent(
+    pub(crate) async fn check_parent(
         &self,
         what: &str,
         parent_id: &str,

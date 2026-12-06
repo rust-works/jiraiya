@@ -22,6 +22,7 @@ pub(crate) mod move_page;
 pub(crate) mod open;
 pub(crate) mod patch;
 pub(crate) mod publish;
+pub(crate) mod push;
 pub(crate) mod read;
 pub(crate) mod restore;
 pub(crate) mod restriction;
@@ -274,6 +275,23 @@ pub enum ConfluenceSubcommands {
     /// a separate root in the download tree. With `--blog`, the ID is a blog
     /// post's, which is downloaded on its own: a blog post has no children.
     Download(download::DownloadCommand),
+    /// Publishes a local Markdown folder as a Confluence page tree (mirrors the `confluence_push` MCP tool).
+    ///
+    /// Walks `.md` files in `DIR` in parent-before-child order, creating new
+    /// pages and updating pages tracked in `manifest.json`. Supports both
+    /// hand-authored folders (`index.md`, sibling `.md` files, and
+    /// `<sub/>/index.md` or `<sub/>.md` pairs) and `confluence download`
+    /// directories. Hidden entries and `attachments/` directories are skipped
+    /// during page discovery.
+    ///
+    /// Local block-level images (`![alt](path.png)`) inside `DIR` are uploaded
+    /// (or updated when their SHA-256 changes) as attachments on their page,
+    /// and relative `.md` links between pages in `DIR` are rewritten to their
+    /// Confluence page URLs. `--dry-run` shows planned creates, attachment
+    /// actions and unified JFM diffs without writing.
+    ///
+    /// Confluence Cloud only.
+    Push(push::PushCommand),
     /// Lists child pages of a Confluence page or top-level pages in a space (mirrors the `confluence_children` MCP tool).
     ///
     /// Folders, whiteboards and other content that can hold pages are listed too,
@@ -377,6 +395,7 @@ impl ConfluenceCommand {
             ConfluenceSubcommands::Status(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Folder(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Download(cmd) => cmd.execute().await,
+            ConfluenceSubcommands::Push(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Children(cmd) => cmd.execute().await,
             ConfluenceSubcommands::History(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Compare(cmd) => cmd.execute().await,
@@ -1391,5 +1410,64 @@ mod tests {
         .unwrap();
         crate::cli::atlassian::pasted_url::take_parsed_urls();
         assert!(matches!(cmd.command, ConfluenceSubcommands::Patch(patch) if patch.id == "12"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[allow(clippy::unwrap_used)]
+    async fn confluence_command_execute_push_dispatch() {
+        use crate::test_support::atlassian_env::AtlassianEnvGuard;
+        use clap::Parser;
+
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/spaces"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"results": [{"id": "100", "key": "ENG", "name": "Eng"}]}),
+            ))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/spaces/100/pages"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": []})),
+            )
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("index.md"), "# Root\n\nBody.\n").unwrap();
+
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        let cmd = ConfluenceCommand::try_parse_from([
+            "confluence",
+            "push",
+            dir.path().to_str().unwrap(),
+            "--space",
+            "ENG",
+            "--dry-run",
+        ])
+        .unwrap();
+        cmd.execute().await.unwrap();
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn push_takes_space_and_parent_urls() {
+        use clap::Parser;
+        let cmd = ConfluenceCommand::try_parse_from([
+            "confluence",
+            "push",
+            "docs",
+            "--space",
+            "https://example.atlassian.net/wiki/spaces/ENG/overview",
+            "--parent",
+            "https://example.atlassian.net/wiki/spaces/ENG/pages/42/Parent",
+        ])
+        .unwrap();
+        crate::cli::atlassian::pasted_url::take_parsed_urls();
+        assert!(
+            matches!(cmd.command, ConfluenceSubcommands::Push(push) if push.space.as_deref() == Some("ENG") && push.parent.as_deref() == Some("42"))
+        );
     }
 }

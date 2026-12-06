@@ -27,6 +27,7 @@ pub mod confluence_link_probe;
 pub mod confluence_link_tables;
 pub mod confluence_links;
 pub mod confluence_media;
+pub mod confluence_push;
 pub mod confluence_rendered;
 pub mod confluence_task;
 pub mod confluence_template;
