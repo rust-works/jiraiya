@@ -207,7 +207,7 @@ mod tests {
                 no_subtask_parent: false,
                 output: OutputFormat::Table,
             }),
-            instance: Default::default(),
+            instance: crate::cli::atlassian::InstanceArg::default(),
         }
         .execute()
         .await
