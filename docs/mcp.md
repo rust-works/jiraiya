@@ -118,10 +118,10 @@ Every field is optional:
 }
 ```
 
-| Field                | Effect                                                                                                      | Precedence / fallback                                       |
-|----------------------|-------------------------------------------------------------------------------------------------------------|-------------------------------------------------------------|
-| `log_level`          | Tracing filter for the server (e.g. `info`, `jiraiya::mcp=debug`).                                          | `RUST_LOG` wins when set; otherwise this; otherwise `warn`. |
-| `max_response_bytes` | Byte cap on a tool response (see [Response size cap](#response-size-cap)). `0` disables truncation.         | This value; otherwise 100 KB.                               |
+| Field                | Effect                                                                                              | Precedence / fallback                                       |
+|----------------------|-----------------------------------------------------------------------------------------------------|-------------------------------------------------------------|
+| `log_level`          | Tracing filter for the server (e.g. `info`, `jiraiya::mcp=debug`).                                  | `RUST_LOG` wins when set; otherwise this; otherwise `warn`. |
+| `max_response_bytes` | Byte cap on a tool response (see [Response size cap](#response-size-cap)). `0` disables truncation. | This value; otherwise 100 KB.                               |
 
 `read_only`, `toolsets`, `enabled_tools` and `disabled_tools` choose which
 tools the server exposes; see [Tool selection](#tool-selection).
@@ -331,7 +331,7 @@ Every tool is in at least one toolset.
 | `jira-filters`            | 10    | Saved filters and their sharing                                                                                        |
 | `jira-dashboards`         | 3     | Dashboards and their gadgets                                                                                           |
 | `jira-bulk`               | 10    | Create, move, transition, edit, watch and delete many issues at once                                                   |
-| `confluence-pages`        | 23    | Read, search, create, write, move, copy, publish, archive, restore and delete pages, their statuses and their versions |
+| `confluence-pages`        | 24    | Read, search, create, write, push, move, copy, publish, archive, restore and delete pages, their statuses and versions |
 | `confluence-blogs`        | 9     | Blog posts                                                                                                             |
 | `confluence-comments`     | 11    | Footer and inline comments                                                                                             |
 | `confluence-labels`       | 3     | Page and blog post labels                                                                                              |
@@ -489,29 +489,29 @@ of `account_id` in their output. `jira_notify` calls v2 too, but refuses
 `users`, which it names by account ID. The user guide lists
 [what works on Jira Server and Data Center](user-guide.md#jira-server-and-data-center).
 
-### Confluence (92 tools)
+### Confluence (93 tools)
 
-| Family       | Tools                                                                                                                                                                                                                                                                                                                                                                                                                 |
-|--------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| Pages        | `confluence_read`, `confluence_search` (CQL, or `space`/`title`/`text`/`type`), `confluence_create`, `confluence_write`, `confluence_patch` (one section), `confluence_delete`, `confluence_publish`, `confluence_restore`, `confluence_set_owner` (change a page's owner), `confluence_move`, `confluence_copy`, `confluence_long_task_status`, `confluence_children`, `confluence_download` (recursive, to disk)    |
-| Blog posts   | `confluence_blog_list`, `confluence_blog_read`, `confluence_blog_create`, `confluence_blog_write`, `confluence_blog_patch`, `confluence_blog_delete`, `confluence_blog_publish`, `confluence_blog_restore`                                                                                                                                                                                                            |
-| To file      | `confluence_read_to_file`, `confluence_blog_read_to_file` (a read into a local file; see [`*_to_file` tools](#_to_file-tools))                                                                                                                                                                                                                                                                                        |
-| Versions     | `confluence_history`, `confluence_compare` (structural diff; `detail`: `summary`, `outline` or `full`; returns drill-in cursors), `confluence_compare_section` (one section via a cursor; `format`: `unified`, `side_by_side` or `markdown_inline`)                                                                                                                                                                   |
-| Statuses     | `confluence_status_get`, `confluence_status_list`, `confluence_status_set`, `confluence_status_clear` (the coloured label beside a title), `confluence_archive` (pages; jiraiya cannot unarchive)                                                                                                                                                                                                                     |
-| Comments     | `confluence_comment_list` (`format: "jfm"` default or `"adf"`), `confluence_comment_replies` (`format: "jfm"` default or `"adf"`), `confluence_comment_add`, `confluence_comment_add_inline`, `confluence_comment_reply`, `confluence_comment_edit`, `confluence_comment_delete`, `confluence_comment_resolve`, `confluence_comment_reopen`, `confluence_comment_audit` (anchor drift), `confluence_comment_reanchor` |
-| Labels       | `confluence_label_list`, `confluence_label_add`, `confluence_label_remove`                                                                                                                                                                                                                                                                                                                                            |
-| Attachments  | `confluence_attachment_list`, `confluence_attachment_upload`, `confluence_attachment_update`, `confluence_attachment_download`, `confluence_attachment_delete`                                                                                                                                                                                                                                                        |
-| Folders      | `confluence_folder_create`, `confluence_folder_get`, `confluence_folder_delete` (to the trash; children move up to its parent), `confluence_folder_restore` (back under the home page, empty)                                                                                                                                                                                                                         |
-| Spaces       | `confluence_space_list`, `confluence_space_get` (description, labels, and what you may do there), `confluence_space_pages`, `confluence_space_create` (`private` for a space only you can see), `confluence_space_update` (`name`, `description`, `homepage_id`; `""` clears description), `confluence_space_delete` (permanent, via long-running task)                                                               |
-| Users        | `confluence_user_search`, `confluence_user_get`                                                                                                                                                                                                                                                                                                                                                                       |
-| Groups       | `confluence_group_search` (names and IDs; restriction tools take either)                                                                                                                                                                                                                                                                                                                                              |
-| Tasks        | `confluence_task_list`, `confluence_task_get`, `confluence_task_update` (complete or reopen)                                                                                                                                                                                                                                                                                                                          |
-| Watchers     | `confluence_watcher_list` (a page or a space), `confluence_watcher_add`, `confluence_watcher_remove`, `confluence_watcher_status` (a page, a space or a label)                                                                                                                                                                                                                                                        |
-| Restrictions | `confluence_restriction_get`, `confluence_restriction_grant`, `confluence_restriction_revoke`                                                                                                                                                                                                                                                                                                                         |
-| Access       | `confluence_access_get`, `confluence_access_set`, `confluence_access_grant`, `confluence_access_revoke` (general access and specific access)                                                                                                                                                                                                                                                                          |
-| Templates    | `confluence_template_list` (global, a space's, or blueprints), `confluence_template_read` (JFM, ADF or storage), `confluence_template_create`, `confluence_template_update` (read-modify-write), `confluence_template_delete` (permanent); `confluence_create` with `template_id` creates a page from one                                                                                                             |
-| Bulk         | `confluence_bulk_label_add`, `confluence_bulk_label_remove`, `confluence_bulk_move`, `confluence_bulk_delete` (to the trash), `confluence_bulk_restrict`, `confluence_bulk_watch`, `confluence_bulk_unwatch`. See [Confluence bulk changes](#confluence-bulk-changes-confluence_bulk_)                                                                                                                                |
-| Analytics    | `confluence_views` (views and distinct viewers of pages and blog posts, as counts), `confluence_stale_pages` (pages unchanged in `days` days, with views; `max_views` filters); both only read                                                                                                                                                                                                                        |
+| Family       | Tools                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+|--------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| Pages        | `confluence_read`, `confluence_search` (CQL, or `space`/`title`/`text`/`type`), `confluence_create`, `confluence_write`, `confluence_patch` (one section), `confluence_delete`, `confluence_publish`, `confluence_restore`, `confluence_set_owner` (change a page's owner), `confluence_move`, `confluence_copy`, `confluence_long_task_status`, `confluence_children`, `confluence_download` (recursive, to disk), `confluence_push` (local folder to page tree) |
+| Blog posts   | `confluence_blog_list`, `confluence_blog_read`, `confluence_blog_create`, `confluence_blog_write`, `confluence_blog_patch`, `confluence_blog_delete`, `confluence_blog_publish`, `confluence_blog_restore`                                                                                                                                                                                                                                                        |
+| To file      | `confluence_read_to_file`, `confluence_blog_read_to_file` (a read into a local file; see [`*_to_file` tools](#_to_file-tools))                                                                                                                                                                                                                                                                                                                                    |
+| Versions     | `confluence_history`, `confluence_compare` (structural diff; `detail`: `summary`, `outline` or `full`; returns drill-in cursors), `confluence_compare_section` (one section via a cursor; `format`: `unified`, `side_by_side` or `markdown_inline`)                                                                                                                                                                                                               |
+| Statuses     | `confluence_status_get`, `confluence_status_list`, `confluence_status_set`, `confluence_status_clear` (the coloured label beside a title), `confluence_archive` (pages; jiraiya cannot unarchive)                                                                                                                                                                                                                                                                 |
+| Comments     | `confluence_comment_list` (`format: "jfm"` default or `"adf"`), `confluence_comment_replies` (`format: "jfm"` default or `"adf"`), `confluence_comment_add`, `confluence_comment_add_inline`, `confluence_comment_reply`, `confluence_comment_edit`, `confluence_comment_delete`, `confluence_comment_resolve`, `confluence_comment_reopen`, `confluence_comment_audit` (anchor drift), `confluence_comment_reanchor`                                             |
+| Labels       | `confluence_label_list`, `confluence_label_add`, `confluence_label_remove`                                                                                                                                                                                                                                                                                                                                                                                        |
+| Attachments  | `confluence_attachment_list`, `confluence_attachment_upload`, `confluence_attachment_update`, `confluence_attachment_download`, `confluence_attachment_delete`                                                                                                                                                                                                                                                                                                    |
+| Folders      | `confluence_folder_create`, `confluence_folder_get`, `confluence_folder_delete` (to the trash; children move up to its parent), `confluence_folder_restore` (back under the home page, empty)                                                                                                                                                                                                                                                                     |
+| Spaces       | `confluence_space_list`, `confluence_space_get` (description, labels, and what you may do there), `confluence_space_pages`, `confluence_space_create` (`private` for a space only you can see), `confluence_space_update` (`name`, `description`, `homepage_id`; `""` clears description), `confluence_space_delete` (permanent, via long-running task)                                                                                                           |
+| Users        | `confluence_user_search`, `confluence_user_get`                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| Groups       | `confluence_group_search` (names and IDs; restriction tools take either)                                                                                                                                                                                                                                                                                                                                                                                          |
+| Tasks        | `confluence_task_list`, `confluence_task_get`, `confluence_task_update` (complete or reopen)                                                                                                                                                                                                                                                                                                                                                                      |
+| Watchers     | `confluence_watcher_list` (a page or a space), `confluence_watcher_add`, `confluence_watcher_remove`, `confluence_watcher_status` (a page, a space or a label)                                                                                                                                                                                                                                                                                                    |
+| Restrictions | `confluence_restriction_get`, `confluence_restriction_grant`, `confluence_restriction_revoke`                                                                                                                                                                                                                                                                                                                                                                     |
+| Access       | `confluence_access_get`, `confluence_access_set`, `confluence_access_grant`, `confluence_access_revoke` (general access and specific access)                                                                                                                                                                                                                                                                                                                      |
+| Templates    | `confluence_template_list` (global, a space's, or blueprints), `confluence_template_read` (JFM, ADF or storage), `confluence_template_create`, `confluence_template_update` (read-modify-write), `confluence_template_delete` (permanent); `confluence_create` with `template_id` creates a page from one                                                                                                                                                         |
+| Bulk         | `confluence_bulk_label_add`, `confluence_bulk_label_remove`, `confluence_bulk_move`, `confluence_bulk_delete` (to the trash), `confluence_bulk_restrict`, `confluence_bulk_watch`, `confluence_bulk_unwatch`. See [Confluence bulk changes](#confluence-bulk-changes-confluence_bulk_)                                                                                                                                                                            |
+| Analytics    | `confluence_views` (views and distinct viewers of pages and blog posts, as counts), `confluence_stale_pages` (pages unchanged in `days` days, with views; `max_views` filters); both only read                                                                                                                                                                                                                                                                    |
 
 `confluence_history`, `confluence_compare`, `confluence_comment_list`,
 `confluence_comment_add`, `confluence_comment_add_inline`,
@@ -674,12 +674,12 @@ the site. The user guide lists
 
 ### Shared and log (4 tools)
 
-| Tool                    | Purpose                                                                                                                                                                                                                                           | CLI equivalent        |
-|-------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|-----------------------|
+| Tool                    | Purpose                                                                                                                                                                                                                                                | CLI equivalent        |
+|-------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|-----------------------|
 | `atlassian_search`      | Combined Jira (`text ~`) and Confluence (`siteSearch ~`) search in one call, returning merged hits with `source`, `type`, `id`, `title`, `url`, `excerpt`, `updated` and `container`. Takes `sources`, `project`, `space`, `limit`, `sort`, `excerpt`. | `jiraiya search`      |
-| `atlassian_auth_status` | Credential presence, auth mode, configuration state, instance and source, for the server and every profile, and any `settings_error`. Contacts no server.                                                                                         | `jiraiya auth status` |
-| `atlassian_convert`     | JFM ↔ ADF conversion, offline. `to-adf` validates the result; `validate: false` skips it.                                                                                                                                                         | `jiraiya convert`     |
-| `log_search`            | Search the local request log (filters and `oneline`/`json`/`full` output; no follow mode).                                                                                                                                                        | `jiraiya log`         |
+| `atlassian_auth_status` | Credential presence, auth mode, configuration state, instance and source, for the server and every profile, and any `settings_error`. Contacts no server.                                                                                              | `jiraiya auth status` |
+| `atlassian_convert`     | JFM ↔ ADF conversion, offline. `to-adf` validates the result; `validate: false` skips it.                                                                                                                                                              | `jiraiya convert`     |
+| `log_search`            | Search the local request log (filters and `oneline`/`json`/`full` output; no follow mode).                                                                                                                                                             | `jiraiya log`         |
 
 ### Annotations
 
@@ -824,6 +824,7 @@ which it waits for, so that what it did is known:
 | [`confluence_bulk_*`](#confluence-bulk-changes-confluence_bulk_)           | matches                             |
 | `confluence_delete`, `confluence_blog_delete` with `purge: true`           | the move to the trash and the purge |
 | `confluence_attachment_delete` with `purge: true`                          | the move to the trash and the purge |
+| `confluence_push`                                                          | pages and attachment uploads        |
 
 Nothing is undone: what was made before the cancel stays, so a cancelled clone
 can lack some of its links, the `Cloners` one among them. Check the request log
@@ -1359,13 +1360,14 @@ These tools accept `dry_run`, mirroring the CLI's `--dry-run`: `jira_create`,
 `jira_bulk_unwatch`, `jira_patch`, `confluence_create`, `confluence_write`,
 `confluence_patch`, `confluence_delete`, `confluence_set_owner`,
 `confluence_publish`,
-`confluence_restore`, `confluence_blog_create`, `confluence_blog_write`,
-`confluence_blog_patch`, `confluence_blog_delete`, `confluence_blog_publish`,
-`confluence_blog_restore`, `confluence_comment_delete`,
-`confluence_comment_reanchor`, `confluence_attachment_delete`,
-`confluence_label_remove`, `confluence_watcher_remove`,
-`confluence_restriction_grant`, `confluence_restriction_revoke`,
-`confluence_access_set`, `confluence_access_revoke`, `confluence_folder_create`,
+`confluence_restore`, `confluence_push`, `confluence_blog_create`,
+`confluence_blog_write`, `confluence_blog_patch`, `confluence_blog_delete`,
+`confluence_blog_publish`, `confluence_blog_restore`,
+`confluence_comment_delete`, `confluence_comment_reanchor`,
+`confluence_attachment_delete`, `confluence_label_remove`,
+`confluence_watcher_remove`, `confluence_restriction_grant`,
+`confluence_restriction_revoke`, `confluence_access_set`,
+`confluence_access_revoke`, `confluence_folder_create`,
 `confluence_folder_delete`, `confluence_folder_restore`,
 `confluence_space_create`, `confluence_space_update`, `confluence_space_delete`,
 `confluence_template_create`, `confluence_template_update`,
@@ -1374,7 +1376,8 @@ These tools accept `dry_run`, mirroring the CLI's `--dry-run`: `jira_create`,
 seven [`confluence_bulk_*`](#confluence-bulk-changes-confluence_bulk_) tools,
 whose dry run returns a report of every match rather than a request. The
 `*_patch` tools return the change as a diff rather than the request (see
-[Section edits](#section-edits-_patch-tools)).
+[Section edits](#section-edits-_patch-tools)), and `confluence_push` returns the
+planned `counts` and per-page `pages` (with unified JFM diffs for updates).
 
 A dry run does all local resolution and ADF validation (so malformed JFM or
 ADF still errors) but changes nothing, returning the request it would have sent
@@ -1534,6 +1537,7 @@ where that call would fail before writing. These read from the site:
 | `confluence_status_set`         | the page or blog post and its status; the statuses available on it; the editor's draft                                                                                                                            |
 | `confluence_status_clear`       | the page or blog post and its status; the editor's draft                                                                                                                                                          |
 | `confluence_archive`            | each page, and the pages and folders directly under it                                                                                                                                                            |
+| `confluence_push`               | the space and `parent_id`; for new pages, the titles in the space; for tracked pages, each page, its attachments, any changed inline-comment spans and its editor's draft                                         |
 | the `confluence_bulk_*` tools   | the query; for labels, each match's; for a move, the target and the ancestors of it and of each match; for a restriction, the group or user, your account and each match's restrictions                           |
 
 `jira_edit`, and a `jira_write` document, also read the versions the issue holds
@@ -1541,8 +1545,8 @@ when they set Fix versions or Affects versions
 (see [archived versions](specs/jfm.md#archived-versions)).
 
 The other dry runs make no API calls. Without credentials, `confluence_create`,
-`confluence_write` and their blog post counterparts return the preview with a
-warning that only the input was checked. A create's dry run then does not check
+`confluence_write`, their blog post counterparts and `confluence_push` return
+the preview with a warning that only the input was checked. A create's dry run then does not check
 the document's `instance` against the site either. With credentials, a key or ID
 given as [another site's URL](#keys-and-ids-as-urls) fails these dry runs as it
 fails the call.
@@ -1961,7 +1965,8 @@ delete that leaves replies behind. A result that is a YAML document (the dry-run
 previews of `confluence_create`, `confluence_blog_create`, `confluence_write`,
 `confluence_blog_write`, `confluence_restore`, `confluence_blog_publish`,
 `confluence_blog_restore`, `confluence_status_set` and
-`confluence_status_clear`, the result of `confluence_comment_delete`, and both
+`confluence_status_clear`, the result of `confluence_comment_delete`, both the
+dry run and result of `confluence_push`, and both
 the preview and the created issue of a `jira_create` from a `document`) lists
 every one of them under a first `warnings` key of that document, quoted the same
 way, so it still parses as one document:
@@ -2024,6 +2029,7 @@ than the cap by that much:
 | the `confluence_bulk_*` tools                                                                                     | the report up to `results`: any `failure` and the `ids` by outcome                                        |
 | `confluence_copy`                                                                                                 | all but the finished `task` of a tree copy: the new page, or `task_id` and `failure`                      |
 | `confluence_archive`                                                                                              | all but the finished `task`: `task_id`, `page_ids`, `archived` and any `failure`                          |
+| `confluence_push`                                                                                                 | `space_key` to `updated_ids`; the `warnings` before and `pages` after can be cut                          |
 | `jira_move`, `jira_bulk_transition`, `jira_bulk_edit`, `jira_bulk_delete`, `jira_bulk_watch`, `jira_bulk_unwatch` | the report up to `progress.failed_issues`: `task_id`, any `failure` and `processed_issue_ids`             |
 | `jira_filter_create`, `jira_filter_update`, `jira_filter_favourite`                                               | the filter's `id`                                                                                         |
 | `jira_filter_share_add`                                                                                           | first, YAML comments saying the share was added, or why not; the permission list can be cut               |

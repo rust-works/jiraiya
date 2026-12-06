@@ -4071,6 +4071,52 @@ appear only in the run that wrote the new copy: `manifest.json` then records
 the new path. A run that ends in an error says how many pages' old files it
 moved.
 
+### Publishing a folder
+
+`confluence push` is the counterpart to `confluence download`: it walks a local
+directory of JFM/Markdown (`.md`) files in parent-before-child order and
+publishes it as a Confluence Cloud page tree.
+
+```bash
+jiraiya confluence push ./docs --space ENG --dry-run
+jiraiya confluence push ./docs --space ENG --parent 12345678
+jiraiya confluence push ./docs --space ENG --title-prefix "Draft: " --force
+jiraiya confluence push ./eng --message "Refresh handbook"
+```
+
+Both hand-authored folders and `confluence download` directories work:
+
+- `index.md` at the root becomes the root page (under `--parent`, frontmatter
+  `parent_id`, or the top level of the space), and sibling `.md` files and
+  subdirectories go under it. Without a root `index.md`, each top-level `.md`
+  file or subdirectory container is a separate root.
+- A subdirectory `<sub/>` with `.md` files inside takes `<sub/>/index.md` or a
+  paired sibling `<sub/>.md` as its container page (having both, or neither, is
+  refused). Directories without `.md` files (such as `assets/`), `attachments/`
+  and hidden entries (`.git`, `.backups`) are skipped during page discovery, and
+  symbolic links or paths resolving outside `DIR` are refused.
+- Titles come from frontmatter `title`, else a leading `# Heading` (which is
+  stripped from the body so the title is not shown twice), else the file or
+  directory name, with `--title-prefix` prepended when given.
+- Local block-level images (`![alt](relative/path.png)`) inside `DIR` are
+  uploaded as attachments on their page (or given a new attachment version when
+  their SHA-256 changes) and rewritten to Confluence `file` media nodes.
+  Relative `.md` links between pages in `DIR` (preserving `#fragment` anchors)
+  are rewritten to their Confluence page URLs, including forward links to pages
+  created later in the same push.
+- `manifest.json` in `DIR` records each page's ID, path (`/`-separated),
+  `parent_id`, `space_key`, `version` and attachment SHA-256 digests, preserving
+  any `root` entry written by `confluence download`. Re-pushing an unchanged
+  folder skips unchanged attachments and pages without creating new versions. A
+  page in `manifest.json` whose local `.md` file was removed is left untouched
+  on Confluence with a warning.
+- `--dry-run` checks the folder, titles, parents, inline-comment anchors and
+  editor drafts and prints planned creates, attachment uploads/updates and
+  unified JFM diffs without writing (and validates locally with a warning when
+  no credentials are configured). Updates honour `--message`, `--ignore-version`,
+  `--detach-comments`, `--overwrite-editor-draft` and `--unlink-media`, and ask
+  for confirmation unless `--force`.
+
 ### Attachments
 
 ```bash
@@ -4241,8 +4287,8 @@ These are refused until each gets its Server/Data Center form:
 
 - **Rendered and storage-format reads** (`read --rendered`, `read --format storage`), which use REST API v2.
 - **Bodies** (ADF on Cloud, storage format there): `read`, `write`, `edit`,
-  `create`, `publish`, `restore` from the trash, `download`, `compare`, every
-  `blog` command that reads or writes a body, and
+  `create`, `publish`, `restore` from the trash, `download`, `push`, `compare`,
+  every `blog` command that reads or writes a body, and
   `comment list/replies/add/add-inline/edit/reply/audit/reanchor`.
 - **Discarding a draft**: `delete --draft` and `blog delete --draft`.
 - **Cloud-only endpoints**: `move`, `copy`, `restore --version`, `archive`,
