@@ -61,6 +61,7 @@ impl JiraiyaServer {
             + Self::jira_group_role_tool_router()
             + Self::jira_jql_tool_router()
             + Self::jira_property_tool_router()
+            + Self::jira_timesheet_tool_router()
             + Self::confluence_tool_router()
             + Self::confluence_analytics_tool_router()
             + Self::confluence_blog_tool_router()
@@ -1250,6 +1251,7 @@ mod tests {
             "jira_notify",
             "jira_assign",
             "jira_worklog_list",
+            "jira_worklog_timesheet",
             "jira_worklog_add",
             "jira_worklog_update",
             "jira_worklog_delete",

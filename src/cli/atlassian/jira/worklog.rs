@@ -7,6 +7,10 @@ use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocumen
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::delete_target::with_worklog_effects;
 use crate::atlassian::jira_marks::check_marks;
+use crate::atlassian::jira_timesheet::{
+    parse_timesheet_date, JiraTimesheet, TimesheetEntry, TimesheetQuery,
+    DEFAULT_TIMESHEET_MAX_ISSUES,
+};
 use crate::atlassian::jira_types::{
     JiraVisibilityChange, JiraWorklog, JiraWorklogList, WorklogEstimate, WorklogEstimateMode,
     WorklogWrite, WorklogWriteOptions,
@@ -21,7 +25,7 @@ use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
 use crate::utils::terminal::{self, safe_println, safe_writeln};
 
-/// Manages worklogs (time tracking) on a JIRA issue.
+/// Manages worklogs (time tracking) on JIRA issues and cross-issue timesheets.
 #[derive(Parser)]
 pub struct WorklogCommand {
     /// The worklog subcommand to execute.
@@ -37,6 +41,22 @@ pub enum WorklogSubcommands {
     /// The table names each worklog's author; JSON and YAML output give the
     /// display name (`author`) and the account ID (`author_account_id`).
     List(ListCommand),
+    /// Builds a timesheet of worklogs across issues for a user and date range (mirrors the `jira_worklog_timesheet` MCP tool).
+    ///
+    /// Date boundaries (`--from` and `--to`, inclusive) are evaluated in your
+    /// Jira profile's time zone (falling back to UTC when the profile names
+    /// none), never the local machine's time zone. When `--to` is omitted, it
+    /// defaults to today in that zone.
+    ///
+    /// `--user` defaults to `me` (the authenticated caller). Pass a display
+    /// name, email, account ID, or `all` for every user. Use `--project`
+    /// and/or `--jql` (filter conditions only, without `ORDER BY`) to narrow
+    /// candidate issues, and `--group-by` to summarize the table/CSV/plain
+    /// view by `issue`, `date`, or `author`. JSON and YAML output always carry
+    /// both the individual entries and all three subtotal breakdowns.
+    ///
+    /// Jira Cloud only.
+    Timesheet(TimesheetCommand),
     /// Adds a worklog entry to a JIRA issue (mirrors the `jira_worklog_add` MCP tool).
     Add(AddCommand),
     /// Edits a worklog entry on a JIRA issue (mirrors the `jira_worklog_update` MCP tool).
@@ -50,6 +70,7 @@ impl WorklogCommand {
     pub async fn execute(self) -> Result<()> {
         match self.command {
             WorklogSubcommands::List(cmd) => cmd.execute().await,
+            WorklogSubcommands::Timesheet(cmd) => cmd.execute().await,
             WorklogSubcommands::Add(cmd) => cmd.execute().await,
             WorklogSubcommands::Edit(cmd) => cmd.execute().await,
             WorklogSubcommands::Delete(cmd) => cmd.execute().await,
@@ -100,6 +121,96 @@ async fn run_list_worklogs(
 ) -> Result<()> {
     let result = client.get_worklogs(key, limit).await?;
     write_listing(&result, output, out, || worklogs_listing(&result))
+}
+
+/// How `jira worklog timesheet` groups rows in table, CSV and plain output.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum CliTimesheetGroupBy {
+    /// One row per worklog entry (default).
+    #[default]
+    None,
+    /// Subtotalled by issue.
+    Issue,
+    /// Subtotalled by calendar date.
+    Date,
+    /// Subtotalled by author.
+    Author,
+}
+
+/// Builds a timesheet of worklogs across issues for a user and date range.
+#[derive(Parser)]
+pub struct TimesheetCommand {
+    /// Start date, inclusive (YYYY-MM-DD).
+    #[arg(long, value_name = "YYYY-MM-DD", value_parser = parse_timesheet_date)]
+    pub from: jiff::civil::Date,
+
+    /// End date, inclusive (YYYY-MM-DD). Defaults to today in your Jira
+    /// profile's time zone.
+    #[arg(long, value_name = "YYYY-MM-DD", value_parser = parse_timesheet_date)]
+    pub to: Option<jiff::civil::Date>,
+
+    /// User to build the timesheet for: `me` (default), `all` (every user), an
+    /// account ID, or a display name or email.
+    #[arg(long)]
+    pub user: Option<String>,
+
+    /// Narrow candidate issues to this project key. Also takes the project's
+    /// URL.
+    #[arg(long, value_parser = pasted_url::project_key)]
+    pub project: Option<String>,
+
+    /// Additional JQL filter (conditions only, without `ORDER BY`).
+    #[arg(long)]
+    pub jql: Option<String>,
+
+    /// How to group table, CSV and plain output (`json` and `yaml` always
+    /// include both individual entries and every subtotal).
+    #[arg(long, value_enum, default_value_t = CliTimesheetGroupBy::None)]
+    pub group_by: CliTimesheetGroupBy,
+
+    /// Maximum number of candidate issues to scan, 0 for unlimited (default:
+    /// 500).
+    #[arg(long, value_name = "N", default_value_t = DEFAULT_TIMESHEET_MAX_ISSUES)]
+    pub max_issues: u32,
+
+    /// Output format.
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table)]
+    pub output: OutputFormat,
+}
+
+impl TimesheetCommand {
+    /// Fetches and displays the timesheet.
+    pub async fn execute(self) -> Result<()> {
+        let (client, _instance_url) = create_client()?;
+        let query = TimesheetQuery {
+            from: self.from,
+            to: self.to,
+            user: self.user,
+            project: self.project,
+            jql: self.jql,
+            max_issues: self.max_issues,
+        };
+        run_timesheet(
+            &client,
+            &query,
+            self.group_by,
+            &self.output,
+            &mut std::io::stdout(),
+        )
+        .await
+    }
+}
+
+/// Fetches a cross-issue timesheet and writes it to `out` in `output` format.
+async fn run_timesheet(
+    client: &AtlassianClient,
+    query: &TimesheetQuery,
+    group_by: CliTimesheetGroupBy,
+    output: &OutputFormat,
+    out: &mut (dyn std::io::Write + Send),
+) -> Result<()> {
+    let sheet = client.get_timesheet(query).await?;
+    write_listing(&sheet, output, out, || timesheet_listing(&sheet, group_by))
 }
 
 /// How logging or deleting work changes the issue's remaining estimate.
@@ -536,6 +647,9 @@ impl DeleteCommand {
     }
 }
 
+/// Longest issue summary shown in the ungrouped timesheet table, in characters.
+const SUMMARY_WIDTH: usize = 40;
+
 /// Longest comment shown in the worklog table, in characters.
 const COMMENT_WIDTH: usize = 60;
 
@@ -580,22 +694,174 @@ fn worklogs_listing(result: &JiraWorklogList) -> Listing {
         .maybe_note(more)
 }
 
-/// A worklog's comment, as the `COMMENT` column shows it.
-fn comment_cell(worklog: &JiraWorklog) -> Cell {
-    let comment = match (&worklog.comment, &worklog.comment_unrendered) {
+/// Truncates single-line `text` to `max_chars` characters, ending with `...`.
+fn truncate_for_table(text: &str, max_chars: usize) -> String {
+    if text.chars().count() > max_chars {
+        let head: String = text.chars().take(max_chars - 3).collect();
+        format!("{head}...")
+    } else {
+        text.to_string()
+    }
+}
+
+/// A worklog comment cell, shared by `worklog list` and `worklog timesheet`.
+fn comment_cell_parts(comment: Option<&str>, unrendered: Option<&str>) -> Cell {
+    let comment = match (comment, unrendered) {
         (Some(comment), _) => comment,
         (None, Some(_)) => return Cell::new(UNRENDERED_COMMENT),
         (None, None) => return Cell::optional(None::<String>),
     };
     let line = one_line(comment);
-    // Truncate long comments for table display.
-    let shown = if line.chars().count() > COMMENT_WIDTH {
-        let head: String = line.chars().take(COMMENT_WIDTH - 3).collect();
-        format!("{head}...")
-    } else {
-        line
-    };
+    let shown = truncate_for_table(&line, COMMENT_WIDTH);
     Cell::new(comment).shown_as(shown)
+}
+
+/// A worklog's comment, as the `COMMENT` column shows it.
+fn comment_cell(worklog: &JiraWorklog) -> Cell {
+    comment_cell_parts(
+        worklog.comment.as_deref(),
+        worklog.comment_unrendered.as_deref(),
+    )
+}
+
+/// Builds the columnar listing for a [`JiraTimesheet`].
+fn timesheet_listing(sheet: &JiraTimesheet, group_by: CliTimesheetGroupBy) -> Listing {
+    let table = match group_by {
+        CliTimesheetGroupBy::None => timesheet_entries_table(&sheet.entries),
+        CliTimesheetGroupBy::Issue => {
+            let columns = [
+                Column::new("ISSUE"),
+                Column::new("SUMMARY"),
+                Column::new("ENTRIES").right(),
+                Column::new("TOTAL").right(),
+            ];
+            let rows = sheet.by_issue.iter().map(|row| {
+                vec![
+                    Cell::new(&row.issue_key),
+                    Cell::new(&row.issue_summary),
+                    Cell::new(row.entry_count.to_string()),
+                    Cell::new(&row.total_time_spent),
+                ]
+            });
+            Table::new(columns).rows(rows)
+        }
+        CliTimesheetGroupBy::Date => {
+            let columns = [
+                Column::new("DATE").min_width(10),
+                Column::new("ENTRIES").right(),
+                Column::new("TOTAL").right(),
+            ];
+            let rows = sheet.by_date.iter().map(|row| {
+                vec![
+                    Cell::new(&row.date),
+                    Cell::new(row.entry_count.to_string()),
+                    Cell::new(&row.total_time_spent),
+                ]
+            });
+            Table::new(columns).rows(rows)
+        }
+        CliTimesheetGroupBy::Author => {
+            let columns = [
+                Column::new("AUTHOR").min_width(6),
+                Column::new("ACCOUNT ID").data_only(),
+                Column::new("ENTRIES").right(),
+                Column::new("TOTAL").right(),
+            ];
+            let rows = sheet.by_author.iter().map(|row| {
+                vec![
+                    Cell::new(&row.author),
+                    Cell::optional(row.author_account_id.as_deref()),
+                    Cell::new(row.entry_count.to_string()),
+                    Cell::new(&row.total_time_spent),
+                ]
+            });
+            Table::new(columns).rows(rows)
+        }
+    };
+
+    let scanned_word = if sheet.issues_scanned == 1 {
+        "issue"
+    } else {
+        "issues"
+    };
+    let empty = if sheet.has_more {
+        format!(
+            "No worklogs found between {} and {} ({}) across {} scanned candidate {scanned_word} \
+             (cap reached; pass --max-issues 0 to scan all).",
+            sheet.from, sheet.to, sheet.time_zone, sheet.issues_scanned
+        )
+    } else {
+        format!(
+            "No worklogs found between {} and {} ({}).",
+            sheet.from, sheet.to, sheet.time_zone
+        )
+    };
+
+    let worklog_word = if sheet.entry_count == 1 {
+        "worklog"
+    } else {
+        "worklogs"
+    };
+    let issue_word = if sheet.issue_count == 1 {
+        "issue"
+    } else {
+        "issues"
+    };
+    let summary_note = (sheet.entry_count > 0).then(|| {
+        format!(
+            "Total: {} ({} {worklog_word} across {} {issue_word}; {} to {}, {}).",
+            sheet.total_time_spent,
+            sheet.entry_count,
+            sheet.issue_count,
+            sheet.from,
+            sheet.to,
+            sheet.time_zone
+        )
+    });
+    let truncated_note = sheet.has_more.then(|| {
+        format!(
+            "Scanned {} candidate {scanned_word} (cap reached; pass --max-issues 0 to scan all). \
+             Totals only reflect scanned issues.",
+            sheet.issues_scanned
+        )
+    });
+
+    Listing::new(table)
+        .empty_text(empty)
+        .maybe_note(summary_note)
+        .maybe_note(truncated_note)
+}
+
+/// Ungrouped timesheet entries table.
+fn timesheet_entries_table(entries: &[TimesheetEntry]) -> Table {
+    let columns = [
+        Column::new("DATE").min_width(10),
+        Column::new("ISSUE"),
+        Column::new("SUMMARY"),
+        Column::new("AUTHOR").min_width(6),
+        Column::new("SPENT").right(),
+        Column::new("ID"),
+        Column::new(VISIBLE_TO).when_filled(),
+        Column::new("COMMENT"),
+    ];
+    let rows = entries.iter().map(|entry| {
+        let summary_line = one_line(&entry.issue_summary);
+        let summary_shown = truncate_for_table(&summary_line, SUMMARY_WIDTH);
+        vec![
+            Cell::new(&entry.started).shown_as(&entry.date),
+            Cell::new(&entry.issue_key),
+            Cell::new(&entry.issue_summary).shown_as(summary_shown),
+            Cell::new(&entry.author),
+            Cell::new(&entry.time_spent),
+            Cell::new(&entry.worklog_id),
+            Cell::optional(entry.visibility.as_ref().map(ToString::to_string)),
+            comment_cell_parts(
+                entry.comment.as_deref(),
+                entry.comment_unrendered.as_deref(),
+            ),
+        ]
+    });
+    Table::new(columns).rows(rows)
 }
 
 /// Joins a multi-line comment into one line, so it stays on its table row.
@@ -2454,5 +2720,256 @@ mod tests {
             "{err}"
         );
         assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    // ── timesheet_listing & run_timesheet ──────────────────────────
+
+    fn sample_timesheet(has_more: bool) -> JiraTimesheet {
+        use crate::atlassian::jira_timesheet::{
+            TimesheetAuthorTotal, TimesheetDateTotal, TimesheetIssueTotal, TimesheetUser,
+        };
+
+        JiraTimesheet {
+            from: "2026-04-01".into(),
+            to: "2026-04-07".into(),
+            time_zone: "UTC".into(),
+            user: Some(TimesheetUser {
+                account_id: "acct-1".into(),
+                display_name: Some("Alice".into()),
+            }),
+            jql: "worklogDate >= \"2026-03-31\"".into(),
+            total_seconds: 9000,
+            total_time_spent: "2h 30m".into(),
+            entry_count: 2,
+            issue_count: 1,
+            issues_scanned: 1,
+            has_more,
+            by_issue: vec![TimesheetIssueTotal {
+                issue_key: "ENG-1".into(),
+                issue_summary: "Fix auth flow".into(),
+                total_seconds: 9000,
+                total_time_spent: "2h 30m".into(),
+                entry_count: 2,
+            }],
+            by_date: vec![TimesheetDateTotal {
+                date: "2026-04-02".into(),
+                total_seconds: 9000,
+                total_time_spent: "2h 30m".into(),
+                entry_count: 2,
+            }],
+            by_author: vec![TimesheetAuthorTotal {
+                author: "Alice".into(),
+                author_account_id: Some("acct-1".into()),
+                total_seconds: 9000,
+                total_time_spent: "2h 30m".into(),
+                entry_count: 2,
+            }],
+            entries: vec![
+                TimesheetEntry {
+                    date: "2026-04-02".into(),
+                    started: "2026-04-02T09:00:00.000+0000".into(),
+                    issue_key: "ENG-1".into(),
+                    issue_summary: "Fix auth flow".into(),
+                    worklog_id: "100".into(),
+                    author: "Alice".into(),
+                    author_account_id: Some("acct-1".into()),
+                    time_spent: "2h".into(),
+                    time_spent_seconds: 7200,
+                    comment: Some("Investigated token".into()),
+                    comment_unrendered: None,
+                    visibility: None,
+                },
+                TimesheetEntry {
+                    date: "2026-04-02".into(),
+                    started: "2026-04-02T14:00:00.000+0000".into(),
+                    issue_key: "ENG-1".into(),
+                    issue_summary: "Fix auth flow".into(),
+                    worklog_id: "101".into(),
+                    author: "Alice".into(),
+                    author_account_id: Some("acct-1".into()),
+                    time_spent: "30m".into(),
+                    time_spent_seconds: 1800,
+                    comment: None,
+                    comment_unrendered: None,
+                    visibility: None,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn timesheet_listing_renders_all_group_modes_and_truncation_notes() {
+        let sheet = sample_timesheet(true);
+
+        let entries_table = timesheet_listing(&sheet, CliTimesheetGroupBy::None).table_view();
+        assert!(entries_table.contains("ENG-1"));
+        assert!(entries_table.contains("Investigated token"));
+        assert!(entries_table
+            .contains("Total: 2h 30m (2 worklogs across 1 issue; 2026-04-01 to 2026-04-07, UTC)."));
+        assert!(entries_table.contains("pass --max-issues 0 to scan all"));
+
+        let by_issue = timesheet_listing(&sheet, CliTimesheetGroupBy::Issue).table_view();
+        assert!(by_issue.contains("ISSUE"));
+        assert!(by_issue.contains("ENTRIES"));
+        assert!(by_issue.contains("2h 30m"));
+
+        let by_date = timesheet_listing(&sheet, CliTimesheetGroupBy::Date).table_view();
+        assert!(by_date.contains("2026-04-02"));
+        assert!(by_date.contains("2h 30m"));
+
+        let by_author = timesheet_listing(&sheet, CliTimesheetGroupBy::Author);
+        assert!(by_author.table_view().contains("Alice"));
+        assert!(!by_author.table_view().contains("ACCOUNT ID"));
+        assert!(by_author.csv_view().contains("ACCOUNT ID"));
+        assert!(by_author.csv_view().contains("acct-1"));
+    }
+
+    #[test]
+    fn timesheet_listing_empty_and_singular_counts() {
+        let mut empty = sample_timesheet(false);
+        empty.entries.clear();
+        empty.by_issue.clear();
+        empty.by_date.clear();
+        empty.by_author.clear();
+        empty.entry_count = 0;
+        empty.issue_count = 0;
+        empty.total_seconds = 0;
+        empty.total_time_spent = "0m".into();
+        assert_eq!(
+            timesheet_listing(&empty, CliTimesheetGroupBy::None).table_view(),
+            "No worklogs found between 2026-04-01 and 2026-04-07 (UTC).\n"
+        );
+
+        empty.has_more = true;
+        empty.issues_scanned = 500;
+        assert!(timesheet_listing(&empty, CliTimesheetGroupBy::None)
+            .table_view()
+            .contains("500 scanned candidate issues"));
+
+        let mut single = sample_timesheet(false);
+        single.entries.truncate(1);
+        single.entry_count = 1;
+        single.issue_count = 2;
+        let table = timesheet_listing(&single, CliTimesheetGroupBy::None).table_view();
+        assert!(table.contains("(1 worklog across 2 issues;"));
+    }
+
+    #[tokio::test]
+    async fn run_timesheet_fetches_and_writes_yaml() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/myself"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "accountId": "123456:00000000-0000-0000-0000-00000000000a",
+                    "displayName": "Alice",
+                    "timeZone": "UTC"
+                })),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/jql/parse"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"queries": [{"query": "ok"}]})),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/search/jql"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "issues": [{
+                        "key": "PROJ-1",
+                        "fields": {
+                            "summary": "Demo",
+                            "worklog": {
+                                "total": 1,
+                                "worklogs": [{
+                                    "id": "50",
+                                    "author": {
+                                        "displayName": "Alice",
+                                        "accountId": "123456:00000000-0000-0000-0000-00000000000a"
+                                    },
+                                    "timeSpent": "1h",
+                                    "timeSpentSeconds": 3600,
+                                    "started": "2026-04-02T09:00:00.000+0000"
+                                }]
+                            }
+                        }
+                    }]
+                })),
+            )
+            .mount(&server)
+            .await;
+
+        let client = mock_client(&server.uri());
+        let mut query = TimesheetQuery::new(jiff::civil::date(2026, 4, 1));
+        query.to = Some(jiff::civil::date(2026, 4, 7));
+        let mut out = Vec::new();
+        run_timesheet(
+            &client,
+            &query,
+            CliTimesheetGroupBy::None,
+            &OutputFormat::Yaml,
+            &mut out,
+        )
+        .await
+        .unwrap();
+        let yaml = String::from_utf8(out).unwrap();
+        assert!(yaml.contains("total_time_spent: 1h"), "{yaml}");
+        assert!(yaml.contains("issue_key: PROJ-1"), "{yaml}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn worklog_command_execute_timesheet_arm() {
+        use crate::atlassian::auth::test_util::EnvGuard;
+
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/myself"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "accountId": "123456:00000000-0000-0000-0000-00000000000a",
+                    "displayName": "Alice",
+                    "timeZone": "UTC"
+                })),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/jql/parse"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"queries": [{"query": "ok"}]})),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/search/jql"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"issues": []})),
+            )
+            .mount(&server)
+            .await;
+
+        let guard = EnvGuard::take();
+        let _home = guard.set_credentials(&server.uri());
+
+        let cmd = WorklogCommand {
+            command: WorklogSubcommands::Timesheet(TimesheetCommand {
+                from: jiff::civil::date(2026, 4, 1),
+                to: Some(jiff::civil::date(2026, 4, 7)),
+                user: None,
+                project: None,
+                jql: None,
+                group_by: CliTimesheetGroupBy::None,
+                max_issues: DEFAULT_TIMESHEET_MAX_ISSUES,
+                output: OutputFormat::Yaml,
+            }),
+        };
+        assert!(cmd.execute().await.is_ok());
     }
 }

@@ -2805,7 +2805,7 @@ Commands:
   attachment   Lists, uploads, downloads and deletes JIRA issue attachments
   watcher      Manages watchers on a JIRA issue
   vote         Reads, adds and withdraws your vote on a JIRA issue
-  worklog      Manages worklogs (time tracking) on a JIRA issue
+  worklog      Manages worklogs (time tracking) on JIRA issues and cross-issue timesheets
   user         JIRA user operations (search by name or email)
   group        Lists and searches JIRA Cloud groups and their members
   version      Manages JIRA project versions (release versions)
@@ -5605,18 +5605,19 @@ Options:
 
 ================================================================================
 
-jiraiya jira worklog - Manages worklogs (time tracking) on a JIRA issue
+jiraiya jira worklog - Manages worklogs (time tracking) on JIRA issues and cross-issue timesheets
 
-Manages worklogs (time tracking) on a JIRA issue
+Manages worklogs (time tracking) on JIRA issues and cross-issue timesheets
 
 Usage: worklog <COMMAND>
 
 Commands:
-  list    Lists worklogs on a JIRA issue (mirrors the `jira_worklog_list` MCP tool)
-  add     Adds a worklog entry to a JIRA issue (mirrors the `jira_worklog_add` MCP tool)
-  edit    Edits a worklog entry on a JIRA issue (mirrors the `jira_worklog_update` MCP tool)
-  delete  Deletes a worklog entry from a JIRA issue (mirrors the `jira_worklog_delete` MCP tool)
-  help    Print this message or the help of the given subcommand(s)
+  list       Lists worklogs on a JIRA issue (mirrors the `jira_worklog_list` MCP tool)
+  timesheet  Builds a timesheet of worklogs across issues for a user and date range (mirrors the `jira_worklog_timesheet` MCP tool)
+  add        Adds a worklog entry to a JIRA issue (mirrors the `jira_worklog_add` MCP tool)
+  edit       Edits a worklog entry on a JIRA issue (mirrors the `jira_worklog_update` MCP tool)
+  delete     Deletes a worklog entry from a JIRA issue (mirrors the `jira_worklog_delete` MCP tool)
+  help       Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help  Print help
@@ -5739,6 +5740,26 @@ Options:
       --limit <LIMIT>    Maximum number of results, 0 for unlimited (default: 50) [default: 50]
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira worklog timesheet - Builds a timesheet of worklogs across issues for a user and date range (mirrors the `jira_worklog_timesheet` MCP tool)
+
+Builds a timesheet of worklogs across issues for a user and date range (mirrors the `jira_worklog_timesheet` MCP tool)
+
+Usage: timesheet [OPTIONS] --from <YYYY-MM-DD>
+
+Options:
+      --from <YYYY-MM-DD>    Start date, inclusive (YYYY-MM-DD)
+      --to <YYYY-MM-DD>      End date, inclusive (YYYY-MM-DD). Defaults to today in your Jira profile's time zone
+      --user <USER>          User to build the timesheet for: `me` (default), `all` (every user), an account ID, or a display name or email
+      --project <PROJECT>    Narrow candidate issues to this project key. Also takes the project's URL
+      --jql <JQL>            Additional JQL filter (conditions only, without `ORDER BY`)
+      --group-by <GROUP_BY>  How to group table, CSV and plain output (`json` and `yaml` always include both individual entries and every subtotal) [default: none] [possible values: none, issue, date, author]
+      --max-issues <N>       Maximum number of candidate issues to scan, 0 for unlimited (default: 500) [default: 500]
+  -o, --output <OUTPUT>      Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help                 Print help (see more with '--help')
 
 
 ================================================================================
