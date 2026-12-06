@@ -930,6 +930,18 @@ mod tests {
         assert!(err
             .to_string()
             .contains("Role ID or name must not be empty"));
+
+        // Empty roles list reports no roles returned
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/EMPTY/role"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&server)
+            .await;
+        let err = client
+            .resolve_project_role("EMPTY", "Developers", false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("no roles returned"));
     }
 
     #[tokio::test]
