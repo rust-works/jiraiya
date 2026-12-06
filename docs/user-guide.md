@@ -1979,10 +1979,30 @@ jiraiya jira link remote create PROJ-123 --url https://example.com/design \
 jiraiya jira link remote delete PROJ-123 --link-id 10010
 ```
 
-`remote create` also takes `--summary` and `--global-id`; reusing a global ID
-updates that link instead of adding another, and says `Updated remote link`
-rather than `Added remote link`. An update replaces every field of the link: a
-`--summary` or `--relationship` it does not give again is removed.
+`remote create` also takes `--summary`, `--global-id`, `--application-type` and
+`--application-name`; reusing a global ID updates that link instead of adding
+another, and says `Updated remote link` rather than `Added remote link`. An
+update replaces every field of the link: a `--summary` or `--relationship` it
+does not give again is removed.
+
+To link a Confluence Cloud page so Jira places it in the issue's Confluence
+pages panel (`application.type = com.atlassian.confluence`) rather than generic
+web links, use `jira link confluence`:
+
+```bash
+jiraiya jira link confluence PROJ-123 123456
+jiraiya jira link confluence PROJ-123 https://your-site.atlassian.net/wiki/spaces/ENG/pages/123456/Design \
+  --relationship "Wiki Page" --summary "Architecture notes" --dry-run
+```
+
+`jira link confluence` resolves the page's canonical URL and title from
+Confluence (override with `--title`), sets `application.type` to
+`com.atlassian.confluence` and `application.name` to `System Confluence`
+(override with `--application-name`), defaults `--relationship` to `Wiki Page`,
+and sets `globalId` to `appId=<id>&pageId=<page>` when `--app-id` is supplied
+or `pageId=<page>` otherwise so repeated calls update the existing link.
+`--dry-run` reads the Confluence page metadata and prints the request without
+posting to Jira.
 
 ### Labels, components and versions
 
