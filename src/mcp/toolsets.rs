@@ -449,9 +449,10 @@ pub const TOOLSETS: &[Toolset] = &[
     },
     Toolset {
         name: "atlassian",
-        description: "Cross-product search, offline JFM and ADF conversion, and the credential status",
+        description: "Cross-product search and activity reports, offline JFM and ADF conversion, and the credential status",
         tools: &[
             "atlassian_search",
+            "atlassian_activity",
             "atlassian_convert",
             "atlassian_auth_status",
         ],

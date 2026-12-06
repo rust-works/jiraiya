@@ -1,5 +1,6 @@
 ---
 source: tests/integration_test.rs
+assertion_line: 19
 expression: help_output
 ---
 jiraiya - CLI and MCP server for Jira and Confluence, reading and writing them as JFM markdown.
@@ -12,6 +13,7 @@ Commands:
   jira        JIRA issue management, search, agile boards, and more
   confluence  Confluence page management, search, and more
   search      Searches Jira issues and Confluence content in one call (mirrors the `atlassian_search` MCP tool)
+  activity    Generates a standup / user activity report across Jira and Confluence (mirrors the `atlassian_activity` MCP tool) [alias: standup]
   convert     Converts between JFM markdown and ADF JSON
   login       Signs in to Atlassian Cloud with OAuth 2.0 in the browser
   logout      Signs out: removes the stored credentials, revoking an OAuth login
@@ -25,6 +27,27 @@ Options:
       --profile <NAME>  Selects a named credential/config profile from `~/.jiraiya/settings.json` (AWS-CLI style)
   -h, --help            Print help (see more with '--help')
   -V, --version         Print version
+
+
+================================================================================
+
+jiraiya activity - Generates a standup / user activity report across Jira and Confluence (mirrors the `atlassian_activity` MCP tool)
+
+Generates a standup / user activity report across Jira and Confluence (mirrors the `atlassian_activity` MCP tool)
+
+Usage: activity [OPTIONS]
+
+Options:
+      --since <DUR_OR_TS>        Start of the activity window: a relative duration (`30m`, `2h`, `1d`, `2w`), a date (`YYYY-MM-DD`, midnight UTC), or an RFC 3339 timestamp (default: `1d`)
+      --until <DUR_OR_TS>        End of the activity window: same forms as `--since`; a date-only `YYYY-MM-DD` is inclusive through end-of-day UTC. Default: now
+      --source <SOURCE>          Products to include, comma-separated (`jira`, `confluence`). Default: both [possible values: jira, confluence]
+      --account-id <ACCOUNT_ID>  Target Atlassian Cloud account ID (default: authenticated user)
+      --project <PROJECT>        Filter Jira activity by project key. Also takes the project's URL
+      --space <SPACE>            Filter Confluence activity by space key. Also takes a URL in the space
+      --limit <LIMIT>            Maximum number of items returned per section, 0 for unlimited (default: 25) [default: 25]
+  -o, --output <OUTPUT>          Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+      --instance <URL>           Overrides the Atlassian instance URL (e.g. `https://org.atlassian.net`) for this JIRA/Confluence command
+  -h, --help                     Print help (see more with '--help')
 
 
 ================================================================================

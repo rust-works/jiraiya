@@ -36,6 +36,7 @@ pub use crate::cli::format::{
     write_items_jsonl, write_scalar_jsonl, Columnar, JsonlSerialize, OutputFormat,
 };
 
+use crate::atlassian::activity::ActivityReport;
 use crate::atlassian::confluence_api::{
     ConfluencePermissionsCheck, ConfluenceProperty, ConfluencePropertyListPage, ContentViewsReport,
     StaleReport,
@@ -731,6 +732,14 @@ impl JsonlSerialize for ConfluenceSearchResults {
 impl JsonlSerialize for CombinedSearchResults {
     fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
         write_items_jsonl(self.results.iter(), out)
+    }
+}
+
+/// One line: the window bounds, user, total time spent and per-source
+/// summaries belong with the three activity sections.
+impl JsonlSerialize for ActivityReport {
+    fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
+        write_scalar_jsonl(self, out)
     }
 }
 

@@ -104,7 +104,7 @@ pub fn kind_of(tool: &str, param: &str) -> Option<RefKind> {
             _ => None,
         };
     }
-    if tool == "atlassian_search" {
+    if matches!(tool, "atlassian_search" | "atlassian_activity") {
         return match param {
             "project" => Some(RefKind::Project),
             "space" => Some(RefKind::Space),
@@ -338,6 +338,9 @@ mod tests {
             ("atlassian_search", "project", Some(RefKind::Project)),
             ("atlassian_search", "space", Some(RefKind::Space)),
             ("atlassian_search", "query", None),
+            ("atlassian_activity", "project", Some(RefKind::Project)),
+            ("atlassian_activity", "space", Some(RefKind::Space)),
+            ("atlassian_activity", "since", None),
             ("atlassian_convert", "key", None),
             ("log_search", "id", None),
         ] {

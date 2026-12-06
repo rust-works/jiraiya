@@ -3968,6 +3968,146 @@ async fn atlassian_search_tool_merges_results_and_resolves_urls() -> Result<()> 
     Ok(())
 }
 
+/// rust-works/jiraiya#454: `atlassian_activity` collects Jira issue changes
+/// (with bulk changelogs), Jira worklogs, and Confluence edits over MCP and
+/// resolves pasted project/space URLs.
+#[tokio::test]
+async fn atlassian_activity_tool_collects_cross_product_activity_and_resolves_urls() -> Result<()> {
+    use wiremock::matchers::{body_string_contains, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const USER_ID: &str = "0123456789abcdef01234567";
+    let mock = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/rest/api/3/myself"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "accountId": USER_ID,
+            "displayName": "Alice"
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rest/api/3/jql/parse"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "queries": [{"query": "ok"}]
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rest/api/3/search/jql"))
+        .and(body_string_contains("updatedBy"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "issues": [{
+                "key": "PROJ-12",
+                "fields": {
+                    "summary": "Standup report",
+                    "status": {"name": "In Progress"},
+                    "issuetype": {"name": "Story"},
+                    "project": {"key": "PROJ"},
+                    "updated": "2026-11-30T10:00:00.000+0000"
+                }
+            }]
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rest/api/3/issue/bulkfetch"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "issues": [{"id": "2012", "key": "PROJ-12", "fields": {"summary": "Standup report"}}]
+        })))
+        .mount(&mock)
+        .await;
+    let change_ms = "2026-11-30T10:00:00Z"
+        .parse::<jiff::Timestamp>()?
+        .as_millisecond();
+    Mock::given(method("POST"))
+        .and(path("/rest/api/3/changelog/bulkfetch"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "issueChangeLogs": [{
+                "issueId": "2012",
+                "changeHistories": [{
+                    "id": "ch-1",
+                    "author": {"displayName": "Alice", "accountId": USER_ID},
+                    "created": change_ms,
+                    "items": [{"field": "status", "fromString": "To Do", "toString": "In Progress"}]
+                }]
+            }]
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rest/api/3/search/jql"))
+        .and(body_string_contains("worklogAuthor"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "issues": [{"key": "PROJ-12", "fields": {"summary": "Standup report", "project": {"key": "PROJ"}}}]
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/rest/api/3/issue/PROJ-12/worklog"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "total": 1,
+            "worklogs": [{
+                "id": "wl-1",
+                "author": {"displayName": "Alice", "accountId": USER_ID},
+                "timeSpent": "45m",
+                "timeSpentSeconds": 2700,
+                "started": "2026-11-30T09:00:00.000+0000"
+            }]
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/wiki/rest/api/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "results": [{
+                "content": {"id": "88", "type": "page", "title": "Sprint Notes", "space": {"key": "ENG"}},
+                "url": "/spaces/ENG/pages/88/Sprint+Notes",
+                "lastModified": "2026-11-30T11:00:00.000Z"
+            }],
+            "_links": {"base": format!("{}/wiki", mock.uri())}
+        })))
+        .mount(&mock)
+        .await;
+
+    let uri = mock.uri();
+    let calls = [(
+        "atlassian_activity",
+        serde_json::json!({
+            "since": "2026-11-29",
+            "until": "2026-11-30",
+            "project": format!("{uri}/projects/PROJ/summary"),
+            "space": format!("{uri}/wiki/spaces/ENG/overview"),
+            "limit": 10
+        }),
+    )];
+    let (results, _stderr) = run_mcp(
+        None,
+        None,
+        &[
+            ("ATLASSIAN_INSTANCE_URL", &uri),
+            ("ATLASSIAN_EMAIL", "user@example.com"),
+            ("ATLASSIAN_API_TOKEN", "test-token"),
+        ],
+        &calls,
+    )
+    .await?;
+    assert_ne!(results[0]["isError"], true, "{:?}", results[0]);
+    let text = results[0]["content"][0]["text"].as_str().unwrap();
+    let parsed: serde_norway::Value = serde_norway::from_str(text)?;
+    assert_eq!(parsed["user"]["display_name"].as_str(), Some("Alice"));
+    assert_eq!(parsed["jira_issues"][0]["key"].as_str(), Some("PROJ-12"));
+    assert_eq!(
+        parsed["jira_issues"][0]["changes"][0]["id"].as_str(),
+        Some("ch-1")
+    );
+    assert_eq!(parsed["worklogs"][0]["id"].as_str(), Some("wl-1"));
+    assert_eq!(parsed["total_time_spent"].as_str(), Some("45m"));
+    assert_eq!(parsed["confluence_content"][0]["id"].as_str(), Some("88"));
+    Ok(())
+}
+
 /// rust-works/jiraiya#765: `jira_version_release` moves unresolved issues via
 /// `moveUnfixedIssuesTo` (and previews via `dry_run`), and `jira_version_merge`
 /// enforces `confirm: true`, previews via `dry_run`, and calls `PUT .../mergeto/...`.

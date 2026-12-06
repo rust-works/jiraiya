@@ -31,15 +31,19 @@ pub const PROFILE_PARAM: &str = "profile";
 pub const INSTANCE_PARAM: &str = "instance";
 
 /// Tools outside the `jira_` and `confluence_` families that take `profile` and
-/// `instance`: credential status and cross-product search.
-const EXTRA_TARGET_TOOLS: [&str; 2] = ["atlassian_auth_status", "atlassian_search"];
+/// `instance`: credential status, cross-product search and activity reports.
+const EXTRA_TARGET_TOOLS: [&str; 3] = [
+    "atlassian_auth_status",
+    "atlassian_search",
+    "atlassian_activity",
+];
 
 /// Whether `tool` takes `profile` and `instance`.
 ///
 /// Every tool that talks to Jira or Confluence does, and so do
-/// `atlassian_auth_status` and `atlassian_search`. Tools that never contact a
-/// site (`atlassian_convert`, `log_search`) do not, so they refuse them as
-/// unknown parameters.
+/// `atlassian_auth_status`, `atlassian_search` and `atlassian_activity`. Tools
+/// that never contact a site (`atlassian_convert`, `log_search`) do not, so
+/// they refuse them as unknown parameters.
 #[must_use]
 pub fn takes_target(tool: &str) -> bool {
     tool.starts_with("jira_")
@@ -141,6 +145,7 @@ mod tests {
         assert!(takes_target("confluence_search"));
         assert!(takes_target("atlassian_auth_status"));
         assert!(takes_target("atlassian_search"));
+        assert!(takes_target("atlassian_activity"));
         assert!(!takes_target("atlassian_convert"));
         assert!(!takes_target("log_search"));
     }

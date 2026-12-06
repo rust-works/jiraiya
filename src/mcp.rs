@@ -4,6 +4,7 @@
 //! See [ADR-0021](../../docs/adrs/adr-0021.md) for the architectural decision
 //! behind the second-binary approach.
 
+pub mod atlassian_activity_tools;
 pub mod atlassian_search_tools;
 pub mod atlassian_tools;
 pub mod call_target;
