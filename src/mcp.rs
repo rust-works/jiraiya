@@ -34,6 +34,7 @@ pub mod jira_filter_tools;
 pub mod jira_group_role_tools;
 pub mod jira_jql_tools;
 pub mod jira_property_tools;
+pub mod jira_time_in_status_tools;
 pub mod jira_timesheet_tools;
 pub mod jira_tools;
 pub mod jira_workflow_screen_tools;

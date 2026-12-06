@@ -2439,7 +2439,7 @@ impl WorklogWriteOptions {
 
 /// Flexible deserialization target for `GET /rest/api/3/issue/{key}` that
 /// retains every field value as raw JSON so custom fields can be extracted.
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub(crate) struct JiraIssueEnvelope {
     /// The issue ID, which a bulk read matches a numeric identifier against.
     #[serde(default)]
@@ -3338,8 +3338,14 @@ pub(crate) struct JiraChangelogEntryResponse {
 #[derive(Deserialize)]
 pub(crate) struct JiraChangelogItemResponse {
     pub(crate) field: String,
+    #[serde(rename = "fieldId", default)]
+    pub(crate) field_id: Option<String>,
+    #[serde(default)]
+    pub(crate) from: Option<String>,
     #[serde(rename = "fromString")]
     pub(crate) from_string: Option<String>,
+    #[serde(default)]
+    pub(crate) to: Option<String>,
     #[serde(rename = "toString")]
     pub(crate) to_string: Option<String>,
 }
