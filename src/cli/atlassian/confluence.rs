@@ -1488,4 +1488,81 @@ mod tests {
             matches!(cmd.command, ConfluenceSubcommands::Push(push) if push.space.as_deref() == Some("ENG") && push.parent.as_deref() == Some("42"))
         );
     }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[allow(clippy::unwrap_used, clippy::await_holding_lock)]
+    async fn property_runs_through_the_command() {
+        use crate::atlassian::auth::test_util::EnvGuard;
+        use clap::Parser;
+
+        let server = wiremock::MockServer::start().await;
+        let guard = EnvGuard::take();
+        let _home = guard.set_credentials(&server.uri());
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/wiki/api/v2/pages/100/properties",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [{
+                        "id": "11",
+                        "key": "app.k",
+                        "value": {"v": 1},
+                        "version": {"number": 1}
+                    }]
+                })),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path(
+                "/wiki/api/v2/pages/100/properties/11",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "11",
+                    "key": "app.k",
+                    "value": {"v": 2},
+                    "version": {"number": 2}
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+            .and(wiremock::matchers::path(
+                "/wiki/api/v2/pages/100/properties/11",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        for args in [
+            vec!["confluence", "property", "list", "--page", "100"],
+            vec!["confluence", "property", "get", "--page", "100", "app.k"],
+            vec![
+                "confluence",
+                "property",
+                "set",
+                "--page",
+                "100",
+                "app.k",
+                "--value",
+                r#"{"v":2}"#,
+            ],
+            vec![
+                "confluence",
+                "property",
+                "delete",
+                "--page",
+                "100",
+                "app.k",
+                "--force",
+            ],
+        ] {
+            let cmd = ConfluenceCommand::try_parse_from(args).unwrap();
+            cmd.execute().await.unwrap();
+        }
+    }
 }

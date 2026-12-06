@@ -1047,6 +1047,23 @@ mod tests {
         refused!(s, |c| c.send_space_update(&update_plan), ResponseShape);
         refused!(s, |c| c.plan_space_delete("SPACE"), ResponseShape);
         refused!(s, |c| c.send_space_delete(&delete_plan), ResponseShape);
+        let prop_entity =
+            crate::atlassian::confluence_api::ConfluencePropertyEntity::Page("123".into());
+        let prop_val = serde_json::json!({"ok": true});
+        refused!(s, |c| c.list_properties(&prop_entity, None, 10), V1Form);
+        refused!(s, |c| c.get_property(&prop_entity, "k"), V1Form);
+        refused!(
+            s,
+            |c| c.plan_set_property(&prop_entity, "k", &prop_val, None),
+            V1Form
+        );
+        refused!(
+            s,
+            |c| c.set_property(&prop_entity, "k", &prop_val, None),
+            V1Form
+        );
+        refused!(s, |c| c.plan_delete_property(&prop_entity, "k"), V1Form);
+        refused!(s, |c| c.delete_property(&prop_entity, "k"), V1Form);
     }
 
     #[tokio::test]

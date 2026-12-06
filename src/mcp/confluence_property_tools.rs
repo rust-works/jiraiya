@@ -57,7 +57,7 @@ pub struct ConfluencePropertyListParams {
     /// Optional exact property key filter.
     #[serde(default)]
     pub property_key: Option<String>,
-    /// Maximum number of properties to return (default 50).
+    /// Maximum number of properties to return (default 50; 0 for unlimited).
     #[serde(default)]
     pub limit: Option<usize>,
 }
@@ -530,5 +530,110 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.message.contains("confirm: true"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[allow(clippy::await_holding_lock)]
+    async fn mcp_handlers_round_trip_through_wiremock() {
+        use crate::atlassian::auth::test_util::EnvGuard;
+
+        let server_mock = MockServer::start().await;
+        let guard = EnvGuard::take();
+        let _home = guard.set_credentials(&server_mock.uri());
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/100/properties"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "results": [prop_json("11", "k", json!({"v": 1}), 1)]
+            })))
+            .mount(&server_mock)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/wiki/api/v2/pages/100/properties/11"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(prop_json(
+                "11",
+                "k",
+                json!({"v": 2}),
+                2,
+            )))
+            .mount(&server_mock)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/wiki/api/v2/pages/100/properties/11"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server_mock)
+            .await;
+
+        let mcp = JiraiyaServer::new();
+
+        let listed = mcp
+            .confluence_property_list(Parameters(ConfluencePropertyListParams {
+                entity_type: ConfluencePropertyEntityType::Page,
+                entity_id: "100".into(),
+                property_key: None,
+                limit: Some(10),
+            }))
+            .await
+            .unwrap();
+        assert_ne!(listed.is_error, Some(true));
+
+        let fetched = mcp
+            .confluence_property_get(Parameters(ConfluencePropertyGetParams {
+                entity_type: ConfluencePropertyEntityType::Page,
+                entity_id: "100".into(),
+                property_key: "k".into(),
+            }))
+            .await
+            .unwrap();
+        assert_ne!(fetched.is_error, Some(true));
+
+        let set_dry = mcp
+            .confluence_property_set(Parameters(ConfluencePropertySetParams {
+                entity_type: ConfluencePropertyEntityType::Page,
+                entity_id: "100".into(),
+                property_key: "k".into(),
+                value: json!({"v": 2}),
+                message: Some("bump".into()),
+                dry_run: true,
+            }))
+            .await
+            .unwrap();
+        assert_ne!(set_dry.is_error, Some(true));
+
+        let set_real = mcp
+            .confluence_property_set(Parameters(ConfluencePropertySetParams {
+                entity_type: ConfluencePropertyEntityType::Page,
+                entity_id: "100".into(),
+                property_key: "k".into(),
+                value: json!({"v": 2}),
+                message: None,
+                dry_run: false,
+            }))
+            .await
+            .unwrap();
+        assert_ne!(set_real.is_error, Some(true));
+
+        let del_dry = mcp
+            .confluence_property_delete(Parameters(ConfluencePropertyDeleteParams {
+                entity_type: ConfluencePropertyEntityType::Page,
+                entity_id: "100".into(),
+                property_key: "k".into(),
+                confirm: false,
+                dry_run: true,
+            }))
+            .await
+            .unwrap();
+        assert_ne!(del_dry.is_error, Some(true));
+
+        let del_real = mcp
+            .confluence_property_delete(Parameters(ConfluencePropertyDeleteParams {
+                entity_type: ConfluencePropertyEntityType::Page,
+                entity_id: "100".into(),
+                property_key: "k".into(),
+                confirm: true,
+                dry_run: false,
+            }))
+            .await
+            .unwrap();
+        assert_ne!(del_real.is_error, Some(true));
     }
 }

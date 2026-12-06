@@ -301,7 +301,7 @@ running. The URL is printed to standard output instead:
 Commands fetch as many pages of results as `--limit` needs. `--limit 0` fetches
 everything. When `search`, `jira search`, `jira board list`, `jira board issues`,
 `jira sprint list`, `jira sprint issues`, `jira project list`,
-`confluence search` or `confluence group search` stops at the limit with more
+`confluence search`, `confluence group search` or `confluence property list` stops at the limit with more
 results left, the table ends with a line saying so, and YAML or JSON output has
 `has_more: true`.
 
@@ -317,6 +317,7 @@ results left, the table ends with a line saying so, and YAML or JSON output has
 | `confluence search`, `confluence user search`, `confluence group search`            | 25                |
 | `confluence comment list`, `confluence comment replies`                             | 25                |
 | `confluence history`                                                                | 20                |
+| `confluence property list`                                                          | 50                |
 | `confluence space list`, `confluence space pages`, `confluence attachment list`     | 25 per page       |
 | `confluence template list`                                                         | 25 per page       |
 
@@ -346,7 +347,7 @@ These commands ask for confirmation:
 | `jira vote remove`         | `confluence archive`            |
 | `jira attachment delete`   | `confluence bulk`               |
 | `jira move`                | `confluence push`               |
-| `jira bulk transition`     |                                 |
+| `jira bulk transition`     | `confluence property delete`    |
 | `jira bulk edit`           |                                 |
 | `jira bulk create`         |                                 |
 | `jira bulk delete`         |                                 |
@@ -4342,7 +4343,7 @@ These are refused until each gets its Server/Data Center form:
   `access get/set/grant/revoke`, `group search`, `user search`, and `watcher` on
   a label.
 - **A different request or response**: `search`, `space create/update/delete`,
-  `long-task status` and `watcher list`.
+  `property`, `long-task status` and `watcher list`.
 - **Account IDs**: `user get`, `set-owner`, and `watcher` with `--account-id`.
 
 ## Combined search

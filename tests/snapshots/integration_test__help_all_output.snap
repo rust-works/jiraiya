@@ -1561,7 +1561,7 @@ Options:
       --comment <ID>     Comment ID (footer or inline comment)
       --space <SPACE>    Space key (e.g. `ENG`) or numeric space ID. Also takes the space's URL
       --key <KEY>        Optional exact property key filter
-      --limit <LIMIT>    Maximum number of properties to return [default: 50]
+      --limit <LIMIT>    Maximum number of properties to return (0 for unlimited) [default: 50]
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')
 

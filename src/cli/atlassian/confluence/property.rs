@@ -116,7 +116,7 @@ pub struct ListCommand {
     #[arg(long, value_name = "KEY")]
     pub key: Option<String>,
 
-    /// Maximum number of properties to return.
+    /// Maximum number of properties to return (0 for unlimited).
     #[arg(long, default_value_t = DEFAULT_PROPERTY_LIST_LIMIT)]
     pub limit: usize,
 
@@ -413,7 +413,9 @@ fn properties_listing(page: &ConfluencePropertyListPage) -> Listing {
     )
     .empty_text("No properties found.");
     if page.has_more {
-        listing = listing.note("More properties exist; pass a higher --limit to fetch more.");
+        listing = listing.note(
+            "More properties exist; pass a higher --limit (or --limit 0 for all) to fetch more.",
+        );
     }
     listing
 }
@@ -537,6 +539,8 @@ mod tests {
             read_json_value(None, Some(file_path.to_str().unwrap()), &mut empty_stdin).unwrap(),
             json!([1, 2, 3])
         );
+        let missing = dir.path().join("does-not-exist.json");
+        assert!(read_json_value(None, Some(missing.to_str().unwrap()), &mut empty_stdin).is_err());
     }
 
     #[test]
@@ -582,6 +586,9 @@ mod tests {
             .await
             .unwrap();
         run_get_property(&api, &page, "demo", &OutputFormat::Json)
+            .await
+            .unwrap();
+        run_get_property(&api, &page, "demo", &OutputFormat::Jsonl)
             .await
             .unwrap();
         run_get_property(&api, &page, "demo", &OutputFormat::Table)

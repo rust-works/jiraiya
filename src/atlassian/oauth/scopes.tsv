@@ -222,18 +222,18 @@ confluence-v2	GET	/wiki/api/v2/blogposts/{id}/permissions	read:page:confluence	s
 confluence-v2	POST	/wiki/api/v2/blogposts/{id}/permissions	write:page:confluence	spec
 confluence-v2	DELETE	/wiki/api/v2/blogposts/{id}/permissions	write:page:confluence	spec
 confluence-v2	GET	/wiki/api/v2/blogposts/{id}/properties	read:page:confluence	spec
-confluence-v2	POST	/wiki/api/v2/blogposts/{id}/properties	write:page:confluence	spec
+confluence-v2	POST	/wiki/api/v2/blogposts/{id}/properties	read:page:confluence write:page:confluence	spec
 confluence-v2	GET	/wiki/api/v2/blogposts/{id}/properties/{property-id}	read:page:confluence	spec
-confluence-v2	PUT	/wiki/api/v2/blogposts/{id}/properties/{property-id}	write:page:confluence	spec
-confluence-v2	DELETE	/wiki/api/v2/blogposts/{id}/properties/{property-id}	write:page:confluence	spec
+confluence-v2	PUT	/wiki/api/v2/blogposts/{id}/properties/{property-id}	read:page:confluence write:page:confluence	spec
+confluence-v2	DELETE	/wiki/api/v2/blogposts/{id}/properties/{property-id}	read:page:confluence write:page:confluence	spec
 confluence-v2	GET	/wiki/api/v2/blogposts/{id}/restriction-state	read:page:confluence	spec
 confluence-v2	PUT	/wiki/api/v2/blogposts/{id}/restriction-state	write:page:confluence	spec
 confluence-v2	GET	/wiki/api/v2/blogposts/{id}/versions	read:page:confluence	spec
 confluence-v2	GET	/wiki/api/v2/comments/{comment-id}/properties	read:comment:confluence	spec
-confluence-v2	POST	/wiki/api/v2/comments/{comment-id}/properties	write:comment:confluence	spec
+confluence-v2	POST	/wiki/api/v2/comments/{comment-id}/properties	read:comment:confluence write:comment:confluence	spec
 confluence-v2	GET	/wiki/api/v2/comments/{comment-id}/properties/{property-id}	read:comment:confluence	spec
-confluence-v2	PUT	/wiki/api/v2/comments/{comment-id}/properties/{property-id}	write:comment:confluence	spec
-confluence-v2	DELETE	/wiki/api/v2/comments/{comment-id}/properties/{property-id}	write:comment:confluence	spec
+confluence-v2	PUT	/wiki/api/v2/comments/{comment-id}/properties/{property-id}	read:comment:confluence write:comment:confluence	spec
+confluence-v2	DELETE	/wiki/api/v2/comments/{comment-id}/properties/{property-id}	read:comment:confluence write:comment:confluence	spec
 confluence-v2	GET	/wiki/api/v2/custom-content/{id}/attachments	read:attachment:confluence	spec
 confluence-v2	GET	/wiki/api/v2/databases/{id}	read:database:confluence	spec
 confluence-v2	GET	/wiki/api/v2/databases/{id}/ancestors	read:content.metadata:confluence	spec
@@ -282,10 +282,10 @@ confluence-v2	GET	/wiki/api/v2/pages/{id}/permissions	read:page:confluence	spec
 confluence-v2	POST	/wiki/api/v2/pages/{id}/permissions	write:page:confluence	spec
 confluence-v2	DELETE	/wiki/api/v2/pages/{id}/permissions	write:page:confluence	spec
 confluence-v2	GET	/wiki/api/v2/pages/{id}/properties	read:page:confluence	spec
-confluence-v2	POST	/wiki/api/v2/pages/{id}/properties	write:page:confluence	spec
+confluence-v2	POST	/wiki/api/v2/pages/{id}/properties	read:page:confluence write:page:confluence	spec
 confluence-v2	GET	/wiki/api/v2/pages/{id}/properties/{property-id}	read:page:confluence	spec
-confluence-v2	PUT	/wiki/api/v2/pages/{id}/properties/{property-id}	write:page:confluence	spec
-confluence-v2	DELETE	/wiki/api/v2/pages/{id}/properties/{property-id}	write:page:confluence	spec
+confluence-v2	PUT	/wiki/api/v2/pages/{id}/properties/{property-id}	read:page:confluence write:page:confluence	spec
+confluence-v2	DELETE	/wiki/api/v2/pages/{id}/properties/{property-id}	read:page:confluence write:page:confluence	spec
 confluence-v2	GET	/wiki/api/v2/pages/{id}/restriction-state	read:page:confluence	spec
 confluence-v2	PUT	/wiki/api/v2/pages/{id}/restriction-state	write:page:confluence	spec
 confluence-v2	GET	/wiki/api/v2/pages/{id}/versions	read:page:confluence	spec
@@ -299,10 +299,10 @@ confluence-v2	GET	/wiki/api/v2/spaces/{id}/labels	read:space:confluence	spec
 confluence-v2	GET	/wiki/api/v2/spaces/{id}/operations	read:space:confluence	spec
 confluence-v2	GET	/wiki/api/v2/spaces/{id}/pages	read:page:confluence	spec
 confluence-v2	GET	/wiki/api/v2/spaces/{id}/properties	read:space:confluence	spec
-confluence-v2	POST	/wiki/api/v2/spaces/{id}/properties	write:space:confluence	spec
+confluence-v2	POST	/wiki/api/v2/spaces/{id}/properties	read:space:confluence write:space:confluence	spec
 confluence-v2	GET	/wiki/api/v2/spaces/{id}/properties/{property-id}	read:space:confluence	spec
-confluence-v2	PUT	/wiki/api/v2/spaces/{id}/properties/{property-id}	write:space:confluence	spec
-confluence-v2	DELETE	/wiki/api/v2/spaces/{id}/properties/{property-id}	write:space:confluence	spec
+confluence-v2	PUT	/wiki/api/v2/spaces/{id}/properties/{property-id}	read:space:confluence write:space:confluence	spec
+confluence-v2	DELETE	/wiki/api/v2/spaces/{id}/properties/{property-id}	read:space:confluence write:space:confluence	spec
 confluence-v2	GET	/wiki/api/v2/tasks	read:task:confluence	spec
 confluence-v2	GET	/wiki/api/v2/tasks/{id}	read:task:confluence	spec
 confluence-v2	PUT	/wiki/api/v2/tasks/{id}	write:task:confluence	spec

@@ -250,7 +250,7 @@ impl ConfluenceApi {
     }
 
     /// Lists properties on `entity`, optionally filtered by `key_filter`,
-    /// following cursor pagination up to `limit` entries.
+    /// following cursor pagination up to `limit` entries (`0` fetches all pages).
     ///
     /// # Errors
     ///
@@ -266,14 +266,12 @@ impl ConfluenceApi {
         if let Some(key) = key_filter {
             validate_property_key(key)?;
         }
-        if limit == 0 {
-            return Ok(ConfluencePropertyListPage {
-                results: Vec::new(),
-                has_more: false,
-            });
-        }
 
-        let page_size = limit.min(MAX_PROPERTY_PAGE_SIZE);
+        let page_size = if limit == 0 {
+            MAX_PROPERTY_PAGE_SIZE
+        } else {
+            limit.min(MAX_PROPERTY_PAGE_SIZE)
+        };
         let initial_url = match key_filter {
             Some(key) => format!(
                 "{collection_url}?key={}&limit={page_size}",
@@ -299,7 +297,7 @@ impl ConfluenceApi {
                 .filter(|next| !next.is_empty());
 
             results.extend(page.results);
-            if results.len() >= limit {
+            if limit > 0 && results.len() >= limit {
                 has_more = results.len() > limit || next_link.is_some();
                 results.truncate(limit);
                 break;
@@ -579,12 +577,7 @@ mod tests {
         let api = cloud_api(&server.uri());
         let page = ConfluencePropertyEntity::Page("100".into());
 
-        // limit == 0 returns empty without HTTP call
-        let empty = api.list_properties(&page, None, 0).await.unwrap();
-        assert!(empty.results.is_empty());
-        assert!(!empty.has_more);
-        assert!(server.received_requests().await.unwrap().is_empty());
-
+        // Bounded limit == 2 stops after 2 items and marks has_more = true.
         Mock::given(method("GET"))
             .and(path("/wiki/api/v2/pages/100/properties"))
             .and(query_param("limit", "2"))
@@ -614,6 +607,79 @@ mod tests {
         assert_eq!(listed.results[0].key, "a");
         assert_eq!(listed.results[1].key, "b");
         assert!(listed.has_more);
+
+        // limit == 0 drains all pages with page size 250 and has_more = false.
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/100/properties"))
+            .and(query_param("limit", "250"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "results": [sample_property("1", "a", json!(1), 1)],
+                "_links": { "next": "/wiki/api/v2/pages/100/properties?cursor=all2&limit=250" }
+            })))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/100/properties"))
+            .and(query_param("cursor", "all2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "results": [
+                    sample_property("2", "b", json!(2), 1),
+                    sample_property("3", "c", json!(3), 1)
+                ],
+                "_links": {}
+            })))
+            .mount(&server)
+            .await;
+
+        let all = api.list_properties(&page, None, 0).await.unwrap();
+        assert_eq!(all.results.len(), 3);
+        assert!(!all.has_more);
+    }
+
+    #[tokio::test]
+    async fn find_property_by_key_follows_pagination_and_delete_reports_missing() {
+        let server = MockServer::start().await;
+        let api = cloud_api(&server.uri());
+        let page = ConfluencePropertyEntity::Page("100".into());
+
+        // First page does not contain the target key; second page does.
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/100/properties"))
+            .and(query_param("key", "target"))
+            .and(query_param("limit", "25"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "results": [sample_property("1", "other", json!(1), 1)],
+                "_links": { "next": "/wiki/api/v2/pages/100/properties?key=target&cursor=p2" }
+            })))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/100/properties"))
+            .and(query_param("cursor", "p2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "results": [sample_property("2", "target", json!(true), 2)],
+                "_links": {}
+            })))
+            .mount(&server)
+            .await;
+
+        let found = api.get_property(&page, "target").await.unwrap();
+        assert_eq!(found.id, "2");
+
+        // plan_delete_property reports not found when key is absent.
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/100/properties"))
+            .and(query_param("key", "absent"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "results": [] })))
+            .mount(&server)
+            .await;
+
+        let err = api.plan_delete_property(&page, "absent").await.unwrap_err();
+        assert!(err.to_string().contains("not found"));
     }
 
     #[tokio::test]
