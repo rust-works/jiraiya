@@ -1015,6 +1015,8 @@ mod tests {
         refused!(s, |c| c.delete_folder("f1"), CloudOnly);
         refused!(s, |c| c.plan_folder_restore("f1"), CloudOnly);
         refused!(s, |c| c.restore_folder("f1"), CloudOnly);
+        refused!(s, |c| c.plan_attachment_restore("att-1"), V1Form);
+        refused!(s, |c| c.restore_attachment("att-1"), V1Form);
         let subtree_plan = crate::atlassian::confluence_api::SubtreeDeletePlan {
             root: crate::atlassian::confluence_api::SubtreeNode {
                 id: "1".to_string(),

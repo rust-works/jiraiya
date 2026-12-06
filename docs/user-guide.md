@@ -4597,7 +4597,7 @@ These are refused until each gets its Server/Data Center form:
   `access get/set/grant/revoke`, `permissions`, `group search`, `user search`,
   and `watcher` on a label.
 - **A different request or response**: `search`, `space create/update/delete`,
-  `property`, `long-task status` and `watcher list`.
+  `attachment restore`, `property`, `long-task status` and `watcher list`.
 - **Account IDs**: `user get`, `set-owner`, and `watcher` with `--account-id`.
 
 ## Combined search
