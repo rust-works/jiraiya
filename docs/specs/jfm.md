@@ -228,7 +228,11 @@ is a page's, so a page's document is not written to a blog post, nor a blog
 post's to a page. A document with neither a `page_id` nor a `content_type` may
 be written to either. To copy its title and body onto the target anyway, pass
 `--allow-mismatch` (`allow_mismatch: true` over MCP). Only
-the title and body are then applied, with a warning; `confluence edit` has no
+the title and body are then applied, with a warning; if the body carries
+`annotation` marks not present on the target, or stored attachment media whose
+`collection` does not name `contentId-<targetId>` (or any stored attachment
+media from another site), jiraiya warns of those borrowed references as well.
+`confluence edit` has no
 such override. That does not help when the target's ID is of another kind of
 content: `confluence write` given a blog post's ID refuses a blog post's document
 by saying the ID is a blog post's and to use `confluence blog write`
@@ -3299,6 +3303,26 @@ File-hosted media:
 ```markdown
 ![alt](){type=file id=UUID collection=NAME width=800 height=600}
 ```
+
+To embed an attachment uploaded to a Confluence page (or blog post):
+
+1. Upload the file with `jiraiya confluence attachment upload <pageId> <file>`
+   (or `confluence_attachment_upload` over MCP). On Cloud, the command prints
+   the attachment's media `file_id` UUID (and MCP returns it as `file_id` in
+   YAML); if needed, `jiraiya confluence attachment list <pageId> -o yaml`
+   lists each attachment's `file_id`. Use that media UUID as `id`, not the
+   attachment's `att...` ID.
+2. Reference it with `collection=contentId-<pageId>`:
+
+   ```markdown
+   ![Diagram](){type=file id=UUID collection=contentId-12345678}
+   ```
+
+   For a non-image file (such as a PDF or text file), use `:media-inline`
+   instead: `:media-inline[]{id=UUID collection=contentId-12345678}`.
+3. Write the page with `jiraiya confluence write <pageId> page.md` (or
+   `confluence_write`). `confluence push` automates this for local markdown
+   image links when pushing a directory tree.
 
 The `occurrenceKey` attribute is preserved when present on the ADF `media`
 node:

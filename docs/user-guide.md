@@ -2476,7 +2476,9 @@ the page first:
   version, so its document also carries a `digest`, refused in the same way once
   the title or body differs.
 - A document that describes another page, site or content type is refused.
-  `--allow-mismatch` applies only its title and body.
+  `--allow-mismatch` applies only its title and body, and warns if the body
+  carries borrowed `annotation` marks (inline comments from another page) or
+  attachment media whose `collection` is not `contentId-<targetId>`.
 - A changed space, parent or status, or an unknown frontmatter key, is an error.
   Use `confluence move` to move a page.
 - Drafts stay drafts: `confluence publish` publishes one. Trashed and archived
@@ -3394,7 +3396,10 @@ jiraiya confluence search --cql 'type = page AND text ~ "rollout"' --limit 100
 are quoted, so they cannot change the rest of the query. `--title` is
 Confluence's word search (`title ~`): it matches whole words, not parts of
 words, so `--title auth` finds "Auth service" but not "Authentication". End a
-word with `*` for a prefix: `--title 'auth*'` finds both. `--text` is the same
+word with `*` for a prefix: `--title 'auth*'` finds both. Because Confluence
+splits terms on hyphens, a hyphenated prefix such as `--title 'a-b*'` returns
+nothing; search the leading word or separate words (e.g. `--title 'a b*'`)
+instead. `--text` is the same
 word search over the title, body and labels (`text ~`).
 
 The filters find pages unless `--type` names other content types,
@@ -4392,7 +4397,19 @@ jiraiya confluence attachment delete att98765                  # to the trash
 ```
 
 - `upload` adds a new attachment. A name the page already has, in any case, is
-  refused; use `update` to add a version. On Cloud a
+  refused; use `update` to add a version. On Cloud, `upload` prints the
+  attachment's media `file_id` UUID alongside its attachment `id` (it is also
+  in `attachment list <page-id> -o yaml`). To embed an uploaded image or video
+  in a page's JFM body, reference that `file_id` with
+  `collection=contentId-<page-id>` and write the page:
+
+  ```markdown
+  ![Diagram](){type=file id=UUID collection=contentId-12345678}
+  ```
+
+  For a non-image file, embed it inline with
+  `:media-inline[]{id=UUID collection=contentId-12345678}` instead (Confluence
+  keeps `mediaSingle` only for images and videos). On Cloud a
   [draft](#drafts-the-trash-and-old-versions) page or blog post, never
   published, takes uploads too, and its attachments download, here and with
   `confluence download --include-attachments`.
