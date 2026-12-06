@@ -1116,11 +1116,12 @@ one.
 A Confluence edit is written only if the page or blog post is still at the
 version it was read at; `version` also refuses one that has moved on from the
 version you read. Dropping the highlight of an open inline comment is refused,
-as `confluence_write` refuses it, unless `detach_comments: true`. So is an edit
-of a page or blog post holding media whose attachment Confluence cannot find,
-such as one in the trash, anywhere in the body, unless `unlink_media: true`:
-the untouched part is written back too. A published page or blog post whose
-draft in the Confluence editor differs from it is refused unless
+as `confluence_write` refuses it, unless `detach_comments: true`. Unchanged
+media on the page or blog post whose attachment Confluence cannot find
+(`id=UNKNOWN_MEDIA_ID`, such as one in the trash) keeps its `<ri:attachment>`
+reference by rebuilding it from storage format, while any unknown media that
+cannot be matched is refused unless `unlink_media: true`. A published page or
+blog post whose draft in the Confluence editor differs from it is refused unless
 `overwrite_editor_draft: true`. Jira cannot make an update conditional, so
 `jira_patch` reads the description again just before the update and refuses the
 edit if it has changed. A change made between that read and the update is still

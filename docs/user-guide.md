@@ -2513,6 +2513,10 @@ jiraiya confluence patch 12345678 install.md --section Install --version 7
   refuses it, unless `--detach-comments` is given. Rewording highlighted text
   only warns. A comment added while the question waits is checked after your
   answer; running the patch again keeps it, if it is outside what you replace.
+- Unchanged media on the page whose attachment Confluence cannot find
+  (`id=UNKNOWN_MEDIA_ID`, such as one in the trash) keeps its `ri:attachment`
+  reference from storage format, as `write` keeps it; any unknown media that
+  cannot be matched is refused unless `--unlink-media` is given.
 - A published page with
   [unpublished changes in the editor](#unpublished-changes-in-the-editor) is
   refused, as `write` refuses it, unless `--overwrite-editor-draft` is given.
