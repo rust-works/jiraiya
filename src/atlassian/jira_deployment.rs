@@ -644,6 +644,12 @@ mod tests {
         );
         routes!(
             s,
+            |c| c.merge_project_version("100", "101"),
+            "PUT",
+            "version/100/mergeto/101"
+        );
+        routes!(
+            s,
             |c| c.get_project_components("PROJ"),
             "GET",
             "project/PROJ/components"

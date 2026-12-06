@@ -117,7 +117,23 @@ impl DeleteTarget {
     /// or something compared differs: bodies as [`same_document`] compares
     /// them.
     pub fn recheck(&self, now: Result<Self>) -> Result<()> {
-        let now = now.context(UNREAD_AFTER_ANSWER)?;
+        self.recheck_action(now, "deleted", "a delete")
+    }
+
+    /// [`Self::recheck`] for a version merge, whose prompt asked about merging
+    /// (and deleting) a version.
+    pub fn recheck_merge(&self, now: Result<Self>) -> Result<()> {
+        self.recheck_action(now, "merged", "a merge")
+    }
+
+    fn recheck_action(&self, now: Result<Self>, done: &str, action: &str) -> Result<()> {
+        let now = now.with_context(|| {
+            if done == "deleted" {
+                UNREAD_AFTER_ANSWER.to_string()
+            } else {
+                format!("Nothing was {done}: the read made again after your answer failed")
+            }
+        })?;
         let mut changed: Vec<&str> = self
             .compared
             .iter()
@@ -140,8 +156,8 @@ impl DeleteTarget {
             format!(". It is now {}", now.name)
         };
         anyhow::bail!(
-            "{} was not deleted: {changed} changed while you were asked, and a delete cannot be \
-             undone{renamed}. Nothing was deleted: look at the {}, then run the command again",
+            "{} was not {done}: {changed} changed while you were asked, and {action} cannot be \
+             undone{renamed}. Nothing was {done}: look at the {}, then run the command again",
             capitalised(&self.subject),
             self.noun
         )
@@ -333,6 +349,16 @@ fn named(target: &str, details: &[String]) -> String {
     }
 }
 
+/// `version {id} ({name})`, or `version {id}` when `name` is blank, kept to
+/// one terminal line.
+pub(crate) fn named_version(id: &str, name: &str) -> String {
+    let details: Vec<String> = std::iter::once(name.trim())
+        .filter(|n| !n.is_empty())
+        .map(str::to_string)
+        .collect();
+    named(&format!("version {id}"), &details)
+}
+
 /// `by NAME` and the date of `timestamp_field`, for a comment or worklog.
 fn authored(value: &Value, timestamp_field: &str, prefix: &str) -> Vec<String> {
     let mut details = Vec::new();
@@ -365,12 +391,22 @@ impl AtlassianClient {
     ///
     /// `GET /rest/api/3/version/{id}`.
     pub async fn version_delete_target(&self, version_id: &str) -> Result<DeleteTarget> {
+        self.version_target(version_id, "deleted").await
+    }
+
+    /// [`Self::version_delete_target`] for a version merge, explaining a 404 as
+    /// `nothing was merged`.
+    pub async fn version_merge_target(&self, version_id: &str) -> Result<DeleteTarget> {
+        self.version_target(version_id, "merged").await
+    }
+
+    async fn version_target(&self, version_id: &str, done: &str) -> Result<DeleteTarget> {
         let target = format!("version {version_id}");
         let url = self.jira_api_url(&format!(
             "version/{}",
             path_segment("version ID", version_id)?
         ));
-        let version = self.read_delete_target(&url, &target).await?;
+        let version = self.read_target(&url, &target, done).await?;
         let details: Vec<String> = text(&version, "/name")
             .map(str::to_string)
             .into_iter()
@@ -1629,5 +1665,70 @@ mod tests {
             "1; 2; 3; 4; 5; 6; 7; 8; 9; 10; and 2 more changes"
         );
         assert_eq!(added_subtasks(&[]), None);
+    }
+
+    #[test]
+    fn named_version_handles_present_and_blank_names() {
+        assert_eq!(named_version("10001", "1.1"), "version 10001 (1.1)");
+        assert_eq!(named_version("10001", "  "), "version 10001");
+    }
+
+    #[tokio::test]
+    async fn version_merge_target_and_recheck_report_merge_wording() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/version/10000"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"id": "10000", "name": "1.0", "released": false})),
+            )
+            .up_to_n_times(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/version/10000"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"id": "10000", "name": "2.0", "released": true})),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let asked = client.version_merge_target("10000").await.unwrap();
+        assert_eq!(asked.name, "version 10000 (1.0)");
+        // Unchanged recheck passes.
+        asked
+            .recheck_merge(client.version_merge_target("10000").await)
+            .unwrap();
+        // Changed recheck reports merge wording.
+        let err = asked
+            .recheck_merge(client.version_merge_target("10000").await)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "Version 10000 was not merged: its name and whether it is released changed while you \
+             were asked, and a merge cannot be undone. It is now version 10000 (2.0). Nothing was \
+             merged: look at the version, then run the command again"
+        );
+        // Missing version on merge target read reports `nothing was merged`.
+        let missing = chain(&client.version_merge_target("99999").await.unwrap_err());
+        assert!(
+            missing.starts_with(
+                "Version 99999 does not exist, or you cannot see it, so nothing was merged"
+            ),
+            "{missing}"
+        );
+        // Failed recheck reports merge wording.
+        let unread = chain(
+            &asked
+                .recheck_merge(client.version_merge_target("99999").await)
+                .unwrap_err(),
+        );
+        assert!(
+            unread.starts_with("Nothing was merged: the read made again after your answer failed"),
+            "{unread}"
+        );
     }
 }

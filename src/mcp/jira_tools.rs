@@ -936,17 +936,29 @@ pub(crate) async fn version_create_yaml(
 /// Parameters for the `jira_version_release` tool.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct VersionReleaseParams {
-    /// Version ID (from `jira_version_list`).
+    /// Version ID (e.g., `10000`, from `jira_version_list`).
     pub version_id: String,
-    /// Release date (ISO 8601, `YYYY-MM-DD`). Validated client-side. Without
-    /// it the version keeps the release date it has, if any.
+    /// Release date (ISO 8601, `YYYY-MM-DD`, e.g., `2027-02-01`). Validated
+    /// client-side. Without it the version keeps the release date it has, if any.
     #[serde(default)]
     pub release_date: Option<String>,
     /// When `true`, refuse to release (changing nothing) while any of the
-    /// version's issues are unresolved, or when they cannot be counted.
-    /// Otherwise the version is released and the reply carries a `warning`.
+    /// version's issues are unresolved, or when they cannot be counted. Cannot
+    /// be combined with `move_unfixed_issues_to`. Defaults to `false`.
     #[serde(default)]
     pub require_resolved: bool,
+    /// Target version ID (e.g., `10001`, from `jira_version_list`) to move
+    /// unresolved issues to when releasing. Cannot be combined with
+    /// `require_resolved`; when omitted, unresolved issues stay on `version_id`
+    /// and the reply carries a `warning`.
+    #[serde(default)]
+    pub move_unfixed_issues_to: Option<String>,
+    /// When `true`, validate inputs, read the version (and any
+    /// `move_unfixed_issues_to` target) plus its unresolved count, and return
+    /// the would-be `PUT` request (`outcome`, `method`, `path`, `body`) as YAML
+    /// without releasing. Defaults to `false`.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 /// Parameters for the `jira_version_get` tool.
@@ -1024,6 +1036,30 @@ pub struct VersionRenameParams {
     pub description: Option<String>,
 }
 
+/// Parameters for the `jira_version_merge` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct VersionMergeParams {
+    /// Source version ID to merge and permanently delete (e.g., `10000`, from
+    /// `jira_version_list`).
+    pub version_id: String,
+    /// Destination version ID to merge into and keep (e.g., `10001`, from
+    /// `jira_version_list`). Issues whose `fixVersion` holds `version_id` have
+    /// it replaced with `move_issues_to`; occurrences in `affectedVersion` are
+    /// cleared (use `jira_version_delete` to also reassign `affectedVersion` or
+    /// custom fields).
+    pub move_issues_to: String,
+    /// Must be `true` to authorise merging (which permanently deletes
+    /// `version_id`); the tool refuses without calling the API when `false`.
+    /// Not needed with `dry_run`. Defaults to `false`.
+    #[serde(default)]
+    pub confirm: bool,
+    /// When `true`, validate the IDs, read both versions and return the
+    /// would-be `PUT` request (`outcome` naming both versions, `method`, `path`)
+    /// without merging (and without requiring `confirm`). Defaults to `false`.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
 /// Parameters for the `jira_version_delete` tool.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct VersionDeleteParams {
@@ -1066,9 +1102,34 @@ pub(crate) async fn version_release_yaml(
     version_id: &str,
     release_date: Option<&str>,
     require_resolved: bool,
+    move_unfixed_issues_to: Option<&str>,
+    dry_run: bool,
 ) -> Result<String> {
+    if dry_run {
+        let preview = client
+            .preview_release_project_version(
+                version_id,
+                release_date,
+                require_resolved,
+                move_unfixed_issues_to,
+            )
+            .await?;
+        let clause = preview.release.move_clause(false).unwrap_or_default();
+        let outcome = format!(
+            "{} would be released{clause}.",
+            capitalised(&preview.version)
+        );
+        let yaml = dry_run_outcome_yaml(outcome, "PUT", preview.path, Some(preview.body))?;
+        let warnings: Vec<String> = preview.release.warning.into_iter().collect();
+        return Ok(super::warnings_yaml::prepend_warnings_key(&warnings, yaml));
+    }
     let release = client
-        .release_project_version(version_id, release_date, require_resolved)
+        .release_project_version(
+            version_id,
+            release_date,
+            require_resolved,
+            move_unfixed_issues_to,
+        )
         .await?;
     serde_norway::to_string(&VersionReleaseReply {
         status: "ok",
@@ -1151,6 +1212,46 @@ pub(crate) async fn version_rename_yaml(
 ) -> Result<String> {
     client
         .update_project_version(version_id, Some(name), description, None, None, None, None)
+        .await?;
+    serde_norway::to_string(&STATUS_OK).context("Failed to serialize status as YAML")
+}
+
+fn check_version_merge_confirm(version_id: &str, confirm: bool, dry_run: bool) -> Result<()> {
+    if !dry_run && !confirm {
+        return Err(anyhow!(
+            "Refusing to merge version {version_id}: pass `confirm: true` to authorise this irreversible operation."
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) async fn version_merge_yaml(
+    client: &AtlassianClient,
+    version_id: &str,
+    move_issues_to: &str,
+    confirm: bool,
+    dry_run: bool,
+) -> Result<String> {
+    if dry_run {
+        let url = client.version_merge_url(version_id, move_issues_to)?;
+        let (source_id, target_num) = client.check_version_merge(version_id, move_issues_to)?;
+        let target_id = target_num.to_string();
+        let source = client.version_merge_target(source_id).await?;
+        let into = client.version_merge_target(&target_id).await?;
+        return dry_run_outcome_yaml(
+            format!(
+                "{} would be merged into {}, deleting version {source_id}.",
+                capitalised(&source.name),
+                into.name
+            ),
+            "PUT",
+            client.path_of(&url),
+            None,
+        );
+    }
+    check_version_merge_confirm(version_id, confirm, false)?;
+    client
+        .merge_project_version(version_id, move_issues_to)
         .await?;
     serde_norway::to_string(&STATUS_OK).context("Failed to serialize status as YAML")
 }
@@ -3533,11 +3634,14 @@ impl JiraiyaServer {
     /// Tool: mark a project version as released.
     #[tool(
         description = "Mark a JIRA project version as released (by `version_id` from \
-                       `jira_version_list`). Optional `release_date` (`YYYY-MM-DD`, validated \
-                       client-side). Counts the version's unresolved issues first: the reply \
-                       `{status: ok, unresolved_issues, warning}` names any left, and \
-                       `require_resolved: true` refuses the release instead. Mirrors \
-                       `jiraiya jira version release`.",
+                       `jira_version_list`, e.g. `10000`). Optional `release_date` (`YYYY-MM-DD`, \
+                       validated client-side). Counts the version's unresolved issues first: \
+                       `move_unfixed_issues_to` (e.g. `10001`) moves them to another version and \
+                       reports `moved_unresolved_issues` and `moved_to`, `require_resolved: true` \
+                       refuses the release while any remain, and without either the reply \
+                       `{status: ok, unresolved_issues, warning}` names any left. Set \
+                       `dry_run: true` to read the version and preview the `PUT` request without \
+                       releasing. Mirrors `jiraiya jira version release` (and `--dry-run`).",
         annotations(
             title = "Release Jira version",
             read_only_hint = false,
@@ -3557,12 +3661,14 @@ impl JiraiyaServer {
                 &params.version_id,
                 params.release_date.as_deref(),
                 params.require_resolved,
+                params.move_unfixed_issues_to.as_deref(),
+                params.dry_run,
             )
             .await
         })
         .await
         .map_err(tool_error)?;
-        Ok(write_result(false, yaml))
+        Ok(write_result(params.dry_run, yaml))
     }
 
     /// Tool: archive a project version.
@@ -3729,6 +3835,49 @@ impl JiraiyaServer {
         .await
         .map_err(tool_error)?;
         Ok(write_result(false, yaml))
+    }
+
+    /// Tool: merge a project version into another version.
+    #[tool(
+        description = "Merge a JIRA project version into another version (e.g. `version_id: \
+                       \"10000\"` into `move_issues_to: \"10001\"`, both from `jira_version_list`). \
+                       Jira completes the merge by permanently deleting `version_id` and replacing \
+                       it in `fixVersion` with `move_issues_to`; `affectedVersion` references are \
+                       cleared (prefer `jira_version_delete` when you also need to reassign \
+                       `affectedVersion` or version-picker custom fields). Irreversible: pass \
+                       `confirm: true` to authorise — without it the tool refuses and makes no API \
+                       call. Returns YAML `{status: ok}`. Set `dry_run: true` (no `confirm` needed) \
+                       to validate the IDs, read both versions and preview the `PUT` request \
+                       (`outcome` naming both versions, `method`, `path`) without merging; a \
+                       missing version fails the dry run. Mirrors `jiraiya jira version merge` \
+                       (and `--dry-run`).",
+        annotations(
+            title = "Merge Jira versions",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    pub async fn jira_version_merge(
+        &self,
+        Parameters(params): Parameters<VersionMergeParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let yaml = (async {
+            check_version_merge_confirm(&params.version_id, params.confirm, params.dry_run)?;
+            let (client, _) = create_client()?;
+            version_merge_yaml(
+                &client,
+                &params.version_id,
+                &params.move_issues_to,
+                params.confirm,
+                params.dry_run,
+            )
+            .await
+        })
+        .await
+        .map_err(tool_error)?;
+        Ok(write_result(params.dry_run, yaml))
     }
 
     /// Tool: delete a project version.
@@ -6813,7 +6962,7 @@ mod tests {
         .mount(&server)
         .await;
         let client = mock_client(&server.uri());
-        let yaml = version_release_yaml(&client, "100", Some("2026-06-01"), false)
+        let yaml = version_release_yaml(&client, "100", Some("2026-06-01"), false, None, false)
             .await
             .unwrap();
         assert_eq!(
@@ -6830,7 +6979,7 @@ mod tests {
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let yaml = version_release_yaml(&client, "100", None, true)
+        let yaml = version_release_yaml(&client, "100", None, true, None, false)
             .await
             .unwrap();
         assert_eq!(yaml, "status: ok\nunresolved_issues: 0\n");
@@ -6844,7 +6993,7 @@ mod tests {
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let err = version_release_yaml(&client, "100", None, true)
+        let err = version_release_yaml(&client, "100", None, true, None, false)
             .await
             .unwrap_err();
         assert!(
@@ -11170,10 +11319,176 @@ mod tests {
                 version_id: "10000".to_string(),
                 release_date: Some("2026-06-01".to_string()),
                 require_resolved: true,
+                move_unfixed_issues_to: None,
+                dry_run: false,
             }))
             .await
             .unwrap();
         assert!(!r.is_error.unwrap_or(false));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn jira_version_release_move_unfixed_and_dry_run_yaml() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/version/10000"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "10000", "name": "1.0"})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/version/10001"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "10001", "name": "1.1"})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/version/10000/unresolvedIssueCount"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"issuesCount": 3, "issuesUnresolvedCount": 2}),
+                ),
+            )
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+
+        // Dry run with unresolved issues and no move target prepends `warnings:`.
+        let preview_warn = version_release_yaml(&client, "10000", None, false, None, true)
+            .await
+            .unwrap();
+        let (parsed, warnings) = crate::mcp::warnings_yaml::parse_with_warnings(&preview_warn);
+        assert_eq!(parsed["dry_run"], true);
+        assert_eq!(
+            parsed["outcome"].as_str(),
+            Some("Version 10000 (1.0) would be released.")
+        );
+        assert_eq!(warnings, ["Version 10000 still has 2 unresolved issues."]);
+
+        // Dry run with move target shows moveUnfixedIssuesTo and no warnings.
+        let preview_move = version_release_yaml(
+            &client,
+            "10000",
+            Some("2027-02-01"),
+            false,
+            Some("10001"),
+            true,
+        )
+        .await
+        .unwrap();
+        let (parsed, warnings) = crate::mcp::warnings_yaml::parse_with_warnings(&preview_move);
+        assert!(warnings.is_empty());
+        assert_eq!(
+            parsed["outcome"].as_str(),
+            Some("Version 10000 (1.0) would be released, moving 2 unresolved issues to version 10001 (1.1).")
+        );
+        assert_eq!(
+            parsed["body"]["moveUnfixedIssuesTo"].as_str(),
+            Some(format!("{}/rest/api/3/version/10001", server.uri()).as_str())
+        );
+
+        // Live release with move target returns moved_unresolved_issues and moved_to.
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/version/10000"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": "10000"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let reply = version_release_yaml(&client, "10000", None, false, Some("10001"), false)
+            .await
+            .unwrap();
+        let yaml: serde_norway::Value = serde_norway::from_str(&reply).unwrap();
+        assert_eq!(yaml["status"].as_str(), Some("ok"));
+        assert_eq!(yaml["unresolved_issues"].as_u64(), Some(0));
+        assert_eq!(yaml["moved_unresolved_issues"].as_u64(), Some(2));
+        assert_eq!(yaml["moved_to"].as_str(), Some("10001"));
+        assert!(yaml.get("warning").is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[allow(clippy::await_holding_lock)]
+    async fn jira_version_merge_handler_guards_confirm_and_supports_dry_run() {
+        // Without confirm (and not dry_run), refuses before reading credentials.
+        {
+            let guard = crate::atlassian::auth::test_util::EnvGuard::take();
+            let _home = guard.clear_credentials();
+            let err = JiraiyaServer::new()
+                .jira_version_merge(Parameters(VersionMergeParams {
+                    version_id: "10000".to_string(),
+                    move_issues_to: "10001".to_string(),
+                    confirm: false,
+                    dry_run: false,
+                }))
+                .await
+                .unwrap_err();
+            assert!(
+                err.message
+                    .contains("Refusing to merge version 10000: pass `confirm: true`"),
+                "{}",
+                err.message
+            );
+        }
+
+        let server = MockServer::start().await;
+        for (id, name) in [("10000", "1.0"), ("10001", "1.1")] {
+            Mock::given(method("GET"))
+                .and(path(format!("/rest/api/3/version/{id}")))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"id": id, "name": name})),
+                )
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/version/10000/mergeto/10001"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let (_g, _home) = handler_env(&server);
+        // Dry run needs no confirm and returns outcome + method + path.
+        let dry = JiraiyaServer::new()
+            .jira_version_merge(Parameters(VersionMergeParams {
+                version_id: "10000".to_string(),
+                move_issues_to: "10001".to_string(),
+                confirm: false,
+                dry_run: true,
+            }))
+            .await
+            .unwrap();
+        let text = dry.content[0].as_text().unwrap().text.as_str();
+        let parsed: serde_norway::Value = serde_norway::from_str(text).unwrap();
+        assert_eq!(parsed["dry_run"], true);
+        assert_eq!(
+            parsed["outcome"].as_str(),
+            Some("Version 10000 (1.0) would be merged into version 10001 (1.1), deleting version 10000.")
+        );
+        assert_eq!(parsed["method"].as_str(), Some("PUT"));
+        assert_eq!(
+            parsed["path"].as_str(),
+            Some("/rest/api/3/version/10000/mergeto/10001")
+        );
+        assert!(parsed.get("body").is_none());
+
+        // Confirmed merge executes PUT.
+        let ok = JiraiyaServer::new()
+            .jira_version_merge(Parameters(VersionMergeParams {
+                version_id: "10000".to_string(),
+                move_issues_to: "10001".to_string(),
+                confirm: true,
+                dry_run: false,
+            }))
+            .await
+            .unwrap();
+        assert!(!ok.is_error.unwrap_or(false));
     }
 
     #[tokio::test(flavor = "current_thread")]
