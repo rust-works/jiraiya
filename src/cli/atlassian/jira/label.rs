@@ -12,14 +12,16 @@ use clap::{Parser, Subcommand};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_label::{
     add_issue_labels, check_labels, plan_label_removal, remove_planned_labels, requested_labels,
+    JiraLabelList,
 };
 use crate::atlassian::request_url::path_segment;
+use crate::cli::atlassian::format::{print_listing, Cell, Column, Listing, OutputFormat, Table};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
 use crate::utils::terminal::safe_writeln;
 
-/// Adds or removes labels on a JIRA issue incrementally.
+/// Lists site labels, and adds or removes labels on a JIRA issue incrementally.
 #[derive(Parser)]
 pub struct LabelCommand {
     /// The label subcommand to execute.
@@ -30,6 +32,11 @@ pub struct LabelCommand {
 /// Label subcommands.
 #[derive(Subcommand)]
 pub enum LabelSubcommands {
+    /// Lists all labels on the JIRA Cloud site (mirrors the `jira_label_list` MCP tool).
+    ///
+    /// Use `--search` to filter by substring (case-insensitive) and `--limit 0`
+    /// to return every label on the site. Jira Cloud only.
+    List(ListCommand),
     /// Adds one or more labels to a JIRA issue (mirrors the `jira_label_add` MCP tool).
     ///
     /// Reports the labels added and those already on the issue; only the new
@@ -47,10 +54,55 @@ impl LabelCommand {
     /// Executes the label command.
     pub async fn execute(self) -> Result<()> {
         match self.command {
+            LabelSubcommands::List(cmd) => cmd.execute().await,
             LabelSubcommands::Add(cmd) => cmd.execute().await,
             LabelSubcommands::Remove(cmd) => cmd.execute().await,
         }
     }
+}
+
+/// Lists labels on the JIRA Cloud site.
+#[derive(Parser)]
+pub struct ListCommand {
+    /// Only labels containing this text (any case).
+    #[arg(long, value_name = "TEXT")]
+    pub search: Option<String>,
+
+    /// Maximum number of labels, 0 for unlimited (default: 50).
+    #[arg(long, default_value_t = 50)]
+    pub limit: u32,
+
+    /// Output format.
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table)]
+    pub output: OutputFormat,
+}
+
+impl ListCommand {
+    /// Fetches and displays site labels.
+    pub async fn execute(self) -> Result<()> {
+        let (client, _instance_url) = create_client()?;
+        run_list_labels(&client, self.search.as_deref(), self.limit, &self.output).await
+    }
+}
+
+/// Fetches and displays site labels.
+async fn run_list_labels(
+    client: &AtlassianClient,
+    search: Option<&str>,
+    limit: u32,
+    output: &OutputFormat,
+) -> Result<()> {
+    let result = client.list_labels(search, limit).await?;
+    print_listing(&result, output, || labels_listing(&result))
+}
+
+/// The site labels as a listing.
+fn labels_listing(result: &JiraLabelList) -> Listing {
+    let columns = [Column::new("LABEL")];
+    let rows = result.labels.iter().map(|label| vec![Cell::new(label)]);
+    Listing::new(Table::new(columns).full_rule().rows(rows))
+        .empty_text("No labels found.")
+        .maybe_note(result.truncation_note())
 }
 
 /// Rejects a `--labels` list that names no label once trimmed.
@@ -478,5 +530,68 @@ mod tests {
             .await
             .is_err());
         assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn labels_listing_formats_table_plain_csv_and_empty() {
+        let result = JiraLabelList {
+            labels: vec!["backend".to_string(), "urgent".to_string()],
+            total: 5,
+            has_more: true,
+        };
+        let listing = labels_listing(&result);
+        assert_eq!(
+            listing.table_view(),
+            "LABEL\n\
+             -------\n\
+             backend\n\
+             urgent\n\
+             \n\
+             Showing 2 of 5 labels. Raise --limit, or pass 0 for all, to see more.\n"
+        );
+        assert_eq!(listing.plain_view(), "backend\nurgent\n");
+        assert_eq!(listing.csv_view(), "LABEL\r\nbackend\r\nurgent\r\n");
+
+        let empty = JiraLabelList {
+            labels: vec![],
+            total: 0,
+            has_more: false,
+        };
+        assert_eq!(labels_listing(&empty).table_view(), "No labels found.\n");
+    }
+
+    #[tokio::test]
+    async fn list_execute_drives_create_client_and_outputs() {
+        use crate::test_support::atlassian_env::AtlassianEnvGuard;
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/label"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "total": 2,
+                    "isLast": true,
+                    "values": ["backend", "frontend"]
+                })),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        LabelCommand {
+            command: LabelSubcommands::List(ListCommand {
+                search: None,
+                limit: 50,
+                output: OutputFormat::Table,
+            }),
+        }
+        .execute()
+        .await
+        .unwrap();
+
+        let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
+        run_list_labels(&client, None, 50, &OutputFormat::Jsonl)
+            .await
+            .unwrap();
     }
 }

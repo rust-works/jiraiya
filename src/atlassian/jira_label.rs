@@ -11,9 +11,146 @@
 //! asked for; only the report can be out of date.
 
 use anyhow::{bail, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::atlassian::client::AtlassianClient;
+use crate::atlassian::jira_deployment::ServerDcGap;
+use crate::atlassian::jira_types::listing_note;
+
+/// Maximum labels requested per page of `GET /rest/api/3/label`.
+const LABEL_PAGE_SIZE: usize = 1000;
+
+/// Site labels returned by `GET /rest/api/3/label`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct JiraLabelList {
+    /// Labels returned.
+    pub labels: Vec<String>,
+    /// Total number of labels: the site total (or count matching `search`),
+    /// falling back to the number returned when Jira omits `total`.
+    pub total: u32,
+    /// Whether more labels exist than were returned: the limit cut the list
+    /// short.
+    pub has_more: bool,
+}
+
+impl JiraLabelList {
+    /// The line a table of these labels ends with when it does not show
+    /// every one, or `None` when it does.
+    #[must_use]
+    pub fn truncation_note(&self) -> Option<String> {
+        listing_note(self.labels.len(), self.total, self.has_more, "labels")
+    }
+}
+
+/// Wire shape of one page of `GET /rest/api/3/label`.
+#[derive(Deserialize)]
+struct LabelPage {
+    #[serde(default)]
+    values: Vec<String>,
+    #[serde(default)]
+    total: Option<u32>,
+    #[serde(rename = "isLast", default)]
+    is_last: Option<bool>,
+}
+
+impl AtlassianClient {
+    /// Lists labels across the JIRA Cloud site via `GET /rest/api/3/label`.
+    ///
+    /// When `search` is non-blank, all pages are read and filtered
+    /// case-insensitively by substring before applying `limit` (`0` means
+    /// unlimited). When `search` is absent and `limit > 0`, paging stops as
+    /// soon as `limit` labels are collected.
+    ///
+    /// # Errors
+    ///
+    /// Under a personal access token (Server and Data Center are not
+    /// supported), or when Jira returns an error or an unreadable response.
+    pub async fn list_labels(&self, search: Option<&str>, limit: u32) -> Result<JiraLabelList> {
+        self.require_jira_cloud("Listing Jira labels", ServerDcGap::CloudOnly)?;
+
+        let needle = search
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+        let limit_usize = limit as usize;
+
+        let mut labels: Vec<String> = Vec::new();
+        let mut start_at: usize = 0;
+        let mut reported_total: Option<u32> = None;
+        let mut has_more = false;
+
+        loop {
+            let max_results = if needle.is_none() && limit > 0 {
+                (limit_usize - labels.len()).min(LABEL_PAGE_SIZE)
+            } else {
+                LABEL_PAGE_SIZE
+            };
+            let url = format!(
+                "{}/rest/api/3/label?startAt={start_at}&maxResults={max_results}",
+                self.instance_url()
+            );
+            let response = self.get_json(&url).await?;
+            let page: LabelPage = Self::parse_json(
+                Self::ensure_success(response).await?,
+                "Failed to parse JIRA labels response",
+            )
+            .await?;
+
+            if reported_total.is_none() {
+                reported_total = page.total;
+            }
+            let page_len = page.values.len();
+            let is_last = page.is_last.unwrap_or_else(|| {
+                page_len == 0
+                    || page
+                        .total
+                        .is_some_and(|t| start_at + page_len >= t as usize)
+            });
+
+            if let Some(ref q) = needle {
+                labels.extend(
+                    page.values
+                        .into_iter()
+                        .filter(|l| l.to_lowercase().contains(q)),
+                );
+            } else {
+                labels.extend(page.values);
+                if limit > 0 && labels.len() >= limit_usize {
+                    let overflowed = labels.len() > limit_usize;
+                    labels.truncate(limit_usize);
+                    has_more = overflowed || !is_last;
+                    break;
+                }
+            }
+
+            if is_last || page_len == 0 {
+                break;
+            }
+            start_at += page_len;
+        }
+
+        if needle.is_some() {
+            let matched = u32::try_from(labels.len()).unwrap_or(u32::MAX);
+            if limit > 0 && labels.len() > limit_usize {
+                labels.truncate(limit_usize);
+                has_more = true;
+            }
+            Ok(JiraLabelList {
+                labels,
+                total: matched,
+                has_more,
+            })
+        } else {
+            let total =
+                reported_total.unwrap_or_else(|| u32::try_from(labels.len()).unwrap_or(u32::MAX));
+            Ok(JiraLabelList {
+                labels,
+                total,
+                has_more,
+            })
+        }
+    }
+}
 
 /// Rejects a label Jira would not store: an empty one, or one containing
 /// whitespace (Jira answers `The label '…' can't contain spaces.`).
@@ -454,5 +591,156 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("404"), "{err}");
         assert!(updates(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn list_labels_paginates_all_pages_when_unlimited() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/label"))
+            .and(query_param("startAt", "0"))
+            .and(query_param("maxResults", "1000"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "startAt": 0,
+                "maxResults": 1000,
+                "total": 3,
+                "isLast": false,
+                "values": ["alpha", "beta"]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/label"))
+            .and(query_param("startAt", "2"))
+            .and(query_param("maxResults", "1000"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "startAt": 2,
+                "maxResults": 1000,
+                "total": 3,
+                "isLast": true,
+                "values": ["gamma"]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let list = client(&server).list_labels(None, 0).await.unwrap();
+        assert_eq!(list.labels, strings(&["alpha", "beta", "gamma"]));
+        assert_eq!(list.total, 3);
+        assert!(!list.has_more);
+        assert_eq!(list.truncation_note(), None);
+    }
+
+    #[tokio::test]
+    async fn list_labels_stops_early_at_limit_and_sets_has_more() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/label"))
+            .and(query_param("startAt", "0"))
+            .and(query_param("maxResults", "2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "startAt": 0,
+                "maxResults": 2,
+                "total": 5,
+                "isLast": false,
+                "values": ["alpha", "beta"]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let list = client(&server).list_labels(None, 2).await.unwrap();
+        assert_eq!(list.labels, strings(&["alpha", "beta"]));
+        assert_eq!(list.total, 5);
+        assert!(list.has_more);
+        assert!(list
+            .truncation_note()
+            .unwrap()
+            .contains("Showing 2 of 5 labels"));
+    }
+
+    #[tokio::test]
+    async fn list_labels_filters_case_insensitively_and_applies_limit() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/label"))
+            .and(query_param("startAt", "0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "total": 4,
+                "isLast": false,
+                "values": ["Backend", "frontend"]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/label"))
+            .and(query_param("startAt", "2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "total": 4,
+                "isLast": true,
+                "values": ["back-office", "ops"]
+            })))
+            .mount(&server)
+            .await;
+
+        let list = client(&server).list_labels(Some("BACK"), 1).await.unwrap();
+        assert_eq!(list.labels, strings(&["Backend"]));
+        assert_eq!(list.total, 2);
+        assert!(list.has_more);
+    }
+
+    #[tokio::test]
+    async fn list_labels_handles_missing_is_last_and_total() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/label"))
+            .and(query_param("startAt", "0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "values": ["only"]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/label"))
+            .and(query_param("startAt", "1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "values": []
+            })))
+            .mount(&server)
+            .await;
+
+        let list = client(&server).list_labels(None, 50).await.unwrap();
+        assert_eq!(list.labels, strings(&["only"]));
+        assert_eq!(list.total, 1);
+        assert!(!list.has_more);
+    }
+
+    #[tokio::test]
+    async fn list_labels_refuses_server_dc_before_sending() {
+        let server = MockServer::start().await;
+        let pat_client = AtlassianClient::with_auth(
+            &server.uri(),
+            &crate::atlassian::auth::AtlassianAuth::Bearer {
+                token: "pat".into(),
+            },
+        )
+        .unwrap();
+        let err = pat_client.list_labels(None, 50).await.unwrap_err();
+        assert!(err.to_string().contains("Server/Data Center"), "{err}");
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn list_labels_surfaces_http_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/label"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+            .mount(&server)
+            .await;
+
+        let err = client(&server).list_labels(None, 50).await.unwrap_err();
+        assert!(err.to_string().contains("500"), "{err}");
     }
 }

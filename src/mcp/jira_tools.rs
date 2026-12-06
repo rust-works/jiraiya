@@ -41,6 +41,7 @@ use crate::atlassian::jira_label::{
 };
 use crate::atlassian::jira_marks::check_marks;
 use crate::atlassian::jira_notify::{JiraNotification, NotifyRecipients, NotifyRole, NotifySent};
+use crate::atlassian::jira_picker::IssuePickerOptions;
 use crate::atlassian::jira_types::{
     AgileBoard, AgileIssueResults, JiraAttachment, JiraComponentAssigneeType, JiraComponentEdit,
     JiraComponentLeadChange, JiraNewComponent, JiraProject, RankPosition,
@@ -2434,6 +2435,66 @@ pub(crate) async fn worklog_delete_yaml(
 // Label tools
 // ─────────────────────────────────────────────────────────────────────────
 
+/// Parameters for the `jira_label_list` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct LabelListParams {
+    /// Only labels containing this text (any case).
+    #[serde(default)]
+    pub search: Option<String>,
+    /// Maximum number of labels to return. `0` means unlimited (default 50).
+    #[serde(default = "default_limit_50")]
+    pub limit: u32,
+}
+
+/// Parameters for the `jira_pick` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct PickParams {
+    /// Partial text or issue key to match. Omit to see recent history
+    /// suggestions.
+    #[serde(default)]
+    pub query: Option<String>,
+    /// JQL expression restricting the Current Search section.
+    #[serde(default)]
+    pub current_jql: Option<String>,
+    /// Issue key in context to exclude from suggestions.
+    #[serde(default)]
+    pub current_issue_key: Option<String>,
+    /// Project key or numeric project ID to scope suggestions to.
+    #[serde(default)]
+    pub project: Option<String>,
+    /// Whether to include sub-tasks (default `true`).
+    #[serde(default)]
+    pub show_sub_tasks: Option<bool>,
+    /// Whether to include the parent when `current_issue_key` is a sub-task
+    /// (default `true`).
+    #[serde(default)]
+    pub show_sub_task_parent: Option<bool>,
+}
+
+/// Lists site labels as YAML.
+pub(crate) async fn label_list_yaml(
+    client: &AtlassianClient,
+    search: Option<&str>,
+    limit: u32,
+) -> Result<String> {
+    let result = client.list_labels(search, limit).await?;
+    serde_norway::to_string(&result).context("Failed to serialize site labels as YAML")
+}
+
+/// Suggests issues via the JIRA Cloud issue picker as YAML.
+pub(crate) async fn pick_yaml(client: &AtlassianClient, params: &PickParams) -> Result<String> {
+    let options = IssuePickerOptions {
+        query: params.query.clone(),
+        current_jql: params.current_jql.clone(),
+        current_issue_key: params.current_issue_key.clone(),
+        project: params.project.clone(),
+        show_sub_tasks: params.show_sub_tasks,
+        show_sub_task_parent: params.show_sub_task_parent,
+    };
+    let result = client.pick_issues(&options).await?;
+    serde_norway::to_string(&result).context("Failed to serialize issue picker results as YAML")
+}
+
 /// Parameters for the `jira_label_add` tool.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct LabelMutateParams {
@@ -4760,6 +4821,63 @@ impl JiraiyaServer {
     }
 
     // ── labels ─────────────────────────────────────────────────────
+
+    /// Tool: list all labels on the JIRA Cloud site.
+    #[tool(
+        description = "List labels across the JIRA Cloud site. Optional `search` filters by \
+                       case-insensitive substring. `limit` defaults to 50 (`0` means unlimited). \
+                       Returns YAML `{labels, total, has_more}`. Jira Cloud only. Mirrors \
+                       `jiraiya jira label list`.",
+        annotations(
+            title = "List Jira site labels",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    pub async fn jira_label_list(
+        &self,
+        Parameters(params): Parameters<LabelListParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let yaml = (async {
+            let (client, _) = create_client()?;
+            label_list_yaml(&client, params.search.as_deref(), params.limit).await
+        })
+        .await
+        .map_err(tool_error)?;
+        Ok(build_truncated_result(yaml))
+    }
+
+    /// Tool: suggest JIRA Cloud issues from partial text or an issue key.
+    #[tool(
+        description = "Suggest JIRA Cloud issues from partial text or an issue key using Jira's \
+                       issue picker. Returns YAML `{sections: [{id, label, sub, msg, issues: \
+                       [{id, key, summary}]}]}` (typically History Search and Current Search). \
+                       Omit `query` for recent history. Optional `current_jql`, `project` (key \
+                       or numeric ID), `current_issue_key` (excluded), `show_sub_tasks` and \
+                       `show_sub_task_parent` narrow the suggestions. Jira Cloud only. Mirrors \
+                       `jiraiya jira pick`.",
+        annotations(
+            title = "Pick Jira issues",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    pub async fn jira_pick(
+        &self,
+        Parameters(params): Parameters<PickParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let yaml = (async {
+            let (client, _) = create_client()?;
+            pick_yaml(&client, &params).await
+        })
+        .await
+        .map_err(tool_error)?;
+        Ok(build_truncated_result(yaml))
+    }
 
     /// Tool: add labels to an issue incrementally.
     #[tool(
@@ -11734,6 +11852,58 @@ mod tests {
                 key: "PROJ-1".to_string(),
                 labels: vec!["stale".to_string()],
                 confirm: true,
+            }))
+            .await
+            .unwrap();
+        assert!(!r.is_error.unwrap_or(false));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn jira_label_list_handler_success() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/label"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "total": 2,
+                "isLast": true,
+                "values": ["backend", "frontend"]
+            })))
+            .mount(&server)
+            .await;
+        let (_g, _home) = handler_env(&server);
+        let r = JiraiyaServer::new()
+            .jira_label_list(Parameters(LabelListParams {
+                search: None,
+                limit: 50,
+            }))
+            .await
+            .unwrap();
+        assert!(!r.is_error.unwrap_or(false));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn jira_pick_handler_success() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/picker"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "sections": [{
+                    "id": "hs",
+                    "label": "History Search",
+                    "issues": [{ "id": "10001", "key": "PROJ-1", "summaryText": "Fix login" }]
+                }]
+            })))
+            .mount(&server)
+            .await;
+        let (_g, _home) = handler_env(&server);
+        let r = JiraiyaServer::new()
+            .jira_pick(Parameters(PickParams {
+                query: Some("login".to_string()),
+                current_jql: None,
+                current_issue_key: None,
+                project: None,
+                show_sub_tasks: None,
+                show_sub_task_parent: None,
             }))
             .await
             .unwrap();

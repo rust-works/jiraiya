@@ -2777,6 +2777,7 @@ Commands:
   edit         Interactive fetch-edit-push cycle for a JIRA issue
   edit-meta    Shows the edit-screen fields and allowed values for a JIRA issue (mirrors the `jira_edit_meta` MCP tool)
   search       Searches JIRA issues using JQL (mirrors the `jira_search` MCP tool)
+  pick         Suggests JIRA Cloud issues from partial text or a key (mirrors the `jira_pick` MCP tool)
   jql          Checks JQL queries and looks up their fields, functions and values
   create       Creates a new JIRA issue (mirrors the `jira_create` MCP tool)
   clone        Clones a JIRA issue, optionally with its sub-tasks, links and attachments (mirrors the `jira_clone` MCP tool)
@@ -2799,7 +2800,7 @@ Commands:
   backlog      Manages the JIRA Software backlog
   rank         Ranks issues before or after another issue (mirrors the `jira_issue_rank` MCP tool)
   link         Manages JIRA issue links
-  label        Adds or removes labels on a JIRA issue incrementally
+  label        Lists site labels, and adds or removes labels on a JIRA issue incrementally
   changelog    Shows change history for JIRA issues (mirrors the `jira_changelog` and `jira_changelog_many` MCP tools)
   attachment   Lists, uploads, downloads and deletes JIRA issue attachments
   watcher      Manages watchers on a JIRA issue
@@ -4255,13 +4256,14 @@ Options:
 
 ================================================================================
 
-jiraiya jira label - Adds or removes labels on a JIRA issue incrementally
+jiraiya jira label - Lists site labels, and adds or removes labels on a JIRA issue incrementally
 
-Adds or removes labels on a JIRA issue incrementally
+Lists site labels, and adds or removes labels on a JIRA issue incrementally
 
 Usage: label <COMMAND>
 
 Commands:
+  list    Lists all labels on the JIRA Cloud site (mirrors the `jira_label_list` MCP tool)
   add     Adds one or more labels to a JIRA issue (mirrors the `jira_label_add` MCP tool)
   remove  Removes one or more labels from a JIRA issue (mirrors the `jira_label_remove` MCP tool)
   help    Print this message or the help of the given subcommand(s)
@@ -4283,6 +4285,21 @@ Arguments:
 
 Options:
       --labels <LABELS>  Labels to add (comma-separated). JIRA labels cannot contain spaces
+  -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira label list - Lists all labels on the JIRA Cloud site (mirrors the `jira_label_list` MCP tool)
+
+Lists all labels on the JIRA Cloud site (mirrors the `jira_label_list` MCP tool)
+
+Usage: list [OPTIONS]
+
+Options:
+      --search <TEXT>    Only labels containing this text (any case)
+      --limit <LIMIT>    Maximum number of labels, 0 for unlimited (default: 50) [default: 50]
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')
 
 
@@ -4581,6 +4598,27 @@ Options:
   -p, --permission <KEY>   Permission key(s) to check (e.g., EDIT_ISSUES, DELETE_ISSUES). Repeatable and comma-separated. Omit to check the standard set for the chosen scope
   -o, --output <OUTPUT>    Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help               Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira pick - Suggests JIRA Cloud issues from partial text or a key (mirrors the `jira_pick` MCP tool)
+
+Suggests JIRA Cloud issues from partial text or a key (mirrors the `jira_pick` MCP tool)
+
+Usage: pick [OPTIONS] [QUERY]
+
+Arguments:
+  [QUERY]  Partial text or issue key to match. Omit to show recent history suggestions
+
+Options:
+      --jql <JQL>            Restrict the Current Search section with a JQL expression
+      --exclude-issue <KEY>  Issue key to exclude from suggestions (also takes an issue URL)
+      --project <PROJECT>    Scope suggestions to one project (key, numeric project ID, or project URL)
+      --no-subtasks          Exclude sub-tasks from suggestions
+      --no-subtask-parent    Exclude the parent issue when `--exclude-issue` is a sub-task
+  -o, --output <OUTPUT>      Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help                 Print help (see more with '--help')
 
 
 ================================================================================
