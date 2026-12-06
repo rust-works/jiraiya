@@ -688,6 +688,32 @@ mod tests {
         assert_eq!(list.labels, strings(&["Backend"]));
         assert_eq!(list.total, 2);
         assert!(list.has_more);
+
+        // Also cover the non-truncating search branch (limit = 0).
+        let all_matching = client(&server).list_labels(Some("BACK"), 0).await.unwrap();
+        assert_eq!(all_matching.labels, strings(&["Backend", "back-office"]));
+        assert_eq!(all_matching.total, 2);
+        assert!(!all_matching.has_more);
+    }
+
+    #[tokio::test]
+    async fn list_labels_handles_missing_is_last_with_total() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/label"))
+            .and(query_param("startAt", "0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "total": 1,
+                "values": ["only"]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let list = client(&server).list_labels(None, 50).await.unwrap();
+        assert_eq!(list.labels, strings(&["only"]));
+        assert_eq!(list.total, 1);
+        assert!(!list.has_more);
     }
 
     #[tokio::test]
