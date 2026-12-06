@@ -96,7 +96,7 @@ Formulas are not neutralised, so open `csv`, not `plain`, in a spreadsheet. Spli
 `read` merges the tabs around an empty field.
 
 Where the table view is not one table, the rows are as below. A single item is
-what `jira project read`, `jira sprint read`, `jira version show`, `jira filter
+what `jira project read`, `jira project role`, `jira sprint read`, `jira version show`, `jira filter
 show`, `jira bulk status`, `confluence space get`, `confluence space create`,
 `confluence space update`, `confluence folder get`,
 `confluence status get`, `confluence task get` and `confluence long-task status`
@@ -311,7 +311,8 @@ results left, the table ends with a line saying so, and YAML or JSON output has
 | `jira search`, `jira board list`, `jira board issues`, `jira board backlog`         | 50                |
 | `jira sprint list`, `jira sprint issues`, `jira project list`, `jira worklog list`  | 50                |
 | `jira changelog` (entries per issue)                                                | 50                |
-| `jira filter list`, `jira dashboard list`, `jira group search`, `jira group members` | 50                |
+| `jira filter list`, `jira dashboard list`                                           | 50                |
+| `jira group search`, `jira group members`                                           | 50                |
 | `jira comment list`                                                                 | 0 (everything)    |
 | `jira user search`, `jira user assignable`                                          | 25                |
 | `confluence search`, `confluence user search`, `confluence group search`            | 25                |
@@ -2205,6 +2206,15 @@ among the users who can be assigned the issue on `jira write`, and among those
 who can be assigned issues in the project on `jira create`. An email matches only
 where Jira shows it to you; for a user who hides theirs, give the account ID in
 `assignee_account_id:`.
+[`jira assign`](#assigning-issues) resolves a name the same way. Since that list
+leaves out app accounts, a name that matches no one in it is looked up as
+`user search` does (among its first thousand users), each active account it
+names is checked by account ID, and the one Jira confirms can be assigned is
+used. So an app account Jira accepts as the assignee is found by name, and one
+it would refuse is not. When no single one matches, the error says so, lists
+each user the name matches when there are several (name, email when Jira shows
+it, and account ID), counts the accounts of that name Jira refused, and names
+the `user assignable` command that lists the users.
 
 ### Groups
 
@@ -2224,15 +2234,6 @@ jiraiya jira group members --group-id GROUP_ID --include-inactive
   include deactivated accounts. Requires the *Administer Jira* global
   permission.
 - Both commands are Jira Cloud only.
-[`jira assign`](#assigning-issues) resolves a name the same way. Since that list
-leaves out app accounts, a name that matches no one in it is looked up as
-`user search` does (among its first thousand users), each active account it
-names is checked by account ID, and the one Jira confirms can be assigned is
-used. So an app account Jira accepts as the assignee is found by name, and one
-it would refuse is not. When no single one matches, the error says so, lists
-each user the name matches when there are several (name, email when Jira shows
-it, and account ID), counts the accounts of that name Jira refused, and names
-the `user assignable` command that lists the users.
 
 ### History and development information
 
@@ -2313,7 +2314,9 @@ These are refused until each gets its Server/Data Center form:
 - **Cloud-only endpoints**: `read` with several keys (MCP `jira_read_many`),
   `field options`, `jql check`, `filter list` and
   `filter list --mine` (Server and Data Center list only favourite filters:
-  use `--favourite`), `dashboard` (`list`, `show` and `gadgets`), `move` and every `bulk` command (the bulk endpoints are
+  use `--favourite`), `dashboard` (`list`, `show` and `gadgets`), `group`
+  (`search` and `members`), `project roles` and `project role`, `move` and every
+  `bulk` command (the bulk endpoints are
   Cloud-only, even when the issues are picked with `--jql`).
 - **A field only Cloud lets an edit set**: `link parent`.
 - **Account and group IDs**: `assign`, a user field set on `transition
