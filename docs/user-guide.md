@@ -2079,6 +2079,8 @@ jiraiya jira watcher add PROJ-123 --user ACCOUNT_ID
 jiraiya jira watcher remove PROJ-123 --user ACCOUNT_ID
 
 jiraiya jira worklog list PROJ-123                       # shows worklog IDs
+jiraiya jira worklog timesheet --from 2027-01-01 --to 2027-01-07
+jiraiya jira worklog timesheet --from 2027-01-01 --user all --project PROJ --group-by issue
 jiraiya jira worklog add PROJ-123 --time-spent "2h 30m" --comment "Investigated *login*"
 jiraiya jira worklog add PROJ-123 --time-spent 1d --started 2027-01-04T09:00:00+10:00
 jiraiya jira worklog add PROJ-123 --time-spent 1h --started 2027-01-04T09:00   # your Jira time zone
@@ -2121,6 +2123,21 @@ takes. Fractions of a second beyond milliseconds are dropped.
 
 `worklog list` names each worklog's author. With `-o json` or `-o yaml`, each
 worklog also has its author's account ID (`author_account_id`).
+
+`worklog timesheet` lists worklogs across issues for a calendar date range
+(`--from YYYY-MM-DD`, inclusive; `--to YYYY-MM-DD`, inclusive, defaulting to
+today in your Jira profile's time zone or UTC when none is set). `--user`
+defaults to `me` (the authenticated caller) and also accepts `all` (every
+user), an account ID, or an exact display name or email. `--project` (key or
+project URL) and `--jql` (filter conditions only, without `ORDER BY`) narrow
+candidate issues; `--max-issues` caps how many candidate issues are scanned
+(default `500`, `0` for unlimited), and `has_more` plus a table footnote warn
+when the cap is reached so totals only cover scanned issues. `--group-by`
+switches table, CSV and plain output between individual entries (`none`,
+default) and subtotals by `issue`, `date` or `author`; `-o json` and `-o yaml`
+always include both individual entries and all three breakdowns, with totals
+formatted in hours, minutes and seconds alongside exact `total_seconds` (Jira
+Cloud only).
 
 `worklog edit` changes only the values you give. `--comment` takes JFM
 Markdown, as `comment add` does, and `worklog list` shows each comment in the
@@ -2379,9 +2396,9 @@ work too.
 These are refused until each gets its Server/Data Center form:
 
 - **Rich text** (ADF on Cloud, wiki markup there): `read`, `write`, `patch`,
-  `edit`, `create`, `clone`, `comment list/read/add/edit/patch`, `worklog list`,
-  and a comment on `link create`, `transition execute`, `worklog add` or
-  `worklog edit`.
+  `edit`, `create`, `clone`, `comment list/read/add/edit/patch`,
+  `worklog list/timesheet`, and a comment on `link create`,
+  `transition execute`, `worklog add` or `worklog edit`.
 - **Cloud-only endpoints**: `read` with several keys (MCP `jira_read_many`),
   `activity` / `standup` (MCP `atlassian_activity`), `epic progress` (MCP
   `jira_epic_progress`), `permissions`, `field options`, `jql check`,
