@@ -25,7 +25,9 @@ pub struct SearchCommand {
 
     /// Filter by words in the title. Confluence's `title ~` text search
     /// matches whole words, not parts of words; end a word with `*` for a
-    /// prefix (e.g. `chil*`).
+    /// prefix (e.g. `chil*`). Hyphenated prefix terms (e.g. `a-b*`) return
+    /// nothing because Confluence splits on `-`; search the leading word or
+    /// separate words instead.
     #[arg(long)]
     pub title: Option<String>,
 

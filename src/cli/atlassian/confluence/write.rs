@@ -13,9 +13,10 @@ use crate::atlassian::confluence_media::{
 };
 use crate::atlassian::confluence_types::{ConfluenceContentType, PageStatus};
 use crate::atlassian::confluence_write::{
-    check_target, check_version_message, describes_other_target, draft_message_warning,
-    name_refused_target, plan_page_write, unchanged_message, unrecorded_message_note,
-    written_message, OnMismatch, OnStaleVersion, PageContent, PageWritePlan,
+    borrowed_reference_warnings, check_target, check_version_message, describes_other_target,
+    draft_message_warning, name_refused_target, plan_page_write, unchanged_message,
+    unrecorded_message_note, written_message, OnMismatch, OnStaleVersion, PageContent,
+    PageWritePlan,
 };
 use crate::atlassian::editor_draft::{check_write_draft, OnEditorDraft};
 use crate::atlassian::inline_comment::{check_write_anchors, OnDetach};
@@ -44,7 +45,8 @@ pub struct WriteCommand {
     pub format: ContentFormat,
 
     /// Writes a document that describes another page, site or content type,
-    /// applying only its title and body.
+    /// applying only its title and body. Warns if the body carries borrowed
+    /// `annotation` marks or attachment media from another page.
     #[arg(long)]
     pub allow_mismatch: bool,
 
@@ -163,29 +165,32 @@ impl WriteCommand {
                 OnEditorDraft::Refuse(Some("pass --overwrite-editor-draft"))
             },
         };
-        if let Err(refusal) = check_target(&content, &self.id, content_type, None, on_mismatch) {
-            // A document for another kind of content may be written to an ID
-            // that is not the command's: say so rather than how to write it.
-            if describes_other_target(&content, &self.id, content_type) {
-                if let Ok((client, _)) = make_client() {
-                    let api = ConfluenceApi::new(client);
-                    return Err(name_refused_target(
-                        refusal,
-                        &content,
-                        &api,
-                        content_type,
-                        &self.id,
-                        WRITE_CLI,
-                    )
-                    .await);
+        let mismatches = match check_target(&content, &self.id, content_type, None, on_mismatch) {
+            Ok(mismatches) => mismatches,
+            Err(refusal) => {
+                // A document for another kind of content may be written to an ID
+                // that is not the command's: say so rather than how to write it.
+                if describes_other_target(&content, &self.id, content_type) {
+                    if let Ok((client, _)) = make_client() {
+                        let api = ConfluenceApi::new(client);
+                        return Err(name_refused_target(
+                            refusal,
+                            &content,
+                            &api,
+                            content_type,
+                            &self.id,
+                            WRITE_CLI,
+                        )
+                        .await);
+                    }
                 }
+                return Err(refusal);
             }
-            return Err(refusal);
-        }
+        };
 
         if self.dry_run {
             return self
-                .dry_run(&content, content_type, checks, make_client)
+                .dry_run(&content, content_type, checks, &mismatches, make_client)
                 .await;
         }
 
@@ -265,6 +270,7 @@ impl WriteCommand {
         content: &PageContent,
         content_type: ConfluenceContentType,
         checks: WriteChecks,
+        mismatches: &[String],
         make_client: F,
     ) -> Result<()>
     where
@@ -338,6 +344,15 @@ impl WriteCommand {
                 );
                 print_write_warnings(&body_warnings(&content.adf, LinkWrite::Update));
                 print_write_warnings(&media_warnings);
+                if !mismatches.is_empty() {
+                    print_write_warnings(&borrowed_reference_warnings(
+                        &content.adf,
+                        None,
+                        &self.id,
+                        content_type,
+                        false,
+                    ));
+                }
                 let title = content
                     .title()
                     .map_or_else(|| "<current title kept>".to_string(), ToString::to_string);
@@ -2438,5 +2453,26 @@ mod tests {
         let err = result.unwrap_err();
         assert!(err.to_string().contains("is blank"), "{err}");
         assert!(sent.is_empty(), "{sent:?}");
+    }
+
+    #[tokio::test]
+    async fn offline_dry_run_allow_mismatch_checks_borrowed_references() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("other.md");
+        fs::write(
+            &file_path,
+            "---\ntype: confluence\ninstance: https://org.atlassian.net\npage_id: '99999'\ntitle: Borrowed\nspace_key: ENG\n---\n\n\
+             [note]{annotation-id=\"ann-1\" annotation-type=inlineComment}\n\n\
+             ![img](){type=file id=file-1 collection=contentId-99999}\n",
+        )
+        .unwrap();
+        let mut cmd = command(&file_path);
+        cmd.dry_run = true;
+        cmd.allow_mismatch = true;
+        cmd.dispatch(ConfluenceContentType::Page, || {
+            Err(anyhow::anyhow!("no credentials"))
+        })
+        .await
+        .unwrap();
     }
 }
