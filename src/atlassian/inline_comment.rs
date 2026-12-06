@@ -39,7 +39,7 @@ use crate::atlassian::adf::{AdfDocument, AdfMark, AdfNode};
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::api::{AtlassianApi, ContentItem, ContentMetadata};
 use crate::atlassian::confluence_api::ConfluenceApi;
-use crate::atlassian::confluence_media::{check_unknown_media, BodyWrite, OnUnknownMedia};
+use crate::atlassian::confluence_media::{resolve_write_media, BodyWrite, OnUnknownMedia};
 use crate::atlassian::confluence_types::{
     CommentKind, ConfluenceComment, ConfluenceContentType, PageStatus, VersionRestore,
 };
@@ -271,15 +271,20 @@ pub async fn reanchor_inline_comment(
     } = fetch_page_adf(api, content_type, page_id).await?;
     // The write refuses trashed or archived content; so does a dry run.
     PageStatus::of_content(content_type, page_id, status.as_deref())?;
-    // Writing the body back would unlink media whose attachment Confluence
-    // cannot find, which moving a comment is no reason to do.
-    check_unknown_media(
+    let content = api.content(content_type);
+    // Unchanged `id=UNKNOWN_MEDIA_ID` media on the page is rebuilt from its
+    // storage format so moving an inline comment does not unlink it
+    // (rust-works/jiraiya#532).
+    let (_, rebuilt) = resolve_write_media(
+        &content,
+        &item,
         &doc,
         BodyWrite::Reanchor,
         content_type,
         page_id,
         OnUnknownMedia::Refuse(None),
-    )?;
+    )
+    .await?;
 
     let previous_runs = collect_annotation_runs(&doc, &marker);
     let previous_anchored_text = if previous_runs.is_empty() {
@@ -293,14 +298,22 @@ pub async fn reanchor_inline_comment(
 
     let validated =
         ValidatedAdfDocument::try_new(doc).context("re-anchored ADF failed schema validation")?;
-    let content = api.content(content_type);
     let warnings = check_write_draft(&content, page_id, &item, on_draft).await?;
     if !dry_run {
         // The new ADF is the old page with a mark moved: writing it over a newer
         // version would undo that version's changes.
-        content
-            .update_content(page_id, &validated, None, version)
-            .await?;
+        match &rebuilt {
+            Some(rebuilt) => {
+                content
+                    .update_rebuilt_content(page_id, &validated, rebuilt, None, version)
+                    .await?;
+            }
+            None => {
+                content
+                    .update_content(page_id, &validated, None, version)
+                    .await?;
+            }
+        }
     }
 
     Ok(ReanchorOutcome {
@@ -1674,6 +1687,10 @@ mod tests {
         let value = serde_json::to_string(page).unwrap();
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path(format!("/wiki/api/v2/pages/{id}")))
+            .and(wiremock::matchers::query_param(
+                "body-format",
+                "atlas_doc_format",
+            ))
             .respond_with(
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
                     "id": id,
@@ -2091,8 +2108,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reanchor_refuses_a_body_with_media_confluence_cannot_find() {
-        let server = wiremock::MockServer::start().await;
+    async fn reanchor_rebuilds_unresolved_media_from_storage_and_refuses_broken_storage() {
         let mut page = doc(vec![vec![
             AdfNode::text("Before "),
             annotated("old", "aaa"),
@@ -2107,7 +2123,24 @@ mod tests {
             }))
             .unwrap(),
         );
+
+        // 1. Storage already holds `UNKNOWN_ATTACHMENT`: refused with no PUT.
+        let server = wiremock::MockServer::start().await;
         mount_page(&server, "12345", &page).await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+            .and(wiremock::matchers::query_param("body-format", "storage"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "12345", "title": "Mock", "status": "current", "spaceId": "98",
+                    "version": {"number": 1},
+                    "body": {"storage": {"representation": "storage", "value":
+                        "<p>Before old and 200ms here.</p><ac:image><ri:attachment ri:filename=\"UNKNOWN_ATTACHMENT\" /></ac:image>"
+                    }}
+                })),
+            )
+            .mount(&server)
+            .await;
         mount_inline_comments(
             &server,
             "12345",
@@ -2144,6 +2177,108 @@ mod tests {
         assert!(!requests
             .iter()
             .any(|r| r.method == wiremock::http::Method::PUT));
+
+        // 2. Storage holds `<ri:attachment ri:filename="diagram.png" />`:
+        // reanchor succeeds and sends `representation: "storage"`.
+        let server = wiremock::MockServer::start().await;
+        mount_page(&server, "12345", &page).await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+            .and(wiremock::matchers::query_param("body-format", "storage"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "12345", "title": "Mock", "status": "current", "spaceId": "98",
+                    "version": {"number": 1},
+                    "body": {"storage": {"representation": "storage", "value":
+                        "<p>Before old and 200ms here.</p><ac:image><ri:attachment ri:filename=\"diagram.png\" /></ac:image>"
+                    }}
+                })),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/wiki/rest/api/contentbody/convert/async/storage",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"asyncId": "reanchor-1"})),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/wiki/rest/api/contentbody/convert/async/reanchor-1",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "status": "COMPLETED",
+                    "representation": "storage",
+                    "value": "<p>Before old and <ac:inline-comment-marker ac:ref=\"aaa\">200ms</ac:inline-comment-marker> here.</p><ac:image><ri:attachment ri:filename=\"UNKNOWN_ATTACHMENT\" /></ac:image>"
+                })),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "12345", "version": {"number": 2}})),
+            )
+            .mount(&server)
+            .await;
+        mount_inline_comments(
+            &server,
+            "12345",
+            serde_json::json!({
+                "results": [
+                    {"id": "ic1", "version": {"authorId": "a", "createdAt": "t"},
+                     "properties": {"inlineMarkerRef": "aaa", "inlineOriginalSelection": "old"}}
+                ]
+            }),
+        )
+        .await;
+
+        let api = mock_api(&server);
+        reanchor_inline_comment(
+            &api,
+            ConfluenceContentType::Page,
+            "12345",
+            "ic1",
+            "200ms",
+            None,
+            OnEditorDraft::Refuse(None),
+            true,
+        )
+        .await
+        .unwrap();
+        let outcome = reanchor_inline_comment(
+            &api,
+            ConfluenceContentType::Page,
+            "12345",
+            "ic1",
+            "200ms",
+            None,
+            OnEditorDraft::Refuse(None),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.new_anchor_text, "200ms");
+        let puts: Vec<serde_json::Value> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method == wiremock::http::Method::PUT)
+            .map(|r| r.body_json().unwrap())
+            .collect();
+        assert_eq!(puts.len(), 1);
+        assert_eq!(puts[0]["body"]["representation"], "storage");
+        assert!(puts[0]["body"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("<ri:attachment ri:filename=\"diagram.png\" />"));
     }
 
     #[tokio::test]

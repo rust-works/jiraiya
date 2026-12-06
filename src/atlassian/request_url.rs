@@ -919,6 +919,11 @@ mod builder_tests {
         );
         sends!(
             s,
+            api.convert_adf_to_storage(RAW, &adf),
+            format!("POST /wiki/rest/api/contentbody/convert/async/storage?contentIdContext={ENC}")
+        );
+        sends!(
+            s,
             api.resolve_anchor(RAW, "x", None),
             format!("GET {page}?body-format=atlas_doc_format")
         );

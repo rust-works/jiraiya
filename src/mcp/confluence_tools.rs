@@ -34,7 +34,8 @@ use crate::atlassian::confluence_api::{
 };
 use crate::atlassian::confluence_links::{body_warnings, check_body, LinkWrite};
 use crate::atlassian::confluence_media::{
-    check_comment_unknown_media, check_unknown_media, BodyWrite, CommentWrite, OnUnknownMedia,
+    check_comment_unknown_media, check_unknown_media, resolve_write_media, BodyWrite, CommentWrite,
+    OnUnknownMedia, RebuiltMedia,
 };
 use crate::atlassian::confluence_task::{TaskPage, TaskQuery, TaskStatus};
 use crate::atlassian::confluence_types::{
@@ -299,8 +300,9 @@ pub struct ConfluenceWriteParams {
     /// Writes a body holding media whose attachment Confluence cannot find
     /// (`id=UNKNOWN_MEDIA_ID`, as for an attachment in the trash), which
     /// Confluence stores as `UNKNOWN_ATTACHMENT`, unlinking them for good.
-    /// Without it such a write (and its dry run) is refused. Defaults to
-    /// `false`.
+    /// Unchanged media already on the page keeps its original `ri:attachment`
+    /// from storage format without this parameter; any other unknown media (and
+    /// an offline dry run) is refused without it. Defaults to `false`.
     #[serde(default)]
     pub unlink_media: bool,
     /// Sends the write even when the content has the page's own title and
@@ -3640,11 +3642,11 @@ impl JiraiyaServer {
                        the span of an open inline comment would detach it (it stays open but highlights \
                        nothing), so such a write, and its dry run, is refused, naming the comments, \
                        unless `detach_comments: true`. \
-                       A body holding media whose attachment Confluence cannot find (read as \
-                       `id=UNKNOWN_MEDIA_ID`, as when the attachment is in the trash) is refused, \
-                       dry run included, unless `unlink_media: true`: Confluence would store each \
-                       as `UNKNOWN_ATTACHMENT`, so restoring the attachment would no longer bring \
-                       it back. \
+                       Unchanged media on the page whose attachment Confluence cannot find \
+                       (read as `id=UNKNOWN_MEDIA_ID`, as when the attachment is in the trash) \
+                       keeps its original `ri:attachment` reference from the page's storage \
+                       format; any other unknown media would be stored as `UNKNOWN_ATTACHMENT` \
+                       and is refused, dry run included, unless `unlink_media: true`. \
                        Confluence overwrites the page's draft in its editor with what is written: \
                        a write to a published page whose draft differs from it, and may hold \
                        unpublished changes, is refused, dry run included, unless \
@@ -5012,9 +5014,10 @@ impl JiraiyaServer {
                        `match_index` (1-based) disambiguates when the text occurs more than once. \
                        The anchor may span multiple runs (e.g. a phrase split by bold) but not a \
                        block boundary. Operates entirely on ADF — it never round-trips through JFM, \
-                       which would discard the annotation marks. A body holding media whose \
-                       attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`) is refused, as \
-                       writing it back would unlink them. A published page or blog post whose \
+                       which would discard the annotation marks. Unchanged media on the page \
+                       whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`) keeps \
+                       its original `ri:attachment` from storage format; unknown media whose \
+                       stored reference is already broken is refused. A published page or blog post whose \
                        draft in the Confluence editor differs from it, and may hold unpublished \
                        changes, is refused too unless `overwrite_editor_draft: true` (ask the \
                        user first). Set `dry_run: true` to validate \
@@ -6415,13 +6418,7 @@ pub(super) async fn write_content(
         }
         return Err(refusal);
     }
-    let media_warnings = check_unknown_media(
-        &content.adf,
-        BodyWrite::Document,
-        content_type,
-        id,
-        on_unknown_media(unlink_media),
-    )?;
+    let on_unknown = on_unknown_media(unlink_media);
 
     let (client, instance_url) = match create_client() {
         Ok(client) => client,
@@ -6429,6 +6426,13 @@ pub(super) async fn write_content(
         // cannot say how the page would change.
         Err(err) if dry_run => {
             let err = offline_reason(err)?;
+            let media_warnings = check_unknown_media(
+                &content.adf,
+                BodyWrite::Document,
+                content_type,
+                id,
+                on_unknown,
+            )?;
             let preview = confluence_write_dry_run_preview(
                 content_type,
                 id,
@@ -6437,6 +6441,7 @@ pub(super) async fn write_content(
                 None,
                 version_message.as_deref(),
                 &adf,
+                None,
             )?;
             let mut warnings = vec![format!(
                 "the {content_type} was not read ({err:#}); only the input was checked"
@@ -6455,6 +6460,16 @@ pub(super) async fn write_content(
         .hint_content_type(api.get_content(id).await, content_type, id, WRITE_MCP)
         .await?;
     let mut plan = plan_page_write(&content, id, &current, &instance_url, on_mismatch, on_stale)?;
+    let (media_warnings, rebuilt) = resolve_write_media(
+        &api,
+        &current,
+        &adf,
+        BodyWrite::Document,
+        content_type,
+        id,
+        on_unknown,
+    )
+    .await?;
     if let Some(warning) = draft_message_warning(api.version_message(), &current) {
         plan.push_warning(warning);
     }
@@ -6496,15 +6511,23 @@ pub(super) async fn write_content(
             plan.next_version(),
             api.version_message(),
             &adf,
+            rebuilt.as_ref(),
         )?;
         return Ok(prepend_warnings_key(&plan.warnings, preview));
     }
 
     let mut report = warning_lines(&plan.warnings);
 
-    let kept = api
-        .update_content(id, &adf, plan.title.as_deref(), plan.base_version)
-        .await?;
+    let kept = match &rebuilt {
+        Some(rebuilt) => {
+            api.update_rebuilt_content(id, &adf, rebuilt, plan.title.as_deref(), plan.base_version)
+                .await?
+        }
+        None => {
+            api.update_content(id, &adf, plan.title.as_deref(), plan.base_version)
+                .await?
+        }
+    };
     if let Some(version) = kept {
         report.push_str(&no_new_version_message(content_type.noun(), id, version));
         let unrecorded = unrecorded_message_note(api.version_message());
@@ -6526,6 +6549,7 @@ pub(super) async fn write_content(
 /// body. When the page was not read, the version number is omitted and the
 /// title may be unknown. On the wire the ADF is embedded as a JSON string under
 /// `body.value`; it is shown here as a nested value for readability.
+#[allow(clippy::too_many_arguments)]
 fn confluence_write_dry_run_preview(
     content_type: ConfluenceContentType,
     id: &str,
@@ -6534,15 +6558,25 @@ fn confluence_write_dry_run_preview(
     version: Option<u32>,
     message: Option<&str>,
     adf: &ValidatedAdfDocument,
+    rebuilt: Option<&RebuiltMedia>,
 ) -> Result<String> {
+    let adf_value = serde_json::to_value(adf).context("Failed to serialize ADF document")?;
+    let body_payload = match rebuilt {
+        Some(rebuilt) => serde_json::json!({
+            "representation": "storage",
+            "adf": adf_value,
+            "rebuilt_attachments": rebuilt.attachments(),
+        }),
+        None => serde_json::json!({
+            "representation": "atlas_doc_format",
+            "value": adf_value,
+        }),
+    };
     let mut body = serde_json::json!({
         "id": id,
         "status": status.as_str(),
         "title": title.unwrap_or("<current title kept at send time>"),
-        "body": {
-            "representation": "atlas_doc_format",
-            "value": serde_json::to_value(adf).context("Failed to serialize ADF document")?,
-        },
+        "body": body_payload,
     });
     if let Some(version) = version {
         body["version"]["number"] = serde_json::json!(version);
@@ -10977,9 +11011,185 @@ mod tests {
                     "{}",
                     err.message
                 );
-                assert!(srv.received_requests().await.unwrap().is_empty());
+                let received = srv.received_requests().await.unwrap();
+                assert!(!received.is_empty());
+                assert!(
+                    received
+                        .iter()
+                        .all(|r| r.method == wiremock::http::Method::GET
+                            && r.url.query() != Some("body-format=storage")),
+                    "{received:?}"
+                );
             }
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_write_rebuilds_unresolved_media_from_storage_and_skips_unchanged() {
+        let _lock = env_lock();
+        let stored_adf = serde_json::json!({
+            "version": 1,
+            "type": "doc",
+            "content": [
+                {"type": "paragraph", "content": [
+                    {"type": "text", "text": "See "},
+                    {"type": "mediaInline", "attrs": {
+                        "id": "UNKNOWN_MEDIA_ID", "collection": "", "__fileName": "cross.txt"
+                    }},
+                    {"type": "text", "text": " here."}
+                ]},
+                {"type": "mediaSingle", "attrs": {"layout": "center"}, "content": [
+                    {"type": "media", "attrs": {
+                        "type": "file", "id": "UNKNOWN_MEDIA_ID", "collection": ""
+                    }}
+                ]}
+            ]
+        });
+        let storage_xml = concat!(
+            "<p>See <ac:structured-macro ac:name=\"view-file\"><ac:parameter ac:name=\"name\">",
+            "<ri:attachment ri:filename=\"cross.txt\"><ri:page ri:content-title=\"Specs\" /></ri:attachment>",
+            "</ac:parameter></ac:structured-macro> here.</p>",
+            "<ac:image><ri:attachment ri:filename=\"diagram.png\" /></ac:image>",
+        );
+
+        let srv = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+            .and(wiremock::matchers::query_param(
+                "body-format",
+                "atlas_doc_format",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "12345", "title": "Old", "status": "current", "spaceId": "98765",
+                    "version": {"number": 3},
+                    "body": {"atlas_doc_format": {"value": stored_adf.to_string()}}
+                })),
+            )
+            .mount(&srv)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+            .and(wiremock::matchers::query_param("body-format", "storage"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "12345", "title": "Old", "status": "current", "spaceId": "98765",
+                    "version": {"number": 3},
+                    "body": {"storage": {"representation": "storage", "value": storage_xml}}
+                })),
+            )
+            .mount(&srv)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/spaces/98765"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"key": "ENG"})),
+            )
+            .mount(&srv)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/wiki/api/v2/pages/12345/inline-comments",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": []})),
+            )
+            .mount(&srv)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/wiki/rest/api/contentbody/convert/async/storage",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"asyncId": "mcp-conv"})),
+            )
+            .mount(&srv)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/wiki/rest/api/contentbody/convert/async/mcp-conv",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "status": "COMPLETED",
+                "representation": "storage",
+                "value": concat!(
+                    "<p>Edited.</p>",
+                    "<p>See <ac:structured-macro ac:name=\"view-file\"><ac:parameter ac:name=\"name\">",
+                    "<ri:attachment ri:filename=\"UNKNOWN_ATTACHMENT\" />",
+                    "</ac:parameter></ac:structured-macro> here.</p>",
+                    "<ac:image><ri:attachment ri:filename=\"UNKNOWN_ATTACHMENT\" /></ac:image>",
+                )
+            })))
+            .mount(&srv)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "12345", "version": {"number": 4}})),
+            )
+            .mount(&srv)
+            .await;
+        let _env = EnvGuard::set(&srv.uri());
+
+        // Unchanged write skips cleanly.
+        let unchanged = UNKNOWN_MEDIA.join("\n\n");
+        let skipped = make_server()
+            .confluence_write(Parameters(media_write(&unchanged, false, false)))
+            .await
+            .unwrap();
+        assert!(
+            result_text(&skipped).starts_with("No changes detected:"),
+            "{skipped:?}"
+        );
+
+        // Edited dry-run previews `representation: "storage"` + `rebuilt_attachments` with 0 POST/PUT.
+        let edited = format!("Edited.\n\n{unchanged}");
+        let dry = make_server()
+            .confluence_write(Parameters(media_write(&edited, false, true)))
+            .await
+            .unwrap();
+        let (preview, warnings) = parse_with_warnings(&result_text(&dry));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(preview["body"]["body"]["representation"], "storage");
+        assert_eq!(
+            preview["body"]["body"]["rebuilt_attachments"]
+                .as_sequence()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(!srv
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.method != wiremock::http::Method::GET));
+
+        // Edited write sends `representation: "storage"` with spliced `<ri:attachment>`s.
+        let written = make_server()
+            .confluence_write(Parameters(media_write(&edited, false, false)))
+            .await
+            .unwrap();
+        assert_eq!(result_text(&written), "Updated 12345");
+        let puts: Vec<serde_json::Value> = srv
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method == wiremock::http::Method::PUT)
+            .map(|r| r.body_json().unwrap())
+            .collect();
+        assert_eq!(puts.len(), 1);
+        assert_eq!(puts[0]["body"]["representation"], "storage");
+        let storage_sent = puts[0]["body"]["value"].as_str().unwrap();
+        assert!(storage_sent.contains(
+            "<ri:attachment ri:filename=\"cross.txt\"><ri:page ri:content-title=\"Specs\" /></ri:attachment>"
+        ));
+        assert!(storage_sent.contains("<ri:attachment ri:filename=\"diagram.png\" />"));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -15929,6 +16139,7 @@ mod tests {
             None,
             None,
             &ValidatedAdfDocument::empty(),
+            None,
         )
         .unwrap();
         assert!(yaml.contains("<current title kept at send time>"));

@@ -8,7 +8,9 @@ use crate::atlassian::api::{AtlassianApi, ContentItem};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_api::{ConfluenceApi, WRITE_CLI};
 use crate::atlassian::confluence_links::{body_warnings, LinkWrite};
-use crate::atlassian::confluence_media::{check_unknown_media, BodyWrite, OnUnknownMedia};
+use crate::atlassian::confluence_media::{
+    check_unknown_media, resolve_write_media, BodyWrite, OnUnknownMedia, RebuiltMedia,
+};
 use crate::atlassian::confluence_types::{ConfluenceContentType, PageStatus};
 use crate::atlassian::confluence_write::{
     check_target, check_version_message, describes_other_target, draft_message_warning,
@@ -18,7 +20,7 @@ use crate::atlassian::confluence_write::{
 use crate::atlassian::editor_draft::{check_write_draft, OnEditorDraft};
 use crate::atlassian::inline_comment::{check_write_anchors, OnDetach};
 use crate::atlassian::pasted_url::offline_reason;
-use crate::atlassian::recheck::recheck_write;
+use crate::atlassian::recheck::recheck_write_with_media;
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::{
     confirm_apply, create_client, print_dry_run, print_new_warnings, print_version_message,
@@ -58,9 +60,9 @@ pub struct WriteCommand {
     pub detach_comments: bool,
 
     /// Writes a body holding media whose attachment Confluence cannot find
-    /// (`id=UNKNOWN_MEDIA_ID`), which Confluence stores as
-    /// `UNKNOWN_ATTACHMENT`, unlinking them. Without it such a write is
-    /// refused.
+    /// (`id=UNKNOWN_MEDIA_ID`) as `UNKNOWN_ATTACHMENT`, unlinking them.
+    /// Unchanged media already on the page keeps its reference from storage
+    /// format without this flag; any other unknown media is refused without it.
     #[arg(long)]
     pub unlink_media: bool,
     /// Sends the write even when the document has the page's own title and
@@ -141,6 +143,11 @@ impl WriteCommand {
         } else {
             OnStaleVersion::Refuse(Some("pass --ignore-version"))
         };
+        let on_unknown_media = if self.unlink_media {
+            OnUnknownMedia::Unlink
+        } else {
+            OnUnknownMedia::Refuse(Some("pass --unlink-media"))
+        };
         let checks = WriteChecks {
             on_mismatch,
             on_stale,
@@ -149,6 +156,7 @@ impl WriteCommand {
             } else {
                 OnDetach::Refuse(Some("pass --detach-comments"))
             },
+            on_unknown_media,
             on_editor_draft: if self.overwrite_editor_draft {
                 OnEditorDraft::Overwrite
             } else {
@@ -174,24 +182,10 @@ impl WriteCommand {
             }
             return Err(refusal);
         }
-        let on_unknown_media = if self.unlink_media {
-            OnUnknownMedia::Unlink
-        } else {
-            OnUnknownMedia::Refuse(Some("pass --unlink-media"))
-        };
-        // Shown with the write's other warnings, once there is a write to
-        // make: a skipped one unlinks nothing (rust-works/jiraiya#808).
-        let media_warnings = check_unknown_media(
-            &content.adf,
-            BodyWrite::Document,
-            content_type,
-            &self.id,
-            on_unknown_media,
-        )?;
 
         if self.dry_run {
             return self
-                .dry_run(&content, content_type, checks, media_warnings, make_client)
+                .dry_run(&content, content_type, checks, make_client)
                 .await;
         }
 
@@ -221,12 +215,24 @@ impl WriteCommand {
             on_mismatch,
             on_stale,
         )?;
+        let (media_warnings, rebuilt) = resolve_write_media(
+            &api,
+            &current,
+            &validated,
+            BodyWrite::Document,
+            content_type,
+            &self.id,
+            checks.on_unknown_media,
+        )
+        .await?;
         if let Some(warning) = draft_message_warning(api.version_message(), &current) {
             plan.push_warning(warning);
         }
         if self.skips_unchanged(&plan, content_type) {
             return Ok(());
         }
+        // Shown with the write's other warnings, once there is a write to
+        // make: a skipped one unlinks nothing (rust-works/jiraiya#808).
         plan.warnings.extend(media_warnings);
         // The update checks the title again, but a taken one is better found
         // before the question is asked.
@@ -244,6 +250,7 @@ impl WriteCommand {
             content_type,
             &current,
             &validated,
+            rebuilt,
             &plan,
             checks,
             confirm,
@@ -258,7 +265,6 @@ impl WriteCommand {
         content: &PageContent,
         content_type: ConfluenceContentType,
         checks: WriteChecks,
-        media_warnings: Vec<String>,
         make_client: F,
     ) -> Result<()>
     where
@@ -286,6 +292,16 @@ impl WriteCommand {
                     checks.on_mismatch,
                     checks.on_stale,
                 )?;
+                let (media_warnings, _) = resolve_write_media(
+                    &api,
+                    &current,
+                    &content.adf,
+                    BodyWrite::Document,
+                    content_type,
+                    &self.id,
+                    checks.on_unknown_media,
+                )
+                .await?;
                 if let Some(warning) = draft_message_warning(api.version_message(), &current) {
                     plan.push_warning(warning);
                 }
@@ -310,6 +326,13 @@ impl WriteCommand {
             // just cannot say how the page would change.
             Err(err) => {
                 let err = offline_reason(err)?;
+                let media_warnings = check_unknown_media(
+                    &content.adf,
+                    BodyWrite::Document,
+                    content_type,
+                    &self.id,
+                    checks.on_unknown_media,
+                )?;
                 safe_eprintln!(
                     "warning: the {content_type} was not read ({err:#}); checking the input alone"
                 );
@@ -359,16 +382,19 @@ struct WriteChecks {
     on_mismatch: OnMismatch,
     on_stale: OnStaleVersion,
     on_detach: OnDetach,
+    on_unknown_media: OnUnknownMedia,
     on_editor_draft: OnEditorDraft,
 }
 
 /// Sends a write of the `content_type` planned on `current`, the content as
 /// read, asking `confirm` first when there is one. What the write could lose is
-/// checked again after a yes (see [`recheck_write`]).
+/// checked again after a yes (see [`recheck_write_with_media`]).
+#[allow(clippy::too_many_arguments)]
 async fn run_write(
     content_type: ConfluenceContentType,
     current: &ContentItem,
     adf: &ValidatedAdfDocument,
+    mut rebuilt: Option<RebuiltMedia>,
     plan: &PageWritePlan,
     checks: WriteChecks,
     confirm: Option<impl FnOnce() -> Result<bool>>,
@@ -386,14 +412,29 @@ async fn run_write(
         }
         // A comment may have been added, or a draft saved, while the
         // question waited.
-        let warnings =
-            recheck_write(api, current, adf, checks.on_detach, checks.on_editor_draft).await?;
+        let (warnings, refreshed) = recheck_write_with_media(
+            api,
+            current,
+            adf,
+            checks.on_detach,
+            checks.on_editor_draft,
+            checks.on_unknown_media,
+        )
+        .await?;
         print_new_warnings(&warnings, &plan.warnings);
+        rebuilt = refreshed;
     }
 
-    let kept = api
-        .update_content(id, adf, plan.title.as_deref(), plan.base_version)
-        .await?;
+    let kept = match &rebuilt {
+        Some(rebuilt) => {
+            api.update_rebuilt_content(id, adf, rebuilt, plan.title.as_deref(), plan.base_version)
+                .await?
+        }
+        None => {
+            api.update_content(id, adf, plan.title.as_deref(), plan.base_version)
+                .await?
+        }
+    };
     let mut report = written_message(content_type, id, kept);
     if kept.is_some() {
         report.push_str(unrecorded_message_note(api.version_message()));
@@ -460,6 +501,10 @@ mod tests {
         crate::test_support::mount_title_lookup(&server, "98765", holders).await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+            .and(wiremock::matchers::query_param(
+                "body-format",
+                "atlas_doc_format",
+            ))
             .respond_with(
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
                     "id": "12345",
@@ -1531,7 +1576,7 @@ mod tests {
     const UNKNOWN_IMAGE: &str = "![](){type=file id=UNKNOWN_MEDIA_ID collection=}\n";
 
     #[tokio::test]
-    async fn media_confluence_cannot_find_are_refused_before_any_request() {
+    async fn unmatchable_unknown_media_are_refused_without_writing_or_fetching_storage() {
         for media in [UNKNOWN_INLINE, UNKNOWN_IMAGE] {
             let document = DOCUMENT.replace("Page body\n", media);
             for dry_run in [false, true] {
@@ -1558,9 +1603,160 @@ mod tests {
                     err.ends_with("To unlink it anyway, pass --unlink-media"),
                     "{err}"
                 );
-                assert!(server.received_requests().await.unwrap().is_empty());
+                // Only `get_content` ran: no storage read, conversion POST or PUT.
+                let received = server.received_requests().await.unwrap();
+                assert!(!received.is_empty());
+                assert!(
+                    received
+                        .iter()
+                        .all(|r| r.method == wiremock::http::Method::GET
+                            && r.url.query() != Some("body-format=storage")),
+                    "{received:?}"
+                );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn unchanged_and_edited_writes_rebuild_unresolved_media_from_storage() {
+        let stored_adf = serde_json::json!({
+            "version": 1,
+            "type": "doc",
+            "content": [
+                {"type": "paragraph", "content": [
+                    {"type": "text", "text": "See "},
+                    {"type": "mediaInline", "attrs": {
+                        "id": "UNKNOWN_MEDIA_ID", "collection": "", "__fileName": "cross.txt"
+                    }},
+                    {"type": "text", "text": " here."}
+                ]},
+                {"type": "mediaSingle", "attrs": {"layout": "center"}, "content": [
+                    {"type": "media", "attrs": {
+                        "type": "file", "id": "UNKNOWN_MEDIA_ID", "collection": "",
+                        "__fileMimeType": "image/png"
+                    }}
+                ]}
+            ]
+        });
+        let storage_xml = concat!(
+            "<p>See <ac:structured-macro ac:name=\"view-file\"><ac:parameter ac:name=\"name\">",
+            "<ri:attachment ri:filename=\"cross.txt\" ri:version-at-save=\"1\">",
+            "<ri:page ri:space-key=\"DOCS\" ri:content-title=\"Specs\" />",
+            "</ri:attachment>",
+            "</ac:parameter></ac:structured-macro> here.</p>",
+            "<ac:image><ri:attachment ri:filename=\"diagram.png\" ri:version-at-save=\"2\" /></ac:image>",
+        );
+        let server =
+            mock_page_holding("My Page", &stored_adf, "current", 3, serde_json::json!([])).await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+            .and(wiremock::matchers::query_param("body-format", "storage"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "12345",
+                    "title": "My Page",
+                    "status": "current",
+                    "spaceId": "98765",
+                    "version": {"number": 3},
+                    "body": {"storage": {"representation": "storage", "value": storage_xml}}
+                })),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/wiki/rest/api/contentbody/convert/async/storage",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"asyncId": "w-conv"})),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/wiki/rest/api/contentbody/convert/async/w-conv",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "status": "COMPLETED",
+                "representation": "storage",
+                "value": concat!(
+                    "<p>Updated intro.</p>",
+                    "<p>See <ac:structured-macro ac:name=\"view-file\"><ac:parameter ac:name=\"name\">",
+                    "<ri:attachment ri:filename=\"UNKNOWN_ATTACHMENT\" />",
+                    "</ac:parameter></ac:structured-macro> here.</p>",
+                    "<ac:image><ri:attachment ri:filename=\"UNKNOWN_ATTACHMENT\" /></ac:image>",
+                )
+            })))
+            .mount(&server)
+            .await;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let make = || {
+            let client = AtlassianClient::new(&server.uri(), "user@test.com", "token")?;
+            Ok((client, server.uri()))
+        };
+
+        // 1. Unchanged write is skipped cleanly without sending POST or PUT.
+        let unchanged_md = DOCUMENT
+            .replace("INSTANCE", &server.uri())
+            .replace("Page body\n", &format!("{UNKNOWN_INLINE}\n{UNKNOWN_IMAGE}"));
+        let unchanged_path = temp_dir.path().join("unchanged.md");
+        fs::write(&unchanged_path, &unchanged_md).unwrap();
+        command(&unchanged_path)
+            .dispatch(ConfluenceContentType::Page, make)
+            .await
+            .unwrap();
+        assert!(!server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.method != wiremock::http::Method::GET));
+
+        // 2. Online dry-run of an edited write validates against storage
+        // without sending POST or PUT.
+        let edited_md = unchanged_md.replace("---\n\nSee ", "---\n\nUpdated intro.\n\nSee ");
+        let edited_path = temp_dir.path().join("edited.md");
+        fs::write(&edited_path, &edited_md).unwrap();
+        let mut dry = command(&edited_path);
+        dry.dry_run = true;
+        dry.dispatch(ConfluenceContentType::Page, make)
+            .await
+            .unwrap();
+        assert!(!server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.method != wiremock::http::Method::GET));
+
+        // 3. Confirmed write (exercising post-prompt `recheck_write_with_media`)
+        // converts ADF to storage, splices both `<ri:attachment>` elements, and
+        // `PUT`s `representation: "storage"`.
+        let mut confirmed = command(&edited_path);
+        confirmed.force = false;
+        confirmed
+            .dispatch_asking(ConfluenceContentType::Page, make, || Ok(true))
+            .await
+            .unwrap();
+        let puts: Vec<serde_json::Value> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method == wiremock::http::Method::PUT)
+            .map(|r| r.body_json().unwrap())
+            .collect();
+        assert_eq!(puts.len(), 1);
+        assert_eq!(puts[0]["body"]["representation"], "storage");
+        let put_storage = puts[0]["body"]["value"].as_str().unwrap();
+        assert!(put_storage.contains(
+            "<ri:attachment ri:filename=\"cross.txt\" ri:version-at-save=\"1\"><ri:page ri:space-key=\"DOCS\" ri:content-title=\"Specs\" /></ri:attachment>"
+        ));
+        assert!(put_storage
+            .contains("<ri:attachment ri:filename=\"diagram.png\" ri:version-at-save=\"2\" />"));
+        assert!(!put_storage.contains("UNKNOWN_ATTACHMENT"));
     }
 
     #[tokio::test]

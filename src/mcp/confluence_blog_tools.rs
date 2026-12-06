@@ -207,8 +207,10 @@ pub struct ConfluenceBlogWriteParams {
     /// Writes a body holding media whose attachment Confluence cannot find
     /// (`id=UNKNOWN_MEDIA_ID`, as for an attachment in the trash), which
     /// Confluence stores as `UNKNOWN_ATTACHMENT`, unlinking them for good.
-    /// Without it such a write (and its dry run) is refused. Defaults to
-    /// `false`.
+    /// Unchanged media already on the blog post keeps its original
+    /// `ri:attachment` from storage format without this parameter; any other
+    /// unknown media (and an offline dry run) is refused without it. Defaults
+    /// to `false`.
     #[serde(default)]
     pub unlink_media: bool,
     /// Sends the write even when the content has the blog post's own title and
@@ -543,10 +545,12 @@ impl JiraiyaServer {
                        JFM markdown (default) or raw ADF JSON. This fully replaces the body. \
                        DATA LOSS: keep the `annotation-id` spans from `confluence_blog_read`: a \
                        body that drops the span of an open inline comment would detach it, so it \
-                       is refused unless `detach_comments: true`. A body holding media whose \
-                       attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`, as when it is in \
-                       the trash) is refused, dry run included, unless `unlink_media: true`, as \
-                       Confluence would store each as `UNKNOWN_ATTACHMENT`. Confluence \
+                       is refused unless `detach_comments: true`. Unchanged media on the blog \
+                       post whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`, as \
+                       when it is in the trash) keeps its original `ri:attachment` from storage \
+                       format; any other unknown media is refused, dry run included, unless \
+                       `unlink_media: true`, as Confluence would store each as \
+                       `UNKNOWN_ATTACHMENT`. Confluence \
                        overwrites the blog post's draft in its editor with what is written: a \
                        write to a published blog post whose draft differs from it, and may hold \
                        unpublished changes, is refused, dry run included, unless \
@@ -1284,7 +1288,10 @@ mod tests {
                 .ends_with("To unlink it anyway, set `unlink_media: true`"),
             "{err:?}"
         );
-        assert!(received(&server).await.is_empty());
+        assert!(!received(&server)
+            .await
+            .iter()
+            .any(|(r, _)| !r.starts_with("GET ")));
 
         let mut params = write(image);
         params.unlink_media = true;

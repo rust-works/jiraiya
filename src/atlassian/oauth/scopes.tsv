@@ -179,6 +179,8 @@ confluence-v1	DELETE	/wiki/rest/api/content/{id}/state	write:confluence-content	
 confluence-v1	GET	/wiki/rest/api/content/{id}/state/available	write:confluence-content	spec
 confluence-v1	POST	/wiki/rest/api/content/{id}/version	write:confluence-content	spec
 confluence-v1	PUT	/wiki/rest/api/content/{pageId}/move/{position}/{targetId}	write:confluence-content	spec
+confluence-v1	GET	/wiki/rest/api/contentbody/convert/async/{id}	read:confluence-content.all	spec
+confluence-v1	POST	/wiki/rest/api/contentbody/convert/async/{to}	read:confluence-content.all	spec
 confluence-v1	GET	/wiki/rest/api/group/by-id	read:confluence-groups	spec
 confluence-v1	GET	/wiki/rest/api/group/picker	read:confluence-groups	spec
 confluence-v1	GET	/wiki/rest/api/longtask/{id}	read:confluence-space.summary	spec

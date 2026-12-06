@@ -38,9 +38,10 @@ pub struct PatchCommand {
     pub detach_comments: bool,
 
     /// Makes an edit of a page holding media whose attachment Confluence
-    /// cannot find (`id=UNKNOWN_MEDIA_ID`), which Confluence stores as
-    /// `UNKNOWN_ATTACHMENT`, unlinking them. Without it such an edit is
-    /// refused.
+    /// cannot find (`id=UNKNOWN_MEDIA_ID`) as `UNKNOWN_ATTACHMENT`, unlinking
+    /// them. Unchanged media already on the page keeps its reference from
+    /// storage format without this flag; any other unknown media is refused
+    /// without it.
     #[arg(long)]
     pub unlink_media: bool,
 

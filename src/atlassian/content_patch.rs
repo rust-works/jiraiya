@@ -16,7 +16,9 @@ use crate::atlassian::adf_patch::{
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::api::{AtlassianApi, ContentItem, ContentMetadata};
 use crate::atlassian::confluence_links::{body_warnings, LinkWrite};
-use crate::atlassian::confluence_media::{check_unknown_media, BodyWrite, OnUnknownMedia};
+use crate::atlassian::confluence_media::{
+    resolve_write_media, BodyWrite, OnUnknownMedia, RebuiltMedia,
+};
 use crate::atlassian::confluence_rendered::refuse_rendered;
 use crate::atlassian::confluence_types::{ConfluenceContentType, PageStatus};
 use crate::atlassian::confluence_write::{draft_message_warning, same_site, PageContent};
@@ -26,7 +28,7 @@ use crate::atlassian::editor_draft::{check_write_draft, OnEditorDraft};
 use crate::atlassian::error::AtlassianError;
 use crate::atlassian::inline_comment::{check_write_anchors, OnDetach};
 use crate::atlassian::jira_marks::check_marks;
-use crate::atlassian::recheck::recheck_write;
+use crate::atlassian::recheck::recheck_write_with_media;
 use crate::atlassian::section_view::{
     section_digest, take_section_view, SectionRead, SectionSource,
 };
@@ -331,6 +333,10 @@ pub struct PatchPlan {
     pub unchanged: bool,
     /// Warnings to show with the edit.
     pub warnings: Vec<String>,
+    /// Original `<ri:attachment>` elements rebuilt from storage format for
+    /// unchanged `id=UNKNOWN_MEDIA_ID` media on the page or blog post
+    /// (rust-works/jiraiya#532).
+    pub rebuilt_media: Option<RebuiltMedia>,
     /// The change as a unified diff of the JFM.
     pub diff: String,
 }
@@ -425,17 +431,24 @@ pub async fn plan_patch(
         let warning = check_stale_read(&id, checks.stale_read, checks.on_changed_section)?;
         warnings.extend(warning.map(str::to_string));
     }
+    let mut rebuilt_media = None;
     if let ContentMetadata::Confluence { content_type, .. } = current.metadata {
-        // The untouched blocks are written back too, so media in the trash
-        // anywhere in the body would be unlinked, not only in the edited part.
+        // The untouched blocks are written back too: unchanged media in the
+        // trash is rebuilt from storage format, while any unmatchable unknown
+        // media is refused unless unlinking is allowed.
         if !unchanged {
-            warnings.extend(check_unknown_media(
+            let (media_warnings, rebuilt) = resolve_write_media(
+                api,
+                current,
                 &body,
                 BodyWrite::Document,
                 content_type,
                 &id,
                 checks.on_unknown_media,
-            )?);
+            )
+            .await?;
+            warnings.extend(media_warnings);
+            rebuilt_media = rebuilt;
         }
         if !unchanged {
             if let PatchEdit::ReplaceSection { content, .. }
@@ -463,12 +476,13 @@ pub async fn plan_patch(
         next_version,
         unchanged,
         warnings,
+        rebuilt_media,
         diff,
     })
 }
 
 /// Repeats the checks of what sending `plan` could lose, some time after it
-/// was made, as after a confirmation prompt: see [`recheck_write`].
+/// was made, as after a confirmation prompt: see [`recheck_write_with_media`].
 ///
 /// A Jira issue has no inline comments or editor draft to check;
 /// [`send_patch`] reads its description again.
@@ -480,14 +494,16 @@ pub async fn recheck_patch(
     if api.backend_name() == "jira" {
         return Ok(Vec::new());
     }
-    recheck_write(
+    let (warnings, _) = recheck_write_with_media(
         api,
         &plan.read,
         &plan.body,
         checks.on_detach,
         checks.on_editor_draft,
+        checks.on_unknown_media,
     )
-    .await
+    .await?;
+    Ok(warnings)
 }
 
 /// Sends `plan`, unless it is [`PatchPlan::unchanged`].
@@ -516,8 +532,16 @@ pub async fn send_patch(api: &dyn AtlassianApi, plan: &PatchPlan) -> Result<Opti
             );
         }
     }
-    api.update_content(&plan.id, &plan.body, None, plan.base_version)
-        .await
+    match &plan.rebuilt_media {
+        Some(rebuilt) => {
+            api.update_rebuilt_content(&plan.id, &plan.body, rebuilt, None, plan.base_version)
+                .await
+        }
+        None => {
+            api.update_content(&plan.id, &plan.body, None, plan.base_version)
+                .await
+        }
+    }
 }
 
 /// Whether two bodies as read are the same, an absent body being a `null` one.
@@ -537,7 +561,7 @@ mod tests {
     use crate::atlassian::confluence_types::ConfluenceContentType;
     use crate::atlassian::jira_api::JiraApi;
     use serde_json::json;
-    use wiremock::matchers::{method, path};
+    use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     /// A body with a macro, a section to edit, and a section holding the
@@ -583,6 +607,7 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/wiki/api/v2/pages/12345"))
+            .and(query_param("body-format", "atlas_doc_format"))
             .respond_with(
                 ResponseTemplate::new(200).set_body_json(page_json(version, status, page_body)),
             )
@@ -695,11 +720,12 @@ mod tests {
         assert_eq!(written, expected);
     }
 
-    /// Media in the trash in a section the edit does not touch is written
-    /// back too, so the edit is refused unless unlinking it is allowed
-    /// (rust-works/jiraiya#483).
+    /// Media in the trash in a section the edit does not touch is rebuilt
+    /// from the page's storage format when its `<ri:attachment>` names a file,
+    /// and refused unless unlinked when storage holds `UNKNOWN_ATTACHMENT`
+    /// (rust-works/jiraiya#483, rust-works/jiraiya#532).
     #[tokio::test]
-    async fn media_in_the_trash_outside_the_edit_is_refused_unless_unlinked() {
+    async fn media_in_the_trash_outside_the_edit_is_rebuilt_or_refused() {
         let mut page_body = body();
         page_body["content"]
             .as_array_mut()
@@ -707,7 +733,69 @@ mod tests {
             .push(json!({"type": "mediaSingle", "attrs": {"layout": "center"}, "content": [
                 {"type": "media", "attrs": {"type": "file", "id": UNKNOWN_MEDIA_ID, "collection": ""}}
             ]}));
+
+        // Storage holds a cross-page `<ri:attachment>`: patch succeeds without
+        // `--unlink-media` and `PUT`s `representation: "storage"` with the
+        // original `<ri:attachment>` spliced in.
         let server = mock_page_with(3, "current", &page_body).await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/12345"))
+            .and(query_param("body-format", "storage"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "12345", "title": "Old", "status": "current", "spaceId": "98765",
+                "version": {"number": 3},
+                "body": {"storage": {"representation": "storage", "value":
+                    "<p>Run it.</p><ac:image><ri:attachment ri:filename=\"diagram.png\"><ri:page ri:content-title=\"Specs\" /></ri:attachment></ac:image>"
+                }}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/wiki/rest/api/contentbody/convert/async/storage"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"asyncId": "conv-1"})))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/rest/api/contentbody/convert/async/conv-1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "status": "COMPLETED",
+                "representation": "storage",
+                "value": "<p>Build it.</p><ac:image><ri:attachment ri:filename=\"UNKNOWN_ATTACHMENT\" /></ac:image>"
+            })))
+            .mount(&server)
+            .await;
+
+        let confluence_api = confluence(&server);
+        let api = confluence_api.content(ConfluenceContentType::Page);
+        let current = api.get_content("12345").await.unwrap();
+        let plan = plan_patch(&api, &current, &replace("Install", "Build it."), REFUSE)
+            .await
+            .unwrap();
+        assert!(plan.rebuilt_media.is_some());
+        assert!(recheck_patch(&api, &plan, REFUSE).await.unwrap().is_empty());
+        send_patch(&api, &plan).await.unwrap();
+        let sent_rebuilt = sent(&server).await;
+        assert_eq!(sent_rebuilt.len(), 1);
+        assert_eq!(sent_rebuilt[0]["body"]["representation"], "storage");
+        assert!(sent_rebuilt[0]["body"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("<ri:attachment ri:filename=\"diagram.png\"><ri:page ri:content-title=\"Specs\" /></ri:attachment>"));
+
+        // Storage already holds `UNKNOWN_ATTACHMENT`: refused unless unlinked.
+        let server = mock_page_with(3, "current", &page_body).await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/12345"))
+            .and(query_param("body-format", "storage"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "12345", "title": "Old", "status": "current", "spaceId": "98765",
+                "version": {"number": 3},
+                "body": {"storage": {"representation": "storage", "value":
+                    "<ac:image><ri:attachment ri:filename=\"UNKNOWN_ATTACHMENT\" /></ac:image>"
+                }}
+            })))
+            .mount(&server)
+            .await;
 
         let err = patch_page(&server, &replace("Install", "Build it."), REFUSE)
             .await

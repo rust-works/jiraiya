@@ -99,10 +99,11 @@ pub enum ConfluenceSubcommands {
     /// included) unless `--detach-comments` is given; `--force` does not skip
     /// this check.
     ///
-    /// A body holding media whose attachment Confluence cannot find (read as
-    /// `id=UNKNOWN_MEDIA_ID`, as when the attachment is in the trash) would make
-    /// Confluence store each as `UNKNOWN_ATTACHMENT`, losing the reference, so it
-    /// is refused (dry run included) unless `--unlink-media` is given.
+    /// Unchanged media on the page whose attachment Confluence cannot find
+    /// (read as `id=UNKNOWN_MEDIA_ID`, as when the attachment is in the trash)
+    /// keeps its original `ri:attachment` reference from the page's storage
+    /// format; any other unknown media would be stored as `UNKNOWN_ATTACHMENT`
+    /// and is refused (dry run included) unless `--unlink-media` is given.
     ///
     /// A document with the page's own title and body is not written, since there
     /// is nothing to change, unless `--allow-unchanged` or `--message` is given.

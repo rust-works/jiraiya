@@ -59,9 +59,9 @@ pub struct ConfluencePatchParams {
     /// Makes an edit of a page holding media whose attachment Confluence
     /// cannot find (`id=UNKNOWN_MEDIA_ID`, as for an attachment in the
     /// trash), which Confluence stores as `UNKNOWN_ATTACHMENT`, unlinking them
-    /// for good. The untouched part of the body is written back too, so this
-    /// applies to media anywhere in it. Without it such an edit (and its dry
-    /// run) is refused. Defaults to `false`.
+    /// for good. Unchanged media already on the page keeps its original
+    /// `ri:attachment` from storage format without this parameter; any other
+    /// unknown media is refused without it. Defaults to `false`.
     #[serde(default)]
     pub unlink_media: bool,
     /// Makes an edit even though the page's draft in the Confluence editor
@@ -469,9 +469,10 @@ impl JiraiyaServer {
                        refused on mismatch: read again and reapply). A live doc can be edited \
                        without a new version, so a section read of one gives a `digest`: keep \
                        it, and a replace is refused once the section differs. Dropping the highlight \
-                       of an open inline comment is refused unless `detach_comments: true`, and \
-                       a page holding media whose attachment Confluence cannot find (as when \
-                       it is in the trash) is refused unless `unlink_media: true`, and a \
+                       of an open inline comment is refused unless `detach_comments: true`, \
+                       unchanged media on the page whose attachment Confluence cannot find \
+                       keeps its original `ri:attachment` from storage format while any other \
+                       unknown media is refused unless `unlink_media: true`, and a \
                        published page whose draft in the Confluence editor differs from it, and \
                        may hold unpublished changes, is refused unless \
                        `overwrite_editor_draft: true` (ask the user first). \

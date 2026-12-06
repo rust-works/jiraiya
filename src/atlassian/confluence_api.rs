@@ -21,7 +21,9 @@ use crate::atlassian::api::{AtlassianApi, ContentItem, ContentMetadata};
 use crate::atlassian::blog_date;
 use crate::atlassian::client::{AtlassianClient, AuthService};
 use crate::atlassian::confluence_deployment::ConfluenceServerDcGap as Gap;
-use crate::atlassian::confluence_media::{check_unknown_media, BodyWrite, OnUnknownMedia};
+use crate::atlassian::confluence_media::{
+    check_unknown_media, splice_rebuilt_media, BodyWrite, OnUnknownMedia, RebuiltMedia,
+};
 use crate::atlassian::confluence_task::{
     date_bound_millis, BoundEnd, ConfluenceTask, ConfluenceTaskEntry, TaskFilter, TaskPage,
     TaskQuery, TaskStatus, TaskStatusChange,
@@ -1746,6 +1748,37 @@ impl AtlassianApi for ConfluenceContent<'_> {
                 .get_comments_of(self.content_type, id, CommentKind::Inline),
         )
     }
+
+    fn get_storage_body<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<String>>> + Send + 'a>> {
+        Box::pin(async move {
+            self.api
+                .get_storage_content(self.content_type, id, None)
+                .await
+                .map(Some)
+        })
+    }
+
+    fn update_rebuilt_content<'a>(
+        &'a self,
+        id: &'a str,
+        body_adf: &'a ValidatedAdfDocument,
+        rebuilt: &'a RebuiltMedia,
+        title: Option<&'a str>,
+        base_version: Option<u32>,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<u32>>> + Send + 'a>> {
+        Box::pin(self.api.update_rebuilt_content_of(
+            self.content_type,
+            id,
+            body_adf,
+            rebuilt,
+            title,
+            base_version,
+            self.version_message.as_deref(),
+        ))
+    }
 }
 
 impl AtlassianApi for ConfluenceApi {
@@ -1798,6 +1831,36 @@ impl AtlassianApi for ConfluenceApi {
         id: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<ConfluenceComment>>> + Send + 'a>> {
         Box::pin(self.get_page_inline_comments(id))
+    }
+
+    fn get_storage_body<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<String>>> + Send + 'a>> {
+        Box::pin(async move {
+            self.get_storage_content(ConfluenceContentType::Page, id, None)
+                .await
+                .map(Some)
+        })
+    }
+
+    fn update_rebuilt_content<'a>(
+        &'a self,
+        id: &'a str,
+        body_adf: &'a ValidatedAdfDocument,
+        rebuilt: &'a RebuiltMedia,
+        title: Option<&'a str>,
+        base_version: Option<u32>,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<u32>>> + Send + 'a>> {
+        Box::pin(self.update_rebuilt_content_of(
+            ConfluenceContentType::Page,
+            id,
+            body_adf,
+            rebuilt,
+            title,
+            base_version,
+            None,
+        ))
     }
 }
 
@@ -1885,8 +1948,79 @@ impl ConfluenceApi {
         base_version: Option<u32>,
         message: Option<&str>,
     ) -> Result<Option<u32>> {
+        let (current_version, status, current_title) = self
+            .prepare_content_update(content_type, id, title, base_version)
+            .await?;
+        let adf_json =
+            serde_json::to_string(body_adf).context("Failed to serialize ADF document")?;
+        if tracing::enabled!(tracing::Level::TRACE) {
+            let pretty = serde_json::to_string_pretty(body_adf)
+                .unwrap_or_else(|e| format!("<serialization error: {e}>"));
+            tracing::trace!("ADF body for update:\n{pretty}");
+        }
+        let body = ConfluenceUpdateBody {
+            representation: "atlas_doc_format".to_string(),
+            value: adf_json,
+        };
+        self.put_content_update(
+            content_type,
+            id,
+            body_adf,
+            body,
+            title.unwrap_or(&current_title),
+            status,
+            current_version,
+            message,
+        )
+        .await
+    }
+
+    /// Replaces the body of a page or blog post after converting `body_adf` to
+    /// storage format and splicing `rebuilt`'s `<ri:attachment>` elements into
+    /// its unresolved media slots (rust-works/jiraiya#532).
+    #[allow(clippy::too_many_arguments)]
+    async fn update_rebuilt_content_of(
+        &self,
+        content_type: ConfluenceContentType,
+        id: &str,
+        body_adf: &ValidatedAdfDocument,
+        rebuilt: &RebuiltMedia,
+        title: Option<&str>,
+        base_version: Option<u32>,
+        message: Option<&str>,
+    ) -> Result<Option<u32>> {
+        let (current_version, status, current_title) = self
+            .prepare_content_update(content_type, id, title, base_version)
+            .await?;
+        let converted = self.convert_adf_to_storage(id, body_adf).await?;
+        let storage = splice_rebuilt_media(body_adf, &converted, rebuilt)?;
+        let body = ConfluenceUpdateBody {
+            representation: "storage".to_string(),
+            value: storage,
+        };
+        self.put_content_update(
+            content_type,
+            id,
+            body_adf,
+            body,
+            title.unwrap_or(&current_title),
+            status,
+            current_version,
+            message,
+        )
+        .await
+    }
+
+    /// Checks Cloud support, current status, optimistic `base_version` and
+    /// `title` availability before sending an update of `id`.
+    async fn prepare_content_update(
+        &self,
+        content_type: ConfluenceContentType,
+        id: &str,
+        title: Option<&str>,
+        base_version: Option<u32>,
+    ) -> Result<(u32, PageStatus, String)> {
         self.require_cloud("Writing a Confluence page or blog post", Gap::RichText)?;
-        // Fetch the current content to get its status, version number and title.
         let current = self.get_content_of(content_type, id).await?;
         let (current_version, current_status) = match &current.metadata {
             ContentMetadata::Confluence {
@@ -1895,7 +2029,6 @@ impl ConfluenceApi {
             ContentMetadata::Jira { .. } => (1, None),
         };
         let status = PageStatus::of_content(content_type, id, current_status)?;
-
         if let Some(based_on) = base_version.filter(|v| *v != current_version) {
             return Err(AtlassianError::VersionConflict {
                 content_type,
@@ -1907,54 +2040,54 @@ impl ConfluenceApi {
         }
         self.check_title_change(content_type, id, &current, title)
             .await?;
-        let current_title = current.title;
+        Ok((current_version, status, current.title))
+    }
 
-        let adf_json =
-            serde_json::to_string(body_adf).context("Failed to serialize ADF document")?;
-
+    /// Sends `PUT /wiki/api/v2/{pages|blogposts}/{id}` with `body` and returns
+    /// the version Confluence kept when it made no new one.
+    #[allow(clippy::too_many_arguments)]
+    async fn put_content_update(
+        &self,
+        content_type: ConfluenceContentType,
+        id: &str,
+        body_adf: &ValidatedAdfDocument,
+        body: ConfluenceUpdateBody,
+        title: &str,
+        status: PageStatus,
+        current_version: u32,
+        message: Option<&str>,
+    ) -> Result<Option<u32>> {
         let version = status.next_version(current_version);
         debug!(
             id,
             content_type = content_type.as_str(),
+            representation = body.representation.as_str(),
             status = status.as_str(),
             version,
-            adf_bytes = adf_json.len(),
+            body_bytes = body.value.len(),
             "Updating Confluence content"
         );
-        if tracing::enabled!(tracing::Level::TRACE) {
-            let pretty = serde_json::to_string_pretty(body_adf)
-                .unwrap_or_else(|e| format!("<serialization error: {e}>"));
-            tracing::trace!("ADF body for update:\n{pretty}");
-        }
-
         let update = ConfluenceUpdateRequest {
             id: id.to_string(),
             status: status.as_str().to_string(),
-            title: title.unwrap_or(&current_title).to_string(),
-            body: ConfluenceUpdateBody {
-                representation: "atlas_doc_format".to_string(),
-                value: adf_json,
-            },
+            title: title.to_string(),
+            body,
             version: ConfluenceUpdateVersion {
                 number: version,
                 message: message.map(str::to_string),
             },
             owner_id: None,
         };
-
         let url = self.content_v2_url(content_type, id)?;
-
         let response = self
             .client
             .put_json(&url, &update)
             .await
             .with_context(|| format!("Failed to update Confluence {content_type}"))?;
-
         if !response.status().is_success() {
             let status = response.status().as_u16();
             let body = response.text().await.unwrap_or_default();
             debug!(status, body = %body, "Confluence update_content non-success");
-            // The content moved on between the read above and this request.
             if is_version_conflict(status, &body) {
                 return Err(AtlassianError::VersionConflict {
                     content_type,
@@ -1966,7 +2099,6 @@ impl ConfluenceApi {
             }
             return Err(confluence_write_error(status, body, body_adf));
         }
-
         // Confluence can accept an update without making a version of it, and
         // its answer names the version it holds (rust-works/jiraiya#596). An
         // answer that cannot be read does not undo the update.

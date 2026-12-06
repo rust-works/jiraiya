@@ -435,9 +435,10 @@ pub struct WriteBlogCommand {
     pub detach_comments: bool,
 
     /// Writes a body holding media whose attachment Confluence cannot find
-    /// (`id=UNKNOWN_MEDIA_ID`), which Confluence stores as
-    /// `UNKNOWN_ATTACHMENT`, unlinking them. Without it such a write is
-    /// refused.
+    /// (`id=UNKNOWN_MEDIA_ID`) as `UNKNOWN_ATTACHMENT`, unlinking them.
+    /// Unchanged media already on the blog post keeps its reference from
+    /// storage format without this flag; any other unknown media is refused
+    /// without it.
     #[arg(long)]
     pub unlink_media: bool,
     /// Sends the write even when the document has the blog post's own title
@@ -511,9 +512,10 @@ pub struct PatchBlogCommand {
     pub detach_comments: bool,
 
     /// Makes an edit of a blog post holding media whose attachment
-    /// Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which Confluence
-    /// stores as `UNKNOWN_ATTACHMENT`, unlinking them. Without it such an
-    /// edit is refused.
+    /// Confluence cannot find (`id=UNKNOWN_MEDIA_ID`) as `UNKNOWN_ATTACHMENT`,
+    /// unlinking them. Unchanged media already on the blog post keeps its
+    /// reference from storage format without this flag; any other unknown media
+    /// is refused without it.
     #[arg(long)]
     pub unlink_media: bool,
 
