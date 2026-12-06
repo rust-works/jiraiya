@@ -320,13 +320,13 @@ Every tool is in at least one toolset.
 | `jira-core`               | 23    | Read, search, create, write, edit, assign, transition, comment on, label and delete issues                             |
 | `jira-jql`                | 4     | Check JQL queries and look up their fields, functions and values                                                       |
 | `jira-properties`         | 4     | Entity properties on issues, projects, comments and users                                                              |
-| `jira-users`              | 3     | Find Jira users and who can be assigned                                                                                |
+| `jira-users`              | 5     | Find Jira users, groups and who can be assigned                                                                        |
 | `jira-agile`              | 15    | Boards, sprints, the backlog and ranking                                                                               |
 | `jira-links`              | 8     | Issue links, remote links and parents                                                                                  |
 | `jira-attachments`        | 5     | Issue attachments                                                                                                      |
 | `jira-worklogs`           | 4     | Work logged on issues                                                                                                  |
 | `jira-watchers`           | 6     | Issue watchers and votes                                                                                               |
-| `jira-projects`           | 9     | Projects, issue types, statuses, fields, priorities and resolutions                                                    |
+| `jira-projects`           | 11    | Projects, roles, issue types, statuses, fields, priorities and resolutions                                             |
 | `jira-admin`              | 15    | Project versions and components                                                                                        |
 | `jira-filters`            | 10    | Saved filters and their sharing                                                                                        |
 | `jira-dashboards`         | 3     | Dashboards and their gadgets                                                                                           |
@@ -389,12 +389,13 @@ the query with Jira's JQL parser first, so a query that names an unknown field,
 project or value is an error with Jira's message (`Jira rejected the JQL query:
 ...`), not an empty result. See [Searching](user-guide.md#searching).
 
-### Jira: everything else (98 tools)
+### Jira: everything else (102 tools)
 
 | Family      | Tools                                                                                                                                                                                                                                                                      |
 |-------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | Delete      | `jira_delete`                                                                                                                                                                                                                                                              |
-| Projects    | `jira_project_list` (`total`, `has_more`), `jira_project_read`, `jira_project_issue_types` (the types you may create), `jira_project_statuses` (by issue type), `jira_project_create_meta` (required and allowed fields for a project and issue type)                      |
+| Projects    | `jira_project_list` (`total`, `has_more`), `jira_project_read`, `jira_project_issue_types` (the types you may create), `jira_project_statuses` (by issue type), `jira_project_create_meta` (required and allowed fields for a project and issue type), `jira_project_roles` (`project` or `global: true`; Cloud only), `jira_project_role_get` (`role` by ID or name, `exclude_inactive`; Cloud only) |
+| Groups      | `jira_group_search` (`query`, `limit`; Cloud only), `jira_group_members` (`group` or `group_id`, `include_inactive`, `limit`; Administer Jira; Cloud only)                                                                                                                 |
 | Priorities  | `jira_priority_list` (all, or one `project`'s)                                                                                                                                                                                                                             |
 | Resolutions | `jira_resolution_list`                                                                                                                                                                                                                                                     |
 | Fields      | `jira_field_list`, `jira_field_options` (each option's `disabled`, and a cascading child's `parent_id`/`parent_value`)                                                                                                                                                     |

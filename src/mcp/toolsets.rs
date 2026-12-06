@@ -105,8 +105,14 @@ pub const TOOLSETS: &[Toolset] = &[
     },
     Toolset {
         name: "jira-users",
-        description: "Find Jira users and who can be assigned",
-        tools: &["jira_user_search", "jira_user_get", "jira_user_assignable"],
+        description: "Find Jira users, groups and who can be assigned",
+        tools: &[
+            "jira_user_search",
+            "jira_user_get",
+            "jira_user_assignable",
+            "jira_group_search",
+            "jira_group_members",
+        ],
     },
     Toolset {
         name: "jira-agile",
@@ -178,13 +184,15 @@ pub const TOOLSETS: &[Toolset] = &[
     },
     Toolset {
         name: "jira-projects",
-        description: "Projects, issue types, statuses, fields, priorities and resolutions",
+        description: "Projects, roles, issue types, statuses, fields, priorities and resolutions",
         tools: &[
             "jira_project_list",
             "jira_project_read",
             "jira_project_issue_types",
             "jira_project_statuses",
             "jira_project_create_meta",
+            "jira_project_roles",
+            "jira_project_role_get",
             "jira_priority_list",
             "jira_resolution_list",
             "jira_field_list",

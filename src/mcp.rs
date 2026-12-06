@@ -27,6 +27,7 @@ pub mod jira_core_tools;
 pub mod jira_dashboard_tools;
 pub mod jira_filter_share_tools;
 pub mod jira_filter_tools;
+pub mod jira_group_role_tools;
 pub mod jira_jql_tools;
 pub mod jira_property_tools;
 pub mod jira_tools;

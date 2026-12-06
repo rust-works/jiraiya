@@ -2451,6 +2451,7 @@ Commands:
   vote        Reads, adds and withdraws your vote on a JIRA issue
   worklog     Manages worklogs (time tracking) on a JIRA issue
   user        JIRA user operations (search by name or email)
+  group       Lists and searches JIRA Cloud groups and their members
   version     Manages JIRA project versions (release versions)
   component   Manages JIRA project components
   filter      Manages saved JIRA filters
@@ -3677,6 +3678,57 @@ Options:
 
 ================================================================================
 
+jiraiya jira group - Lists and searches JIRA Cloud groups and their members
+
+Lists and searches JIRA Cloud groups and their members
+
+Usage: group <COMMAND>
+
+Commands:
+  search   Searches or lists JIRA Cloud groups by name (mirrors the `jira_group_search` MCP tool)
+  members  Lists members of a JIRA Cloud group (mirrors the `jira_group_members` MCP tool)
+  help     Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+
+
+================================================================================
+
+jiraiya jira group members - Lists members of a JIRA Cloud group (mirrors the `jira_group_members` MCP tool)
+
+Lists members of a JIRA Cloud group (mirrors the `jira_group_members` MCP tool)
+
+Usage: members [OPTIONS] <GROUP|--group-id <ID>>
+
+Arguments:
+  [GROUP]  Group name (from `jira group search`). Mutually exclusive with `--group-id`
+
+Options:
+      --group-id <ID>     Immutable group ID (from `jira group search`). Mutually exclusive with GROUP
+      --include-inactive  Include inactive user accounts in the results
+      --limit <LIMIT>     Maximum number of results, 0 for unlimited (default: 50) [default: 50]
+  -o, --output <OUTPUT>   Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help              Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira group search - Searches or lists JIRA Cloud groups by name (mirrors the `jira_group_search` MCP tool)
+
+Searches or lists JIRA Cloud groups by name (mirrors the `jira_group_search` MCP tool)
+
+Usage: search [OPTIONS]
+
+Options:
+      --query <TEXT>     Substring to match anywhere in a group name, ignoring case. Omit to list groups
+      --limit <LIMIT>    Maximum number of results, 0 for up to Jira's picker cap of 1000 (default: 50) [default: 50]
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
 jiraiya jira jql - Checks JQL queries and looks up their fields, functions and values
 
 Checks JQL queries and looks up their fields, functions and values
@@ -4112,6 +4164,8 @@ Commands:
   issue-types  Lists the issue types you may create in a project (mirrors the `jira_project_issue_types` MCP tool)
   statuses     Lists a project's statuses by issue type (mirrors the `jira_project_statuses` MCP tool)
   create-meta  Shows the create-screen fields for a project + issue type (mirrors the `jira_project_create_meta` MCP tool)
+  roles        Lists a project's roles or all global project roles (mirrors the `jira_project_roles` MCP tool)
+  role         Shows a project role's details and actors (mirrors the `jira_project_role_get` MCP tool)
   help         Print this message or the help of the given subcommand(s)
 
 Options:
@@ -4176,6 +4230,41 @@ Arguments:
   <PROJECT>  Project key (e.g., "PROJ"). Also takes the project's URL
 
 Options:
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira project role - Shows a project role's details and actors (mirrors the `jira_project_role_get` MCP tool)
+
+Shows a project role's details and actors (mirrors the `jira_project_role_get` MCP tool)
+
+Usage: role [OPTIONS] <PROJECT> <ROLE>
+
+Arguments:
+  <PROJECT>  Project key (e.g., "PROJ"). Also takes the project's URL
+  <ROLE>     Numeric role ID or role name (matched ignoring case)
+
+Options:
+      --exclude-inactive  Exclude inactive user accounts from the actors list
+  -o, --output <OUTPUT>   Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help              Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira project roles - Lists a project's roles or all global project roles (mirrors the `jira_project_roles` MCP tool)
+
+Lists a project's roles or all global project roles (mirrors the `jira_project_roles` MCP tool)
+
+Usage: roles [OPTIONS] <PROJECT|--global>
+
+Arguments:
+  [PROJECT]  Project key (e.g., "PROJ"). Mutually exclusive with `--global`. Also takes the project's URL
+
+Options:
+      --global           List all global project roles instead of one project's roles (requires Administer Jira). Mutually exclusive with PROJECT
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')
 
