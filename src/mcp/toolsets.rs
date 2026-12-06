@@ -153,6 +153,7 @@ pub const TOOLSETS: &[Toolset] = &[
             "jira_link_remote_list",
             "jira_link_remote_create",
             "jira_link_remote_delete",
+            "jira_link_confluence",
         ],
     },
     Toolset {

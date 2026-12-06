@@ -102,6 +102,7 @@ pub fn kind_of(tool: &str, param: &str) -> Option<RefKind> {
             "filter_id" => Some(RefKind::Filter),
             "dashboard_id" => Some(RefKind::Dashboard),
             "project" | "projects" => Some(RefKind::Project),
+            "page_id" => Some(RefKind::Page),
             _ => None,
         };
     }
