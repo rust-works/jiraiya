@@ -317,7 +317,7 @@ Every tool is in at least one toolset.
 
 | Toolset                   | Tools | What they do                                                                                                           |
 |---------------------------|-------|------------------------------------------------------------------------------------------------------------------------|
-| `jira-core`               | 22    | Read, search, create, write, edit, assign, transition, comment on, label and delete issues                             |
+| `jira-core`               | 23    | Read, search, create, write, edit, assign, transition, comment on, label and delete issues                             |
 | `jira-jql`                | 4     | Check JQL queries and look up their fields, functions and values                                                       |
 | `jira-properties`         | 4     | Entity properties on issues, projects, comments and users                                                              |
 | `jira-users`              | 3     | Find Jira users and who can be assigned                                                                                |
@@ -357,7 +357,7 @@ description ends with a `Mirrors \`jiraiya <subcommand>\`` reference, and each
 corresponding CLI subcommand's `--help` names its tool, following
 [STYLE-0029](STYLE_GUIDE.md#style-0029-mcp-tool--parameter-description-checklist).
 
-### Jira: core (20 tools)
+### Jira: core (21 tools)
 
 | Tool                   | Purpose                                                                                                                                                                                                                                                                                                       |
 |------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -371,6 +371,7 @@ corresponding CLI subcommand's `--help` names its tool, following
 | `jira_write`           | Update an issue's description, `assignee`, `reporter`, or raw-id `fields`; a JFM document also applies edited frontmatter.                                                                                                                                                                                    |
 | `jira_patch`           | Edit one part of the description in place: replace the body under a heading (`section`), append to it, or replace text (`find`/`replace`), keeping the rest identical in ADF. See [Section edits](#section-edits-_patch-tools).                                                                               |
 | `jira_edit`            | Set fields by display name or id (labels, selects, numbers, rich text, parent, user pickers by account ID, components and versions by name or ID), coercing values to the API shape; `null` or `""` clears it. Mirrors `jiraiya jira write --set-field`.                                                      |
+| `jira_edit_meta`       | List the fields an issue's edit screen accepts, required-first: `field_id`, `name`, `required`, `schema_type`, `operations`, `allowed_values` (with IDs and cascading `children`) and `default_value`; optional `search` filters by field name or ID.                                                          |
 | `jira_assign`          | Assign an issue (`user`: a display name or email, looked up among the users who can be assigned it; an account ID; `me`; `none` to unassign; `default`). An ambiguous name is refused with the candidates listed. `dry_run`.                                                                                  |
 | `jira_transition`      | Transition, with optional `resolution`, `custom_fields`, `comment` ([public on a service project](#comments-on-a-service-management-project)) and its `visibility`, checked against the screen. `list: true` lists transitions instead.                                                                       |
 | `jira_transition_list` | List the transitions available from the issue's current status.                                                                                                                                                                                                                                               |
@@ -474,7 +475,7 @@ supported on Jira Server/Data Center yet` before sending anything;
 `jira_priority_list` without `project`, `jira_jql_fields`, `jira_jql_functions`
 and `jira_jql_suggest` use their v2 forms there; the count is exact, and
 priorities and resolutions have no `is_default`. `jira_jql_check` is refused.
-`jira_changelog`, `jira_changelog_many` (one issue at a time there),
+`jira_edit_meta`, `jira_changelog`, `jira_changelog_many` (one issue at a time there),
 `jira_project_issue_types`, `jira_project_create_meta` and
 `jira_filter_favourite` also use their Server/Data Center forms; changelog
 authors have no account ID there. So do `jira_user_search`, `jira_user_get`,
