@@ -4623,11 +4623,13 @@ descriptions do not list, so they can change or go without notice:
 
 Atlassian listed the v1 content read and update for removal in
 [RFC-19](https://community.developer.atlassian.com/t/rfc-19-deprecation-of-confluence-cloud-rest-api-v1-endpoints/71752).
-They answered an API token when last tried (December 2026). Others have
-[reported](https://github.com/sooperset/mcp-atlassian/issues/1598) `410 Gone`
-for v1 content reads made with an [OAuth login](oauth.md); jiraiya has not tried
-them with one. If that is so, what only these endpoints serve fails with that
-login, and needs an API token.
+They answered an API token when last tried (December 2026). With an
+[OAuth login](oauth.md), `GET /wiki/rest/api/content/{id}` answers `410 Gone`
+(verified December 2026), as others had
+[reported](https://github.com/sooperset/mcp-atlassian/issues/1598): what only
+that endpoint serves fails under OAuth and needs an API token (while
+`confluence download` handles the `410` and names the opt-in container read
+scopes).
 
 Attachment downloads follow the link Confluence gives for each attachment. When
 tried on Cloud, for a page, a draft and a blog post, it was
