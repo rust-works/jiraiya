@@ -364,8 +364,8 @@ mod tests {
     }
 
     #[test]
-    fn progress_note_formats_empty_and_populated_id_lists() {
-        let report = PushReport {
+    fn progress_note_and_record_range_handle_all_shapes() {
+        let report_created = PushReport {
             space_key: "ENG".to_string(),
             space_id: "100".to_string(),
             input_dir: "/tmp/docs".to_string(),
@@ -384,8 +384,79 @@ mod tests {
             warnings: Vec::new(),
         };
         assert_eq!(
-            progress_note(&report),
+            progress_note(&report_created),
             "Pushed /tmp/docs to space ENG. Created: 101. Updated: none. Unchanged: 1"
         );
+
+        let report_updated = PushReport {
+            created_ids: Vec::new(),
+            updated_ids: vec!["201".to_string(), "202".to_string()],
+            ..report_created
+        };
+        assert_eq!(
+            progress_note(&report_updated),
+            "Pushed /tmp/docs to space ENG. Created: none. Updated: 201, 202. Unchanged: 1"
+        );
+
+        let without_pages = "warnings:\n- w1\nspace_key: ENG\ncounts:\n  total: 0\n";
+        let range = push_record_range(without_pages);
+        assert_eq!(
+            &without_pages[range],
+            "space_key: ENG\ncounts:\n  total: 0\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn router_dispatches_confluence_push_and_surfaces_validation_errors() {
+        use rmcp::{model::CallToolRequestParams, service::ServiceExt};
+
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("index.md"), "# Router Page\n\nBody.\n").unwrap();
+
+        let guard = EnvGuard::take();
+        let _home = guard.clear_credentials();
+
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let (mcp, client) =
+            tokio::join!(JiraiyaServer::new().serve(server_io), ().serve(client_io));
+        let (_mcp, client) = (mcp.unwrap(), client.unwrap());
+
+        let ok_res = client
+            .call_tool(
+                CallToolRequestParams::new("confluence_push").with_arguments(
+                    json!({
+                        "input_dir": dir.path().display().to_string(),
+                        "space_key": "ENG",
+                        "dry_run": true,
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                ),
+            )
+            .await
+            .unwrap();
+        assert_ne!(ok_res.is_error, Some(true));
+        assert!(text(&ok_res).contains("Router Page"));
+
+        let missing_dir = dir.path().join("does-not-exist");
+        let err_res = client
+            .call_tool(
+                CallToolRequestParams::new("confluence_push").with_arguments(
+                    json!({
+                        "input_dir": missing_dir.display().to_string(),
+                        "space_key": "ENG",
+                        "dry_run": true,
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                ),
+            )
+            .await;
+        match err_res {
+            Err(_) => {}
+            Ok(res) => assert_eq!(res.is_error, Some(true)),
+        }
     }
 }

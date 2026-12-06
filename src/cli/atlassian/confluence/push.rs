@@ -456,7 +456,7 @@ mod tests {
             "--parent",
             "123",
             "--title-prefix",
-            "i451-",
+            "Draft: ",
             "--message",
             "sync",
             "--ignore-version",
@@ -469,7 +469,7 @@ mod tests {
         .unwrap();
         assert_eq!(parsed.space.as_deref(), Some("ENG"));
         assert_eq!(parsed.parent.as_deref(), Some("123"));
-        assert_eq!(parsed.title_prefix.as_deref(), Some("i451-"));
+        assert_eq!(parsed.title_prefix.as_deref(), Some("Draft: "));
         assert!(parsed.force && parsed.dry_run && parsed.ignore_version);
     }
 
@@ -732,5 +732,339 @@ mod tests {
             .unwrap();
         let text_same = String::from_utf8(out_same).unwrap();
         assert!(text_same.contains("No changes detected"), "{text_same}");
+    }
+
+    #[tokio::test]
+    async fn confirmation_preview_warnings_and_attachment_progress_cover_all_update_shapes() {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("new.png"), TINY_PNG).unwrap();
+        fs::write(dir.path().join("upd.png"), TINY_PNG).unwrap();
+        fs::write(
+            dir.path().join("index.md"),
+            "---\nspace_key: OTHER\n---\n# Renamed Root\n\nBody v2.\n\n![New](new.png)\n\n![Upd](upd.png)\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join("plain.md"), "# Plain\n\nEdited plain.\n").unwrap();
+        fs::write(dir.path().join("stay.md"), "# Stay\n\nSame text.\n").unwrap();
+        fs::write(
+            dir.path().join("fresh.md"),
+            "# Fresh Child\n\n![New](new.png)\n",
+        )
+        .unwrap();
+
+        let mut m = BTreeMap::new();
+        m.insert(
+            "10".to_string(),
+            PushManifestEntry {
+                title: "Original Root".to_string(),
+                path: "index.md".to_string(),
+                parent_id: None,
+                root: None,
+                space_key: Some("ENG".to_string()),
+                version: Some(1),
+                attachments: BTreeMap::from([(
+                    "upd.png".to_string(),
+                    ManifestAttachment {
+                        id: "att-upd".to_string(),
+                        file_id: Some("22222222-2222-2222-2222-222222222222".to_string()),
+                        sha256: "sha256:stale".to_string(),
+                    },
+                )]),
+            },
+        );
+        m.insert(
+            "11".to_string(),
+            PushManifestEntry {
+                title: "Plain".to_string(),
+                path: "plain.md".to_string(),
+                parent_id: Some("10".to_string()),
+                root: None,
+                space_key: Some("ENG".to_string()),
+                version: None,
+                attachments: BTreeMap::new(),
+            },
+        );
+        m.insert(
+            "12".to_string(),
+            PushManifestEntry {
+                title: "Stay".to_string(),
+                path: "stay.md".to_string(),
+                parent_id: Some("10".to_string()),
+                root: None,
+                space_key: Some("ENG".to_string()),
+                version: Some(1),
+                attachments: BTreeMap::new(),
+            },
+        );
+        write_manifest(dir.path(), &m).unwrap();
+
+        // Dry run with `plan.warnings` non-empty (frontmatter `space_key: OTHER` overridden)
+        // and `Update` having both `upload:` and `update attachment:` + `Plain` having no version:
+        let mut dry_cmd = base_cmd(dir.path());
+        dry_cmd.dry_run = true;
+        let mut dry_reader = Cursor::new(Vec::<u8>::new());
+        let mut dry_out = Vec::new();
+        dry_cmd
+            .run_with_io(
+                || Err(anyhow::anyhow!("not configured")),
+                &mut dry_reader,
+                &mut dry_out,
+            )
+            .await
+            .unwrap();
+        let dry_text = String::from_utf8(dry_out).unwrap();
+        assert!(dry_text.contains("upload: new.png"), "{dry_text}");
+        assert!(
+            dry_text.contains("update attachment: upd.png"),
+            "{dry_text}"
+        );
+        assert!(
+            dry_text.contains("[update]    plain.md -> 11 \"Plain\"\n"),
+            "{dry_text}"
+        );
+
+        // Connected interactive run (`y\n`) exercising:
+        // - `plan.warnings` printed before confirmation
+        // - `write_confirmation_preview` for Create+upload, Update+(was+upload+update),
+        //   Update+(no extra details), and Unchanged
+        // - `print_applied_progress` with uploaded + updated attachments + kept-version warning
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/spaces"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "results": [{"id": "100", "key": "ENG", "name": "Eng"}]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/spaces/100"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"id": "100", "key": "ENG"})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/spaces/100/pages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"results": []})))
+            .mount(&server)
+            .await;
+
+        let old_adf = markdown_to_adf("Body v1.\n").unwrap();
+        for (id, title, parent_json, body_adf, ver_json) in [
+            (
+                "10",
+                "Original Root",
+                json!(null),
+                old_adf.clone(),
+                json!({"number": 1}),
+            ),
+            (
+                "11",
+                "Plain",
+                json!("10"),
+                old_adf.clone(),
+                json!({"number": 1}),
+            ),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(format!("/wiki/api/v2/pages/{id}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "id": id,
+                    "title": title,
+                    "status": "current",
+                    "spaceId": "100",
+                    "parentId": parent_json,
+                    "version": ver_json,
+                    "body": {"atlas_doc_format": {"value": serde_json::to_string(&body_adf).unwrap()}}
+                })))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path(format!("/wiki/api/v2/pages/{id}/inline-comments")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"results": []})))
+                .mount(&server)
+                .await;
+        }
+
+        let mut stay_adf = markdown_to_adf("Same text.\n").unwrap();
+        fill_missing_local_ids(&mut stay_adf);
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/12"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "12",
+                "title": "Stay",
+                "status": "current",
+                "spaceId": "100",
+                "parentId": "10",
+                "version": {"number": 1},
+                "body": {"atlas_doc_format": {"value": serde_json::to_string(&stay_adf).unwrap()}}
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/10/attachments"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "results": [{
+                    "id": "att-upd",
+                    "title": "upd.png",
+                    "fileId": "22222222-2222-2222-2222-222222222222",
+                    "version": {"number": 1}
+                }]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/attachments/att-upd"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "att-upd",
+                "title": "upd.png",
+                "fileId": "22222222-2222-2222-2222-222222222222",
+                "pageId": "10",
+                "status": "current",
+                "version": {"number": 1}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/13/attachments"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"results": []})))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/wiki/rest/api/content/10/child/attachment"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "results": [{
+                    "id": "att-new",
+                    "title": "new.png",
+                    "extensions": {"fileId": "33333333-3333-3333-3333-333333333333"},
+                    "version": {"number": 1}
+                }]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(
+                "/wiki/rest/api/content/10/child/attachment/att-upd/data",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "att-upd",
+                "title": "upd.png",
+                "extensions": {"fileId": "22222222-2222-2222-2222-222222222222"},
+                "version": {"number": 2}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/wiki/api/v2/pages/10"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "10",
+                "title": "Renamed Root",
+                "status": "current",
+                "spaceId": "100",
+                "version": {"number": 2}
+            })))
+            .mount(&server)
+            .await;
+        // Return same version `1` on page 11 so `update_content` reports `kept = Some(1)`,
+        // exercising `report.warnings` after `apply_push`:
+        Mock::given(method("PUT"))
+            .and(path("/wiki/api/v2/pages/11"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "11",
+                "title": "Plain",
+                "status": "current",
+                "spaceId": "100",
+                "version": {"number": 1}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/wiki/api/v2/pages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "13",
+                "title": "Fresh Child",
+                "status": "current",
+                "spaceId": "100",
+                "parentId": "10",
+                "version": {"number": 1}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/13"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "13",
+                "title": "Fresh Child",
+                "status": "current",
+                "spaceId": "100",
+                "parentId": "10",
+                "version": {"number": 1}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/wiki/rest/api/content/13/child/attachment"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "results": [{
+                    "id": "att-13",
+                    "title": "new.png",
+                    "extensions": {"fileId": "44444444-4444-4444-4444-444444444444"},
+                    "version": {"number": 1}
+                }]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/wiki/api/v2/pages/13"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "13",
+                "title": "Fresh Child",
+                "status": "current",
+                "spaceId": "100",
+                "parentId": "10",
+                "version": {"number": 2}
+            })))
+            .mount(&server)
+            .await;
+
+        let apply_cmd = base_cmd(dir.path());
+        let mut apply_reader = Cursor::new(b"y\n".to_vec());
+        let mut apply_out = Vec::new();
+        apply_cmd
+            .run_with_io(|| client_for(&server), &mut apply_reader, &mut apply_out)
+            .await
+            .unwrap();
+        let apply_text = String::from_utf8(apply_out).unwrap();
+        assert!(
+            apply_text.contains(
+                "[update] index.md -> 10 \"Renamed Root\" (was: \"Original Root\"; upload: new.png; update attachment: upd.png)"
+            ),
+            "{apply_text}"
+        );
+        assert!(
+            apply_text.contains("[update] plain.md -> 11 \"Plain\"\n"),
+            "{apply_text}"
+        );
+        assert!(
+            apply_text
+                .contains("[create] fresh.md -> \"Fresh Child\" (parent 10, upload: new.png)"),
+            "{apply_text}"
+        );
+        assert!(
+            apply_text.contains("Done. Created: 1, Updated: 2, Unchanged: 1"),
+            "{apply_text}"
+        );
+
+        // Also cover `print_applied_progress` when `notes` is empty (`version: None`, no attachments):
+        print_applied_progress(&AppliedPage {
+            path: "plain.md".to_string(),
+            page_id: "11".to_string(),
+            title: "Plain".to_string(),
+            outcome: "unchanged",
+            version: None,
+            attachments_uploaded: Vec::new(),
+            attachments_updated: Vec::new(),
+        });
     }
 }

@@ -2101,7 +2101,9 @@ async fn plan_connected_existing_page(
         ));
     }
 
-    // Optimistic version / live-doc digest check.
+    // Optimistic version / live-doc digest check. Warnings about overwriting
+    // a newer version or live doc apply only when the page is actually updated.
+    let mut version_warnings = Vec::new();
     check_existing_version(
         &page,
         &page_id,
@@ -2110,7 +2112,7 @@ async fn plan_connected_existing_page(
         current_version,
         live_doc,
         options,
-        warnings,
+        &mut version_warnings,
     )?;
 
     // Plan attachments on `page_id` when local images are referenced.
@@ -2176,6 +2178,7 @@ async fn plan_connected_existing_page(
         return Ok(());
     }
 
+    warnings.extend(version_warnings);
     if let Some(draft_msg_warn) =
         draft_message_warning(options.version_message.as_deref(), &current)
     {
@@ -2912,7 +2915,11 @@ where
             && page
                 .stored_body
                 .as_ref()
-                .is_some_and(|stored| same_body(&final_adf, stored));
+                .filter(|v| !v.is_null())
+                .is_some_and(|stored| {
+                    let normalized = normalize_stored_for_push(stored, &final_adf, &instance_url);
+                    same_body(&final_adf, &normalized)
+                });
 
         let final_version = if skip_body_put {
             page.base_version
@@ -3510,16 +3517,16 @@ mod tests {
         write_file_in(dir.path(), "sub/index.md", "Plain body.\n");
 
         let mut opts = default_options(dir.path());
-        opts.title_prefix = Some("i451-".to_string());
+        opts.title_prefix = Some("Draft: ".to_string());
         let plan = plan_push(None, opts).await.unwrap();
 
         let by_path: BTreeMap<&str, &PlannedPage> =
             plan.pages.iter().map(|p| (p.path.as_str(), p)).collect();
-        assert_eq!(by_path["fm.md"].title, "i451-Explicit Title");
+        assert_eq!(by_path["fm.md"].title, "Draft: Explicit Title");
         assert_eq!(by_path["fm.md"].status, "draft");
-        assert_eq!(by_path["h1.md"].title, "i451-Heading One code");
-        assert_eq!(by_path["my-guide.md"].title, "i451-my-guide");
-        assert_eq!(by_path["sub/index.md"].title, "i451-sub");
+        assert_eq!(by_path["h1.md"].title, "Draft: Heading One code");
+        assert_eq!(by_path["my-guide.md"].title, "Draft: my-guide");
+        assert_eq!(by_path["sub/index.md"].title, "Draft: sub");
 
         // Verify `fm.md` kept its `# Body H1` while `h1.md` stripped its H1:
         let fm_internal = plan
@@ -4558,5 +4565,1355 @@ mod tests {
         let partial = read_manifest(dir.path()).unwrap();
         assert_eq!(partial.len(), 1);
         assert_eq!(partial["1001"].path, "a.md");
+    }
+
+    #[tokio::test]
+    async fn unchanged_page_skips_write_only_version_and_live_doc_warnings() {
+        let server = MockServer::start().await;
+        mount_space(&server, "ENG", "100").await;
+        mount_free_titles(&server, "100").await;
+        let api = test_api(&server);
+
+        let mut same_adf = markdown_to_adf("Unchanged content.\n").unwrap();
+        fill_missing_local_ids(&mut same_adf);
+
+        // 1. Stale manifest version (1 vs remote 3) under `--ignore-version` on an
+        //    unchanged page must NOT warn about overwriting version 3:
+        mount_existing_page(
+            &server,
+            "500",
+            "100",
+            "Stable",
+            "current",
+            3,
+            None,
+            serde_json::to_value(&same_adf).unwrap(),
+        )
+        .await;
+
+        let dir = TempDir::new().unwrap();
+        write_file_in(dir.path(), "index.md", "# Stable\n\nUnchanged content.\n");
+        write_manifest(
+            dir.path(),
+            &BTreeMap::from([(
+                "500".to_string(),
+                PushManifestEntry {
+                    title: "Stable".to_string(),
+                    path: "index.md".to_string(),
+                    parent_id: None,
+                    root: None,
+                    space_key: Some("ENG".to_string()),
+                    version: Some(1),
+                    attachments: BTreeMap::new(),
+                },
+            )]),
+        )
+        .unwrap();
+
+        let mut opts = default_options(dir.path());
+        opts.ignore_version = true;
+        let plan = plan_push(Some(&api), opts).await.unwrap();
+        assert_eq!(plan.counts.unchanged, 1);
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+
+        // 2. Live doc without `digest` (and manifest `version: None`, frontmatter `version: 2`)
+        //    emits NO warning when unchanged, and DOES warn when updated:
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/501"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "501",
+                "title": "Live Page",
+                "status": "current",
+                "subtype": "live",
+                "spaceId": "100",
+                "version": { "number": 2 },
+                "body": {
+                    "atlas_doc_format": {
+                        "value": serde_json::to_string(&same_adf).unwrap()
+                    }
+                }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/501/inline-comments"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"results": []})))
+            .mount(&server)
+            .await;
+
+        let live_dir = TempDir::new().unwrap();
+        write_manifest(
+            live_dir.path(),
+            &BTreeMap::from([(
+                "501".to_string(),
+                PushManifestEntry {
+                    title: "Live Page".to_string(),
+                    path: "index.md".to_string(),
+                    parent_id: None,
+                    root: None,
+                    space_key: Some("ENG".to_string()),
+                    version: None,
+                    attachments: BTreeMap::new(),
+                },
+            )]),
+        )
+        .unwrap();
+
+        // 2a. Unchanged live doc without `digest` -> no warning:
+        write_file_in(
+            live_dir.path(),
+            "index.md",
+            "---\nversion: 2\n---\n# Live Page\n\nUnchanged content.\n",
+        );
+        let unchanged_live = plan_push(Some(&api), default_options(live_dir.path()))
+            .await
+            .unwrap();
+        assert_eq!(unchanged_live.counts.unchanged, 1);
+        assert!(
+            unchanged_live.warnings.is_empty(),
+            "{:?}",
+            unchanged_live.warnings
+        );
+
+        // 2b. Unchanged live doc with stale `digest` under `--ignore-version` -> no warning:
+        write_file_in(
+            live_dir.path(),
+            "index.md",
+            "---\ndigest: stale-digest\n---\n# Live Page\n\nUnchanged content.\n",
+        );
+        let mut ignore_live = default_options(live_dir.path());
+        ignore_live.ignore_version = true;
+        let unchanged_stale_digest = plan_push(Some(&api), ignore_live).await.unwrap();
+        assert_eq!(unchanged_stale_digest.counts.unchanged, 1);
+        assert!(
+            unchanged_stale_digest.warnings.is_empty(),
+            "{:?}",
+            unchanged_stale_digest.warnings
+        );
+
+        // 2c. Modified live doc without `digest` -> emits `"live doc without a digest"` warning:
+        write_file_in(
+            live_dir.path(),
+            "index.md",
+            "---\nversion: 2\n---\n# Live Page\n\nUpdated live content.\n",
+        );
+        let updated_live = plan_push(Some(&api), default_options(live_dir.path()))
+            .await
+            .unwrap();
+        assert_eq!(updated_live.counts.updated, 1);
+        assert!(
+            updated_live
+                .warnings
+                .iter()
+                .any(|w| w.contains("live doc without a `digest`")),
+            "{:?}",
+            updated_live.warnings
+        );
+    }
+
+    #[tokio::test]
+    async fn skip_body_put_normalizes_stored_body_when_only_attachment_bytes_change() {
+        let server = MockServer::start().await;
+        mount_space(&server, "ENG", "100").await;
+        mount_free_titles(&server, "100").await;
+        let api = test_api(&server);
+
+        let dir = TempDir::new().unwrap();
+        write_file_in(dir.path(), "keep.png", TINY_PNG);
+        write_file_in(dir.path(), "change.png", TINY_PNG);
+        write_file_in(
+            dir.path(),
+            "index.md",
+            "# Root\n\nSee [Child](child.md#sec).\n\n![Keep](keep.png)\n\n![Change](change.png)\n",
+        );
+        write_file_in(
+            dir.path(),
+            "child.md",
+            "# Child\n\n## Sec\n\n![Keep](keep.png)\n",
+        );
+
+        let keep_sha = sha256_file(&dir.path().join("keep.png")).unwrap();
+        let fid_keep = "11111111-1111-1111-1111-111111111111";
+        let fid_change = "22222222-2222-2222-2222-222222222222";
+        let fid_child = "33333333-3333-3333-3333-333333333333";
+
+        // Build the ADF `fill_missing_local_ids` would have written on initial push,
+        // then mutate it the way Confluence Cloud does on save (inserting `/Child`
+        // before `#sec` and populating `width`/`widthType`/`height` on `file` media):
+        let mut base_root = markdown_to_adf(&format!(
+            "See [Child]({}/wiki/spaces/ENG/pages/601#sec).\n\n![Keep](){{id={fid_keep} collection=contentId-600}}\n\n![Change](){{id={fid_change} collection=contentId-600}}\n",
+            server.uri()
+        ))
+        .unwrap();
+        fill_missing_local_ids(&mut base_root);
+        let mut stored_root: Value = serde_json::from_str(
+            &serde_json::to_string(&base_root)
+                .unwrap()
+                .replace("/pages/601#sec", "/pages/601/Child#sec"),
+        )
+        .unwrap();
+        for idx in [1usize, 2usize] {
+            stored_root["content"][idx]["attrs"]["width"] = json!(680);
+            stored_root["content"][idx]["attrs"]["widthType"] = json!("pixel");
+            stored_root["content"][idx]["content"][0]["attrs"]["width"] = json!(1);
+            stored_root["content"][idx]["content"][0]["attrs"]["height"] = json!(1);
+        }
+
+        let mut base_child = markdown_to_adf(&format!(
+            "## Sec\n\n![Keep](){{id={fid_child} collection=contentId-601}}\n"
+        ))
+        .unwrap();
+        fill_missing_local_ids(&mut base_child);
+        let mut stored_child = serde_json::to_value(&base_child).unwrap();
+        stored_child["content"][1]["attrs"]["width"] = json!(680);
+        stored_child["content"][1]["attrs"]["widthType"] = json!("pixel");
+        stored_child["content"][1]["content"][0]["attrs"]["width"] = json!(1);
+        stored_child["content"][1]["content"][0]["attrs"]["height"] = json!(1);
+
+        mount_existing_page(
+            &server,
+            "600",
+            "100",
+            "Root",
+            "current",
+            2,
+            None,
+            stored_root,
+        )
+        .await;
+        mount_existing_page(
+            &server,
+            "601",
+            "100",
+            "Child",
+            "current",
+            4,
+            Some("600"),
+            stored_child,
+        )
+        .await;
+
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/600/attachments"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "results": [
+                    { "id": "att-keep", "title": "keep.png", "fileId": fid_keep, "version": { "number": 1 } },
+                    { "id": "att-change", "title": "change.png", "fileId": fid_change, "version": { "number": 1 } }
+                ]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/attachments/att-change"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "att-change",
+                "title": "change.png",
+                "fileId": fid_change,
+                "pageId": "600",
+                "status": "current",
+                "version": { "number": 1 }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/601/attachments"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "results": [
+                    { "id": "att-child", "title": "keep.png", "fileId": fid_child, "version": { "number": 1 } }
+                ]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(
+                "/wiki/rest/api/content/600/child/attachment/att-change/data",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "att-change",
+                "title": "change.png",
+                "extensions": { "fileId": fid_change },
+                "version": { "number": 2 }
+            })))
+            .mount(&server)
+            .await;
+
+        write_manifest(
+            dir.path(),
+            &BTreeMap::from([
+                (
+                    "600".to_string(),
+                    PushManifestEntry {
+                        title: "Root".to_string(),
+                        path: "index.md".to_string(),
+                        parent_id: None,
+                        root: None,
+                        space_key: Some("ENG".to_string()),
+                        version: Some(2),
+                        attachments: BTreeMap::from([
+                            (
+                                "keep.png".to_string(),
+                                ManifestAttachment {
+                                    id: "att-keep".to_string(),
+                                    file_id: Some(fid_keep.to_string()),
+                                    sha256: keep_sha.clone(),
+                                },
+                            ),
+                            (
+                                "change.png".to_string(),
+                                ManifestAttachment {
+                                    id: "att-change".to_string(),
+                                    file_id: Some(fid_change.to_string()),
+                                    sha256: "sha256:old-bytes".to_string(),
+                                },
+                            ),
+                        ]),
+                    },
+                ),
+                (
+                    "601".to_string(),
+                    PushManifestEntry {
+                        title: "Child".to_string(),
+                        path: "child.md".to_string(),
+                        parent_id: Some("600".to_string()),
+                        root: None,
+                        space_key: Some("ENG".to_string()),
+                        version: Some(4),
+                        attachments: BTreeMap::from([(
+                            "keep.png".to_string(),
+                            ManifestAttachment {
+                                id: "att-child".to_string(),
+                                file_id: Some(fid_child.to_string()),
+                                sha256: keep_sha.clone(),
+                            },
+                        )]),
+                    },
+                ),
+            ]),
+        )
+        .unwrap();
+
+        let plan = plan_push(Some(&api), default_options(dir.path()))
+            .await
+            .unwrap();
+        assert_eq!(plan.counts.updated, 1);
+        assert_eq!(plan.counts.unchanged, 1);
+        let report = apply_push(&api, plan, |_| {}).await.unwrap();
+        assert_eq!(report.counts.updated, 1);
+        assert_eq!(report.counts.unchanged, 1);
+        assert_eq!(report.counts.attachments_updated, 1);
+        // No PUT /wiki/api/v2/pages/600 was sent because `skip_body_put` normalized
+        // `stored_body` and saw the body was identical under the same `fileId`:
+        assert!(server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| r.method.as_str() != "PUT"));
+        assert_eq!(report.pages[0].version, Some(2));
+        let saved = read_manifest(dir.path()).unwrap();
+        assert_eq!(saved["600"].attachments["keep.png"].sha256, keep_sha);
+        assert_eq!(
+            saved["600"].attachments["change.png"].sha256,
+            sha256_file(&dir.path().join("change.png")).unwrap()
+        );
+        assert_eq!(saved["601"].attachments["keep.png"].id, "att-child");
+    }
+
+    #[test]
+    fn normalize_stored_for_push_handles_sized_duplicate_media_and_all_link_shapes() {
+        let base = "https://site.test";
+        let fid_unsized = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+        let fid_mixed = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+
+        let written: AdfDocument = serde_json::from_value(json!({
+            "version": 1,
+            "type": "doc",
+            "content": [
+                {
+                    "type": "paragraph",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": "plain",
+                            "marks": [{
+                                "type": "link",
+                                "attrs": { "href": "https://site.test/wiki/spaces/ENG/pages/1002" }
+                            }]
+                        },
+                        {
+                            "type": "text",
+                            "text": "frag",
+                            "marks": [{
+                                "type": "link",
+                                "attrs": { "href": "https://site.test/wiki/spaces/ENG/pages/1002#intro" }
+                            }]
+                        }
+                    ]
+                },
+                {
+                    "type": "mediaSingle",
+                    "attrs": { "layout": "center" },
+                    "content": [{
+                        "type": "media",
+                        "attrs": { "type": "file", "id": fid_unsized, "collection": "contentId-1" }
+                    }]
+                },
+                {
+                    "type": "mediaSingle",
+                    "attrs": { "layout": "center" },
+                    "content": [{
+                        "type": "media",
+                        "attrs": { "type": "file", "id": fid_mixed, "collection": "contentId-1" }
+                    }]
+                },
+                {
+                    "type": "mediaSingle",
+                    "attrs": { "layout": "center", "width": 50, "widthType": "percentage" },
+                    "content": [{
+                        "type": "media",
+                        "attrs": { "type": "file", "id": fid_mixed, "collection": "contentId-1", "width": 100, "height": 80 }
+                    }]
+                }
+            ]
+        }))
+        .unwrap();
+
+        let stored = json!({
+            "version": 1,
+            "type": "doc",
+            "extra_array": [1, "str"],
+            "content": [
+                {
+                    "type": "paragraph",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": "plain",
+                            "marks": [{
+                                "type": "link",
+                                "attrs": { "href": "https://site.test/wiki/spaces/ENG/pages/1002/Target+Slug" }
+                            }]
+                        },
+                        {
+                            "type": "text",
+                            "text": "frag",
+                            "marks": [{
+                                "type": "link",
+                                "attrs": { "href": "https://site.test/wiki/spaces/ENG/pages/1002/Target+Slug#intro" }
+                            }]
+                        },
+                        {
+                            "type": "text",
+                            "text": "unmatched",
+                            "marks": [
+                                { "type": "link", "attrs": { "href": "https://other.test/wiki/spaces/ENG/pages/1002/Slug" } },
+                                { "type": "link", "attrs": { "href": "https://site.test/wiki/spaces//pages/1002/Slug" } },
+                                { "type": "link", "attrs": { "href": "https://site.test/wiki/spaces/ENG/pages/notnum/Slug" } },
+                                { "type": "link", "attrs": { "href": "https://site.test/wiki/spaces/ENG/pages/9999/Slug" } }
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "type": "mediaSingle",
+                    "attrs": { "layout": "center", "width": 680, "widthType": "pixel" },
+                    "content": [{
+                        "type": "media",
+                        "attrs": { "type": "file", "id": fid_unsized, "collection": "contentId-1", "width": 10, "height": 20 }
+                    }]
+                },
+                {
+                    "type": "mediaSingle",
+                    "attrs": { "layout": "center", "width": 50, "widthType": "percentage" },
+                    "content": [{
+                        "type": "media",
+                        "attrs": { "type": "file", "id": fid_mixed, "collection": "contentId-1", "width": 100, "height": 80 }
+                    }]
+                }
+            ]
+        });
+
+        let out = normalize_stored_for_push(&stored, &written, "https://site.test/");
+        let links = &out["content"][0]["content"];
+        assert_eq!(
+            links[0]["marks"][0]["attrs"]["href"],
+            format!("{base}/wiki/spaces/ENG/pages/1002")
+        );
+        assert_eq!(
+            links[1]["marks"][0]["attrs"]["href"],
+            format!("{base}/wiki/spaces/ENG/pages/1002#intro")
+        );
+        assert_eq!(
+            links[2]["marks"][0]["attrs"]["href"],
+            "https://other.test/wiki/spaces/ENG/pages/1002/Slug"
+        );
+        assert_eq!(
+            links[2]["marks"][1]["attrs"]["href"],
+            "https://site.test/wiki/spaces//pages/1002/Slug"
+        );
+        assert_eq!(
+            links[2]["marks"][2]["attrs"]["href"],
+            "https://site.test/wiki/spaces/ENG/pages/notnum/Slug"
+        );
+        assert_eq!(
+            links[2]["marks"][3]["attrs"]["href"],
+            "https://site.test/wiki/spaces/ENG/pages/9999/Slug"
+        );
+
+        // `fid_unsized` stripped server-assigned dimensions:
+        assert!(out["content"][1]["attrs"].get("width").is_none());
+        assert!(out["content"][1]["content"][0]["attrs"]
+            .get("width")
+            .is_none());
+        assert!(out["content"][1]["content"][0]["attrs"]
+            .get("height")
+            .is_none());
+        // `fid_mixed` kept explicit dimensions because one occurrence in `written` was sized:
+        assert_eq!(out["content"][2]["attrs"]["width"], 50);
+        assert_eq!(out["content"][2]["content"][0]["attrs"]["width"], 100);
+        assert_eq!(out["content"][2]["content"][0]["attrs"]["height"], 80);
+    }
+
+    #[tokio::test]
+    async fn offline_existing_page_and_connected_edge_cases_cover_parents_renames_and_drafts() {
+        // 1. Offline existing page with all 3 attachment states (upload, update, unchanged
+        //    without `file_id`) + `unlink_media: true` warning + frontmatter `parent_id`:
+        let offline_dir = TempDir::new().unwrap();
+        write_file_in(offline_dir.path(), "new.png", TINY_PNG);
+        write_file_in(offline_dir.path(), "chg.png", TINY_PNG);
+        write_file_in(offline_dir.path(), "same.png", TINY_PNG);
+        let same_sha = sha256_file(&offline_dir.path().join("same.png")).unwrap();
+        write_file_in(
+            offline_dir.path(),
+            "index.md",
+            "---\nparent_id: \"555\"\n---\n# New Offline Title\n\n![New](new.png)\n\n![Chg](chg.png)\n\n![Same](same.png)\n\n![broken](){id=UNKNOWN_MEDIA_ID collection=\"\"}\n",
+        );
+        write_file_in(
+            offline_dir.path(),
+            "top_new.md",
+            "---\nparent_id: \"555\"\n---\n# Brand New With FM Parent\n\nBody.\n",
+        );
+        // Put ONLY `top_new.md` as root-free when testing frontmatter `parent_id`:
+        // Here `index.md` is tracked in `manifest.json` so `index.md` gets `parent_id: "555"`:
+        write_manifest(
+            offline_dir.path(),
+            &BTreeMap::from([(
+                "800".to_string(),
+                PushManifestEntry {
+                    title: "Old Offline Title".to_string(),
+                    path: "index.md".to_string(),
+                    parent_id: None,
+                    root: None,
+                    space_key: Some("ENG".to_string()),
+                    version: Some(4),
+                    attachments: BTreeMap::from([
+                        (
+                            "chg.png".to_string(),
+                            ManifestAttachment {
+                                id: "att-chg".to_string(),
+                                file_id: None,
+                                sha256: "sha256:stale".to_string(),
+                            },
+                        ),
+                        (
+                            "same.png".to_string(),
+                            ManifestAttachment {
+                                id: "att-same".to_string(),
+                                file_id: None,
+                                sha256: same_sha,
+                            },
+                        ),
+                    ]),
+                },
+            )]),
+        )
+        .unwrap();
+
+        let mut off_opts = default_options(offline_dir.path());
+        off_opts.unlink_media = true;
+        let off_plan = plan_push(None, off_opts).await.unwrap();
+        assert_eq!(off_plan.counts.updated, 1);
+        assert_eq!(off_plan.counts.created, 1);
+        assert_eq!(off_plan.counts.attachments_uploaded, 1);
+        assert_eq!(off_plan.counts.attachments_updated, 1);
+        assert_eq!(
+            off_plan.pages[0].parent,
+            PlannedParent::Existing {
+                id: "555".to_string()
+            }
+        );
+        assert!(
+            off_plan.warnings.iter().any(|w| w.contains("attachment")),
+            "{:?}",
+            off_plan.warnings
+        );
+
+        // 2. Connected checks:
+        //    - New top-level page with frontmatter `parent_id: "555"` calls `check_parent`
+        //    - Existing draft child page under a brand-new `index.md` parent emits both
+        //      `PlannedParent::NewPage` warning and `draft_message_warning`
+        //    - Existing page gaining a brand-new local image (`ImagePlan::Upload` in
+        //      `plan_existing_page_images`)
+        //    - Attribute-only ADF difference (`@@ ADF attributes/media updated @@`)
+        //    - Renaming a `Current` page checks `title_holder` (allowed if holder in
+        //      `pushed_id_set`, refused if external)
+        let server = MockServer::start().await;
+        mount_space(&server, "ENG", "100").await;
+        let api = test_api(&server);
+
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/555"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "555",
+                "title": "FM Parent",
+                "status": "current",
+                "spaceId": "100"
+            })))
+            .mount(&server)
+            .await;
+
+        let conn_dir = TempDir::new().unwrap();
+        write_file_in(conn_dir.path(), "added.png", TINY_PNG);
+        write_file_in(
+            conn_dir.path(),
+            "index.md",
+            "---\nparent_id: \"555\"\n---\n# Brand New Root\n\nBody.\n",
+        );
+        write_file_in(
+            conn_dir.path(),
+            "sub/index.md",
+            "# Existing Draft Child\n\nEdited draft.\n\n![Added](../added.png)\n",
+        );
+        write_file_in(conn_dir.path(), "attr.md", "# Attr Page\n\nHello.\n");
+        write_file_in(conn_dir.path(), "rename_a.md", "# Swapped Title\n\nBody.\n");
+        write_file_in(conn_dir.path(), "rename_b.md", "# Fresh B Title\n\nBody.\n");
+
+        mount_existing_page(
+            &server,
+            "810",
+            "100",
+            "Existing Draft Child",
+            "draft",
+            1,
+            None,
+            json!({"version": 1, "type": "doc", "content": []}),
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/810/attachments"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"results": []})))
+            .mount(&server)
+            .await;
+
+        // `attr.md` has stored ADF with an extra custom attr on `paragraph` so `same_body`
+        // is `false` while JFM renders identical `"Hello.\n"` -> empty `jfm_diff` fallback!
+        mount_existing_page(
+            &server,
+            "815",
+            "100",
+            "Attr Page",
+            "current",
+            1,
+            None,
+            json!({
+                "version": 1,
+                "type": "doc",
+                "content": [{
+                    "type": "paragraph",
+                    "attrs": { "extraAttr": 1 },
+                    "content": [{ "type": "text", "text": "Hello." }]
+                }]
+            }),
+        )
+        .await;
+        mount_existing_page(
+            &server,
+            "820",
+            "100",
+            "Old A Title",
+            "current",
+            1,
+            None,
+            json!({"version": 1, "type": "doc", "content": []}),
+        )
+        .await;
+        mount_existing_page(
+            &server,
+            "821",
+            "100",
+            "Swapped Title",
+            "current",
+            1,
+            None,
+            json!({"version": 1, "type": "doc", "content": []}),
+        )
+        .await;
+
+        // `Swapped Title` is currently held by `821` (which IS in `pushed_id_set`), while
+        // other titles are free:
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/spaces/100/pages"))
+            .and(query_param("title", "Swapped Title"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "results": [{ "id": "821", "title": "Swapped Title", "status": "current" }]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/spaces/100/pages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"results": []})))
+            .mount(&server)
+            .await;
+
+        write_manifest(
+            conn_dir.path(),
+            &BTreeMap::from([
+                (
+                    "810".to_string(),
+                    PushManifestEntry {
+                        title: "Existing Draft Child".to_string(),
+                        path: "sub/index.md".to_string(),
+                        parent_id: None,
+                        root: None,
+                        space_key: Some("ENG".to_string()),
+                        version: Some(1),
+                        attachments: BTreeMap::new(),
+                    },
+                ),
+                (
+                    "815".to_string(),
+                    PushManifestEntry {
+                        title: "Attr Page".to_string(),
+                        path: "attr.md".to_string(),
+                        parent_id: None,
+                        root: None,
+                        space_key: Some("ENG".to_string()),
+                        version: Some(1),
+                        attachments: BTreeMap::new(),
+                    },
+                ),
+                (
+                    "820".to_string(),
+                    PushManifestEntry {
+                        title: "Old A Title".to_string(),
+                        path: "rename_a.md".to_string(),
+                        parent_id: None,
+                        root: None,
+                        space_key: Some("ENG".to_string()),
+                        version: Some(1),
+                        attachments: BTreeMap::new(),
+                    },
+                ),
+                (
+                    "821".to_string(),
+                    PushManifestEntry {
+                        title: "Swapped Title".to_string(),
+                        path: "rename_b.md".to_string(),
+                        parent_id: None,
+                        root: None,
+                        space_key: Some("ENG".to_string()),
+                        version: Some(1),
+                        attachments: BTreeMap::new(),
+                    },
+                ),
+            ]),
+        )
+        .unwrap();
+
+        let mut conn_opts = default_options(conn_dir.path());
+        conn_opts.version_message = Some("sync note".to_string());
+        let plan = plan_push(Some(&api), conn_opts).await.unwrap();
+        assert_eq!(plan.counts.created, 1);
+        assert_eq!(plan.counts.updated, 4);
+        assert_eq!(plan.counts.attachments_uploaded, 1);
+        assert!(
+            plan.warnings
+                .iter()
+                .any(|w| w.contains("not moved under new parent \"index.md\"")),
+            "{:?}",
+            plan.warnings
+        );
+        assert!(
+            plan.warnings
+                .iter()
+                .any(|w| w.contains("version message") || w.contains("draft")),
+            "{:?}",
+            plan.warnings
+        );
+        let attr_page = plan.pages.iter().find(|p| p.path == "attr.md").unwrap();
+        match &attr_page.action {
+            PlannedPageAction::Update { diff, .. } => {
+                assert_eq!(
+                    diff.as_deref(),
+                    Some("@@ ADF attributes/media updated @@\n")
+                );
+            }
+            other => panic!("expected Update, got {other:?}"),
+        }
+
+        // Now verify renaming an existing `Current` page to a title held by an EXTERNAL
+        // page `999` is refused:
+        let collide_server = MockServer::start().await;
+        mount_space(&collide_server, "ENG", "100").await;
+        mount_existing_page(
+            &collide_server,
+            "820",
+            "100",
+            "Old A Title",
+            "current",
+            1,
+            None,
+            json!({"version": 1, "type": "doc", "content": []}),
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/spaces/100/pages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "results": [{ "id": "999", "title": "Taken Externally", "status": "current" }]
+            })))
+            .mount(&collide_server)
+            .await;
+
+        let collide_dir = TempDir::new().unwrap();
+        write_file_in(collide_dir.path(), "index.md", "# Taken Externally\n");
+        write_manifest(
+            collide_dir.path(),
+            &BTreeMap::from([(
+                "820".to_string(),
+                PushManifestEntry {
+                    title: "Old A Title".to_string(),
+                    path: "index.md".to_string(),
+                    parent_id: None,
+                    root: None,
+                    space_key: Some("ENG".to_string()),
+                    version: Some(1),
+                    attachments: BTreeMap::new(),
+                },
+            )]),
+        )
+        .unwrap();
+        let collide_err = plan_push(
+            Some(&test_api(&collide_server)),
+            default_options(collide_dir.path()),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{collide_err:#}").contains("999"),
+            "{collide_err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn mid_push_errors_and_pass2_cancellations_persist_partial_manifest() {
+        // 1. Pass 1 second-page POST failure saves first created page in `manifest.json`:
+        {
+            let server = MockServer::start().await;
+            mount_space(&server, "ENG", "100").await;
+            mount_free_titles(&server, "100").await;
+            let api = test_api(&server);
+
+            let calls = Arc::new(AtomicUsize::new(0));
+            struct FailSecondPost(Arc<AtomicUsize>);
+            impl Respond for FailSecondPost {
+                fn respond(&self, _req: &Request) -> ResponseTemplate {
+                    if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                        ResponseTemplate::new(200).set_body_json(json!({
+                            "id": "901",
+                            "title": "A",
+                            "status": "current",
+                            "spaceId": "100",
+                            "version": { "number": 1 }
+                        }))
+                    } else {
+                        ResponseTemplate::new(500).set_body_string("boom")
+                    }
+                }
+            }
+            Mock::given(method("POST"))
+                .and(path("/wiki/api/v2/pages"))
+                .respond_with(FailSecondPost(calls))
+                .mount(&server)
+                .await;
+
+            let dir = TempDir::new().unwrap();
+            write_file_in(dir.path(), "a.md", "# A\n\nFirst.\n");
+            write_file_in(dir.path(), "b.md", "# B\n\nSecond.\n");
+            let plan = plan_push(Some(&api), default_options(dir.path()))
+                .await
+                .unwrap();
+            let err = apply_push(&api, plan, |_| {}).await.unwrap_err();
+            assert!(format!("{err:#}").contains("creating b.md"), "{err:#}");
+            let saved = read_manifest(dir.path()).unwrap();
+            assert_eq!(saved["901"].path, "a.md");
+        }
+
+        // 2. Pass 2 attachment upload error after Pass 1 created page saves `manifest.json`:
+        {
+            let server = MockServer::start().await;
+            mount_space(&server, "ENG", "100").await;
+            mount_free_titles(&server, "100").await;
+            let api = test_api(&server);
+
+            Mock::given(method("POST"))
+                .and(path("/wiki/api/v2/pages"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "id": "902",
+                    "title": "Img Page",
+                    "status": "current",
+                    "spaceId": "100",
+                    "version": { "number": 1 }
+                })))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/wiki/api/v2/pages/902/attachments"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"results": []})))
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/wiki/rest/api/content/902/child/attachment"))
+                .respond_with(ResponseTemplate::new(500).set_body_string("upload failed"))
+                .mount(&server)
+                .await;
+
+            let dir = TempDir::new().unwrap();
+            write_file_in(dir.path(), "pic.png", TINY_PNG);
+            write_file_in(dir.path(), "index.md", "# Img Page\n\n![Pic](pic.png)\n");
+            let plan = plan_push(Some(&api), default_options(dir.path()))
+                .await
+                .unwrap();
+            let err = apply_push(&api, plan, |_| {}).await.unwrap_err();
+            assert!(
+                format!("{err:#}").contains("uploading attachment \"pic.png\" to page 902"),
+                "{err:#}"
+            );
+            let saved = read_manifest(dir.path()).unwrap();
+            assert_eq!(saved["902"].path, "index.md");
+        }
+
+        // 3. Pass 2 page PUT error + Pass 2 cancellation right after attachment upload save
+        //    both the page AND the uploaded attachment in `manifest.json`:
+        {
+            let server = MockServer::start().await;
+            mount_space(&server, "ENG", "100").await;
+            mount_free_titles(&server, "100").await;
+            let api = test_api(&server);
+
+            Mock::given(method("POST"))
+                .and(path("/wiki/api/v2/pages"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "id": "903",
+                    "title": "Put Fail",
+                    "status": "current",
+                    "spaceId": "100",
+                    "version": { "number": 1 }
+                })))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/wiki/api/v2/pages/903/attachments"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"results": []})))
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/wiki/rest/api/content/903/child/attachment"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "results": [{
+                        "id": "att-903",
+                        "title": "pic.png",
+                        "extensions": { "fileId": "55555555-5555-5555-5555-555555555555" },
+                        "version": { "number": 1 }
+                    }]
+                })))
+                .mount(&server)
+                .await;
+            Mock::given(method("PUT"))
+                .and(path("/wiki/api/v2/pages/903"))
+                .respond_with(ResponseTemplate::new(500).set_body_string("put failed"))
+                .mount(&server)
+                .await;
+
+            let dir = TempDir::new().unwrap();
+            write_file_in(dir.path(), "pic.png", TINY_PNG);
+            write_file_in(dir.path(), "index.md", "# Put Fail\n\n![Pic](pic.png)\n");
+            let plan = plan_push(Some(&api), default_options(dir.path()))
+                .await
+                .unwrap();
+            let err = apply_push(&api, plan, |_| {}).await.unwrap_err();
+            assert!(format!("{err:#}").contains("updating page 903"), "{err:#}");
+            let saved = read_manifest(dir.path()).unwrap();
+            assert_eq!(saved["903"].attachments["pic.png"].id, "att-903");
+        }
+
+        // 4. Pass 2 cancellation:
+        //    (a) After updating existing page 910, right before page 911 uploads its attachment
+        //        -> hits pre-upload cancel check AND formats `Updated: 910` in `cancelled_summary`!
+        //    (b) Right after attachment upload responds (before page PUT) -> hits post-upload
+        //        cancel check!
+        {
+            let server = MockServer::start().await;
+            mount_space(&server, "ENG", "100").await;
+            mount_free_titles(&server, "100").await;
+            let api = test_api(&server);
+
+            mount_existing_page(
+                &server,
+                "910",
+                "100",
+                "First Existing",
+                "current",
+                1,
+                None,
+                json!({"version": 1, "type": "doc", "content": []}),
+            )
+            .await;
+            mount_existing_page(
+                &server,
+                "911",
+                "100",
+                "Second Existing",
+                "current",
+                1,
+                None,
+                json!({"version": 1, "type": "doc", "content": []}),
+            )
+            .await;
+            Mock::given(method("GET"))
+                .and(path("/wiki/api/v2/pages/911/attachments"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"results": []})))
+                .mount(&server)
+                .await;
+
+            let token = CancellationToken::new();
+            let cancel_after_910 = crate::atlassian::interrupt::test_support::CancelOnRequest {
+                token: token.clone(),
+                response: ResponseTemplate::new(200).set_body_json(json!({
+                    "id": "910",
+                    "title": "First Existing",
+                    "status": "current",
+                    "spaceId": "100",
+                    "version": { "number": 2 }
+                })),
+            };
+            Mock::given(method("PUT"))
+                .and(path("/wiki/api/v2/pages/910"))
+                .respond_with(cancel_after_910)
+                .mount(&server)
+                .await;
+
+            let dir = TempDir::new().unwrap();
+            write_file_in(dir.path(), "pic.png", TINY_PNG);
+            write_file_in(dir.path(), "a.md", "# First Existing\n\nEdited A.\n");
+            write_file_in(dir.path(), "b.md", "# Second Existing\n\n![Pic](pic.png)\n");
+            write_manifest(
+                dir.path(),
+                &BTreeMap::from([
+                    (
+                        "910".to_string(),
+                        PushManifestEntry {
+                            title: "First Existing".to_string(),
+                            path: "a.md".to_string(),
+                            parent_id: None,
+                            root: None,
+                            space_key: Some("ENG".to_string()),
+                            version: Some(1),
+                            attachments: BTreeMap::new(),
+                        },
+                    ),
+                    (
+                        "911".to_string(),
+                        PushManifestEntry {
+                            title: "Second Existing".to_string(),
+                            path: "b.md".to_string(),
+                            parent_id: None,
+                            root: None,
+                            space_key: Some("ENG".to_string()),
+                            version: Some(1),
+                            attachments: BTreeMap::new(),
+                        },
+                    ),
+                ]),
+            )
+            .unwrap();
+
+            let plan = plan_push(Some(&api), default_options(dir.path()))
+                .await
+                .unwrap();
+            let err = interrupt::scope(token, apply_push(&api, plan, |_| {}))
+                .await
+                .unwrap_err();
+            let msg = err.to_string();
+            assert!(msg.contains("Created: none. Updated: 910."), "{msg}");
+            assert_eq!(read_manifest(dir.path()).unwrap()["910"].version, Some(2));
+
+            // (b) Cancel right as `911`'s attachment upload responds (before `PUT /pages/911`):
+            let s2 = MockServer::start().await;
+            mount_space(&s2, "ENG", "100").await;
+            mount_free_titles(&s2, "100").await;
+            mount_existing_page(
+                &s2,
+                "911",
+                "100",
+                "Second Existing",
+                "current",
+                1,
+                None,
+                json!({"version": 1, "type": "doc", "content": []}),
+            )
+            .await;
+            Mock::given(method("GET"))
+                .and(path("/wiki/api/v2/pages/911/attachments"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"results": []})))
+                .mount(&s2)
+                .await;
+            let token2 = CancellationToken::new();
+            Mock::given(method("POST"))
+                .and(path("/wiki/rest/api/content/911/child/attachment"))
+                .respond_with(crate::atlassian::interrupt::test_support::CancelOnRequest {
+                    token: token2.clone(),
+                    response: ResponseTemplate::new(200).set_body_json(json!({
+                        "results": [{
+                            "id": "att-911",
+                            "title": "pic.png",
+                            "extensions": { "fileId": "66666666-6666-6666-6666-666666666666" },
+                            "version": { "number": 1 }
+                        }]
+                    })),
+                })
+                .mount(&s2)
+                .await;
+
+            let dir2 = TempDir::new().unwrap();
+            write_file_in(dir2.path(), "pic.png", TINY_PNG);
+            write_file_in(
+                dir2.path(),
+                "index.md",
+                "# Second Existing\n\n![Pic](pic.png)\n",
+            );
+            write_manifest(
+                dir2.path(),
+                &BTreeMap::from([(
+                    "911".to_string(),
+                    PushManifestEntry {
+                        title: "Second Existing".to_string(),
+                        path: "index.md".to_string(),
+                        parent_id: None,
+                        root: None,
+                        space_key: Some("ENG".to_string()),
+                        version: Some(1),
+                        attachments: BTreeMap::new(),
+                    },
+                )]),
+            )
+            .unwrap();
+            let api2 = test_api(&s2);
+            let plan2 = plan_push(Some(&api2), default_options(dir2.path()))
+                .await
+                .unwrap();
+            let err2 = interrupt::scope(token2, apply_push(&api2, plan2, |_| {}))
+                .await
+                .unwrap_err();
+            assert!(
+                err2.to_string().contains("records the completed changes"),
+                "{err2:#}"
+            );
+            assert_eq!(
+                read_manifest(dir2.path()).unwrap()["911"].attachments["pic.png"].id,
+                "att-911"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn remaining_title_link_symlink_and_title_only_update_branches() {
+        // 1. `normalize_stored_for_push` handles top-level `Array` and scalar JSON values:
+        let empty_doc = AdfDocument::new();
+        assert_eq!(
+            normalize_stored_for_push(&json!([{"a": 1}, "b"]), &empty_doc, "https://site.test"),
+            json!([{"a": 1}, "b"])
+        );
+        assert_eq!(
+            plain_text_of_nodes(&[
+                AdfNode::text("Heading"),
+                AdfNode::hard_break(),
+                AdfNode::text("Break"),
+            ]),
+            "Heading Break"
+        );
+
+        // 2. Empty image path (`?query`), protocol-relative remote URL (`//...`), root
+        //    `index.md` directory-name fallback, H1 with hard break, duplicate + `./` +
+        //    case-insensitive `.md` link, and two manifest entries sharing `space_key`:
+        let bad_img = TempDir::new().unwrap();
+        write_file_in(bad_img.path(), "index.md", "# T\n\n![x](?only-query)\n");
+        assert!(plan_push(None, default_options(bad_img.path()))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("empty local path"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            // Symlinked local image is refused:
+            let sym_img = TempDir::new().unwrap();
+            write_file_in(sym_img.path(), "real.png", TINY_PNG);
+            symlink(
+                sym_img.path().join("real.png"),
+                sym_img.path().join("link.png"),
+            )
+            .unwrap();
+            write_file_in(sym_img.path(), "index.md", "# T\n\n![s](link.png)\n");
+            assert!(plan_push(None, default_options(sym_img.path()))
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("symbolic link"));
+
+            // Symlinked `sub/index.md` is refused:
+            let sym_sub = TempDir::new().unwrap();
+            write_file_in(sym_sub.path(), "index.md", "# Root\n");
+            write_file_in(sym_sub.path(), "sub/child.md", "# Child\n");
+            symlink(
+                sym_sub.path().join("index.md"),
+                sym_sub.path().join("sub/index.md"),
+            )
+            .unwrap();
+            assert!(plan_push(None, default_options(sym_sub.path()))
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("symbolic link"));
+        }
+
+        // 3. Title-only update (`title_changed && !body_changed` -> `diff: None`), remote
+        //    attachment without `fileId` (`is_unchanged = false`), two manifest entries
+        //    inferring `space_key`, and Pass 1 child with image + backward `.md` link:
+        let server = MockServer::start().await;
+        mount_space(&server, "ENG", "100").await;
+        mount_free_titles(&server, "100").await;
+        let api = test_api(&server);
+
+        let dir = TempDir::new().unwrap();
+        let root_dir = dir.path().join("my-book");
+        fs::create_dir_all(&root_dir).unwrap();
+        write_file_in(&root_dir, "pic.png", TINY_PNG);
+        // Root `index.md` has NO H1 and NO frontmatter title -> falls back to `"my-book"`!
+        write_file_in(
+            &root_dir,
+            "index.md",
+            "Same root text.\n\n![Remote](//cdn.example.com/pic.png)\n",
+        );
+        write_file_in(
+            &root_dir,
+            "second.md",
+            "# Heading Break\n\n[one](./INDEX.MD) and [two](./INDEX.MD).\n\n![Pic](pic.png)\n",
+        );
+        write_file_in(
+            &root_dir,
+            "new_child.md",
+            "# Brand Child\n\nBack to [root](index.md).\n\n![Pic](pic.png)\n",
+        );
+
+        let mut root_adf =
+            markdown_to_adf("Same root text.\n\n![Remote](//cdn.example.com/pic.png)\n").unwrap();
+        fill_missing_local_ids(&mut root_adf);
+        mount_existing_page(
+            &server,
+            "950",
+            "100",
+            "Old Book Title",
+            "current",
+            2,
+            None,
+            serde_json::to_value(&root_adf).unwrap(),
+        )
+        .await;
+        mount_existing_page(
+            &server,
+            "951",
+            "100",
+            "Heading Break",
+            "current",
+            1,
+            Some("950"),
+            json!({"version": 1, "type": "doc", "content": []}),
+        )
+        .await;
+        // Remote attachment on 951 has `fileId: null` and manifest also has `file_id: None`:
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/951/attachments"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "results": [{ "id": "att-951", "title": "pic.png", "version": { "number": 1 } }]
+            })))
+            .mount(&server)
+            .await;
+
+        let pic_sha = sha256_file(&root_dir.join("pic.png")).unwrap();
+        write_manifest(
+            &root_dir,
+            &BTreeMap::from([
+                (
+                    "950".to_string(),
+                    PushManifestEntry {
+                        title: "Old Book Title".to_string(),
+                        path: "index.md".to_string(),
+                        parent_id: None,
+                        root: None,
+                        space_key: Some("ENG".to_string()),
+                        version: Some(2),
+                        attachments: BTreeMap::new(),
+                    },
+                ),
+                (
+                    "951".to_string(),
+                    PushManifestEntry {
+                        title: "Heading Break".to_string(),
+                        path: "second.md".to_string(),
+                        parent_id: Some("950".to_string()),
+                        root: None,
+                        space_key: Some("eng".to_string()),
+                        version: Some(1),
+                        attachments: BTreeMap::from([(
+                            "pic.png".to_string(),
+                            ManifestAttachment {
+                                id: "att-951".to_string(),
+                                file_id: None,
+                                sha256: pic_sha,
+                            },
+                        )]),
+                    },
+                ),
+            ]),
+        )
+        .unwrap();
+
+        let mut opts = default_options(&root_dir);
+        opts.space_key = None;
+        let plan = plan_push(Some(&api), opts).await.unwrap();
+        assert_eq!(plan.pages[0].title, "my-book");
+        match &plan.pages[0].action {
+            PlannedPageAction::Update {
+                body_changed, diff, ..
+            } => {
+                assert!(!body_changed);
+                assert!(diff.is_none());
+            }
+            other => panic!("expected Update, got {other:?}"),
+        }
+        assert_eq!(plan.pages[1].title, "Brand Child");
+        assert_eq!(plan.pages[2].title, "Heading Break");
+        // Verify `initial_create_adf` rewrites backward link to already-known `950`:
+        let child_internal = &plan.internal[1];
+        let create_doc = initial_create_adf(
+            &child_internal.parsed,
+            &server.uri(),
+            "ENG",
+            &[Some("950".to_string()), None, Some("951".to_string())],
+        );
+        assert!(serde_json::to_string(&create_doc)
+            .unwrap()
+            .contains("/wiki/spaces/ENG/pages/950"));
     }
 }
