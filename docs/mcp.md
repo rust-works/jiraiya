@@ -1282,6 +1282,15 @@ is sent.
 `confluence_attachment_upload` only creates attachments. Confluence matches
 names without regard to case, so a name the page already has, in any case, is
 refused before anything is sent: `confluence_attachment_update` adds a version.
+On Cloud its YAML response includes the attachment's media `file_id` UUID (also
+available from `confluence_attachment_list`); to embed an uploaded image in a
+page's JFM body, write
+`![alt](){type=file id=<file_id> collection=contentId-<page_id>}` (or
+`:media-inline[]{id=<file_id> collection=contentId-<page_id>}` for non-image
+files) and apply it with `confluence_write`. When `confluence_write` or
+`confluence_blog_write` runs with `allow_mismatch: true`, it warns if the body
+carries borrowed `annotation` marks or attachment media from another page or
+site.
 On Cloud a page or blog post that is a draft, never published, takes uploads too,
 and `confluence_attachment_download` and `confluence_download` fetch them back.
 The CLI's `confluence attachment upload` and `update` behave the same way.
