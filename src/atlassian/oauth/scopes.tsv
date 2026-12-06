@@ -58,6 +58,7 @@ jira-platform	POST	/rest/api/3/issue	write:jira-work	spec
 jira-platform	POST	/rest/api/3/issue/bulkfetch	read:jira-work	spec
 jira-platform	GET	/rest/api/3/issue/createmeta/{projectIdOrKey}/issuetypes	read:jira-work	spec
 jira-platform	GET	/rest/api/3/issue/createmeta/{projectIdOrKey}/issuetypes/{issueTypeId}	read:jira-work	spec
+jira-platform	GET	/rest/api/3/issue/picker	read:jira-work	spec
 jira-platform	GET	/rest/api/3/issue/{issueIdOrKey}	read:jira-work	spec
 jira-platform	PUT	/rest/api/3/issue/{issueIdOrKey}	write:jira-work	spec
 jira-platform	DELETE	/rest/api/3/issue/{issueIdOrKey}	write:jira-work	spec
@@ -99,6 +100,7 @@ jira-platform	GET	/rest/api/3/issueLinkType	read:jira-work	spec
 jira-platform	GET	/rest/api/3/jql/autocompletedata	read:jira-work	spec
 jira-platform	GET	/rest/api/3/jql/autocompletedata/suggestions	read:jira-work	spec
 jira-platform	POST	/rest/api/3/jql/parse	read:jira-work	spec
+jira-platform	GET	/rest/api/3/label	read:jira-work	spec
 jira-platform	GET	/rest/api/3/myself	read:jira-user	spec
 jira-platform	GET	/rest/api/3/mypermissions	read:jira-work	spec
 jira-platform	GET	/rest/api/3/priority/search	manage:jira-configuration	spec

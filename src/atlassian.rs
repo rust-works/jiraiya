@@ -72,6 +72,7 @@ pub mod jira_move_subtasks;
 pub(crate) mod jira_named_ids;
 pub mod jira_notify;
 pub mod jira_permissions;
+pub mod jira_picker;
 pub mod jira_property;
 pub mod jira_types;
 pub mod jira_write;

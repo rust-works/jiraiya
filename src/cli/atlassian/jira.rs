@@ -28,6 +28,7 @@ pub(crate) mod notify;
 pub(crate) mod open;
 pub(crate) mod patch;
 pub(crate) mod permissions;
+pub(crate) mod pick;
 pub(crate) mod priority;
 pub(crate) mod project;
 pub(crate) mod property;
@@ -132,6 +133,14 @@ pub enum JiraSubcommands {
     EditMeta(edit_meta::EditMetaCommand),
     /// Searches JIRA issues using JQL (mirrors the `jira_search` MCP tool).
     Search(search::SearchCommand),
+    /// Suggests JIRA Cloud issues from partial text or a key (mirrors the `jira_pick` MCP tool).
+    ///
+    /// Uses Jira's issue picker to return grouped suggestions (such as History
+    /// Search and Current Search). Omit QUERY to see recent history. Use
+    /// `--jql`, `--project` (key or numeric ID) and `--exclude-issue` to narrow
+    /// suggestions, and `--no-subtasks` / `--no-subtask-parent` to hide
+    /// subtasks or their parent. Jira Cloud only.
+    Pick(pick::PickCommand),
     /// Checks JQL queries and looks up their fields, functions and values.
     Jql(jql::JqlCommand),
     /// Creates a new JIRA issue (mirrors the `jira_create` MCP tool).
@@ -218,7 +227,7 @@ pub enum JiraSubcommands {
     Rank(rank::RankCommand),
     /// Manages JIRA issue links.
     Link(link::LinkCommand),
-    /// Adds or removes labels on a JIRA issue incrementally.
+    /// Lists site labels, and adds or removes labels on a JIRA issue incrementally.
     Label(label::LabelCommand),
     /// Shows change history for JIRA issues (mirrors the `jira_changelog` and `jira_changelog_many` MCP tools).
     ///
@@ -279,6 +288,7 @@ impl JiraCommand {
             JiraSubcommands::Edit(cmd) => cmd.execute().await,
             JiraSubcommands::EditMeta(cmd) => cmd.execute().await,
             JiraSubcommands::Search(cmd) => cmd.execute().await,
+            JiraSubcommands::Pick(cmd) => cmd.execute().await,
             JiraSubcommands::Jql(cmd) => cmd.execute().await,
             JiraSubcommands::Create(cmd) => cmd.execute().await,
             JiraSubcommands::Clone(cmd) => cmd.execute().await, // patchcov: coverage ignore-line reason="process-bound: the command reads real credentials and opens a real network connection; run_clone_command is the tested seam"

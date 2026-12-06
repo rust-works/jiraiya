@@ -52,7 +52,9 @@ use crate::atlassian::confluence_types::{
     ConfluenceSearchResults, ConfluenceUserGetResults, ConfluenceUserSearchResults,
     ConfluenceWatcherList,
 };
+use crate::atlassian::jira_label::JiraLabelList;
 use crate::atlassian::jira_permissions::JiraPermissionsCheck;
+use crate::atlassian::jira_picker::IssuePickerResult;
 use crate::atlassian::jira_property::JiraEntityProperty;
 use crate::atlassian::jira_types::{
     AgileBoardConfig, AgileBoardList, AgileEpicList, AgileIssueResults, AgileSprint,
@@ -706,6 +708,40 @@ impl JsonlSerialize for JiraProjectVersionList {
 impl JsonlSerialize for JiraVersionDetails {
     fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
         write_scalar_jsonl(self, out)
+    }
+}
+
+impl JsonlSerialize for JiraLabelList {
+    fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
+        write_items_jsonl(self.labels.iter(), out)
+    }
+}
+
+impl JsonlSerialize for IssuePickerResult {
+    fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
+        #[derive(Serialize)]
+        struct PickerRow<'a> {
+            section_id: &'a str,
+            section: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            id: Option<&'a str>,
+            key: &'a str,
+            summary: &'a str,
+        }
+        let rows: Vec<PickerRow<'_>> = self
+            .sections
+            .iter()
+            .flat_map(|section| {
+                section.issues.iter().map(move |issue| PickerRow {
+                    section_id: &section.id,
+                    section: &section.label,
+                    id: issue.id.as_deref(),
+                    key: &issue.key,
+                    summary: &issue.summary,
+                })
+            })
+            .collect();
+        write_items_jsonl(rows.iter(), out)
     }
 }
 
