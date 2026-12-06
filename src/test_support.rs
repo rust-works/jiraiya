@@ -1015,21 +1015,52 @@ pub(crate) async fn mount_delete_target(
         .await;
 }
 
-/// Answers the read of content `id` through its restrictions, which names it
-/// as `content_type` content before a restriction is revoked
+/// Answers the read of content `id` through its restrictions, naming it as
+/// `content_type` content with no users or groups restricted
 /// (rust-works/jiraiya#796).
 pub(crate) async fn mount_restricted_content(
     server: &wiremock::MockServer,
     id: &str,
     content_type: &str,
 ) {
+    mount_content_restrictions(server, id, content_type, (&[], &[]), (&[], &[])).await;
+}
+
+/// Answers the read of content `id` through its restrictions, naming it as
+/// `content_type` content with the given `(users, groups)` for `read` and
+/// `update`.
+pub(crate) async fn mount_content_restrictions(
+    server: &wiremock::MockServer,
+    id: &str,
+    content_type: &str,
+    read: (&[&str], &[(&str, &str)]),
+    update: (&[&str], &[(&str, &str)]),
+) {
     let content = serde_json::json!({"type": content_type});
+    let entry = |operation: &str, (users, groups): (&[&str], &[(&str, &str)])| {
+        let users: Vec<_> = users
+            .iter()
+            .map(|account_id| serde_json::json!({"accountId": account_id}))
+            .collect();
+        let groups: Vec<_> = groups
+            .iter()
+            .map(|(gid, name)| serde_json::json!({"id": gid, "name": name}))
+            .collect();
+        serde_json::json!({
+            "operation": operation,
+            "content": content,
+            "restrictions": {
+                "user": {"results": users},
+                "group": {"results": groups}
+            }
+        })
+    };
     mount_delete_target(
         server,
         &format!("/wiki/rest/api/content/{id}/restriction"),
         serde_json::json!({"results": [
-            {"operation": "read", "content": content},
-            {"operation": "update", "content": content},
+            entry("read", read),
+            entry("update", update),
         ]}),
     )
     .await;

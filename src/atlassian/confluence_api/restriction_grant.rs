@@ -93,20 +93,7 @@ impl Restriction {
                     && (!entry.users.is_empty() || !entry.groups.is_empty())
             })
         };
-        let in_place = on
-            .restrictions
-            .iter()
-            .filter(|entry| entry.operation == self.operation)
-            .any(|entry| match &self.subject {
-                RestrictionSubject::User(id) => entry
-                    .users
-                    .iter()
-                    .any(|user| user.account_id.as_deref() == Some(id.as_str())),
-                RestrictionSubject::Group(group) => {
-                    entry.groups.iter().any(|named| named.id == group.id)
-                }
-            });
-        if in_place {
+        if on.names(&self.operation, &self.subject) {
             return Grant::InPlace;
         }
         let first = !restricted(&self.operation);

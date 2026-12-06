@@ -281,6 +281,8 @@ impl RestrictionSubject {
 pub struct ResolvedRestriction {
     /// The `byOperation` URL that grants or revokes it.
     url: String,
+    /// The operation (`read` or `update`).
+    operation: String,
     /// The user or group it applies to.
     pub subject: RestrictionSubject,
 }
@@ -290,6 +292,11 @@ impl ResolvedRestriction {
     #[cfg_attr(not(feature = "mcp"), allow(dead_code))]
     pub(crate) fn url(&self) -> &str {
         &self.url
+    }
+
+    /// The operation (`read` or `update`).
+    pub(crate) fn operation(&self) -> &str {
+        &self.operation
     }
 }
 
@@ -3997,7 +4004,11 @@ impl ConfluenceApi {
                 format!("{base}/byGroupId/{}", path_segment("group ID", &group.id)?)
             }
         };
-        Ok(ResolvedRestriction { url, subject })
+        Ok(ResolvedRestriction {
+            url,
+            operation: operation.to_string(),
+            subject,
+        })
     }
 
     /// Grants a resolved restriction, and nothing else: see

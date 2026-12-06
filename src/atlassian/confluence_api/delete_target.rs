@@ -19,7 +19,7 @@ use super::{
 use crate::atlassian::adf_compare::same_document;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_types::{
-    CommentKind, ConfluenceContentType, ConfluenceV2ContentState,
+    CommentKind, ConfluenceContentType, ConfluenceV2ContentState, RestrictionReadOptions,
 };
 use crate::atlassian::delete_target::{capitalised, missing_target, missing_target_of};
 use crate::atlassian::request_url::path_segment;
@@ -479,44 +479,50 @@ impl ConfluenceApi {
 
     /// Names content `content_id` and reads whether `restriction` is in place
     /// on it, before the restriction is revoked. Fails when the content is not
-    /// there or is in the trash, or when either cannot be read.
+    /// there or is in the trash, when its restrictions cannot be read, or when
+    /// revoking `read` from a user or group that also holds `update` on
+    /// content that would remain view-restricted (rust-works/jiraiya#814).
     ///
-    /// `GET` of the restriction's own URL answers 200 when the user or group
-    /// holds it, and 404 when it does not, when the content is missing and
-    /// when it is in the trash, so the content is read first: through its
-    /// restrictions, which every type that has them serves
-    /// (rust-works/jiraiya#796).
+    /// Reads the content's restrictions once, which every type that has them
+    /// serves (rust-works/jiraiya#796). On Confluence Cloud, a user or group
+    /// holding `update` on view-restricted content implicitly holds `read`, so
+    /// revoking `read` while `update` is still held either silently succeeds
+    /// (HTTP 200) without removing `read` or fails with HTTP 400; `update`
+    /// must be revoked first unless this subject is the sole holder of `read`
+    /// (which lifts the view restriction).
     pub async fn restriction_removal_target(
         &self,
         content_id: &str,
         restriction: &ResolvedRestriction,
     ) -> Result<RestrictionRemovalTarget> {
-        self.require_cloud(
-            "Reading Confluence page restrictions",
-            super::Gap::CloudOnly,
-        )?;
-        let name = match self.restricted_content_type(content_id).await {
-            Ok(content_type) => format!(
-                "{} {content_id}",
-                terminal::line(content_noun(content_type.as_deref()))
-            ),
+        let on = match self
+            .get_content_restrictions(content_id, RestrictionReadOptions::default())
+            .await
+        {
+            Ok(on) => on,
             Err(err) => {
                 return Err(self
                     .explain_unread_restrictions(err, content_id, "revoked")
                     .await)
             }
         };
-        let unread = || unread_restriction(&name, "revoked");
-        let response = self
-            .client
-            .get_json(&restriction.url)
-            .await
-            .with_context(unread)?;
-        let in_place = match AtlassianClient::ensure_success(response).await {
-            Ok(_) => true,
-            Err(err) if is_not_found(&err) => false,
-            Err(err) => return Err(err.context(unread())),
-        };
+        let name = format!(
+            "{} {content_id}",
+            terminal::line(content_noun(on.content_type.as_deref()))
+        );
+        let in_place = on.names(restriction.operation(), &restriction.subject);
+        if in_place
+            && restriction.operation() == "read"
+            && on.names("update", &restriction.subject)
+            && on.subject_count("read") > 1
+        {
+            let who = terminal::line(&restriction.subject.label());
+            anyhow::bail!(
+                "Cannot revoke the read restriction on {name} from {who}: on view-restricted \
+                 content a user or group holding update also holds read, so nothing was revoked. \
+                 Revoke update first."
+            );
+        }
         Ok(RestrictionRemovalTarget { name, in_place })
     }
 
@@ -620,7 +626,7 @@ mod tests {
     use super::*;
     use crate::atlassian::confluence_api::LABELS_CLI;
     use serde_json::Value;
-    use wiremock::matchers::{method, path, query_param};
+    use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     /// A delete's default: a comment with replies is refused.
@@ -1263,29 +1269,45 @@ mod tests {
     const RESTRICTED_USER: &str = "0123456789abcdef01234567";
 
     /// Mounts the read of the restrictions of content `id`, naming it as
-    /// `content_type` content.
-    async fn serve_restricted(server: &MockServer, id: &str, content_type: &str) {
-        let content = serde_json::json!({"type": content_type, "title": "T"});
+    /// `content_type` content with the given view and edit users and groups.
+    async fn serve_restrictions(
+        server: &MockServer,
+        id: &str,
+        content_type: Option<&str>,
+        read_users: &[&str],
+        read_groups: &[(&str, &str)],
+        update_users: &[&str],
+        update_groups: &[(&str, &str)],
+    ) {
+        let entry = |operation: &str, users: &[&str], groups: &[(&str, &str)]| {
+            let users: Vec<_> = users
+                .iter()
+                .map(|account_id| serde_json::json!({"accountId": account_id}))
+                .collect();
+            let groups: Vec<_> = groups
+                .iter()
+                .map(|(gid, name)| serde_json::json!({"id": gid, "name": name}))
+                .collect();
+            let mut obj = serde_json::json!({
+                "operation": operation,
+                "restrictions": {
+                    "user": {"results": users},
+                    "group": {"results": groups}
+                }
+            });
+            if let Some(ct) = content_type {
+                obj["content"] = serde_json::json!({"type": ct, "title": "T"});
+            }
+            obj
+        };
         Mock::given(method("GET"))
             .and(path(format!("/wiki/rest/api/content/{id}/restriction")))
-            .and(query_param("expand", "content"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "results": [
-                    {"operation": "read", "content": content},
-                    {"operation": "update", "content": content}
+                    entry("read", read_users, read_groups),
+                    entry("update", update_users, update_groups)
                 ]
             })))
-            .mount(server)
-            .await;
-    }
-
-    /// Mounts a user's read restriction on content `id` as in place.
-    async fn serve_in_place(server: &MockServer, id: &str) {
-        Mock::given(method("GET"))
-            .and(path(format!(
-                "/wiki/rest/api/content/{id}/restriction/byOperation/read/user"
-            )))
-            .respond_with(ResponseTemplate::new(200))
             .mount(server)
             .await;
     }
@@ -1322,9 +1344,17 @@ mod tests {
             ("whiteboard", "whiteboard"),
         ] {
             let server = MockServer::start().await;
-            serve_restricted(&server, "456", content_type).await;
-            serve_restricted(&server, "457", content_type).await;
-            serve_in_place(&server, "456").await;
+            serve_restrictions(
+                &server,
+                "456",
+                Some(content_type),
+                &[RESTRICTED_USER],
+                &[],
+                &[],
+                &[],
+            )
+            .await;
+            serve_restrictions(&server, "457", Some(content_type), &[], &[], &[], &[]).await;
             let api = api(&server.uri());
 
             assert_eq!(
@@ -1345,9 +1375,7 @@ mod tests {
                 requested(&server).await,
                 [
                     "/wiki/rest/api/content/456/restriction",
-                    "/wiki/rest/api/content/456/restriction/byOperation/read/user",
                     "/wiki/rest/api/content/457/restriction",
-                    "/wiki/rest/api/content/457/restriction/byOperation/read/user",
                 ]
             );
         }
@@ -1356,15 +1384,155 @@ mod tests {
     #[tokio::test]
     async fn content_of_an_unsaid_type_is_called_content() {
         let server = MockServer::start().await;
-        serve(
-            &server,
-            "/wiki/rest/api/content/456/restriction",
-            serde_json::json!({"results": [{"operation": "read"}]}),
-        )
-        .await;
+        serve_restrictions(&server, "456", None, &[], &[], &[], &[]).await;
         let target = removal_target(&api(&server.uri()), "456").await.unwrap();
         assert_eq!(target.name, "content 456");
         assert!(!target.in_place);
+    }
+
+    /// rust-works/jiraiya#814: revoking `read` from a user or group that also
+    /// holds `update` while another subject holds `read` is refused.
+    #[tokio::test]
+    async fn revoking_read_while_holding_update_on_view_restricted_content_is_refused() {
+        const OTHER_USER: &str = "0000000000000000000acc02";
+        const GROUP_ID: &str = "5f0c2e1a-3b4d-4c6e-8f9a-0b1c2d3e4f5a";
+
+        // User holding read + update while another user also holds read.
+        let server = MockServer::start().await;
+        serve_restrictions(
+            &server,
+            "456",
+            Some("page"),
+            &[RESTRICTED_USER, OTHER_USER],
+            &[],
+            &[RESTRICTED_USER],
+            &[],
+        )
+        .await;
+        let err = removal_target(&api(&server.uri()), "456")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "Cannot revoke the read restriction on page 456 from user {RESTRICTED_USER}: on \
+                 view-restricted content a user or group holding update also holds read, so \
+                 nothing was revoked. Revoke update first."
+            )
+        );
+
+        // Group holding read + update while a user also holds read.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/rest/api/group/by-id"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": GROUP_ID, "name": "devs"})),
+            )
+            .mount(&server)
+            .await;
+        serve_restrictions(
+            &server,
+            "456",
+            Some("page"),
+            &[RESTRICTED_USER],
+            &[(GROUP_ID, "devs")],
+            &[RESTRICTED_USER],
+            &[(GROUP_ID, "devs")],
+        )
+        .await;
+        let api = api(&server.uri());
+        let restriction = api
+            .resolve_restriction("456", "read", None, Some(GROUP_ID))
+            .await
+            .unwrap();
+        let err = api
+            .restriction_removal_target("456", &restriction)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "Cannot revoke the read restriction on page 456 from group devs ({GROUP_ID}): on \
+                 view-restricted content a user or group holding update also holds read, so \
+                 nothing was revoked. Revoke update first."
+            )
+        );
+    }
+
+    /// rust-works/jiraiya#814: revoking `read` when the subject is the sole
+    /// holder of `read` (lifting the view restriction), or does not hold
+    /// `update`, or revoking `update` itself, is allowed.
+    #[tokio::test]
+    async fn revoking_sole_read_or_read_without_update_or_update_is_allowed() {
+        const OTHER_USER: &str = "0000000000000000000acc02";
+
+        // Sole read holder who also holds update -> lifts view restriction.
+        let server = MockServer::start().await;
+        serve_restrictions(
+            &server,
+            "456",
+            Some("page"),
+            &[RESTRICTED_USER],
+            &[],
+            &[RESTRICTED_USER],
+            &[],
+        )
+        .await;
+        assert_eq!(
+            removal_target(&api(&server.uri()), "456").await.unwrap(),
+            RestrictionRemovalTarget {
+                name: "page 456".to_string(),
+                in_place: true,
+            }
+        );
+
+        // Read holder who does not hold update, with another read holder.
+        let server = MockServer::start().await;
+        serve_restrictions(
+            &server,
+            "456",
+            Some("page"),
+            &[RESTRICTED_USER, OTHER_USER],
+            &[],
+            &[OTHER_USER],
+            &[],
+        )
+        .await;
+        assert_eq!(
+            removal_target(&api(&server.uri()), "456").await.unwrap(),
+            RestrictionRemovalTarget {
+                name: "page 456".to_string(),
+                in_place: true,
+            }
+        );
+
+        // Revoking `update` while also holding `read` with another read holder.
+        let server = MockServer::start().await;
+        serve_restrictions(
+            &server,
+            "456",
+            Some("page"),
+            &[RESTRICTED_USER, OTHER_USER],
+            &[],
+            &[RESTRICTED_USER],
+            &[],
+        )
+        .await;
+        let api = api(&server.uri());
+        let restriction = api
+            .resolve_restriction("456", "update", Some(RESTRICTED_USER), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            api.restriction_removal_target("456", &restriction)
+                .await
+                .unwrap(),
+            RestrictionRemovalTarget {
+                name: "page 456".to_string(),
+                in_place: true,
+            }
+        );
     }
 
     /// Content that is nothing: the restriction is not asked about.
@@ -1527,24 +1695,6 @@ mod tests {
             );
             assert_eq!(requested(&server).await.len(), 1);
         }
-    }
-
-    #[tokio::test]
-    async fn a_restriction_read_that_fails_otherwise_is_reported() {
-        let server = MockServer::start().await;
-        serve_restricted(&server, "456", "folder").await;
-        Mock::given(method("GET"))
-            .respond_with(ResponseTemplate::new(400))
-            .mount(&server)
-            .await;
-        let err = removal_target(&api(&server.uri()), "456")
-            .await
-            .unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "Could not read the restriction on folder 456, so nothing was revoked"
-        );
-        assert!(format!("{err:#}").contains("400"), "{err:#}");
     }
 
     #[tokio::test]

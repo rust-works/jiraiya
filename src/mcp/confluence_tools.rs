@@ -4303,8 +4303,10 @@ impl JiraiyaServer {
                        exactly one of `account_id` or `group`. `group` is a group ID or name; \
                        a name is looked up, and must match exactly one group. Revoking can \
                        widen who sees or edits the content: requires `confirm: true`. Reads \
-                       what the content is and whether the restriction is in place first, and \
-                       fails for content in the trash, whose restrictions Confluence does not give. \
+                       what the content is and its current restrictions first, fails for \
+                       content in the trash, whose restrictions Confluence does not give, and \
+                       refuses to revoke `read` from a user or group that also holds `update` \
+                       on content that would stay view-restricted (revoke `update` first). \
                        Returns YAML `{status: ok}`, plus `group: {id, name}` for a group; when \
                        the restriction is not in place nothing is sent, and the result adds \
                        `changed: false` and a `message`. \
@@ -14470,13 +14472,14 @@ mod tests {
     async fn a_restriction_revoke_dry_run_says_whether_it_is_in_place() {
         let server = wiremock::MockServer::start().await;
         mount_devs_group(&server).await;
-        crate::test_support::mount_delete_target(
+        crate::test_support::mount_content_restrictions(
             &server,
-            "/wiki/rest/api/content/12345/restriction/byOperation/read/byGroupId/g-1",
-            serde_json::json!({}),
+            "12345",
+            "folder",
+            (&[], &[("g-1", "devs")]),
+            (&[], &[]),
         )
         .await;
-        crate::test_support::mount_restricted_content(&server, "12345", "folder").await;
         let api = phase2d_mock_api(&server);
 
         let yaml =
@@ -14561,6 +14564,42 @@ mod tests {
             "{err:#}"
         );
         assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    /// rust-works/jiraiya#814: revoking `read` from a subject that also holds
+    /// `update` on content that would stay view-restricted is refused for both
+    /// dry runs and confirmed calls, with nothing sent.
+    #[tokio::test]
+    async fn a_restriction_revoke_refuses_read_when_subject_also_holds_update() {
+        for (confirm, dry_run) in [(false, true), (true, false)] {
+            let server = wiremock::MockServer::start().await;
+            mount_devs_group(&server).await;
+            crate::test_support::mount_content_restrictions(
+                &server,
+                "12345",
+                "page",
+                (&[DRY_RUN_ACCOUNT], &[("g-1", "devs")]),
+                (&[DRY_RUN_ACCOUNT], &[("g-1", "devs")]),
+            )
+            .await;
+            let api = phase2d_mock_api(&server);
+            let err = revoke_restriction_result(
+                &api,
+                "12345",
+                "read",
+                None,
+                Some("devs"),
+                confirm,
+                dry_run,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("Revoke update first"),
+                "confirm={confirm} dry_run={dry_run}: {err}"
+            );
+            assert!(crate::test_support::writes_sent(&server).await.is_empty());
+        }
     }
 
     /// A read of the restriction that fails otherwise than with a 404 does not
@@ -17716,11 +17755,12 @@ mod tests {
         let _lock = env_lock();
         let srv = wiremock::MockServer::start().await;
         mount_devs_group(&srv).await;
-        crate::test_support::mount_restricted_content(&srv, "12345", "page").await;
-        crate::test_support::mount_delete_target(
+        crate::test_support::mount_content_restrictions(
             &srv,
-            "/wiki/rest/api/content/12345/restriction/byOperation/read/byGroupId/g-1",
-            serde_json::json!({}),
+            "12345",
+            "page",
+            (&[], &[("g-1", "devs")]),
+            (&[], &[]),
         )
         .await;
         wiremock::Mock::given(wiremock::matchers::method("DELETE"))
