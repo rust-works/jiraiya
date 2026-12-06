@@ -270,7 +270,7 @@ impl AuthServer {
                 });
         }
         let (code, description) = error_fields(&text);
-        if code.as_deref() == Some("invalid_grant") {
+        if is_invalid_grant(status, code.as_deref(), description.as_deref(), refresh) {
             return Err(TokenError::InvalidGrant {
                 what: credential,
                 refresh,
@@ -422,6 +422,29 @@ fn reason_text(code: Option<&str>, description: Option<&str>) -> String {
         (None, Some(description)) => format!(": {description}"),
         (None, None) => String::new(),
     }
+}
+
+/// Whether a token-endpoint refusal means the code or refresh token is no
+/// longer accepted.
+///
+/// Alongside RFC 6749's `invalid_grant`, Atlassian answers a revoked refresh
+/// token with HTTP 403 and `unauthorized_client: refresh_token is invalid`.
+/// Requiring all four conditions keeps genuine `unauthorized_client` errors
+/// (such as wrong client credentials or an unpermitted grant type) as
+/// [`TokenError::Refused`].
+fn is_invalid_grant(
+    status: u16,
+    code: Option<&str>,
+    description: Option<&str>,
+    refresh: bool,
+) -> bool {
+    if code == Some("invalid_grant") {
+        return true;
+    }
+    refresh
+        && status == 403
+        && code == Some("unauthorized_client")
+        && description.is_some_and(|d| d.trim().eq_ignore_ascii_case("refresh_token is invalid"))
 }
 
 #[cfg(test)]
@@ -624,6 +647,144 @@ mod tests {
             TokenError::InvalidGrant { refresh: false, .. }
         ));
         assert!(!code.to_string().contains("90 days"), "{code}");
+    }
+
+    #[tokio::test]
+    async fn unauthorized_client_refresh_token_is_invalid_is_classified_as_invalid_grant() {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!({
+                "error": "unauthorized_client",
+                "error_description": "refresh_token is invalid",
+            })))
+            .mount(&mock)
+            .await;
+        let server = server_for(&mock).await;
+        let refresh = server
+            .refresh(&app(), &Secret::new("refresh-1"))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            refresh,
+            TokenError::InvalidGrant {
+                what: "refresh token",
+                refresh: true
+            }
+        ));
+        assert!(refresh.to_string().contains("`jiraiya login`"), "{refresh}");
+        assert!(refresh.to_string().contains("90 days"), "{refresh}");
+
+        // The same response on a code exchange is not a refresh-token refusal.
+        let code = server.exchange_code(&app(), "c", "r").await.unwrap_err();
+        assert!(
+            matches!(
+                code,
+                TokenError::Refused {
+                    what: "code exchange",
+                    status: 403,
+                    ..
+                }
+            ),
+            "{code}"
+        );
+    }
+
+    #[tokio::test]
+    async fn other_unauthorized_client_refusals_remain_refused() {
+        for (status, body) in [
+            (
+                403,
+                serde_json::json!({
+                    "error": "unauthorized_client",
+                    "error_description": "client is not authorized for this grant type",
+                }),
+            ),
+            (
+                403,
+                serde_json::json!({
+                    "error": "unauthorized_client",
+                }),
+            ),
+            (
+                401,
+                serde_json::json!({
+                    "error": "unauthorized_client",
+                    "error_description": "refresh_token is invalid",
+                }),
+            ),
+        ] {
+            let mock = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/oauth/token"))
+                .respond_with(ResponseTemplate::new(status).set_body_json(body))
+                .mount(&mock)
+                .await;
+            let error = server_for(&mock)
+                .await
+                .refresh(&app(), &Secret::new("refresh-1"))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    TokenError::Refused {
+                        what: "token refresh",
+                        status: s,
+                        ..
+                    } if s == status
+                ),
+                "expected Refused({status}), got {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn is_invalid_grant_matches_case_insensitively_and_rejects_mismatches() {
+        assert!(is_invalid_grant(400, Some("invalid_grant"), None, false));
+        assert!(is_invalid_grant(403, Some("invalid_grant"), None, true));
+        assert!(is_invalid_grant(
+            403,
+            Some("unauthorized_client"),
+            Some("refresh_token is invalid"),
+            true
+        ));
+        assert!(is_invalid_grant(
+            403,
+            Some("unauthorized_client"),
+            Some("  Refresh_Token Is Invalid  "),
+            true
+        ));
+        assert!(!is_invalid_grant(
+            403,
+            Some("unauthorized_client"),
+            Some("refresh_token is invalid"),
+            false
+        ));
+        assert!(!is_invalid_grant(
+            401,
+            Some("unauthorized_client"),
+            Some("refresh_token is invalid"),
+            true
+        ));
+        assert!(!is_invalid_grant(
+            403,
+            Some("access_denied"),
+            Some("refresh_token is invalid"),
+            true
+        ));
+        assert!(!is_invalid_grant(
+            403,
+            Some("unauthorized_client"),
+            Some("other reason"),
+            true
+        ));
+        assert!(!is_invalid_grant(
+            403,
+            Some("unauthorized_client"),
+            None,
+            true
+        ));
     }
 
     #[tokio::test]
