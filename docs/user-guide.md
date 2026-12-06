@@ -345,7 +345,7 @@ These commands ask for confirmation:
 | `jira watcher remove`      | `confluence status clear`       |
 | `jira vote remove`         | `confluence archive`            |
 | `jira attachment delete`   | `confluence bulk`               |
-| `jira move`                |                                 |
+| `jira move`                | `confluence push`               |
 | `jira bulk transition`     |                                 |
 | `jira bulk edit`           |                                 |
 | `jira bulk create`         |                                 |
