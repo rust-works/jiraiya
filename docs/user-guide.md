@@ -111,7 +111,8 @@ show.
 | `jira rank`, `jira backlog add`, `jira board add`, `jira sprint add` | `ISSUE`, `OK`, `ERRORS`: a row for every issue                                                                   |
 | `jira comment list`, `confluence comment list` and `replies`         | A row for each comment, with its whole body                                                                      |
 | `confluence comment audit`                                           | A row for each inline comment                                                                                    |
-| `jira changelog`                                                     | `KEY`, `DATE`, `AUTHOR`, `FIELD`, `FROM`, `TO`: a row for each changed field                                     |
+| `jira changelog`                                                     | `KEY`, `DATE`, `AUTHOR`, `FIELD`, `FROM`, `TO`: a row for each changed field                                                                        |
+| `jira time-in-status`                                                | `KEY`, `CURRENT_STATUS`, `LEAD_TIME_SECONDS`, `CYCLE_TIME_SECONDS`, `STATUS`, `CATEGORY`, `DURATION`, `SECONDS`, `VISITS`, `CURRENT`: one row per issue and status |
 | `jira board config`                                                  | The board's columns: `COLUMN`, `MIN`, `MAX`, `STATUSES`. The other settings are in `json` and `yaml`             |
 | `jira dev`                                                           | One table of every kind, named in `TYPE`: `pullrequest`, `branch`, `repository` and `commit`                     |
 | `jira bulk transitions`                                              | `ISSUES`, `ID`, `NAME`, `TO STATUS`: a row for each transition of each workflow                                  |
@@ -313,6 +314,7 @@ results left, the table ends with a line saying so, and YAML or JSON output has
 | `jira search`, `jira board list`, `jira board issues`, `jira board backlog`         | 50                |
 | `jira sprint list`, `jira sprint issues`, `jira project list`, `jira worklog list`  | 50                |
 | `jira changelog` (entries per issue)                                                | 50                |
+| `jira time-in-status --jql`                                                         | 50                |
 | `jira filter list`, `jira dashboard list`, `jira epic progress`, `jira label list`  | 50                |
 | `jira group search`, `jira group members`                                           | 50                |
 | `jira workflow list`, `jira screen list`                                            | 50                |
@@ -2403,6 +2405,10 @@ jiraiya jira group members --group-id GROUP_ID --include-inactive
 ```bash
 jiraiya jira changelog PROJ-1,PROJ-2
 
+jiraiya jira time-in-status PROJ-1 PROJ-2               # time per status, lead & cycle time
+jiraiya jira time-in-status --jql 'project = PROJ' --limit 50
+jiraiya jira time-in-status PROJ-1 --start-status 'In Progress' --done-status 'Ready for QA'
+
 jiraiya jira dev PROJ-123                               # pull requests, branches, repositories
 jiraiya jira dev PROJ-123 --type pullrequest --app GitHub
 jiraiya jira dev PROJ-123 --summary                     # counts only
@@ -2430,6 +2436,23 @@ change's author by name (`author`) and account ID (`author_account_id`), which i
 null for a change Jira made itself, and on Jira Server and Data Center, which
 have no account IDs. Those read an issue's whole history in one request and
 apply `--limit` to it, keeping the oldest changes, as Cloud's paging does.
+
+`jira time-in-status` computes per-status durations, visit counts, issue age,
+lead time and cycle time from issue creation timestamps and status changelogs
+(Jira Cloud only; mirrors `jira_time_in_status`). Pass one or more keys (space-
+or comma-separated, or issue URLs) or `--jql` (with `--limit`, default 50, `0`
+for unlimited). It reads issue metadata in bulk (or directly from `search/jql`)
+and fetches only status changes via `POST /rest/api/3/changelog/bulkfetch`
+(`fieldIds: ["status"]`). By default, cycle time begins on the first entry into
+an `indeterminate` (In Progress) status and lead/cycle time complete on entering
+the final contiguous `done` stretch (reopened issues not currently in a `done`
+status have no completion time); pass `--start-status` or `--done-status` (names
+or IDs) to override either boundary. Multi-issue runs add a cohort summary with
+`min`, `median`, `p85`, `mean` and `max` lead and cycle times plus per-status
+totals, means and medians. All durations are elapsed wall-clock time (24-hour
+days), reported both as human-readable strings and exact integer seconds.
+Missing or unreadable keys are listed in `errors` without stopping the rest, and
+the command exits non-zero.
 
 `jira dev` shows what Jira has from its development integrations, such as GitHub
 or Bitbucket. It is not supported with an [OAuth login](oauth.md#what-oauth-cannot-do):
@@ -2498,8 +2521,9 @@ These are refused until each gets its Server/Data Center form:
 - **Cloud-only endpoints**: `read` with several keys (MCP `jira_read_many`),
   `activity` / `standup` (MCP `atlassian_activity`), `epic progress` (MCP
   `jira_epic_progress`), `link confluence` (MCP `jira_link_confluence`;
-  `link remote create --application-type ...` works with a PAT), `permissions`,
-  `pick` (MCP `jira_pick`), `label list` (MCP `jira_label_list`),
+  `link remote create --application-type ...` works with a PAT),
+  `time-in-status` (MCP `jira_time_in_status`), `permissions`, `pick` (MCP
+  `jira_pick`), `label list` (MCP `jira_label_list`),
   `field options`, `jql check`, `filter list` and
   `filter list --mine` (Server and Data Center list only favourite filters:
   use `--favourite`), `dashboard` (`list`, `show` and `gadgets`), `group`
