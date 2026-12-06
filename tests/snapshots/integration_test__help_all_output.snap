@@ -145,6 +145,7 @@ Commands:
   views        Shows how often Confluence pages and blog posts were viewed (mirrors the `confluence_views` MCP tool)
   stale        Finds Confluence pages nobody has changed in a long time, with their views (mirrors the `confluence_stale_pages` MCP tool)
   bulk         Changes every page or blog post a CQL query matches: labels, moves, deletes, restrictions and watches
+  property     Lists, reads, sets and deletes Confluence content and space properties
   help         Print this message or the help of the given subcommand(s)
 
 Options:
@@ -1484,6 +1485,108 @@ Options:
       --overwrite-editor-draft  Makes an edit even though the page's draft in the Confluence editor differs from the page, discarding unpublished changes it may hold. Without it such an edit is refused
       --message <TEXT>          A message to store with the new version, which `confluence history` shows. Nothing is sent, the message included, when the edit leaves the body as it is. A draft keeps no message
   -h, --help                    Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya confluence property - Lists, reads, sets and deletes Confluence content and space properties
+
+Lists, reads, sets and deletes Confluence content and space properties
+
+Usage: property <COMMAND>
+
+Commands:
+  list    Lists properties on a Confluence page, blog post, comment or space (mirrors the `confluence_property_list` MCP tool)
+  get     Fetches a Confluence property by key (mirrors the `confluence_property_get` MCP tool)
+  set     Creates or updates a Confluence property (mirrors the `confluence_property_set` MCP tool)
+  delete  Deletes a Confluence property by key (mirrors the `confluence_property_delete` MCP tool)
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya confluence property delete - Deletes a Confluence property by key (mirrors the `confluence_property_delete` MCP tool)
+
+Deletes a Confluence property by key (mirrors the `confluence_property_delete` MCP tool)
+
+Usage: delete [OPTIONS] <--page <ID>|--blog <ID>|--comment <ID>|--space <SPACE>> <KEY>
+
+Arguments:
+  <KEY>  Property key to delete
+
+Options:
+      --page <ID>      Page ID (e.g. `123456`). Also takes the page's URL
+      --blog <ID>      Blog post ID (e.g. `123456`). Also takes the blog post's URL
+      --comment <ID>   Comment ID (footer or inline comment)
+      --space <SPACE>  Space key (e.g. `ENG`) or numeric space ID. Also takes the space's URL
+      --force          Skips the confirmation prompt
+      --dry-run        Prints what would be deleted without deleting it
+  -h, --help           Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya confluence property get - Fetches a Confluence property by key (mirrors the `confluence_property_get` MCP tool)
+
+Fetches a Confluence property by key (mirrors the `confluence_property_get` MCP tool)
+
+Usage: get [OPTIONS] <--page <ID>|--blog <ID>|--comment <ID>|--space <SPACE>> <KEY>
+
+Arguments:
+  <KEY>  Property key to fetch
+
+Options:
+      --page <ID>        Page ID (e.g. `123456`). Also takes the page's URL
+      --blog <ID>        Blog post ID (e.g. `123456`). Also takes the blog post's URL
+      --comment <ID>     Comment ID (footer or inline comment)
+      --space <SPACE>    Space key (e.g. `ENG`) or numeric space ID. Also takes the space's URL
+  -o, --output <OUTPUT>  Output format [default: json] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya confluence property list - Lists properties on a Confluence page, blog post, comment or space (mirrors the `confluence_property_list` MCP tool)
+
+Lists properties on a Confluence page, blog post, comment or space (mirrors the `confluence_property_list` MCP tool)
+
+Usage: list [OPTIONS] <--page <ID>|--blog <ID>|--comment <ID>|--space <SPACE>>
+
+Options:
+      --page <ID>        Page ID (e.g. `123456`). Also takes the page's URL
+      --blog <ID>        Blog post ID (e.g. `123456`). Also takes the blog post's URL
+      --comment <ID>     Comment ID (footer or inline comment)
+      --space <SPACE>    Space key (e.g. `ENG`) or numeric space ID. Also takes the space's URL
+      --key <KEY>        Optional exact property key filter
+      --limit <LIMIT>    Maximum number of properties to return [default: 50]
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya confluence property set - Creates or updates a Confluence property (mirrors the `confluence_property_set` MCP tool)
+
+Creates or updates a Confluence property (mirrors the `confluence_property_set` MCP tool)
+
+Usage: set [OPTIONS] <--page <ID>|--blog <ID>|--comment <ID>|--space <SPACE>> <--value <JSON>|--file <PATH>> <KEY>
+
+Arguments:
+  <KEY>  Property key to create or update
+
+Options:
+      --page <ID>       Page ID (e.g. `123456`). Also takes the page's URL
+      --blog <ID>       Blog post ID (e.g. `123456`). Also takes the blog post's URL
+      --comment <ID>    Comment ID (footer or inline comment)
+      --space <SPACE>   Space key (e.g. `ENG`) or numeric space ID. Also takes the space's URL
+      --value <JSON>    JSON value to store (for example `{"enabled":true}` or `"text"`)
+      --file <PATH>     Read the JSON value from a file, or `-` for standard input
+      --message <TEXT>  Optional version message recorded when updating an existing property
+      --dry-run         Show the request that would be sent without writing the property
+  -h, --help            Print help (see more with '--help')
 
 
 ================================================================================

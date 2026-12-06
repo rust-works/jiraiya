@@ -62,6 +62,7 @@ impl JiraiyaServer {
             + Self::confluence_tool_router()
             + Self::confluence_analytics_tool_router()
             + Self::confluence_blog_tool_router()
+            + Self::confluence_property_tool_router()
             + Self::confluence_space_tool_router()
             + Self::confluence_state_tool_router()
             + Self::confluence_bulk_tool_router()
