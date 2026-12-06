@@ -754,6 +754,312 @@ impl NewFolder {
     }
 }
 
+// ── Whiteboards, databases and Smart Links (embeds) ─────────────────
+
+/// A Confluence Cloud non-page content tree item managed by the v2 Whiteboard,
+/// Database or Smart Link APIs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TreeContentKind {
+    /// A Confluence whiteboard (`/wiki/api/v2/whiteboards`).
+    Whiteboard,
+    /// A Confluence database (`/wiki/api/v2/databases`).
+    Database,
+    /// A Confluence Smart Link in the content tree (`/wiki/api/v2/embeds`).
+    #[serde(rename = "embed")]
+    SmartLink,
+}
+
+impl TreeContentKind {
+    /// The v2 REST collection segment (`whiteboards`, `databases` or `embeds`).
+    #[must_use]
+    pub const fn collection(self) -> &'static str {
+        match self {
+            Self::Whiteboard => "whiteboards",
+            Self::Database => "databases",
+            Self::SmartLink => "embeds",
+        }
+    }
+
+    /// The relative create path (`/wiki/api/v2/{collection}`).
+    #[must_use]
+    pub const fn create_path(self) -> &'static str {
+        match self {
+            Self::Whiteboard => "/wiki/api/v2/whiteboards",
+            Self::Database => "/wiki/api/v2/databases",
+            Self::SmartLink => "/wiki/api/v2/embeds",
+        }
+    }
+
+    /// The content type as Confluence names it (`whiteboard`, `database` or `embed`).
+    #[must_use]
+    pub const fn content_type(self) -> &'static str {
+        match self {
+            Self::Whiteboard => "whiteboard",
+            Self::Database => "database",
+            Self::SmartLink => "embed",
+        }
+    }
+
+    /// Lowercase singular noun for user messages (`whiteboard`, `database` or `Smart Link`).
+    #[must_use]
+    pub const fn noun(self) -> &'static str {
+        match self {
+            Self::Whiteboard => "whiteboard",
+            Self::Database => "database",
+            Self::SmartLink => "Smart Link",
+        }
+    }
+
+    /// Sentence-initial singular noun (`Whiteboard`, `Database` or `Smart Link`).
+    #[must_use]
+    pub const fn capitalized(self) -> &'static str {
+        match self {
+            Self::Whiteboard => "Whiteboard",
+            Self::Database => "Database",
+            Self::SmartLink => "Smart Link",
+        }
+    }
+
+    /// Lowercase plural noun (`whiteboards`, `databases` or `Smart Links`).
+    #[must_use]
+    pub const fn plural(self) -> &'static str {
+        match self {
+            Self::Whiteboard => "whiteboards",
+            Self::Database => "databases",
+            Self::SmartLink => "Smart Links",
+        }
+    }
+
+    /// ID label for path-segment validation (`whiteboard ID`, `database ID`, `Smart Link ID`).
+    #[must_use]
+    pub const fn id_label(self) -> &'static str {
+        match self {
+            Self::Whiteboard => "whiteboard ID",
+            Self::Database => "database ID",
+            Self::SmartLink => "Smart Link ID",
+        }
+    }
+
+    /// The CLI subcommand name (`whiteboard`, `database` or `smart-link`).
+    #[must_use]
+    pub const fn cli_name(self) -> &'static str {
+        match self {
+            Self::Whiteboard => "whiteboard",
+            Self::Database => "database",
+            Self::SmartLink => "smart-link",
+        }
+    }
+
+    /// The MCP tool prefix (`confluence_whiteboard`, `confluence_database` or
+    /// `confluence_smart_link`).
+    #[must_use]
+    pub const fn mcp_prefix(self) -> &'static str {
+        match self {
+            Self::Whiteboard => "confluence_whiteboard",
+            Self::Database => "confluence_database",
+            Self::SmartLink => "confluence_smart_link",
+        }
+    }
+}
+
+/// A Confluence whiteboard, database or Smart Link (embed), as `get` and
+/// `create` report it.
+#[derive(Debug, Clone, Serialize)]
+pub struct ConfluenceContentItem {
+    /// Content ID.
+    pub id: String,
+    /// Content type as Confluence names it: `whiteboard`, `database` or `embed`.
+    #[serde(rename = "type")]
+    pub content_type: String,
+    /// Title.
+    pub title: String,
+    /// `current`, `trashed`, `archived`, etc.; `unknown` when Confluence does
+    /// not say.
+    pub status: String,
+    /// The key of the item's space, when it was looked up.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub space_key: Option<String>,
+    /// The ID of the item's space.
+    pub space_id: String,
+    /// The ID of the parent content, if any. A trashed item has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    /// The type of the parent (`page`, `folder`, `whiteboard`, `database`,
+    /// `embed`), if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_type: Option<String>,
+    /// Embedded URL of a Smart Link, when present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub embed_url: Option<String>,
+    /// Account ID of the author, when Confluence reports it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author_id: Option<String>,
+    /// Account ID of the owner, when Confluence reports it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_id: Option<String>,
+    /// Creation timestamp (ISO 8601), when Confluence reports it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+    /// Ancestors, from the top of the space down to the parent. Read only for a
+    /// current item on `get`; left out when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ancestors: Vec<FolderAncestor>,
+    /// The item's web link.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+impl ConfluenceContentItem {
+    /// The item's parent, as `page 123`, if it has one.
+    #[must_use]
+    pub fn parent(&self) -> Option<String> {
+        let id = self.parent_id.as_deref()?;
+        Some(match self.parent_type.as_deref() {
+            Some(kind) => format!("{kind} {id}"),
+            None => id.to_string(),
+        })
+    }
+
+    /// Where any child content under the item moves when it is deleted: up to
+    /// its parent, or to the top level of the space.
+    #[must_use]
+    pub fn children_destination(&self) -> String {
+        self.parent()
+            .unwrap_or_else(|| "the top level of the space".to_string())
+    }
+}
+
+/// `GET`/`POST /wiki/api/v2/{whiteboards,databases,embeds}`: an item as
+/// Confluence returns it.
+#[derive(Deserialize)]
+pub(crate) struct ConfluenceContentItemResponse {
+    pub(crate) id: String,
+    #[serde(rename = "type", default)]
+    pub(crate) content_type: Option<String>,
+    #[serde(default)]
+    pub(crate) title: String,
+    #[serde(default)]
+    pub(crate) status: Option<String>,
+    #[serde(rename = "spaceId", default)]
+    pub(crate) space_id: String,
+    #[serde(rename = "parentId", default)]
+    pub(crate) parent_id: Option<String>,
+    #[serde(rename = "parentType", default)]
+    pub(crate) parent_type: Option<String>,
+    #[serde(rename = "embedUrl", default)]
+    pub(crate) embed_url: Option<String>,
+    #[serde(rename = "authorId", default)]
+    pub(crate) author_id: Option<String>,
+    #[serde(rename = "ownerId", default)]
+    pub(crate) owner_id: Option<String>,
+    #[serde(
+        rename = "createdAt",
+        default,
+        deserialize_with = "opt_timestamp_string"
+    )]
+    pub(crate) created_at: Option<String>,
+    #[serde(rename = "_links", default)]
+    pub(crate) links: Option<ConfluenceWebLinks>,
+}
+
+/// Deserializes an optional timestamp that Confluence v2 returns either as an
+/// ISO 8601 string or as Unix epoch milliseconds (observed on live
+/// `POST`/`GET /wiki/api/v2/{whiteboards,databases,embeds}`).
+fn opt_timestamp_string<'de, D>(deserializer: D) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum TimestampValue {
+        Text(String),
+        Millis(i64),
+    }
+    match Option::<TimestampValue>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(TimestampValue::Text(s)) => Ok(Some(s)),
+        Some(TimestampValue::Millis(ms)) => Ok(Some(
+            jiff::Timestamp::from_millisecond(ms)
+                .map_or_else(|_| ms.to_string(), |ts| ts.to_string()),
+        )),
+    }
+}
+
+/// Type-specific options for creating a whiteboard, database or Smart Link.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NewContentItemOptions {
+    /// Whether the new whiteboard or database is private (only the caller can
+    /// view and edit it). Not supported for Smart Links.
+    pub private: bool,
+    /// Whiteboard template key (e.g. `2x2-prioritization`, `kanban-board`).
+    pub template_key: Option<String>,
+    /// Locale for a whiteboard template (e.g. `en-US`). Requires `template_key`.
+    pub locale: Option<String>,
+    /// Target URL for a Smart Link (`embedUrl`). Required for Smart Links.
+    pub embed_url: Option<String>,
+}
+
+/// The checked request of a whiteboard, database or Smart Link create: every
+/// check a create makes has passed. Made by
+/// `ConfluenceApi::check_new_content_item`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewContentItem {
+    /// Which content type is being created.
+    pub kind: TreeContentKind,
+    /// The key of the space the item goes in.
+    pub space_key: String,
+    /// The ID of that space.
+    pub space_id: String,
+    /// The item's title.
+    pub title: String,
+    /// The parent content ID, if any.
+    pub parent_id: Option<String>,
+    /// Whether the item is created with `?private=true`.
+    pub private: bool,
+    /// Whiteboard template key, if any.
+    pub template_key: Option<String>,
+    /// Whiteboard template locale, if any.
+    pub locale: Option<String>,
+    /// Smart Link embedded URL, if any.
+    pub embed_url: Option<String>,
+}
+
+impl NewContentItem {
+    /// The path (and `?private=true` query when set) the create is sent to,
+    /// relative to the instance URL.
+    #[must_use]
+    pub fn path(&self) -> String {
+        if self.private {
+            format!("{}?private=true", self.kind.create_path())
+        } else {
+            self.kind.create_path().to_string()
+        }
+    }
+
+    /// The JSON body of the create request.
+    #[must_use]
+    pub fn body(&self) -> serde_json::Value {
+        let mut body = serde_json::json!({
+            "spaceId": self.space_id,
+            "title": self.title,
+        });
+        if let Some(parent_id) = &self.parent_id {
+            body["parentId"] = serde_json::Value::String(parent_id.clone());
+        }
+        if let Some(template_key) = &self.template_key {
+            body["templateKey"] = serde_json::Value::String(template_key.clone());
+        }
+        if let Some(locale) = &self.locale {
+            body["locale"] = serde_json::Value::String(locale.clone());
+        }
+        if let Some(embed_url) = &self.embed_url {
+            body["embedUrl"] = serde_json::Value::String(embed_url.clone());
+        }
+        body
+    }
+}
+
 #[derive(Deserialize)]
 pub(crate) struct ConfluenceVersion {
     pub(crate) number: u32,

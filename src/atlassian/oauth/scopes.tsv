@@ -242,7 +242,9 @@ confluence-v2	GET	/wiki/api/v2/comments/{comment-id}/properties/{property-id}	re
 confluence-v2	PUT	/wiki/api/v2/comments/{comment-id}/properties/{property-id}	read:comment:confluence write:comment:confluence	spec
 confluence-v2	DELETE	/wiki/api/v2/comments/{comment-id}/properties/{property-id}	read:comment:confluence write:comment:confluence	spec
 confluence-v2	GET	/wiki/api/v2/custom-content/{id}/attachments	read:attachment:confluence	spec
+confluence-v2	POST	/wiki/api/v2/databases	write:database:confluence	spec
 confluence-v2	GET	/wiki/api/v2/databases/{id}	read:database:confluence	spec
+confluence-v2	DELETE	/wiki/api/v2/databases/{id}	delete:database:confluence	spec
 confluence-v2	GET	/wiki/api/v2/databases/{id}/ancestors	read:content.metadata:confluence	spec
 confluence-v2	GET	/wiki/api/v2/databases/{id}/direct-children	read:hierarchical-content:confluence	spec
 confluence-v2	GET	/wiki/api/v2/databases/{id}/operations	read:database:confluence	spec
@@ -251,7 +253,9 @@ confluence-v2	POST	/wiki/api/v2/databases/{id}/permissions	write:database:conflu
 confluence-v2	DELETE	/wiki/api/v2/databases/{id}/permissions	write:database:confluence	spec
 confluence-v2	GET	/wiki/api/v2/databases/{id}/restriction-state	read:database:confluence	spec
 confluence-v2	PUT	/wiki/api/v2/databases/{id}/restriction-state	write:database:confluence	spec
+confluence-v2	POST	/wiki/api/v2/embeds	write:embed:confluence	spec
 confluence-v2	GET	/wiki/api/v2/embeds/{id}	read:embed:confluence	spec
+confluence-v2	DELETE	/wiki/api/v2/embeds/{id}	delete:embed:confluence	spec
 confluence-v2	GET	/wiki/api/v2/embeds/{id}/ancestors	read:content.metadata:confluence	spec
 confluence-v2	GET	/wiki/api/v2/embeds/{id}/direct-children	read:hierarchical-content:confluence	spec
 confluence-v2	GET	/wiki/api/v2/embeds/{id}/operations	read:embed:confluence	spec
@@ -317,7 +321,9 @@ confluence-v2	DELETE	/wiki/api/v2/spaces/{id}/properties/{property-id}	read:spac
 confluence-v2	GET	/wiki/api/v2/tasks	read:task:confluence	spec
 confluence-v2	GET	/wiki/api/v2/tasks/{id}	read:task:confluence	spec
 confluence-v2	PUT	/wiki/api/v2/tasks/{id}	write:task:confluence	spec
+confluence-v2	POST	/wiki/api/v2/whiteboards	write:whiteboard:confluence	spec
 confluence-v2	GET	/wiki/api/v2/whiteboards/{id}	read:whiteboard:confluence	spec
+confluence-v2	DELETE	/wiki/api/v2/whiteboards/{id}	delete:whiteboard:confluence	spec
 confluence-v2	GET	/wiki/api/v2/whiteboards/{id}/ancestors	read:content.metadata:confluence	spec
 confluence-v2	GET	/wiki/api/v2/whiteboards/{id}/direct-children	read:hierarchical-content:confluence	spec
 confluence-v2	GET	/wiki/api/v2/whiteboards/{id}/operations	read:whiteboard:confluence	spec

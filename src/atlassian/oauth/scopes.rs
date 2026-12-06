@@ -43,13 +43,18 @@ pub(crate) const OFFLINE_ACCESS: &str = "offline_access";
 ///   one read uses (the site's time zone, for a blog post's title check) and
 ///   the command goes on without.
 /// - `read:whiteboard:confluence`, `read:database:confluence` and
-///   `read:embed:confluence`: each reads one type of content jiraiya cannot
-///   read as a document, as it looks up what an ID is
-///   ([`crate::atlassian::confluence_api::ConfluenceApi::find_container`]) and
-///   reads one back after a move, which both cope without it.
-/// - `write:whiteboard:confluence` and `write:database:confluence`: changing
-///   the general access or specific access of a whiteboard or database
+///   `read:embed:confluence`: reading whiteboards, databases and Smart Links
+///   (embeds), including in [`crate::atlassian::confluence_api::ConfluenceApi::find_container`]
+///   and move read-back (which both cope without them), and `confluence
+///   whiteboard|database|smart-link get` / `access` (rust-works/jiraiya#465,
+///   rust-works/jiraiya#758, rust-works/jiraiya#769).
+/// - `write:whiteboard:confluence`, `write:database:confluence` and
+///   `write:embed:confluence`: creating whiteboards, databases and Smart Links
+///   (rust-works/jiraiya#465), and changing access of whiteboards or databases
 ///   (rust-works/jiraiya#769).
+/// - `delete:whiteboard:confluence`, `delete:database:confluence` and
+///   `delete:embed:confluence`: moving whiteboards, databases and Smart Links
+///   to the trash (rust-works/jiraiya#465).
 /// - `readonly:content.attachment:confluence`: the published scope of the REST
 ///   download link of a Confluence attachment, which a login with the default
 ///   set followed on a real site without it.
@@ -63,7 +68,10 @@ pub(crate) const OFFLINE_ACCESS: &str = "offline_access";
 /// - `write:servicedesk-request`: the Jira Service Management scope of an
 ///   internal comment. An app must have that API added to it as well
 ///   (rust-works/jiraiya#757).
-const NOT_REQUESTED_BY_DEFAULT: [&str; 12] = [
+const NOT_REQUESTED_BY_DEFAULT: [&str; 16] = [
+    "delete:database:confluence",
+    "delete:embed:confluence",
+    "delete:whiteboard:confluence",
     "manage:confluence-configuration",
     "read:database:confluence",
     "read:embed:confluence",
@@ -73,6 +81,7 @@ const NOT_REQUESTED_BY_DEFAULT: [&str; 12] = [
     "readonly:content.attachment:confluence",
     "write:confluence-space",
     "write:database:confluence",
+    "write:embed:confluence",
     "write:servicedesk-request",
     "write:space:confluence",
     "write:whiteboard:confluence",
@@ -706,6 +715,19 @@ mod tests {
             let hint = scope_mismatch_hint("GET", &path, &[]);
             for part in [&scope, "only when `--scope` names it"] {
                 assert!(hint.contains(part), "{part}: {hint}");
+            }
+            for (method, op_path, verb) in [
+                ("POST", format!("/wiki/api/v2/{collection}"), "write"),
+                ("DELETE", format!("/wiki/api/v2/{collection}/1"), "delete"),
+            ] {
+                let op_scope = format!("{verb}:{one}:confluence");
+                assert_eq!(scopes_of(method, &op_path), [op_scope.as_str()]);
+                assert!(is_published(&op_scope), "{op_scope}");
+                assert!(!default_scopes().contains(&op_scope), "{op_scope}");
+                let op_hint = scope_mismatch_hint(method, &op_path, &[]);
+                for part in [&op_scope, "only when `--scope` names it"] {
+                    assert!(op_hint.contains(part), "{part}: {op_hint}");
+                }
             }
         }
         assert!(scopes_of("GET", "/wiki/api/v2/slides/1").is_empty());

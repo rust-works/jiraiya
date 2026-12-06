@@ -149,6 +149,7 @@ mod analytics;
 mod archive;
 mod bulk;
 mod comment_kind;
+mod content_items;
 mod content_state;
 mod delete_target;
 mod owner;
@@ -176,6 +177,7 @@ pub use bulk::{
     BulkChange, BulkIds, BulkOutcome, BulkPlan, BulkReport, BulkResult, BulkWording, BULK_CLI,
     BULK_MCP, MAX_BULK_MATCHES,
 };
+pub use content_items::content_item_path;
 pub use content_state::{
     AvailableState, ContentState, PageState, StateChange, StateRequest, StateSource, StateSpelling,
     StateTarget, STATE_CLI, STATE_MCP,
@@ -768,10 +770,10 @@ impl ContentTypeHint {
     fn advice_for(self, kind: OtherContent) -> &'static str {
         match kind {
             OtherContent::Folder => self.folder,
-            OtherContent::Whiteboard
-            | OtherContent::Database
-            | OtherContent::Embed
-            | OtherContent::Slide => self.other.unreadable,
+            OtherContent::Whiteboard => self.other.whiteboard,
+            OtherContent::Database => self.other.database,
+            OtherContent::Embed => self.other.embed,
+            OtherContent::Slide => self.other.unreadable,
             OtherContent::Attachment => self.other.attachment,
             OtherContent::Comment => self.other.comment,
         }
@@ -782,8 +784,13 @@ impl ContentTypeHint {
 /// blog post nor a folder. It differs only between the CLI and MCP.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OtherContentAdvice {
-    /// What to do with a whiteboard, database, embed or slide, none of which
-    /// jiraiya reads.
+    /// What to do with a whiteboard's ID.
+    pub whiteboard: &'static str,
+    /// What to do with a database's ID.
+    pub database: &'static str,
+    /// What to do with a Smart Link's (embed's) ID.
+    pub embed: &'static str,
+    /// What to do with a slide, which jiraiya does not read or delete.
     pub unreadable: &'static str,
     /// What to do with an attachment's ID.
     pub attachment: &'static str,
@@ -793,6 +800,12 @@ pub struct OtherContentAdvice {
 
 /// [`OtherContentAdvice`] in the CLI's spelling.
 const OTHER_CLI: OtherContentAdvice = OtherContentAdvice {
+    whiteboard: "use `confluence whiteboard get` or `delete`, or `confluence children` for what \
+                 is under it",
+    database: "use `confluence database get` or `delete`, or `confluence children` for what is \
+               under it",
+    embed: "use `confluence smart-link get` or `delete`, or `confluence children` for what is \
+            under it",
     unreadable: "jiraiya cannot read, edit or delete one, but `confluence children` lists what \
                  is under it",
     attachment: "give an attachment's ID to `confluence attachment download` or `delete`",
@@ -801,6 +814,12 @@ const OTHER_CLI: OtherContentAdvice = OtherContentAdvice {
 
 /// [`OtherContentAdvice`] in MCP's spelling.
 const OTHER_MCP: OtherContentAdvice = OtherContentAdvice {
+    whiteboard: "use `confluence_whiteboard_get` or `confluence_whiteboard_delete`, or \
+                 `confluence_children` for what is under it",
+    database: "use `confluence_database_get` or `confluence_database_delete`, or \
+               `confluence_children` for what is under it",
+    embed: "use `confluence_smart_link_get` or `confluence_smart_link_delete`, or \
+            `confluence_children` for what is under it",
     unreadable: "jiraiya cannot read, edit or delete one, but `confluence_children` lists what \
                  is under it",
     attachment: "give an attachment's ID to `confluence_attachment_download` or \
@@ -929,6 +948,9 @@ pub const LABELS_MCP: ContentTypeHint = ContentTypeHint {
 pub const DOWNLOAD_CLI: ContentTypeHint = ContentTypeHint {
     folder: "only a current folder is downloaded, and without `--blog`",
     other: OtherContentAdvice {
+        whiteboard: "only a current one is downloaded, and without `--blog`",
+        database: "only a current one is downloaded, and without `--blog`",
+        embed: "only a current one is downloaded, and without `--blog`",
         unreadable: "only a current one is downloaded, and without `--blog`",
         ..OTHER_CLI
     },
@@ -939,6 +961,9 @@ pub const DOWNLOAD_CLI: ContentTypeHint = ContentTypeHint {
 pub const DOWNLOAD_MCP: ContentTypeHint = ContentTypeHint {
     folder: "only a current folder is downloaded, and without `blog: true`",
     other: OtherContentAdvice {
+        whiteboard: "only a current one is downloaded, and without `blog: true`",
+        database: "only a current one is downloaded, and without `blog: true`",
+        embed: "only a current one is downloaded, and without `blog: true`",
         unreadable: "only a current one is downloaded, and without `blog: true`",
         ..OTHER_MCP
     },
@@ -24677,6 +24702,9 @@ mod tests {
             assert_eq!(hint.other.attachment, callers.attachment, "{hint:?}");
             assert_eq!(hint.other.comment, callers.comment, "{hint:?}");
             if hint != DOWNLOAD_CLI && hint != DOWNLOAD_MCP {
+                assert_eq!(hint.other.whiteboard, callers.whiteboard, "{hint:?}");
+                assert_eq!(hint.other.database, callers.database, "{hint:?}");
+                assert_eq!(hint.other.embed, callers.embed, "{hint:?}");
                 assert_eq!(hint.other.unreadable, callers.unreadable, "{hint:?}");
             }
         }
@@ -25006,9 +25034,9 @@ mod tests {
                 "a folder",
                 "use `confluence folder get` or `confluence children` for a folder",
             ),
-            ("whiteboard", "a whiteboard", OTHER_CLI.unreadable),
-            ("database", "a database", OTHER_CLI.unreadable),
-            ("embed", "an embed", OTHER_CLI.unreadable),
+            ("whiteboard", "a whiteboard", OTHER_CLI.whiteboard),
+            ("database", "a database", OTHER_CLI.database),
+            ("embed", "an embed", OTHER_CLI.embed),
             ("slide", "a slide", OTHER_CLI.unreadable),
             ("attachment", "an attachment", OTHER_CLI.attachment),
             ("comment", "a comment", OTHER_CLI.comment),
