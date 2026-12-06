@@ -313,7 +313,7 @@ results left, the table ends with a line saying so, and YAML or JSON output has
 | `jira search`, `jira board list`, `jira board issues`, `jira board backlog`         | 50                |
 | `jira sprint list`, `jira sprint issues`, `jira project list`, `jira worklog list`  | 50                |
 | `jira changelog` (entries per issue)                                                | 50                |
-| `jira filter list`, `jira dashboard list`                                           | 50                |
+| `jira filter list`, `jira dashboard list`, `jira epic progress`                     | 50                |
 | `jira group search`, `jira group members`                                           | 50                |
 | `jira comment list`                                                                 | 0 (everything)    |
 | `jira user search`, `jira user assignable`                                          | 25                |
@@ -1874,6 +1874,42 @@ jiraiya jira rank --issues PROJ-4,PROJ-5 --after PROJ-2
   carried ("the first 50 given, PROJ-1 to PROJ-50") and which of them Jira did
   not move. `-o json` (or `yaml`, `jsonl`) prints the result for every issue.
 
+### Epic progress and hierarchy
+
+```bash
+jiraiya jira epic progress PROJ-1 PROJ-2                   # specific epics (or issue URLs)
+jiraiya jira epic progress --project PROJ                  # all epics in a project
+jiraiya jira epic progress --board-id 1 --done false       # incomplete epics on a board
+jiraiya jira epic progress --project PROJ --include-subtasks
+jiraiya jira epic progress PROJ-1 --points-field "Story Points" -o yaml
+```
+
+`epic progress` shows each selected epic's children, issue-count and story-point
+progress broken down by Jira status category (`To Do`, `In Progress`, `Done`),
+and cross-project dependencies from issue links (Jira Cloud only).
+
+- Select epics by explicit keys (or issue URLs), `--project` (reads the
+  project's level-1 issue types and searches with JQL, bounded by `--limit`),
+  or `--board-id` (reads the board's epics, optionally filtered with
+  `--done true|false`, bounded by `--limit`).
+- Story points are auto-detected from Jira's custom fields (handling both
+  company-managed `"Story Points"` and team-managed `"Story point estimate"`).
+  Pass `--points-field` with a field ID or display name to force a specific
+  numeric field; when the site has no story-points field, point totals are
+  omitted.
+- `--include-subtasks` also fetches sub-tasks beneath each epic's direct
+  children and reports a separate sub-task progress roll-up so story-level
+  totals are never double-counted.
+- Issue links pointing into another project are listed as cross-project
+  dependencies on each epic (deduplicated by link ID), and children belonging
+  to another project are flagged.
+- `-o table` prints a summary table followed by each epic's hierarchy tree and
+  dependencies; `-o csv` and `-o plain` write one fixed-column summary row per
+  epic; `-o json`, `-o yaml` and `-o jsonl` emit the full structured report
+  (one epic per line for `jsonl`). When explicit keys are given and some do not
+  exist or cannot be seen, the others are still output, the missing keys are
+  reported, and the command exits non-zero.
+
 ### Links
 
 ```bash
@@ -2347,8 +2383,9 @@ These are refused until each gets its Server/Data Center form:
   and a comment on `link create`, `transition execute`, `worklog add` or
   `worklog edit`.
 - **Cloud-only endpoints**: `read` with several keys (MCP `jira_read_many`),
-  `activity` / `standup` (MCP `atlassian_activity`), `permissions`,
-  `field options`, `jql check`, `filter list` and
+  `activity` / `standup` (MCP `atlassian_activity`), `epic progress` (MCP
+  `jira_epic_progress`), `permissions`, `field options`, `jql check`,
+  `filter list` and
   `filter list --mine` (Server and Data Center list only favourite filters:
   use `--favourite`), `dashboard` (`list`, `show` and `gadgets`), `group`
   (`search` and `members`), `project roles` and `project role`, `move` and every
