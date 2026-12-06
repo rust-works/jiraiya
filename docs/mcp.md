@@ -118,10 +118,10 @@ Every field is optional:
 }
 ```
 
-| Field                | Effect                                                                                              | Precedence / fallback                                       |
-|----------------------|-----------------------------------------------------------------------------------------------------|-------------------------------------------------------------|
-| `log_level`          | Tracing filter for the server (e.g. `info`, `jiraiya::mcp=debug`).                                  | `RUST_LOG` wins when set; otherwise this; otherwise `warn`. |
-| `max_response_bytes` | Byte cap on a tool response (see [Response size cap](#response-size-cap)). `0` disables truncation. | This value; otherwise 100 KB.                               |
+| Field                | Effect                                                                                                      | Precedence / fallback                                       |
+|----------------------|-------------------------------------------------------------------------------------------------------------|-------------------------------------------------------------|
+| `log_level`          | Tracing filter for the server (e.g. `info`, `jiraiya::mcp=debug`).                                          | `RUST_LOG` wins when set; otherwise this; otherwise `warn`. |
+| `max_response_bytes` | Byte cap on a tool response (see [Response size cap](#response-size-cap)). `0` disables truncation.         | This value; otherwise 100 KB.                               |
 
 `read_only`, `toolsets`, `enabled_tools` and `disabled_tools` choose which
 tools the server exposes; see [Tool selection](#tool-selection).
@@ -666,12 +666,12 @@ the site. The user guide lists
 
 ### Shared and log (4 tools)
 
-| Tool                    | Purpose                                                                                                                                                                                                                                                | CLI equivalent        |
-|-------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|-----------------------|
+| Tool                    | Purpose                                                                                                                                                                                                                                           | CLI equivalent        |
+|-------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|-----------------------|
 | `atlassian_search`      | Combined Jira (`text ~`) and Confluence (`siteSearch ~`) search in one call, returning merged hits with `source`, `type`, `id`, `title`, `url`, `excerpt`, `updated` and `container`. Takes `sources`, `project`, `space`, `limit`, `sort`, `excerpt`. | `jiraiya search`      |
-| `atlassian_auth_status` | Credential presence, auth mode, configuration state, instance and source, for the server and every profile, and any `settings_error`. Contacts no server.                                                                                              | `jiraiya auth status` |
-| `atlassian_convert`     | JFM ↔ ADF conversion, offline. `to-adf` validates the result; `validate: false` skips it.                                                                                                                                                              | `jiraiya convert`     |
-| `log_search`            | Search the local request log (filters and `oneline`/`json`/`full` output; no follow mode).                                                                                                                                                             | `jiraiya log`         |
+| `atlassian_auth_status` | Credential presence, auth mode, configuration state, instance and source, for the server and every profile, and any `settings_error`. Contacts no server.                                                                                         | `jiraiya auth status` |
+| `atlassian_convert`     | JFM ↔ ADF conversion, offline. `to-adf` validates the result; `validate: false` skips it.                                                                                                                                                         | `jiraiya convert`     |
+| `log_search`            | Search the local request log (filters and `oneline`/`json`/`full` output; no follow mode).                                                                                                                                                        | `jiraiya log`         |
 
 ### Annotations
 
