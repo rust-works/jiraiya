@@ -4389,6 +4389,7 @@ jiraiya confluence attachment upload 12345678 diagram.png --comment "First draft
 jiraiya confluence attachment update 12345678 att98765 diagram-v2.png
 jiraiya confluence attachment download att98765 --out-file ./downloads/
 jiraiya confluence attachment delete att98765                  # to the trash
+jiraiya confluence attachment restore att98765                 # from the trash; asks first
 ```
 
 - `upload` adds a new attachment. A name the page already has, in any case, is
@@ -4423,6 +4424,12 @@ jiraiya confluence attachment delete att98765                  # to the trash
   With `--force` nothing is asked, and there is nothing to compare. Confluence
   has no conditional delete, so a version uploaded between that last read and
   the delete is still not seen.
+- `restore` brings a trashed attachment back to `current` status on Confluence
+  Cloud (asking for confirmation unless `--force` is given; `--dry-run` runs
+  the same checks and prints the planned `PUT` request without restoring). An
+  attachment that is not in the trash is refused, as is one whose filename
+  another current attachment on the same content has taken since (ignoring
+  case). Server/Data Center PAT clients are refused before anything is sent.
 
 A dry run of a trashed attachment:
 
@@ -4489,8 +4496,9 @@ descriptions do not list, so they can change or go without notice:
   by `confluence download`, to find a root that is not a page, and by a move, to
   read back a moved whiteboard, database or Smart Link. Both [cope with a login
   that lacks the scopes](oauth.md#scopes-the-default-set-leaves-out).
-- **`PUT /wiki/rest/api/content/{id}`**, for `confluence folder restore`. v2
-  publishes folder create, read and delete, but no update or restore.
+- **`PUT /wiki/rest/api/content/{id}`**, for `confluence folder restore` and
+  `confluence attachment restore`. v2 publishes folder create, read and delete
+  and attachment read and delete, but no update or restore.
 - **`/wiki/api/v2/slides/{id}`** with its `ancestors` and `direct-children`, for
   the children, download root and ancestors of slide content. v2 publishes no
   slide operations.

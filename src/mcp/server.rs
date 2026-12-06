@@ -1140,6 +1140,7 @@ mod tests {
             "confluence_attachment_list",
             "confluence_attachment_download",
             "confluence_attachment_delete",
+            "confluence_attachment_restore",
             "confluence_space_list",
             "confluence_space_get",
             "confluence_space_create",
