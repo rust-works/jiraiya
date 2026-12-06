@@ -926,6 +926,14 @@ mod tests {
             ),
             gap
         );
+        refused!(
+            s,
+            |c| c.get_my_permissions(
+                &crate::atlassian::jira_permissions::JiraPermissionTarget::Global,
+                &[]
+            ),
+            gap
+        );
 
         let gap = ServerDcGap::CloudOnlyField;
         refused!(s, |c| c.set_issue_parent("PROJ-1", "PROJ-2"), gap);

@@ -37,7 +37,8 @@ pub use crate::cli::format::{
 };
 
 use crate::atlassian::confluence_api::{
-    ConfluenceProperty, ConfluencePropertyListPage, ContentViewsReport, StaleReport,
+    ConfluencePermissionsCheck, ConfluenceProperty, ConfluencePropertyListPage, ContentViewsReport,
+    StaleReport,
 };
 use crate::atlassian::confluence_task::{ConfluenceTask, TaskPage};
 use crate::atlassian::confluence_template::{ConfluenceTemplate, ConfluenceTemplatePage};
@@ -50,6 +51,7 @@ use crate::atlassian::confluence_types::{
     ConfluenceSearchResults, ConfluenceUserGetResults, ConfluenceUserSearchResults,
     ConfluenceWatcherList,
 };
+use crate::atlassian::jira_permissions::JiraPermissionsCheck;
 use crate::atlassian::jira_property::JiraEntityProperty;
 use crate::atlassian::jira_types::{
     AgileBoardConfig, AgileBoardList, AgileEpicList, AgileIssueResults, AgileSprint,
@@ -871,6 +873,18 @@ impl JsonlSerialize for JiraDevStatus {
 }
 
 impl JsonlSerialize for JiraDevStatusSummary {
+    fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
+        write_scalar_jsonl(self, out)
+    }
+}
+
+impl JsonlSerialize for JiraPermissionsCheck {
+    fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
+        write_scalar_jsonl(self, out)
+    }
+}
+
+impl JsonlSerialize for ConfluencePermissionsCheck {
     fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
         write_scalar_jsonl(self, out)
     }

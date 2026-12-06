@@ -674,6 +674,25 @@ pub struct ConfluenceAccessGetParams {
     pub content_id: String,
 }
 
+/// Parameters for the `confluence_permissions` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ConfluencePermissionsParams {
+    /// ID of a Confluence page, blog post, folder, whiteboard, database, or
+    /// Smart Link. Give either `content_id` or `space`, not both.
+    #[serde(default)]
+    pub content_id: Option<String>,
+    /// Confluence space key or numeric ID (e.g., `ENG`). Give either
+    /// `content_id` or `space`, not both.
+    #[serde(default)]
+    pub space: Option<String>,
+    /// Optional list of operations to test (`<operation>` or
+    /// `<operation>:<target_type>`, e.g. `["update", "delete"]` or
+    /// `["create:page"]`). When provided, `checks` and `all_allowed` are
+    /// returned alongside `operations`.
+    #[serde(default)]
+    pub operations: Option<Vec<String>>,
+}
+
 /// Parameters for the `confluence_access_set` tool.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ConfluenceAccessSetParams {
@@ -4340,6 +4359,45 @@ impl JiraiyaServer {
             let (client, _url) = create_client()?;
             let api = ConfluenceApi::new(client);
             to_yaml(&api.get_content_access(&params.content_id).await?)
+        })
+        .await
+        .map_err(tool_error)?;
+        Ok(build_truncated_result(yaml))
+    }
+
+    /// Tool: check the authenticated user's permitted operations on Confluence
+    /// content or a space.
+    #[tool(
+        description = "Check what operations the authenticated user is permitted to perform on \
+                       a Confluence content item (`content_id`: page, blog post, folder, \
+                       whiteboard, database, or Smart Link) or a space (`space`: key or \
+                       numeric ID); give exactly one. Optionally pass `operations` (each \
+                       `<operation>` or `<operation>:<target_type>`, e.g. `[\"update\", \
+                       \"delete\"]` or `[\"create:page\"]`) to evaluate `checks` and \
+                       `all_allowed` alongside the full `operations` list Confluence reports. \
+                       Confluence Cloud only. Mirrors `jiraiya confluence permissions`.",
+        annotations(
+            title = "Check Confluence permissions",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    pub async fn confluence_permissions(
+        &self,
+        Parameters(params): Parameters<ConfluencePermissionsParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let yaml = (async {
+            let target =
+                crate::atlassian::confluence_api::ConfluencePermissionTarget::from_options(
+                    params.content_id.as_deref(),
+                    params.space.as_deref(),
+                )?;
+            let (client, _url) = create_client()?;
+            let api = ConfluenceApi::new(client);
+            let ops = params.operations.unwrap_or_default();
+            to_yaml(&api.get_permissions(&target, &ops).await?)
         })
         .await
         .map_err(tool_error)?;
@@ -21659,5 +21717,52 @@ mod tests {
             format!("{dry_err:#}").contains("Deleting the subtree of page 12345 would be refused"),
             "{dry_err:#}"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_permissions_handler_checks_page_and_space_and_rejects_invalid_target() {
+        let srv = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/wiki/api/v2/pages/12345/operations",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "operations": [
+                        {"operation": "read", "targetType": "page"},
+                        {"operation": "update", "targetType": "page"}
+                    ]
+                })),
+            )
+            .mount(&srv)
+            .await;
+
+        let _env = crate::test_support::atlassian_env::AtlassianEnvGuard::new(
+            &srv.uri(),
+            "u@t.com",
+            "tok",
+        );
+        let result = make_server()
+            .confluence_permissions(Parameters(ConfluencePermissionsParams {
+                content_id: Some("12345".to_string()),
+                space: None,
+                operations: Some(vec!["update".to_string(), "delete".to_string()]),
+            }))
+            .await
+            .unwrap();
+        let text = &result.content[0].as_text().unwrap().text;
+        assert!(text.contains("target_type: page"), "{text}");
+        assert!(text.contains("all_allowed: false"), "{text}");
+        assert!(text.contains("operation: update"), "{text}");
+
+        let err = make_server()
+            .confluence_permissions(Parameters(ConfluencePermissionsParams {
+                content_id: None,
+                space: None,
+                operations: None,
+            }))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("content ID or a space"), "{err:?}");
     }
 }
