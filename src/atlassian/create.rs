@@ -17,9 +17,10 @@ use crate::atlassian::confluence_links::{check_body, LinkWrite};
 use crate::atlassian::confluence_types::{ConfluenceContentType, PageStatus, HISTORICAL_STATUS};
 use crate::atlassian::confluence_write::{check_frontmatter_keys, same_site};
 use crate::atlassian::custom_fields::{
-    accepts_document_value, collect_set_fields, is_namesake, is_other_sites_id, local_section,
-    on_create_screen, resolve_custom_fields, resolve_section_field, site_fields,
-    user_without_account_id_warning, FieldClaims, FieldSource, UserWithoutAccountId,
+    accepts_document_value, closed_sprints_only_warning, collect_set_fields, is_namesake,
+    is_other_sites_id, local_section, on_create_screen, resolve_custom_fields,
+    resolve_section_field, site_fields, user_without_account_id_warning, ClosedSprintsOnly,
+    EmptyTimeTracking, FieldClaims, FieldSource, UserWithoutAccountId,
 };
 use crate::atlassian::document::{
     split_custom_sections, split_frontmatter, ConfluenceFrontmatter, CustomFieldSection,
@@ -942,6 +943,13 @@ async fn plan_document_custom_fields(
             // A user named without an account ID is not looked up.
             Err(err) if err.downcast_ref::<UserWithoutAccountId>().is_some() => {
                 plan.warnings.push(user_without_account_id_warning(name));
+                continue;
+            }
+            // Logged work (`timeSpent`) without estimates has nothing to set on a new issue.
+            Err(err) if err.downcast_ref::<EmptyTimeTracking>().is_some() => continue,
+            // Closed-only sprint history cannot be assigned to a new issue.
+            Err(err) if err.downcast_ref::<ClosedSprintsOnly>().is_some() => {
+                plan.warnings.push(closed_sprints_only_warning(name));
                 continue;
             }
             Err(err) => {
@@ -3705,5 +3713,78 @@ mod tests {
             assert!(err.starts_with(said), "{err}");
             assert!(err.contains("is not one of its options"), "{err}");
         }
+    }
+
+    #[tokio::test]
+    async fn create_plans_timetracking_cascading_and_sprint_and_skips_closed_or_spent_only() {
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_create_screen(
+            &server,
+            "PROJ",
+            "Task",
+            serde_json::json!({
+                "timetracking": {
+                    "name": "Time tracking",
+                    "schema": {"type": "timetracking", "system": "timetracking"}
+                },
+                "customfield_10055": {
+                    "name": "Region",
+                    "schema": {
+                        "type": "option-with-child",
+                        "custom": "com.atlassian.jira.plugin.system.customfieldtypes:cascadingselect"
+                    },
+                    "allowedValues": [{
+                        "id": "10100",
+                        "value": "Europe",
+                        "children": [{"id": "10101", "value": "France"}]
+                    }]
+                },
+                "customfield_10020": {
+                    "name": "Sprint",
+                    "schema": {
+                        "type": "array",
+                        "items": "json",
+                        "custom": "com.pyxis.greenhopper.jira:gh-sprint"
+                    }
+                }
+            }),
+        )
+        .await;
+        let client = client(&server);
+
+        // Full set from a read document.
+        let create = resolve(
+            "custom_fields:\n  Time tracking:\n    originalEstimate: 2h\n    remainingEstimate: 1h\n    timeSpent: 1h\n  Region:\n    value: Europe\n    child: France\n  Sprint:\n  - id: 12\n    name: Sprint 1\n    state: closed\n  - id: 15\n    name: Sprint 2\n    state: active\n",
+        )
+        .unwrap();
+        let planned = plan_create_fields(&client, &create).await.unwrap();
+        assert_eq!(
+            planned.fields,
+            BTreeMap::from([
+                (
+                    "timetracking".to_string(),
+                    serde_json::json!({"originalEstimate": "2h", "remainingEstimate": "1h"}),
+                ),
+                (
+                    "customfield_10055".to_string(),
+                    serde_json::json!({"value": "Europe", "child": {"value": "France"}}),
+                ),
+                ("customfield_10020".to_string(), serde_json::json!(15)),
+            ])
+        );
+        assert!(planned.warnings.is_empty(), "{:?}", planned.warnings);
+
+        // Read-only `timeSpent` without estimates is skipped quietly; closed-only
+        // sprints are skipped with a warning.
+        let skipped = resolve(
+            "custom_fields:\n  Time tracking:\n    timeSpent: 1h\n    timeSpentSeconds: 3600\n  Sprint:\n  - id: 12\n    name: Sprint 1\n    state: closed\n",
+        )
+        .unwrap();
+        let planned = plan_create_fields(&client, &skipped).await.unwrap();
+        assert!(planned.fields.is_empty(), "{:?}", planned.fields);
+        assert_eq!(
+            planned.warnings,
+            ["`Sprint` only lists closed sprints, which a new issue cannot be put into; skipped"]
+        );
     }
 }

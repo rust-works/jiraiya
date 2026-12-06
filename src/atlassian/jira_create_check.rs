@@ -59,13 +59,18 @@ fn is_blank(value: &Value) -> bool {
         Value::Null => true,
         Value::String(text) => text.trim().is_empty(),
         Value::Array(items) => items.is_empty(),
-        // An ADF document, as a text area takes, with nothing in it.
+        // An empty object, an ADF document with nothing in it, or a cleared
+        // time tracking object whose estimates are empty/null.
         Value::Object(object) => {
-            object.get("type").and_then(Value::as_str) == Some("doc")
-                && object
-                    .get("content")
-                    .and_then(Value::as_array)
-                    .is_some_and(Vec::is_empty)
+            object.is_empty()
+                || (object.get("type").and_then(Value::as_str) == Some("doc")
+                    && object
+                        .get("content")
+                        .and_then(Value::as_array)
+                        .is_some_and(Vec::is_empty))
+                || object
+                    .values()
+                    .all(|v| v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty()))
         }
         _ => false,
     }
@@ -279,5 +284,17 @@ mod tests {
                 .starts_with("Failed to read the create screen of PROJ Task"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn is_blank_treats_empty_and_cleared_timetracking_objects_as_blank() {
+        assert!(is_blank(&json!({})));
+        assert!(is_blank(
+            &json!({"originalEstimate": "", "remainingEstimate": ""})
+        ));
+        assert!(!is_blank(
+            &json!({"originalEstimate": "2h", "remainingEstimate": ""})
+        ));
+        assert!(!is_blank(&json!({"value": "Europe"})));
     }
 }

@@ -1454,6 +1454,9 @@ mod tests {
             "issuelinks" => "Linked Issues",
             "attachment" => "Attachment",
             "subtasks" => "Sub-tasks",
+            "timetracking" => "Time tracking",
+            "customfield_106" => "Region",
+            "customfield_107" => "Sprint",
             other => other,
         }
     }
@@ -3740,5 +3743,88 @@ mod tests {
             "The request was cancelled before anything was submitted"
         );
         assert_eq!(sent(&server).await, [0, 0, 0, 0]);
+    }
+
+    #[tokio::test]
+    async fn clone_copies_timetracking_cascading_select_and_active_sprint() {
+        let server = MockServer::start().await;
+        let screen = json!({
+            "summary": screen_field("Summary", json!({"type": "string", "system": "summary"})),
+            "timetracking": screen_field("Time tracking", json!({
+                "type": "timetracking", "system": "timetracking"
+            })),
+            "customfield_106": {
+                "name": "Region",
+                "schema": {
+                    "type": "option-with-child",
+                    "custom": "com.atlassian.jira.plugin.system.customfieldtypes:cascadingselect"
+                },
+                "allowedValues": [{
+                    "id": "10100",
+                    "value": "Europe",
+                    "children": [{"id": "10101", "value": "France"}]
+                }]
+            },
+            "customfield_107": screen_field("Sprint", json!({
+                "type": "array",
+                "items": "json",
+                "custom": "com.pyxis.greenhopper.jira:gh-sprint"
+            }))
+        });
+        mount_screens(&server, "PROJ", &[("Task", "10001", screen.clone())]).await;
+        mount_issue(
+            &server,
+            "PROJ-1",
+            json!({
+                "summary": "With new field types",
+                "status": {"name": "To Do"},
+                "issuetype": {"name": "Task"},
+                "timetracking": {
+                    "originalEstimate": "2h",
+                    "remainingEstimate": "1h",
+                    "timeSpent": "1h",
+                    "originalEstimateSeconds": 7200,
+                    "remainingEstimateSeconds": 3600,
+                    "timeSpentSeconds": 3600
+                },
+                "customfield_106": {
+                    "self": "https://example.atlassian.net/rest/api/3/customFieldOption/10100",
+                    "id": "10100",
+                    "value": "Europe",
+                    "child": {
+                        "self": "https://example.atlassian.net/rest/api/3/customFieldOption/10101",
+                        "id": "10101",
+                        "value": "France"
+                    }
+                },
+                "customfield_107": [
+                    {"id": 12, "name": "Sprint 1", "state": "closed", "boardId": 5},
+                    {"id": 15, "name": "Sprint 2", "state": "active", "boardId": 5}
+                ]
+            }),
+            screen,
+        )
+        .await;
+        // Also mount site fields so `ids_to_key_by` does not warn.
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/field"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .mount(&server)
+            .await;
+
+        let plan = plan_clone(&client(&server), "PROJ-1", &CloneOptions::default())
+            .await
+            .unwrap();
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+        let fields = &plan.issues[0].fields;
+        assert_eq!(
+            fields["timetracking"],
+            json!({"originalEstimate": "2h", "remainingEstimate": "1h"})
+        );
+        assert_eq!(
+            fields["customfield_106"],
+            json!({"value": "Europe", "child": {"value": "France"}})
+        );
+        assert_eq!(fields["customfield_107"], json!(15));
     }
 }

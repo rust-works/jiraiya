@@ -28,10 +28,11 @@ use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_write::same_site;
 use crate::atlassian::convert::{adf_to_markdown, markdown_to_adf};
 use crate::atlassian::custom_fields::{
-    accepts_document_value, flow_collection, is_namesake, is_other_sites_id, list_items,
-    local_section, mapping_text, name_or_id_text, number_from_text, on_edit_screen,
-    resolve_custom_fields, resolve_section_field, site_fields, user_list_elements,
-    user_without_account_id_warning, FieldClaims, FieldSource, UserWithoutAccountId,
+    accepts_document_value, clears, extract_sprint_id, flow_collection, is_namesake,
+    is_other_sites_id, list_items, local_section, mapping_text, name_or_id_text, number_from_text,
+    on_edit_screen, parse_cascading_input, parse_timetracking_mapping, resolve_custom_fields,
+    resolve_section_field, site_fields, user_list_elements, user_without_account_id_warning,
+    FieldClaims, FieldSource, OptionSelector, UserWithoutAccountId, TIMETRACKING_READ_ONLY_KEYS,
 };
 use crate::atlassian::document::{
     extract_custom_field_scalar, is_adf_document, split_frontmatter, user_account,
@@ -1295,26 +1296,9 @@ async fn plan_custom_fields(
                 }
             }
         }
-        // `null` empties a field whatever its type; the resolver only knows
-        // how to build values.
-        let clearable = match ids.as_slice() {
-            [id] if value.is_null() => editmeta
-                .fields
-                .get(*id)
-                .filter(|f| !f.is_adf_rich_text())
-                .map(|f| (*id, f.schema.kind == "array")),
-            _ => None,
-        };
         // What converting the value warns about.
         let mut dropped = Vec::new();
-        let (id, payload) = if let Some((id, is_array)) = clearable {
-            let empty = if is_array {
-                serde_json::json!([])
-            } else {
-                serde_json::Value::Null
-            };
-            (id.to_string(), empty)
-        } else {
+        let (id, payload) = {
             let one = BTreeMap::from([(name.clone(), value.clone())]);
             let (resolved, warned) =
                 warnings::observe(|| resolve_custom_fields(&one, &[], editmeta));
@@ -1758,10 +1742,152 @@ fn same_value(wanted: &serde_norway::Value, raw: &serde_json::Value) -> bool {
     if let Some(same) = same_named_list(wanted, raw) {
         return same;
     }
+    if let Some(same) = same_timetracking_value(wanted, raw) {
+        return same;
+    }
+    if let Some(same) = same_cascading_value(wanted, raw) {
+        return same;
+    }
+    if let Some(same) = same_sprint_value(wanted, raw) {
+        return same;
+    }
     let wanted = as_read(wanted);
     match extract_custom_field_scalar(raw) {
         Some(current) => yaml_equal(&wanted, &current),
         None => wanted.is_null() || wanted.as_sequence().is_some_and(Vec::is_empty),
+    }
+}
+
+/// Whether `wanted` matches a `timetracking` JSON object `raw` returned by
+/// Jira, or `None` when `raw` is not a time tracking object.
+fn same_timetracking_value(wanted: &serde_norway::Value, raw: &serde_json::Value) -> Option<bool> {
+    let map = raw.as_object()?;
+    if map.is_empty()
+        || !map.keys().all(|k| {
+            matches!(k.as_str(), "originalEstimate" | "remainingEstimate")
+                || TIMETRACKING_READ_ONLY_KEYS.contains(&k.as_str())
+        })
+    {
+        return None;
+    }
+    let raw_orig = map
+        .get("originalEstimate")
+        .and_then(serde_json::Value::as_str);
+    let raw_rem = map
+        .get("remainingEstimate")
+        .and_then(serde_json::Value::as_str);
+    if clears(wanted) {
+        return Some(raw_orig.is_none() && raw_rem.is_none());
+    }
+    let written = match wanted {
+        serde_norway::Value::String(s) => {
+            flow_collection(s).filter(serde_norway::Value::is_mapping)
+        }
+        _ => None,
+    };
+    let serde_norway::Value::Mapping(wanted_map) = written.as_ref().unwrap_or(wanted) else {
+        return Some(false);
+    };
+    let Ok(parsed) = parse_timetracking_mapping(wanted_map, "") else {
+        return Some(false);
+    };
+    if parsed.original_estimate.is_none() && parsed.remaining_estimate.is_none() {
+        return Some(raw_orig.is_none() && raw_rem.is_none());
+    }
+    let orig_same = parsed
+        .original_estimate
+        .as_ref()
+        .is_none_or(|w| w.as_option() == raw_orig);
+    let rem_same = parsed
+        .remaining_estimate
+        .as_ref()
+        .is_none_or(|w| w.as_option() == raw_rem);
+    Some(orig_same && rem_same)
+}
+
+/// Whether `wanted` matches a Jira option / cascading-select object `raw`, or
+/// `None` when `raw` is not one.
+fn same_cascading_value(wanted: &serde_norway::Value, raw: &serde_json::Value) -> Option<bool> {
+    let map = raw.as_object()?;
+    let raw_val = map.get("value")?.as_str()?;
+    let raw_child = map
+        .get("child")
+        .and_then(serde_json::Value::as_object)
+        .filter(|c| c.get("value").is_some() || c.get("id").is_some());
+    let is_option_url = map
+        .get("self")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|u| u.contains("/customFieldOption/"));
+    if raw_child.is_none() && !is_option_url {
+        return None;
+    }
+    let raw_id = map.get("id").and_then(serde_json::Value::as_str);
+    if clears(wanted) {
+        return Some(false);
+    }
+    let Ok(selection) = parse_cascading_input(wanted, "") else {
+        return Some(false);
+    };
+    let parent_same = match &selection.parent {
+        OptionSelector::Value(v) => v == raw_val,
+        OptionSelector::Id(id) => raw_id == Some(id.as_str()),
+    };
+    let child_same = match (&selection.child, raw_child) {
+        (None, None) => true,
+        (Some(child), Some(rc)) => match child {
+            OptionSelector::Value(v) => {
+                rc.get("value").and_then(serde_json::Value::as_str) == Some(v.as_str())
+            }
+            OptionSelector::Id(id) => {
+                rc.get("id").and_then(serde_json::Value::as_str) == Some(id.as_str())
+            }
+        },
+        _ => false,
+    };
+    Some(parent_same && child_same)
+}
+
+/// Whether `wanted` matches a Jira Software sprint list `raw`, or `None` when
+/// `raw` is not a list of sprint objects.
+fn same_sprint_value(wanted: &serde_norway::Value, raw: &serde_json::Value) -> Option<bool> {
+    let items = raw.as_array().filter(|a| !a.is_empty())?;
+    let sprints: Vec<(u64, &str)> = items
+        .iter()
+        .map(|item| {
+            let obj = item.as_object()?;
+            let id = obj.get("id")?.as_u64()?;
+            let _name = obj.get("name")?.as_str()?;
+            let state = obj.get("state")?.as_str()?;
+            if !matches!(
+                state.to_ascii_lowercase().as_str(),
+                "active" | "future" | "closed"
+            ) {
+                return None;
+            }
+            Some((id, state))
+        })
+        .collect::<Option<Vec<_>>>()?;
+
+    let raw_current = sprints
+        .iter()
+        .find(|(_, state)| state.eq_ignore_ascii_case("active"))
+        .or_else(|| {
+            sprints
+                .iter()
+                .find(|(_, state)| state.eq_ignore_ascii_case("future"))
+        })
+        .map(|(id, _)| *id);
+
+    if clears(wanted) || wanted.as_sequence().is_some_and(Vec::is_empty) {
+        return Some(raw_current.is_none());
+    }
+    if extract_custom_field_scalar(raw).is_some_and(|current| yaml_equal(wanted, &current)) {
+        return Some(true);
+    }
+    match extract_sprint_id(wanted, "") {
+        Ok(Some(id)) => Some(raw_current == Some(id)),
+        Ok(None) => Some(raw_current.is_none()),
+        Err(_) => Some(false),
     }
 }
 
@@ -4024,6 +4150,7 @@ mod tests {
             },
             allowed_values: Vec::new(),
             allowed_options: Vec::new(),
+            cascading_options: Vec::new(),
             required: false,
             has_default: false,
         };
@@ -5817,6 +5944,294 @@ mod tests {
         assert!(
             err.to_string().contains("Unknown custom field 'Elsewhere'"),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn same_value_compares_timetracking_cascading_and_sprint() {
+        // Time tracking: camel/snake, ignoring read-only keys, detecting edits & clears.
+        let tt_raw = serde_json::json!({
+            "originalEstimate": "2h",
+            "remainingEstimate": "1h",
+            "timeSpent": "1h",
+            "originalEstimateSeconds": 7200,
+            "remainingEstimateSeconds": 3600,
+            "timeSpentSeconds": 3600
+        });
+        assert!(same_value(
+            &serde_norway::from_str("originalEstimate: 2h\nremainingEstimate: 1h\n").unwrap(),
+            &tt_raw
+        ));
+        assert!(same_value(
+            &serde_norway::from_str("original_estimate: 2h\nremaining_estimate: 1h\n").unwrap(),
+            &tt_raw
+        ));
+        assert!(same_value(
+            &serde_norway::from_str(
+                "originalEstimate: 2h\noriginalEstimateSeconds: 7200\ntimeSpent: 1h\n"
+            )
+            .unwrap(),
+            &tt_raw
+        ));
+        assert!(!same_value(
+            &serde_norway::from_str("originalEstimate: 4h\noriginalEstimateSeconds: 7200\n")
+                .unwrap(),
+            &tt_raw
+        ));
+        assert!(same_value(
+            &serde_norway::Value::from("{originalEstimate: 2h, remainingEstimate: 1h}"),
+            &tt_raw
+        ));
+        assert!(!same_value(&serde_norway::Value::from("2h"), &tt_raw));
+        assert!(!same_value(
+            &serde_norway::from_str("unknownKey: 2h\n").unwrap(),
+            &tt_raw
+        ));
+        assert!(!same_value(&serde_norway::Value::Null, &tt_raw));
+
+        // Time tracking with only timeSpent (no estimates): clearing or keeping timeSpent is no-op.
+        let spent_only = serde_json::json!({"timeSpent": "1h", "timeSpentSeconds": 3600});
+        assert!(same_value(&serde_norway::Value::Null, &spent_only));
+        assert!(same_value(
+            &serde_norway::from_str("timeSpent: 1h\ntimeSpentSeconds: 3600\n").unwrap(),
+            &spent_only
+        ));
+        assert!(!same_value(
+            &serde_norway::from_str("originalEstimate: 2h\n").unwrap(),
+            &spent_only
+        ));
+
+        // Cascading select: flat, nested, ID-based, parent-only, child removal.
+        let casc_raw = serde_json::json!({
+            "self": "https://example.atlassian.net/rest/api/3/customFieldOption/10100",
+            "id": "10100",
+            "value": "Europe",
+            "child": {
+                "self": "https://example.atlassian.net/rest/api/3/customFieldOption/10101",
+                "id": "10101",
+                "value": "France"
+            }
+        });
+        assert!(same_value(
+            &serde_norway::from_str("value: Europe\nchild: France\n").unwrap(),
+            &casc_raw
+        ));
+        assert!(same_value(
+            &serde_norway::from_str("value: Europe\nchild:\n  value: France\n").unwrap(),
+            &casc_raw
+        ));
+        assert!(same_value(
+            &serde_norway::from_str("id: '10100'\nchild:\n  id: '10101'\n").unwrap(),
+            &casc_raw
+        ));
+        assert!(!same_value(
+            &serde_norway::from_str("id: '10100'\nchild:\n  id: '99999'\n").unwrap(),
+            &casc_raw
+        ));
+        assert!(!same_value(
+            &serde_norway::from_str("unknownKey: Europe\n").unwrap(),
+            &casc_raw
+        ));
+        assert!(!same_value(&serde_norway::Value::from("Europe"), &casc_raw));
+        assert!(!same_value(
+            &serde_norway::from_str("value: Europe\nchild: Germany\n").unwrap(),
+            &casc_raw
+        ));
+        assert!(!same_value(&serde_norway::Value::Null, &casc_raw));
+
+        let casc_parent_only = serde_json::json!({
+            "self": "https://example.atlassian.net/rest/api/3/customFieldOption/10100",
+            "id": "10100",
+            "value": "Europe"
+        });
+        assert!(same_value(
+            &serde_norway::Value::from("Europe"),
+            &casc_parent_only
+        ));
+        assert!(same_value(
+            &serde_norway::from_str("value: Europe\nchild: null\n").unwrap(),
+            &casc_parent_only
+        ));
+        assert!(same_value(
+            &serde_norway::from_str("id: '10100'\n").unwrap(),
+            &casc_parent_only
+        ));
+
+        // Sprint list: untouched read list, matching active ID, changed ID, clear.
+        let sprint_raw = serde_json::json!([
+            {"id": 12, "name": "Sprint 1", "state": "closed", "boardId": 5},
+            {"id": 15, "name": "Sprint 2", "state": "active", "boardId": 5}
+        ]);
+        assert!(same_value(
+            &extract_custom_field_scalar(&sprint_raw).unwrap(),
+            &sprint_raw
+        ));
+        assert!(same_value(&serde_norway::Value::from(15), &sprint_raw));
+        assert!(same_value(&serde_norway::Value::from("15"), &sprint_raw));
+        assert!(!same_value(&serde_norway::Value::from(16), &sprint_raw));
+        assert!(!same_value(
+            &serde_norway::Value::from("Sprint 2"),
+            &sprint_raw
+        ));
+        assert!(!same_value(&serde_norway::Value::from("[]"), &sprint_raw));
+        assert!(!same_value(&serde_norway::Value::Null, &sprint_raw));
+        assert!(!same_value(
+            &serde_norway::Value::Sequence(vec![]),
+            &sprint_raw
+        ));
+
+        let future_sprint = serde_json::json!([
+            {"id": 20, "name": "Sprint 3", "state": "future", "boardId": 5}
+        ]);
+        assert!(same_value(&serde_norway::Value::from(20), &future_sprint));
+
+        // Non-sprint array with another state falls through to normal comparison.
+        let other_array = serde_json::json!([
+            {"id": 1, "name": "X", "state": "unknown"}
+        ]);
+        assert!(same_value(
+            &extract_custom_field_scalar(&other_array).unwrap(),
+            &other_array
+        ));
+
+        // Closed-only sprint history: untouched read list or clear is no-op.
+        let closed_only = serde_json::json!([
+            {"id": 12, "name": "Sprint 1", "state": "closed", "boardId": 5}
+        ]);
+        assert!(same_value(
+            &extract_custom_field_scalar(&closed_only).unwrap(),
+            &closed_only
+        ));
+        assert!(same_value(&serde_norway::Value::Null, &closed_only));
+        assert!(same_value(&serde_norway::Value::from("[]"), &closed_only));
+        assert!(!same_value(&serde_norway::Value::from(15), &closed_only));
+    }
+
+    #[tokio::test]
+    async fn document_write_sets_and_clears_timetracking_cascading_and_sprint() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/editmeta"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "fields": {
+                    "timetracking": {
+                        "name": "Time tracking",
+                        "schema": {"type": "timetracking", "system": "timetracking"}
+                    },
+                    "customfield_10055": {
+                        "name": "Region",
+                        "schema": {
+                            "type": "option-with-child",
+                            "custom": "com.atlassian.jira.plugin.system.customfieldtypes:cascadingselect"
+                        },
+                        "allowedValues": [{
+                            "id": "10100",
+                            "value": "Europe",
+                            "children": [{"id": "10101", "value": "France"}]
+                        }]
+                    },
+                    "customfield_10020": {
+                        "name": "Sprint",
+                        "schema": {
+                            "type": "array",
+                            "items": "json",
+                            "custom": "com.pyxis.greenhopper.jira:gh-sprint"
+                        }
+                    }
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        let current = JiraIssue {
+            key: "PROJ-1".to_string(),
+            summary: "Old summary".to_string(),
+            status: Some("To Do".to_string()),
+            issue_type: Some("Task".to_string()),
+            parent: None,
+            assignee: None,
+            assignee_account_id: None,
+            reporter: None,
+            reporter_account_id: None,
+            priority: None,
+            labels: Vec::new(),
+            description_adf: None,
+            custom_fields: vec![
+                JiraCustomField {
+                    id: "timetracking".to_string(),
+                    name: "Time tracking".to_string(),
+                    value: serde_json::json!({"originalEstimate": "1h", "remainingEstimate": "1h"}),
+                },
+                JiraCustomField {
+                    id: "customfield_10055".to_string(),
+                    name: "Region".to_string(),
+                    value: serde_json::json!({"id": "10100", "value": "Europe"}),
+                },
+                JiraCustomField {
+                    id: "customfield_10020".to_string(),
+                    name: "Sprint".to_string(),
+                    value: serde_json::json!([{"id": 15, "name": "Sprint 2", "state": "active"}]),
+                },
+            ],
+        };
+
+        // Update all three.
+        let doc = document(
+            "summary: Old summary\ncustom_fields:\n  Time tracking:\n    originalEstimate: 3h\n    remainingEstimate: 2h\n  Region:\n    value: Europe\n    child: France\n  Sprint: 16\n",
+            "",
+        );
+        let mut meta = None;
+        let planned = plan_document_fields(
+            &client(&server.uri()),
+            "PROJ-1",
+            &doc,
+            &current,
+            &BTreeMap::new(),
+            &mut meta,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            planned.fields,
+            BTreeMap::from([
+                (
+                    "timetracking".to_string(),
+                    serde_json::json!({"originalEstimate": "3h", "remainingEstimate": "2h"}),
+                ),
+                (
+                    "customfield_10055".to_string(),
+                    serde_json::json!({"value": "Europe", "child": {"value": "France"}}),
+                ),
+                ("customfield_10020".to_string(), serde_json::json!(16)),
+            ])
+        );
+
+        // Clearing all three via `null`: Sprint must emit `null` (not `[]`),
+        // Time tracking must emit empty estimates, Region must emit `null`.
+        let cleared_doc = document(
+            "summary: Old summary\ncustom_fields:\n  Time tracking: null\n  Region: null\n  Sprint: null\n",
+            "",
+        );
+        let planned = plan_document_fields(
+            &client(&server.uri()),
+            "PROJ-1",
+            &cleared_doc,
+            &current,
+            &BTreeMap::new(),
+            &mut meta,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            planned.fields,
+            BTreeMap::from([
+                (
+                    "timetracking".to_string(),
+                    serde_json::json!({"originalEstimate": "", "remainingEstimate": ""}),
+                ),
+                ("customfield_10055".to_string(), serde_json::Value::Null),
+                ("customfield_10020".to_string(), serde_json::Value::Null),
+            ])
         );
     }
 }

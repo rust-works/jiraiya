@@ -637,14 +637,23 @@ fn edit_meta_from_raw_fields(
         .map(|(id, field)| {
             let allowed_values = field.allowed_value_strings();
             let allowed_options = field.allowed_options();
+            let cascading_options = if field.schema.as_ref().and_then(|s| s.kind.as_deref())
+                == Some("option-with-child")
+            {
+                field.cascading_options()
+            } else {
+                Vec::new()
+            };
+            let schema: EditMetaSchema = field.schema.into();
             let has_default = field.has_default_value || field.default_value.is_some();
             (
                 id,
                 EditMetaField {
                     name: field.name.unwrap_or_default(),
-                    schema: field.schema.into(),
+                    schema,
                     allowed_values,
                     allowed_options,
+                    cascading_options,
                     required: field.required,
                     has_default,
                 },
