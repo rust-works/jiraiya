@@ -1219,6 +1219,7 @@ mod tests {
             "jira_link_remote_list",
             "jira_link_remote_create",
             "jira_link_remote_delete",
+            "jira_link_confluence",
             "jira_link_create",
             "jira_link_parent",
             "jira_label_list",

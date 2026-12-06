@@ -38,36 +38,37 @@ use crate::atlassian::jira_types::{
     AgileBoardConfigResponse, AgileBoardEstimation, AgileBoardList, AgileBoardListResponse,
     AgileEpic, AgileEpicList, AgileEpicListResponse, AgileIssueListResponse, AgileIssueResult,
     AgileIssueResults, AgileIssueStatusEntry, AgileIssueStatusResponse, AgileSprint,
-    AgileSprintEntry, AgileSprintList, AgileSprintListResponse, AssignableScope, CreateMeta,
-    CreateMetaField, CreateScreen, DevStatusCommit, DevStatusResponse, DevStatusSummaryCategory,
-    DevStatusSummaryResponse, EditMeta, EditMetaField, EditMetaSchema, FieldSelection,
-    IssueEditMeta, IssueEditMetaField, JiraAllowedValueRaw, JiraAttachment, JiraAttachmentEntry,
-    JiraAttachmentIssueResponse, JiraAuthoredComment, JiraChangelogEntry,
-    JiraChangelogEntryResponse, JiraChangelogItem, JiraChangelogResponse, JiraComment,
-    JiraCommentAuthor, JiraCommentEntry, JiraCommentsResponse, JiraComponent, JiraComponentEntry,
-    JiraCreateMetaFieldRaw, JiraCreateMetaFieldsPage, JiraCreateMetaIssueTypesPage,
-    JiraCreateMetaSchemaRaw, JiraCreateResponse, JiraCreatedIssue, JiraCustomField, JiraDevBranch,
-    JiraDevCommit, JiraDevProvider, JiraDevPullRequest, JiraDevRepository, JiraDevStatus,
-    JiraDevStatusCount, JiraDevStatusSummary, JiraEditMetaField, JiraEditMetaResponse,
-    JiraExpandedChangelogIssue, JiraField, JiraFieldContextEntry, JiraFieldEntry, JiraFieldOption,
-    JiraFieldOptionEntry, JiraIssue, JiraIssueCount, JiraIssueEnvelope, JiraIssueIdResponse,
-    JiraIssueLink, JiraIssueLinksResponse, JiraIssuePlace, JiraIssuePlaceResponse,
-    JiraIssueSubtasks, JiraIssueSubtasksResponse, JiraIssueType, JiraIssueTypeEntry,
-    JiraIssueTypeStatuses, JiraLinkType, JiraLinkTypesResponse, JiraListPage, JiraListValueEntry,
-    JiraListValuesPage, JiraOffsetPage, JiraOffsetSearchResponse, JiraPriority, JiraProject,
-    JiraProjectDetails, JiraProjectDetailsEntry, JiraProjectEntry, JiraProjectList,
+    AgileSprintEntry, AgileSprintList, AgileSprintListResponse, AssignableScope,
+    ConfluenceRemoteLinkTarget, CreateMeta, CreateMetaField, CreateScreen, DevStatusCommit,
+    DevStatusResponse, DevStatusSummaryCategory, DevStatusSummaryResponse, EditMeta, EditMetaField,
+    EditMetaSchema, FieldSelection, IssueEditMeta, IssueEditMetaField, JiraAllowedValueRaw,
+    JiraAttachment, JiraAttachmentEntry, JiraAttachmentIssueResponse, JiraAuthoredComment,
+    JiraChangelogEntry, JiraChangelogEntryResponse, JiraChangelogItem, JiraChangelogResponse,
+    JiraComment, JiraCommentAuthor, JiraCommentEntry, JiraCommentsResponse, JiraComponent,
+    JiraComponentEntry, JiraCreateMetaFieldRaw, JiraCreateMetaFieldsPage,
+    JiraCreateMetaIssueTypesPage, JiraCreateMetaSchemaRaw, JiraCreateResponse, JiraCreatedIssue,
+    JiraCustomField, JiraDevBranch, JiraDevCommit, JiraDevProvider, JiraDevPullRequest,
+    JiraDevRepository, JiraDevStatus, JiraDevStatusCount, JiraDevStatusSummary, JiraEditMetaField,
+    JiraEditMetaResponse, JiraExpandedChangelogIssue, JiraField, JiraFieldContextEntry,
+    JiraFieldEntry, JiraFieldOption, JiraFieldOptionEntry, JiraIssue, JiraIssueCount,
+    JiraIssueEnvelope, JiraIssueIdResponse, JiraIssueLink, JiraIssueLinksResponse, JiraIssuePlace,
+    JiraIssuePlaceResponse, JiraIssueSubtasks, JiraIssueSubtasksResponse, JiraIssueType,
+    JiraIssueTypeEntry, JiraIssueTypeStatuses, JiraLinkType, JiraLinkTypesResponse, JiraListPage,
+    JiraListValueEntry, JiraListValuesPage, JiraOffsetPage, JiraOffsetSearchResponse, JiraPriority,
+    JiraProject, JiraProjectDetails, JiraProjectDetailsEntry, JiraProjectEntry, JiraProjectList,
     JiraProjectSearchResponse, JiraProjectStatusesEntry, JiraProjectVersion,
-    JiraProjectVersionEntry, JiraProjectVersionList, JiraRemoteIssueLink, JiraRemoteIssueLinkEntry,
-    JiraRemoteIssueLinkIcon, JiraRemoteIssueLinkObject, JiraRemoteLinkCreateResponse,
-    JiraRemoteLinkWrite, JiraResolution, JiraSearchResponse, JiraSearchResult, JiraStatus,
-    JiraStatusEntry, JiraTransition, JiraTransitionEntry, JiraTransitionToStatus,
-    JiraTransitionsResponse, JiraUser, JiraUserGetResults, JiraUserRecord, JiraUserSearchEntry,
-    JiraUserSearchResult, JiraUserSearchResults, JiraVersionCustomFieldCount,
-    JiraVersionDateChange, JiraVersionDetails, JiraVersionEdit, JiraVersionIssueCounts,
-    JiraVersionRelatedCountsResponse, JiraVersionRelease, JiraVersionReleasePreview,
-    JiraVersionUnresolvedCount, JiraVisibility, JiraVisibilityChange, JiraVotes, JiraWatcherList,
-    JiraWorklog, JiraWorklogEntry, JiraWorklogList, JiraWorklogResponse, RankPosition,
-    SoftwareIssuePage, TEXTAREA_CUSTOM_TYPE,
+    JiraProjectVersionEntry, JiraProjectVersionList, JiraRemoteIssueLink,
+    JiraRemoteIssueLinkApplication, JiraRemoteIssueLinkEntry, JiraRemoteIssueLinkIcon,
+    JiraRemoteIssueLinkObject, JiraRemoteLinkCreateResponse, JiraRemoteLinkWrite, JiraResolution,
+    JiraSearchResponse, JiraSearchResult, JiraStatus, JiraStatusEntry, JiraTransition,
+    JiraTransitionEntry, JiraTransitionToStatus, JiraTransitionsResponse, JiraUser,
+    JiraUserGetResults, JiraUserRecord, JiraUserSearchEntry, JiraUserSearchResult,
+    JiraUserSearchResults, JiraVersionCustomFieldCount, JiraVersionDateChange, JiraVersionDetails,
+    JiraVersionEdit, JiraVersionIssueCounts, JiraVersionRelatedCountsResponse, JiraVersionRelease,
+    JiraVersionReleasePreview, JiraVersionUnresolvedCount, JiraVisibility, JiraVisibilityChange,
+    JiraVotes, JiraWatcherList, JiraWorklog, JiraWorklogEntry, JiraWorklogList,
+    JiraWorklogResponse, RankPosition, SoftwareIssuePage, CONFLUENCE_APPLICATION_TYPE,
+    CONFLUENCE_DEFAULT_APPLICATION_NAME, CONFLUENCE_DEFAULT_RELATIONSHIP, TEXTAREA_CUSTOM_TYPE,
 };
 use crate::atlassian::jira_types::{JiraProfileTimeZone, WorklogWrite, WorklogWriteOptions};
 use crate::atlassian::oauth::transport::{OAuthResponse, OAuthTransport};
@@ -965,6 +966,87 @@ pub(crate) fn issue_link_body(
         body["comment"] = comment_body(adf, None::<&JiraVisibility>)?;
     }
     Ok(body)
+}
+
+/// Builds the JSON request body for `POST /rest/api/3/issue/{key}/remotelink`.
+pub(crate) fn remote_issue_link_body(
+    url: &str,
+    title: &str,
+    summary: Option<&str>,
+    relationship: Option<&str>,
+    global_id: Option<&str>,
+    application: Option<&JiraRemoteIssueLinkApplication>,
+) -> serde_json::Value {
+    let mut object = serde_json::Map::new();
+    object.insert(
+        "url".to_string(),
+        serde_json::Value::String(url.to_string()),
+    );
+    object.insert(
+        "title".to_string(),
+        serde_json::Value::String(title.to_string()),
+    );
+    if let Some(s) = summary {
+        object.insert(
+            "summary".to_string(),
+            serde_json::Value::String(s.to_string()),
+        );
+    }
+
+    let mut body = serde_json::Map::new();
+    body.insert("object".to_string(), serde_json::Value::Object(object));
+    if let Some(r) = relationship {
+        body.insert(
+            "relationship".to_string(),
+            serde_json::Value::String(r.to_string()),
+        );
+    }
+    if let Some(g) = global_id {
+        body.insert(
+            "globalId".to_string(),
+            serde_json::Value::String(g.to_string()),
+        );
+    }
+    if let Some(app) = application {
+        let mut app_map = serde_json::Map::new();
+        if let Some(t) = &app.app_type {
+            app_map.insert("type".to_string(), serde_json::Value::String(t.clone()));
+        }
+        if let Some(n) = &app.name {
+            app_map.insert("name".to_string(), serde_json::Value::String(n.clone()));
+        }
+        if !app_map.is_empty() {
+            body.insert(
+                "application".to_string(),
+                serde_json::Value::Object(app_map),
+            );
+        }
+    }
+    serde_json::Value::Object(body)
+}
+
+/// Builds the `application` metadata for a Confluence remote link.
+pub(crate) fn confluence_remote_link_application(
+    application_name: Option<&str>,
+) -> JiraRemoteIssueLinkApplication {
+    JiraRemoteIssueLinkApplication {
+        app_type: Some(CONFLUENCE_APPLICATION_TYPE.to_string()),
+        name: Some(
+            application_name
+                .unwrap_or(CONFLUENCE_DEFAULT_APPLICATION_NAME)
+                .to_string(),
+        ),
+    }
+}
+
+/// Formats the `globalId` for a Confluence remote link:
+/// `appId=<app_id>&pageId=<page_id>` when `app_id` is given and non-empty,
+/// otherwise `pageId=<page_id>`.
+pub fn confluence_remote_link_global_id(page_id: &str, app_id: Option<&str>) -> String {
+    match app_id.filter(|id| !id.is_empty()) {
+        Some(id) => format!("appId={id}&pageId={page_id}"),
+        None => format!("pageId={page_id}"),
+    }
 }
 
 /// `err`, from a link of `inward_key` sent with a comment, saying of a `400`,
@@ -11430,6 +11512,244 @@ mod tests {
         assert!(link.updated);
     }
 
+    #[tokio::test]
+    async fn get_remote_issue_links_deserializes_application_metadata() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/remotelink",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                    {
+                        "id": 10020,
+                        "globalId": "appId=abc-123&pageId=999",
+                        "application": {
+                            "type": "com.atlassian.confluence",
+                            "name": "System Confluence"
+                        },
+                        "relationship": "Wiki Page",
+                        "object": {
+                            "url": "https://example.atlassian.net/wiki/spaces/ENG/pages/999/Spec",
+                            "title": "Spec"
+                        }
+                    },
+                    {
+                        "id": 10021,
+                        "application": {},
+                        "object": {
+                            "url": "https://example.com/plain",
+                            "title": "Plain"
+                        }
+                    }
+                ])),
+            )
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let links = client.get_remote_issue_links("PROJ-1").await.unwrap();
+        assert_eq!(links.len(), 2);
+        assert_eq!(
+            links[0].application,
+            Some(JiraRemoteIssueLinkApplication {
+                app_type: Some("com.atlassian.confluence".to_string()),
+                name: Some("System Confluence".to_string()),
+            })
+        );
+        // An empty `{}` application object collapses to `None`.
+        assert_eq!(links[1].application, None);
+    }
+
+    #[tokio::test]
+    async fn create_remote_issue_link_with_application_sends_application_object() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/remotelink",
+            ))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "globalId": "pageId=42",
+                "relationship": "Wiki Page",
+                "application": {
+                    "type": "com.atlassian.confluence",
+                    "name": "System Confluence"
+                },
+                "object": {
+                    "url": "https://example.atlassian.net/wiki/spaces/ENG/pages/42/Spec",
+                    "title": "Spec",
+                    "summary": "Design notes"
+                }
+            })))
+            .respond_with(
+                wiremock::ResponseTemplate::new(201)
+                    .set_body_json(serde_json::json!({"id": 10030})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let app = JiraRemoteIssueLinkApplication {
+            app_type: Some("com.atlassian.confluence".to_string()),
+            name: Some("System Confluence".to_string()),
+        };
+        let link = client
+            .create_remote_issue_link_with_application(
+                "PROJ-1",
+                "https://example.atlassian.net/wiki/spaces/ENG/pages/42/Spec",
+                "Spec",
+                Some("Design notes"),
+                Some("Wiki Page"),
+                Some("pageId=42"),
+                Some(&app),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            link,
+            JiraRemoteLinkWrite {
+                id: "10030".to_string(),
+                updated: false,
+            }
+        );
+    }
+
+    #[test]
+    fn remote_issue_link_body_omits_empty_application() {
+        let empty = JiraRemoteIssueLinkApplication {
+            app_type: None,
+            name: None,
+        };
+        let body = remote_issue_link_body(
+            "https://example.com",
+            "Title",
+            None,
+            None,
+            None,
+            Some(&empty),
+        );
+        assert!(body.get("application").is_none(), "{body}");
+    }
+
+    #[test]
+    fn confluence_remote_link_global_id_formats_with_and_without_app_id() {
+        assert_eq!(
+            confluence_remote_link_global_id("12345", None),
+            "pageId=12345"
+        );
+        assert_eq!(
+            confluence_remote_link_global_id("12345", Some("")),
+            "pageId=12345"
+        );
+        assert_eq!(
+            confluence_remote_link_global_id("12345", Some("uuid-1")),
+            "appId=uuid-1&pageId=12345"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_confluence_page_link_handles_all_webui_shapes() {
+        type WebuiCase = (Option<&'static str>, fn(&str) -> String);
+        let cases: [WebuiCase; 6] = [
+            (Some("/spaces/ENG/pages/42/Spec"), |base| {
+                format!("{base}/wiki/spaces/ENG/pages/42/Spec")
+            }),
+            (Some("/wiki/spaces/ENG/pages/42/Spec"), |base| {
+                format!("{base}/wiki/spaces/ENG/pages/42/Spec")
+            }),
+            (Some("spaces/ENG/pages/42/Spec"), |base| {
+                format!("{base}/wiki/spaces/ENG/pages/42/Spec")
+            }),
+            (
+                Some("https://other.atlassian.net/wiki/spaces/ENG/pages/42/Spec"),
+                |_base| "https://other.atlassian.net/wiki/spaces/ENG/pages/42/Spec".to_string(),
+            ),
+            (None, |base| {
+                format!("{base}/wiki/pages/viewpage.action?pageId=42")
+            }),
+            (Some(""), |base| {
+                format!("{base}/wiki/pages/viewpage.action?pageId=42")
+            }),
+        ];
+
+        for (webui, expected_url) in cases {
+            let server = wiremock::MockServer::start().await;
+            let links = webui.map(|w| serde_json::json!({"webui": w}));
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path("/wiki/api/v2/pages/42"))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({
+                        "id": "42",
+                        "title": "Architecture Spec",
+                        "_links": links,
+                    }),
+                ))
+                .mount(&server)
+                .await;
+
+            let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+            let target = client.resolve_confluence_page_link("42").await.unwrap();
+            assert_eq!(target.page_id, "42");
+            assert_eq!(target.title, "Architecture Spec");
+            assert_eq!(target.url, expected_url(&server.uri()));
+        }
+    }
+
+    #[tokio::test]
+    async fn link_confluence_page_sends_confluence_application_and_global_id() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/remotelink",
+            ))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "globalId": "appId=app-99&pageId=42",
+                "relationship": "mentioned in",
+                "application": {
+                    "type": "com.atlassian.confluence",
+                    "name": "Engineering Wiki"
+                },
+                "object": {
+                    "url": "https://example.atlassian.net/wiki/spaces/ENG/pages/42/Spec",
+                    "title": "Spec",
+                    "summary": "Summary"
+                }
+            })))
+            .respond_with(
+                wiremock::ResponseTemplate::new(201)
+                    .set_body_json(serde_json::json!({"id": 10040})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let target = ConfluenceRemoteLinkTarget {
+            page_id: "42".to_string(),
+            url: "https://example.atlassian.net/wiki/spaces/ENG/pages/42/Spec".to_string(),
+            title: "Spec".to_string(),
+        };
+        let write = client
+            .link_confluence_page(
+                "PROJ-1",
+                &target,
+                Some("Summary"),
+                Some("mentioned in"),
+                Some("app-99"),
+                Some("Engineering Wiki"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            write,
+            JiraRemoteLinkWrite {
+                id: "10040".to_string(),
+                updated: false,
+            }
+        );
+    }
+
     /// JIRA normally returns the new remote-link id as a number, but the
     /// normalization also accepts a string id verbatim.
     #[tokio::test]
@@ -20000,9 +20320,20 @@ impl AtlassianClient {
                     ));
                 }
             };
+            let application = entry.application.and_then(|a| {
+                if a.app_type.is_none() && a.name.is_none() {
+                    None
+                } else {
+                    Some(JiraRemoteIssueLinkApplication {
+                        app_type: a.app_type,
+                        name: a.name,
+                    })
+                }
+            });
             links.push(JiraRemoteIssueLink {
                 id,
                 global_id: entry.global_id,
+                application,
                 relationship: entry.relationship,
                 object: JiraRemoteIssueLinkObject {
                     url: entry.object.url,
@@ -20035,38 +20366,35 @@ impl AtlassianClient {
         relationship: Option<&str>,
         global_id: Option<&str>,
     ) -> Result<JiraRemoteLinkWrite> {
+        self.create_remote_issue_link_with_application(
+            key,
+            url,
+            title,
+            summary,
+            relationship,
+            global_id,
+            None,
+        )
+        .await
+    }
+
+    /// Like [`Self::create_remote_issue_link`], with optional `application`
+    /// metadata (e.g., `type: "com.atlassian.confluence"` so Jira places the
+    /// link in the issue's Confluence pages panel).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_remote_issue_link_with_application(
+        &self,
+        key: &str,
+        url: &str,
+        title: &str,
+        summary: Option<&str>,
+        relationship: Option<&str>,
+        global_id: Option<&str>,
+        application: Option<&JiraRemoteIssueLinkApplication>,
+    ) -> Result<JiraRemoteLinkWrite> {
         let endpoint = format!("{}/remotelink", self.issue_url(key)?);
-
-        let mut object = serde_json::Map::new();
-        object.insert(
-            "url".to_string(),
-            serde_json::Value::String(url.to_string()),
-        );
-        object.insert(
-            "title".to_string(),
-            serde_json::Value::String(title.to_string()),
-        );
-        if let Some(s) = summary {
-            object.insert(
-                "summary".to_string(),
-                serde_json::Value::String(s.to_string()),
-            );
-        }
-
-        let mut body = serde_json::Map::new();
-        body.insert("object".to_string(), serde_json::Value::Object(object));
-        if let Some(r) = relationship {
-            body.insert(
-                "relationship".to_string(),
-                serde_json::Value::String(r.to_string()),
-            );
-        }
-        if let Some(g) = global_id {
-            body.insert(
-                "globalId".to_string(),
-                serde_json::Value::String(g.to_string()),
-            );
-        }
+        let body =
+            remote_issue_link_body(url, title, summary, relationship, global_id, application);
 
         // With a global ID, Jira updates the link that has it, so the request
         // can be repeated.
@@ -20077,7 +20405,7 @@ impl AtlassianClient {
             )
         });
         let response = self
-            .post_json(&endpoint, &serde_json::Value::Object(body))
+            .post_json(&endpoint, &body)
             .await
             .map_err(|error| match &create {
                 Some(create) => create.send_failed(error),
@@ -20107,6 +20435,93 @@ impl AtlassianClient {
             }
         };
         Ok(JiraRemoteLinkWrite { id, updated })
+    }
+
+    /// Resolves a Confluence Cloud page's canonical URL and title for linking
+    /// to a Jira issue.
+    ///
+    /// Issues `GET /wiki/api/v2/pages/{page_id}`. Falls back to
+    /// `{instance_url}/wiki/pages/viewpage.action?pageId={id}` if the response
+    /// omits `_links.webui`.
+    pub async fn resolve_confluence_page_link(
+        &self,
+        page_id: &str,
+    ) -> Result<ConfluenceRemoteLinkTarget> {
+        let url = format!(
+            "{}/wiki/api/v2/pages/{}",
+            self.instance_url(),
+            path_segment("page ID", page_id)?
+        );
+        let response = self
+            .get_json(&url)
+            .await
+            .context("Failed to fetch Confluence page metadata")?;
+        #[derive(serde::Deserialize)]
+        struct PageLinkLinks {
+            #[serde(default)]
+            webui: Option<String>,
+        }
+        #[derive(serde::Deserialize)]
+        struct PageLinkResponse {
+            id: String,
+            title: String,
+            #[serde(rename = "_links", default)]
+            links: Option<PageLinkLinks>,
+        }
+        let page: PageLinkResponse = Self::parse_json(
+            Self::ensure_success(response).await?,
+            "Failed to parse Confluence page metadata",
+        )
+        .await?;
+
+        let base = self.instance_url().trim_end_matches('/');
+        let page_url = match page.links.and_then(|l| l.webui).filter(|w| !w.is_empty()) {
+            Some(webui) if webui.starts_with("http://") || webui.starts_with("https://") => webui,
+            Some(webui) if webui == "/wiki" || webui.starts_with("/wiki/") => {
+                format!("{base}{webui}")
+            }
+            Some(webui) if webui.starts_with('/') => format!("{base}/wiki{webui}"),
+            Some(webui) => format!("{base}/wiki/{webui}"),
+            None => format!("{base}/wiki/pages/viewpage.action?pageId={}", page.id),
+        };
+
+        Ok(ConfluenceRemoteLinkTarget {
+            page_id: page.id,
+            url: page_url,
+            title: page.title,
+        })
+    }
+
+    /// Links a Jira issue to a resolved Confluence page so it appears in the
+    /// issue's Confluence pages panel.
+    ///
+    /// Sets `application.type = "com.atlassian.confluence"`,
+    /// `application.name` (defaulting to `"System Confluence"`),
+    /// `relationship` (defaulting to `"Wiki Page"`), and `globalId`
+    /// (`appId=<app_id>&pageId=<page_id>` when `app_id` is given, or
+    /// `pageId=<page_id>` otherwise).
+    pub async fn link_confluence_page(
+        &self,
+        key: &str,
+        target: &ConfluenceRemoteLinkTarget,
+        summary: Option<&str>,
+        relationship: Option<&str>,
+        app_id: Option<&str>,
+        application_name: Option<&str>,
+    ) -> Result<JiraRemoteLinkWrite> {
+        let application = confluence_remote_link_application(application_name);
+        let global_id = confluence_remote_link_global_id(&target.page_id, app_id);
+        let relationship = relationship.unwrap_or(CONFLUENCE_DEFAULT_RELATIONSHIP);
+        self.create_remote_issue_link_with_application(
+            key,
+            &target.url,
+            &target.title,
+            summary,
+            Some(relationship),
+            Some(&global_id),
+            Some(&application),
+        )
+        .await
     }
 
     /// Deletes a remote (external-URL) link from a JIRA issue by its link id.

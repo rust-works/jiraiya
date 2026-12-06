@@ -1887,6 +1887,43 @@ pub struct JiraIssueLink {
     pub linked_issue_summary: String,
 }
 
+/// Standard Jira remote-link `application.type` for Confluence pages.
+///
+/// Jira uses this value to place the remote link in the issue's native
+/// Confluence pages panel rather than generic web links.
+pub const CONFLUENCE_APPLICATION_TYPE: &str = "com.atlassian.confluence";
+
+/// Default `application.name` for a Confluence remote link on Jira Cloud.
+pub const CONFLUENCE_DEFAULT_APPLICATION_NAME: &str = "System Confluence";
+
+/// Default `relationship` label for a Confluence remote link.
+pub const CONFLUENCE_DEFAULT_RELATIONSHIP: &str = "Wiki Page";
+
+/// A Confluence page resolved for linking to a Jira issue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ConfluenceRemoteLinkTarget {
+    /// Confluence page ID.
+    pub page_id: String,
+    /// Canonical web URL of the page.
+    pub url: String,
+    /// Page title (or caller-supplied override).
+    pub title: String,
+}
+
+/// Application metadata for a [`JiraRemoteIssueLink`].
+///
+/// Jira uses `application.type = "com.atlassian.confluence"` to group a remote
+/// link into the issue's Confluence pages panel instead of generic web links.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct JiraRemoteIssueLinkApplication {
+    /// Application type identifier (e.g., `com.atlassian.confluence`).
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    pub app_type: Option<String>,
+    /// Human-readable application name (e.g., `System Confluence`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
 /// A remote (external URL) issue link on a JIRA issue.
 ///
 /// Returned by `GET /rest/api/3/issue/{issueIdOrKey}/remotelink`. These
@@ -1900,6 +1937,9 @@ pub struct JiraRemoteIssueLink {
     /// supplied one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub global_id: Option<String>,
+    /// Linking application metadata, when present (e.g. `com.atlassian.confluence`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub application: Option<JiraRemoteIssueLinkApplication>,
     /// Free-form description of how the issue relates to the remote object
     /// (e.g., "mentioned in", "causes").
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3176,8 +3216,18 @@ pub(crate) struct JiraRemoteIssueLinkEntry {
     #[serde(rename = "globalId", default)]
     pub(crate) global_id: Option<String>,
     #[serde(default)]
+    pub(crate) application: Option<JiraRemoteIssueLinkApplicationEntry>,
+    #[serde(default)]
     pub(crate) relationship: Option<String>,
     pub(crate) object: JiraRemoteIssueLinkObjectEntry,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct JiraRemoteIssueLinkApplicationEntry {
+    #[serde(rename = "type", default)]
+    pub(crate) app_type: Option<String>,
+    #[serde(default)]
+    pub(crate) name: Option<String>,
 }
 
 #[derive(Deserialize)]

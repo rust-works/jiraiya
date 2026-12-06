@@ -6,10 +6,16 @@ use clap::{Parser, Subcommand};
 use std::io::{self, BufRead, Write};
 
 use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocument};
-use crate::atlassian::client::{issue_link_body, AtlassianClient};
+use crate::atlassian::client::{
+    confluence_remote_link_application, confluence_remote_link_global_id, issue_link_body,
+    remote_issue_link_body, AtlassianClient,
+};
 use crate::atlassian::comment_body::check_comment_body;
 use crate::atlassian::jira_marks::check_marks;
-use crate::atlassian::jira_types::{JiraIssueLink, JiraLinkType, JiraRemoteIssueLink};
+use crate::atlassian::jira_types::{
+    JiraIssueLink, JiraLinkType, JiraRemoteIssueLink, JiraRemoteIssueLinkApplication,
+    CONFLUENCE_DEFAULT_RELATIONSHIP,
+};
 use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::format::{print_listing, Cell, Column, Listing, OutputFormat, Table};
 use crate::cli::atlassian::helpers::create_client;
@@ -43,6 +49,8 @@ pub enum LinkSubcommands {
     Parent(ParentLinkCommand),
     /// Manages remote (external URL) issue links.
     Remote(RemoteLinkCommand),
+    /// Links a Confluence page to a JIRA issue so it appears in the Confluence pages panel (mirrors the `jira_link_confluence` MCP tool).
+    Confluence(LinkConfluenceCommand),
 }
 
 impl LinkCommand {
@@ -55,6 +63,7 @@ impl LinkCommand {
             LinkSubcommands::Remove(cmd) => cmd.execute().await,
             LinkSubcommands::Parent(cmd) => cmd.execute().await,
             LinkSubcommands::Remote(cmd) => cmd.execute().await,
+            LinkSubcommands::Confluence(cmd) => cmd.execute().await,
         }
     }
 }
@@ -436,6 +445,14 @@ pub struct CreateRemoteLinkCommand {
     /// summary or relationship not given again is removed.
     #[arg(long)]
     pub global_id: Option<String>,
+
+    /// Optional application type (e.g., `com.atlassian.confluence`).
+    #[arg(long)]
+    pub application_type: Option<String>,
+
+    /// Optional application display name (e.g., `System Confluence`).
+    #[arg(long)]
+    pub application_name: Option<String>,
 }
 
 impl CreateRemoteLinkCommand {
@@ -453,14 +470,23 @@ async fn run_create_remote_link(
     cmd: &CreateRemoteLinkCommand,
     writer: &mut (dyn Write + Send),
 ) -> Result<()> {
+    let application = if cmd.application_type.is_some() || cmd.application_name.is_some() {
+        Some(JiraRemoteIssueLinkApplication {
+            app_type: cmd.application_type.clone(),
+            name: cmd.application_name.clone(),
+        })
+    } else {
+        None
+    };
     let link = client
-        .create_remote_issue_link(
+        .create_remote_issue_link_with_application(
             &cmd.key,
             &cmd.url,
             &cmd.title,
             cmd.summary.as_deref(),
             cmd.relationship.as_deref(),
             cmd.global_id.as_deref(),
+            application.as_ref(),
         )
         .await?;
     if link.updated {
@@ -473,6 +499,130 @@ async fn run_create_remote_link(
         )?;
     } else {
         safe_writeln!(writer, "Added remote link {} to {}.", link.id, cmd.key)?;
+    }
+    Ok(())
+}
+
+/// Links a Confluence page to a JIRA issue.
+#[derive(Parser)]
+pub struct LinkConfluenceCommand {
+    /// JIRA issue key (e.g., PROJ-123). Also takes the issue's URL.
+    #[arg(value_parser = pasted_url::issue_key)]
+    pub key: String,
+
+    /// Confluence page ID (e.g., 123456). Also takes the page's URL.
+    #[arg(value_parser = pasted_url::page_id)]
+    pub page: String,
+
+    /// Override the link title (defaults to the Confluence page's title).
+    #[arg(long)]
+    pub title: Option<String>,
+
+    /// Optional summary shown under the title.
+    #[arg(long)]
+    pub summary: Option<String>,
+
+    /// Relationship label (defaults to "Wiki Page").
+    #[arg(long)]
+    pub relationship: Option<String>,
+
+    /// Confluence application link UUID for the global ID (`appId=<id>&pageId=<page>`).
+    /// Omit to use `pageId=<page>`.
+    #[arg(long)]
+    pub app_id: Option<String>,
+
+    /// Application display name (defaults to "System Confluence").
+    #[arg(long)]
+    pub application_name: Option<String>,
+
+    /// Prints the request that would create the link without sending it.
+    /// Reads the Confluence page to resolve its URL and title.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+impl LinkConfluenceCommand {
+    /// Resolves the Confluence page and links it to the JIRA issue.
+    pub async fn execute(self) -> Result<()> {
+        let (client, _instance_url) = create_client()?;
+        run_link_confluence(&client, &self, &mut io::stdout()).await
+    }
+}
+
+/// Resolves a Confluence page and creates (or updates) its native remote link
+/// on a JIRA issue.
+async fn run_link_confluence(
+    client: &AtlassianClient,
+    cmd: &LinkConfluenceCommand,
+    writer: &mut (dyn Write + Send),
+) -> Result<()> {
+    let mut target = client.resolve_confluence_page_link(&cmd.page).await?;
+    if let Some(title) = &cmd.title {
+        target.title.clone_from(title);
+    }
+    let relationship = cmd
+        .relationship
+        .as_deref()
+        .unwrap_or(CONFLUENCE_DEFAULT_RELATIONSHIP);
+    let global_id = confluence_remote_link_global_id(&target.page_id, cmd.app_id.as_deref());
+    let application = confluence_remote_link_application(cmd.application_name.as_deref());
+
+    if cmd.dry_run {
+        let path = client.jira_api_path(&format!(
+            "issue/{}/remotelink",
+            path_segment("issue key", &cmd.key)?
+        ));
+        let body = remote_issue_link_body(
+            &target.url,
+            &target.title,
+            cmd.summary.as_deref(),
+            Some(relationship),
+            Some(&global_id),
+            Some(&application),
+        );
+        let rendered =
+            serde_json::to_string_pretty(&body).context("Failed to render the request")?;
+        safe_writeln!(
+            writer,
+            "Would link Confluence page {} ({:?}) to {}.\n\nPOST {}\n{}",
+            terminal::line(&target.page_id),
+            terminal::line(&target.title),
+            terminal::line(&cmd.key),
+            terminal::line(&path),
+            rendered,
+        )?;
+        return Ok(());
+    }
+
+    let link = client
+        .link_confluence_page(
+            &cmd.key,
+            &target,
+            cmd.summary.as_deref(),
+            cmd.relationship.as_deref(),
+            cmd.app_id.as_deref(),
+            cmd.application_name.as_deref(),
+        )
+        .await?;
+    if link.updated {
+        safe_writeln!(
+            writer,
+            "Updated Confluence link {} on {} for page {} ({:?}): a link with this global ID \
+             already existed, and the update replaced all of its fields.",
+            link.id,
+            cmd.key,
+            target.page_id,
+            terminal::line(&target.title),
+        )?;
+    } else {
+        safe_writeln!(
+            writer,
+            "Linked Confluence page {} ({:?}) to {} (remote link {}).",
+            target.page_id,
+            terminal::line(&target.title),
+            cmd.key,
+            link.id,
+        )?;
     }
     Ok(())
 }
@@ -1763,6 +1913,7 @@ mod tests {
         JiraRemoteIssueLink {
             id: id.to_string(),
             global_id: None,
+            application: None,
             relationship: relationship.map(String::from),
             object: JiraRemoteIssueLinkObject {
                 url: url.to_string(),
@@ -1914,6 +2065,8 @@ mod tests {
                     summary: None,
                     relationship: None,
                     global_id: None,
+                    application_type: None,
+                    application_name: None,
                 }),
             }),
         };
@@ -1944,6 +2097,8 @@ mod tests {
             summary: Some("Architecture".to_string()),
             relationship: Some("relates to".to_string()),
             global_id: None,
+            application_type: None,
+            application_name: None,
         };
         cmd.execute().await.unwrap();
     }
@@ -1956,6 +2111,8 @@ mod tests {
             summary: None,
             relationship: None,
             global_id: global_id.map(str::to_string),
+            application_type: None,
+            application_name: None,
         }
     }
 
@@ -2192,6 +2349,8 @@ mod tests {
                     summary: None,
                     relationship: None,
                     global_id: None,
+                    application_type: None,
+                    application_name: None,
                 }),
             }),
         }
@@ -2262,5 +2421,233 @@ mod tests {
             "{err}"
         );
         assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn remote_create_sends_application_flags() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/remotelink",
+            ))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "application": {
+                    "type": "com.atlassian.confluence",
+                    "name": "System Confluence"
+                }
+            })))
+            .respond_with(
+                wiremock::ResponseTemplate::new(201)
+                    .set_body_json(serde_json::json!({"id": 10050})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
+        let mut cmd = remote_create_cmd(None);
+        cmd.application_type = Some("com.atlassian.confluence".to_string());
+        cmd.application_name = Some("System Confluence".to_string());
+        let mut out = Vec::new();
+        run_create_remote_link(&client, &cmd, &mut out)
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "Added remote link 10050 to PROJ-1.\n"
+        );
+    }
+
+    fn sample_link_confluence_cmd(dry_run: bool) -> LinkConfluenceCommand {
+        LinkConfluenceCommand {
+            key: "PROJ-1".to_string(),
+            page: "12345".to_string(),
+            title: None,
+            summary: None,
+            relationship: None,
+            app_id: None,
+            application_name: None,
+            dry_run,
+        }
+    }
+
+    async fn mount_confluence_page_12345(server: &wiremock::MockServer) {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "12345",
+                    "title": "Design Spec",
+                    "_links": { "webui": "/spaces/ENG/pages/12345/Design+Spec" }
+                })),
+            )
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn link_confluence_creates_and_reports_link() {
+        let server = wiremock::MockServer::start().await;
+        mount_confluence_page_12345(&server).await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/remotelink",
+            ))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "globalId": "pageId=12345",
+                "relationship": "Wiki Page",
+                "application": {
+                    "type": "com.atlassian.confluence",
+                    "name": "System Confluence"
+                },
+                "object": {
+                    "url": format!("{}/wiki/spaces/ENG/pages/12345/Design+Spec", server.uri()),
+                    "title": "Design Spec"
+                }
+            })))
+            .respond_with(
+                wiremock::ResponseTemplate::new(201)
+                    .set_body_json(serde_json::json!({"id": 20010})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
+        let mut out = Vec::new();
+        run_link_confluence(&client, &sample_link_confluence_cmd(false), &mut out)
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "Linked Confluence page 12345 (\"Design Spec\") to PROJ-1 (remote link 20010).\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn link_confluence_reports_update_and_applies_overrides() {
+        let server = wiremock::MockServer::start().await;
+        mount_confluence_page_12345(&server).await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/remotelink",
+            ))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "globalId": "appId=app-uuid&pageId=12345",
+                "relationship": "mentioned in",
+                "application": {
+                    "type": "com.atlassian.confluence",
+                    "name": "My Wiki"
+                },
+                "object": {
+                    "title": "Custom Title",
+                    "summary": "Short note"
+                }
+            })))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": 20010})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
+        let mut cmd = sample_link_confluence_cmd(false);
+        cmd.title = Some("Custom Title".to_string());
+        cmd.summary = Some("Short note".to_string());
+        cmd.relationship = Some("mentioned in".to_string());
+        cmd.app_id = Some("app-uuid".to_string());
+        cmd.application_name = Some("My Wiki".to_string());
+        let mut out = Vec::new();
+        run_link_confluence(&client, &cmd, &mut out).await.unwrap();
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(
+            rendered.starts_with(
+                "Updated Confluence link 20010 on PROJ-1 for page 12345 (\"Custom Title\"):"
+            ),
+            "{rendered}"
+        );
+    }
+
+    #[tokio::test]
+    async fn link_confluence_dry_run_reads_page_and_skips_post() {
+        let server = wiremock::MockServer::start().await;
+        mount_confluence_page_12345(&server).await;
+
+        let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
+        let mut out = Vec::new();
+        run_link_confluence(&client, &sample_link_confluence_cmd(true), &mut out)
+            .await
+            .unwrap();
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(rendered.contains("Would link Confluence page 12345 (\"Design Spec\") to PROJ-1."));
+        assert!(rendered.contains("POST /rest/api/3/issue/PROJ-1/remotelink"));
+        assert!(rendered.contains("\"com.atlassian.confluence\""));
+        assert!(rendered.contains("\"pageId=12345\""));
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn link_confluence_propagates_confluence_and_writer_errors() {
+        let server = wiremock::MockServer::start().await;
+        let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
+        let mut out = Vec::new();
+        let err = run_link_confluence(&client, &sample_link_confluence_cmd(false), &mut out)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("404"), "{err}");
+
+        mount_confluence_page_12345(&server).await;
+        let err = run_link_confluence(
+            &client,
+            &sample_link_confluence_cmd(true),
+            &mut FailingWriter,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("simulated write failure"));
+    }
+
+    #[tokio::test]
+    async fn link_command_execute_confluence_arm() {
+        let server = wiremock::MockServer::start().await;
+        mount_confluence_page_12345(&server).await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/remotelink",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(201)
+                    .set_body_json(serde_json::json!({"id": 20020})),
+            )
+            .mount(&server)
+            .await;
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        LinkCommand {
+            command: LinkSubcommands::Confluence(sample_link_confluence_cmd(false)),
+        }
+        .execute()
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn link_confluence_parses_pasted_issue_and_page_urls() {
+        let cmd = LinkConfluenceCommand::try_parse_from([
+            "confluence",
+            "https://example.atlassian.net/browse/PROJ-42",
+            "https://example.atlassian.net/wiki/spaces/ENG/pages/12345/Design+Spec",
+            "--app-id",
+            "app-1",
+            "--dry-run",
+        ])
+        .unwrap();
+        assert_eq!(cmd.key, "PROJ-42");
+        assert_eq!(cmd.page, "12345");
+        assert_eq!(cmd.app_id.as_deref(), Some("app-1"));
+        assert!(cmd.dry_run);
+        // Drain thread-local parsed URLs so other tests aren't affected.
+        let _ = pasted_url::take_parsed_urls();
     }
 }

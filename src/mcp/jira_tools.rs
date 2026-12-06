@@ -30,7 +30,10 @@ use super::error::tool_error;
 use super::local_path::resolve_local_path;
 use super::server::JiraiyaServer;
 use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocument};
-use crate::atlassian::client::{board_types, text_filter, AtlassianClient};
+use crate::atlassian::client::{
+    board_types, confluence_remote_link_application, confluence_remote_link_global_id,
+    remote_issue_link_body, text_filter, AtlassianClient,
+};
 use crate::atlassian::delete_target::{capitalised, with_worklog_effects};
 use crate::atlassian::error::with_subtask_delete_hint;
 use crate::atlassian::jira_assign::JiraAssignment;
@@ -44,7 +47,8 @@ use crate::atlassian::jira_notify::{JiraNotification, NotifyRecipients, NotifyRo
 use crate::atlassian::jira_picker::IssuePickerOptions;
 use crate::atlassian::jira_types::{
     AgileBoard, AgileIssueResults, JiraAttachment, JiraComponentAssigneeType, JiraComponentEdit,
-    JiraComponentLeadChange, JiraNewComponent, JiraProject, RankPosition,
+    JiraComponentLeadChange, JiraNewComponent, JiraProject, JiraRemoteIssueLinkApplication,
+    RankPosition, CONFLUENCE_DEFAULT_RELATIONSHIP,
 };
 use crate::atlassian::jira_types::{
     JiraVersionDateChange, JiraVersionEdit, JiraVersionRelease, JiraVisibilityChange, JiraWorklog,
@@ -1860,8 +1864,43 @@ pub struct LinkRemoteCreateParams {
     /// `relationship` left out is removed).
     #[serde(default)]
     pub global_id: Option<String>,
+    /// Optional application type (e.g., `com.atlassian.confluence`).
+    #[serde(default)]
+    pub application_type: Option<String>,
+    /// Optional application display name (e.g., `System Confluence`).
+    #[serde(default)]
+    pub application_name: Option<String>,
     /// When true, validate and return the would-be request without creating
     /// the link. Defaults to `false`.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Parameters for the `jira_link_confluence` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct LinkConfluenceParams {
+    /// JIRA issue key (e.g., `PROJ-123`).
+    pub key: String,
+    /// Confluence page ID (e.g., `123456`).
+    pub page_id: String,
+    /// Override the link title (defaults to the Confluence page's title).
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Optional summary shown under the title.
+    #[serde(default)]
+    pub summary: Option<String>,
+    /// Relationship label (defaults to `Wiki Page`).
+    #[serde(default)]
+    pub relationship: Option<String>,
+    /// Confluence application link UUID for the `globalId` (`appId=<id>&pageId=<page_id>`).
+    /// Omit to use `pageId=<page_id>`.
+    #[serde(default)]
+    pub app_id: Option<String>,
+    /// Application display name (defaults to `System Confluence`).
+    #[serde(default)]
+    pub application_name: Option<String>,
+    /// When true, read the Confluence page metadata and return the would-be
+    /// request without creating the link. Defaults to `false`.
     #[serde(default)]
     pub dry_run: bool,
 }
@@ -1892,20 +1931,12 @@ pub(crate) async fn link_remote_create_yaml(
     summary: Option<&str>,
     relationship: Option<&str>,
     global_id: Option<&str>,
+    application: Option<&JiraRemoteIssueLinkApplication>,
     dry_run: bool,
 ) -> Result<String> {
     if dry_run {
-        let mut object = serde_json::json!({ "url": url, "title": title });
-        if let Some(s) = summary {
-            object["summary"] = serde_json::Value::String(s.to_string());
-        }
-        let mut body = serde_json::json!({ "object": object });
-        if let Some(r) = relationship {
-            body["relationship"] = serde_json::Value::String(r.to_string());
-        }
-        if let Some(g) = global_id {
-            body["globalId"] = serde_json::Value::String(g.to_string());
-        }
+        let body =
+            remote_issue_link_body(url, title, summary, relationship, global_id, application);
         return dry_run_request_yaml(
             "POST",
             client.jira_api_path(&format!(
@@ -1916,7 +1947,15 @@ pub(crate) async fn link_remote_create_yaml(
         );
     }
     let link = client
-        .create_remote_issue_link(key, url, title, summary, relationship, global_id)
+        .create_remote_issue_link_with_application(
+            key,
+            url,
+            title,
+            summary,
+            relationship,
+            global_id,
+            application,
+        )
         .await?;
     /// `updated: true` when Jira replaced an existing link with this global ID.
     #[derive(Serialize)]
@@ -1929,6 +1968,72 @@ pub(crate) async fn link_remote_create_yaml(
         status: "ok",
         id: link.id,
         updated: link.updated,
+    })
+    .context("Failed to serialize status as YAML")
+}
+
+pub(crate) async fn link_confluence_yaml(
+    client: &AtlassianClient,
+    params: &LinkConfluenceParams,
+) -> Result<String> {
+    let mut target = client.resolve_confluence_page_link(&params.page_id).await?;
+    if let Some(title) = &params.title {
+        target.title.clone_from(title);
+    }
+    let relationship = params
+        .relationship
+        .as_deref()
+        .unwrap_or(CONFLUENCE_DEFAULT_RELATIONSHIP);
+    let global_id = confluence_remote_link_global_id(&target.page_id, params.app_id.as_deref());
+    let application = confluence_remote_link_application(params.application_name.as_deref());
+
+    if params.dry_run {
+        let body = remote_issue_link_body(
+            &target.url,
+            &target.title,
+            params.summary.as_deref(),
+            Some(relationship),
+            Some(&global_id),
+            Some(&application),
+        );
+        return dry_run_request_yaml(
+            "POST",
+            client.jira_api_path(&format!(
+                "issue/{}/remotelink",
+                path_segment("issue key", &params.key)?
+            )),
+            Some(body),
+        );
+    }
+
+    let link = client
+        .link_confluence_page(
+            &params.key,
+            &target,
+            params.summary.as_deref(),
+            params.relationship.as_deref(),
+            params.app_id.as_deref(),
+            params.application_name.as_deref(),
+        )
+        .await?;
+    #[derive(Serialize)]
+    struct ConfluenceLinkStatus {
+        status: &'static str,
+        id: String,
+        updated: bool,
+        page_id: String,
+        url: String,
+        title: String,
+        global_id: String,
+    }
+    serde_norway::to_string(&ConfluenceLinkStatus {
+        status: "ok",
+        id: link.id,
+        updated: link.updated,
+        page_id: target.page_id,
+        url: target.url,
+        title: target.title,
+        global_id,
     })
     .context("Failed to serialize status as YAML")
 }
@@ -4506,6 +4611,15 @@ impl JiraiyaServer {
     ) -> Result<CallToolResult, McpError> {
         let yaml = (async {
             let (client, _) = create_client()?;
+            let application =
+                if params.application_type.is_some() || params.application_name.is_some() {
+                    Some(JiraRemoteIssueLinkApplication {
+                        app_type: params.application_type.clone(),
+                        name: params.application_name.clone(),
+                    })
+                } else {
+                    None
+                };
             link_remote_create_yaml(
                 &client,
                 &params.key,
@@ -4514,9 +4628,43 @@ impl JiraiyaServer {
                 params.summary.as_deref(),
                 params.relationship.as_deref(),
                 params.global_id.as_deref(),
+                application.as_ref(),
                 params.dry_run,
             )
             .await
+        })
+        .await
+        .map_err(tool_error)?;
+        Ok(write_result(params.dry_run, yaml))
+    }
+
+    /// Tool: link a Confluence page to a Jira issue in the native Confluence pages panel.
+    #[tool(
+        description = "Link a Confluence Cloud page to a JIRA issue so it appears in the issue's \
+                       Confluence pages panel (`application.type = com.atlassian.confluence`). \
+                       Resolves the page's canonical URL and title from Confluence (`page_id`). \
+                       Sets `globalId` to `appId=<app_id>&pageId=<page_id>` when `app_id` is \
+                       given or `pageId=<page_id>` otherwise, so repeating the call updates the \
+                       existing link (`updated: true`) instead of duplicating it. Set \
+                       `dry_run: true` to read the Confluence page metadata and preview the \
+                       would-be request without modifying Jira. Returns YAML \
+                       `{status: ok, id, updated, page_id, url, title, global_id}`. Mirrors \
+                       `jiraiya jira link confluence`.",
+        annotations(
+            title = "Link Jira issue to Confluence page",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    pub async fn jira_link_confluence(
+        &self,
+        Parameters(params): Parameters<LinkConfluenceParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let yaml = (async {
+            let (client, _) = create_client()?;
+            link_confluence_yaml(&client, &params).await
         })
         .await
         .map_err(tool_error)?;
@@ -8363,6 +8511,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             false,
         )
         .await
@@ -8392,6 +8541,7 @@ mod tests {
             None,
             None,
             Some("g"),
+            None,
             false,
         )
         .await
@@ -8410,6 +8560,7 @@ mod tests {
             "Doc",
             Some("s"),
             Some("relates to"),
+            None,
             None,
             true,
         )
@@ -8432,6 +8583,7 @@ mod tests {
             Some("summary text"),
             Some("relates to"),
             Some("sys=example/doc"),
+            None,
             true,
         )
         .await
@@ -8439,6 +8591,95 @@ mod tests {
         assert!(yaml.contains("globalId"));
         assert!(yaml.contains("sys=example/doc"));
         assert!(yaml.contains("relates to"));
+    }
+
+    #[tokio::test]
+    async fn link_remote_create_yaml_dry_run_includes_application() {
+        let client = mock_client("http://127.0.0.1:1");
+        let app = JiraRemoteIssueLinkApplication {
+            app_type: Some("com.atlassian.confluence".to_string()),
+            name: Some("System Confluence".to_string()),
+        };
+        let yaml = link_remote_create_yaml(
+            &client,
+            "PROJ-1",
+            "https://example.atlassian.net/wiki/spaces/ENG/pages/42/Spec",
+            "Spec",
+            None,
+            Some("Wiki Page"),
+            Some("pageId=42"),
+            Some(&app),
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(yaml.contains("com.atlassian.confluence"), "{yaml}");
+        assert!(yaml.contains("System Confluence"), "{yaml}");
+    }
+
+    #[tokio::test]
+    async fn link_confluence_yaml_creates_updates_and_previews() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/42"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "42",
+                "title": "Design Spec",
+                "_links": { "webui": "/spaces/ENG/pages/42/Design+Spec" }
+            })))
+            .mount(&server)
+            .await;
+
+        let client = mock_client(&server.uri());
+        let dry = link_confluence_yaml(
+            &client,
+            &LinkConfluenceParams {
+                key: "PROJ-1".to_string(),
+                page_id: "42".to_string(),
+                title: None,
+                summary: Some("Note".to_string()),
+                relationship: None,
+                app_id: Some("app-1".to_string()),
+                application_name: None,
+                dry_run: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(dry.contains("/rest/api/3/issue/PROJ-1/remotelink"), "{dry}");
+        assert!(dry.contains("appId=app-1&pageId=42"), "{dry}");
+        assert!(dry.contains("com.atlassian.confluence"), "{dry}");
+
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/PROJ-1/remotelink"))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": 30010})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let created = link_confluence_yaml(
+            &client,
+            &LinkConfluenceParams {
+                key: "PROJ-1".to_string(),
+                page_id: "42".to_string(),
+                title: Some("Custom Spec".to_string()),
+                summary: None,
+                relationship: Some("mentioned in".to_string()),
+                app_id: None,
+                application_name: Some("Engineering Wiki".to_string()),
+                dry_run: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(created.contains("status: ok"), "{created}");
+        assert!(created.contains("id: '30010'"), "{created}");
+        assert!(created.contains("updated: false"), "{created}");
+        assert!(created.contains("page_id: '42'"), "{created}");
+        assert!(created.contains("title: Custom Spec"), "{created}");
+        assert!(created.contains("global_id: pageId=42"), "{created}");
     }
 
     #[tokio::test]
@@ -11768,6 +12009,44 @@ mod tests {
                 summary: None,
                 relationship: None,
                 global_id: None,
+                application_type: Some("com.atlassian.confluence".to_string()),
+                application_name: Some("System Confluence".to_string()),
+                dry_run: false,
+            }))
+            .await
+            .unwrap();
+        assert!(!r.is_error.unwrap_or(false));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn jira_link_confluence_handler_success() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/42"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "42",
+                "title": "Design Spec",
+                "_links": { "webui": "/spaces/ENG/pages/42/Design+Spec" }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/PROJ-1/remotelink"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": 30010})),
+            )
+            .mount(&server)
+            .await;
+        let (_g, _home) = handler_env(&server);
+        let r = JiraiyaServer::new()
+            .jira_link_confluence(Parameters(LinkConfluenceParams {
+                key: "PROJ-1".to_string(),
+                page_id: "42".to_string(),
+                title: None,
+                summary: None,
+                relationship: None,
+                app_id: None,
+                application_name: None,
                 dry_run: false,
             }))
             .await
