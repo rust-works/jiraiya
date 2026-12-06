@@ -334,6 +334,7 @@ These commands ask for confirmation:
 |----------------------------|---------------------------------|
 | `jira write`               | `confluence write`              |
 | `jira patch`               | `confluence patch`              |
+| `jira comment patch`       | `confluence blog patch`         |
 | `jira delete`              | `confluence delete`             |
 | `jira comment delete`      | `confluence comment delete`     |
 | `jira worklog delete`      | `confluence comment reanchor`   |
@@ -343,12 +344,12 @@ These commands ask for confirmation:
 | `jira sprint delete`       | `confluence restriction revoke` |
 | `jira link remove`         | `confluence access set`         |
 | `jira link remote delete`  | `confluence access revoke`      |
-| `jira label remove`        | `confluence blog patch`         |
-| `jira watcher remove`      | `confluence status clear`       |
-| `jira vote remove`         | `confluence archive`            |
-| `jira attachment delete`   | `confluence bulk`               |
-| `jira move`                | `confluence push`               |
-| `jira bulk transition`     | `confluence property delete`    |
+| `jira label remove`        | `confluence status clear`       |
+| `jira watcher remove`      | `confluence archive`            |
+| `jira vote remove`         | `confluence bulk`               |
+| `jira attachment delete`   | `confluence push`               |
+| `jira move`                | `confluence property delete`    |
+| `jira bulk transition`     |                                 |
 | `jira bulk edit`           |                                 |
 | `jira bulk create`         |                                 |
 | `jira bulk delete`         |                                 |
@@ -580,18 +581,20 @@ was sent.` If the issue cannot be read, a warning says so and the body is sent
 anyway. `--dry-run` says what would happen to the description, or warns that it
 could not compare it.
 
-To read only one section of the description, use `jira read --section`, as
-for [a page](#reading-one-section). To change one section without rewriting the
-rest, use `jira patch`, as [`confluence patch`](#editing-one-section) edits a
-page. Only
-the description is sent. Jira cannot make an update conditional, so the
-description is read again just before the update, and the edit is refused if it
-has changed since. A change made between that read and the update is still
-overwritten. Putting back a section read earlier is also
+To read only one section of the description (or of a rich-text custom field or
+`Environment` with `--field`), use `jira read --section`, as for
+[a page](#reading-one-section). To change one section without rewriting the
+rest, use `jira patch` (add `--field <FIELD>` to edit a rich-text field instead
+of the description), as [`confluence patch`](#editing-one-section) edits a
+page. Only the edited field (`description` or `--field`) is sent. Jira cannot
+make an update conditional, so that field is read again just before the update,
+and the edit is refused if it has changed since. A change made between that read
+and the update is still overwritten. Putting back a section read earlier is also
 [refused if that section has changed](#reading-one-section) since the read.
 
 ```bash
 jiraiya jira patch PROJ-123 steps.md --section Steps --dry-run
+jiraiya jira patch PROJ-123 ac.md --field "Acceptance Criteria" --section Criteria
 jiraiya jira patch PROJ-123 --find "v1.2" --replace "v1.3" --all --force
 ```
 
@@ -1204,6 +1207,8 @@ that cannot be found, is an error that says whether the issue was transitioned.
 
 ```bash
 jiraiya jira comment list PROJ-123
+jiraiya jira comment read PROJ-123 10010
+jiraiya jira comment read PROJ-123 10010 --section Notes --out-file notes.md
 jiraiya jira comment add PROJ-123 comment.md
 echo "Looks good" | jiraiya jira comment add PROJ-123
 jiraiya jira comment add PROJ-123 body.json --format adf
@@ -1215,15 +1220,21 @@ jiraiya jira comment edit PROJ-123 10010 revised.md
 jiraiya jira comment edit PROJ-123 10010 revised.md \
   --visibility-type group --visibility-id 00000000-0000-0000-0000-000000000000
 jiraiya jira comment edit PROJ-123 10010 revised.md --clear-visibility
+jiraiya jira comment patch PROJ-123 10010 notes.md --section Notes --dry-run
+jiraiya jira comment patch PROJ-123 10010 --find "v1.2" --replace "v1.3" --force
 jiraiya jira comment delete PROJ-123 10010
 ```
 
 `add` and `edit` refuse a blank body, naming the file, before any request: one
 with no content, or nothing but empty paragraphs, whitespace and line breaks.
+`comment read` outputs one comment as JFM or `--format adf`, or one `--section`
+of it as a marked section view; `comment patch` edits one section or replaces
+text in place, keeping the comment's visibility restriction as it is and
+refusing an edit that leaves the body blank.
 
-`comment list` shows the IDs that `edit` and `delete` take, and the group or
-role a restricted comment is limited to. With `-o json` or `-o yaml`, each
-comment also has its author's account ID (`author_account_id`).
+`comment list` shows the IDs that `read`, `edit`, `patch` and `delete` take, and
+the group or role a restricted comment is limited to. With `-o json` or
+`-o yaml`, each comment also has its author's account ID (`author_account_id`).
 
 `--visibility-type role|group` restricts a comment to a project role or a group
 as it is added, or changes the restriction on `edit`; `edit --clear-visibility`
@@ -2329,9 +2340,10 @@ work too.
 
 These are refused until each gets its Server/Data Center form:
 
-- **Rich text** (ADF on Cloud, wiki markup there): `read`, `write`, `edit`,
-  `create`, `clone`, `comment list/add/edit`, `worklog list`, and a comment on
-  `link create`, `transition execute`, `worklog add` or `worklog edit`.
+- **Rich text** (ADF on Cloud, wiki markup there): `read`, `write`, `patch`,
+  `edit`, `create`, `clone`, `comment list/read/add/edit/patch`, `worklog list`,
+  and a comment on `link create`, `transition execute`, `worklog add` or
+  `worklog edit`.
 - **Cloud-only endpoints**: `read` with several keys (MCP `jira_read_many`),
   `permissions`, `field options`, `jql check`, `filter list` and
   `filter list --mine` (Server and Data Center list only favourite filters:
@@ -2598,17 +2610,19 @@ jiraiya confluence patch 12345678 install.md --section Install --version 7
 - `--dry-run` shows the section or matches the edit applies to, the version it
   would be sent as, and the change as a diff of the JFM.
 - An edit that leaves the body as it is, such as text replaced by itself,
-  sends nothing and says `No changes detected`. `jira patch` does the same.
+  sends nothing and says `No changes detected`. `jira patch` and
+  `jira comment patch` do the same.
 - `--message` stores a [version message](#version-messages) with the new
   version (`confluence patch` and `confluence blog patch` only).
 
-The MCP tools are `confluence_patch`, `confluence_blog_patch` and `jira_patch`
-(see [Section edits](mcp.md#section-edits-_patch-tools)).
+The MCP tools are `confluence_patch`, `confluence_blog_patch`, `jira_patch` and
+`jira_comment_patch` (see [Section edits](mcp.md#section-edits-_patch-tools)).
 
 ### Reading one section
 
-`confluence read --section` (and `confluence blog read --section`, and
-`jira read --section` for an issue's description)
+`confluence read --section` (and `confluence blog read --section`,
+`jira read --section` for an issue's description or `--field`, and
+`jira comment read --section` for a comment)
 outputs only the section under a heading, without the rest of the body:
 
 ```bash
@@ -2617,6 +2631,8 @@ $EDITOR install.md
 jiraiya confluence patch 12345678 install.md --section Install --dry-run
 jiraiya confluence patch 12345678 install.md --section Install
 jiraiya jira read PROJ-123 --section "## Steps"
+jiraiya jira read PROJ-123 --field "Acceptance Criteria" --section Criteria
+jiraiya jira comment read PROJ-123 10010 --section Notes
 ```
 
 - The section is the one `patch --section` names: the heading and what follows
@@ -2628,22 +2644,24 @@ jiraiya jira read PROJ-123 --section "## Steps"
   and `convert` refuse it, since writing it as the body would delete the rest.
   Keep its frontmatter and the comment line under it.
 - `patch --section` of the same heading (and `--occurrence`) takes the file
-  back. It is refused for another page, issue or section, with `--append`, or
-  if the heading line was changed, and a page that has changed since the
-  section was read is a version conflict (`--version` names another version to
-  edit).
+  back. It is refused for another page, issue, field, comment or section, with
+  `--append`, or if the heading line was changed, and a page that has changed
+  since the section was read is a version conflict (`--version` names another
+  version to edit).
 - A live doc can be edited without a new version, so its section read records a
   `digest` too, and a replace of a section that has changed since is refused.
-- A Jira description has no version, so a Jira section read records a `digest`
-  of the section's body, and putting it back is refused if the section has
-  changed since. Read the section again and redo the edit, or pass
-  `jira patch --overwrite-changed-section` to discard the change (add
-  `--dry-run` to see it first). Changes to other parts of the description do
-  not matter. A section file with no `digest`, as an earlier version of jiraiya
-  wrote, still replaces the section, with a warning that it cannot be checked.
+- Jira content has no version, so a Jira section read records a `digest` of the
+  section's body (and `field` or `comment_id` when not the description), and
+  putting it back is refused if the section has changed since. Read the section
+  again and redo the edit, or pass `--overwrite-changed-section` on `jira patch`
+  or `jira comment patch` to discard the change (add `--dry-run` to see it
+  first). Changes to other parts of the body do not matter. A section file with
+  no `digest`, as an earlier version of jiraiya wrote, still replaces the
+  section, with a warning that it cannot be checked.
 - `--section` outputs JFM only. It goes with `--version` and `--out-file`, and
-  not with `--rendered`, `--format adf` or `--format storage`. `jira read --section` takes one key,
-  and not `--fields` or `--all-fields`.
+  not with `--rendered`, `--format adf` or `--format storage`.
+  `jira read --section` takes one key (and optional `--field`), and not
+  `--fields` or `--all-fields`.
 
 The full rules are in [section reads](specs/jfm.md#section-reads).
 

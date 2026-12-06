@@ -317,7 +317,7 @@ Every tool is in at least one toolset.
 
 | Toolset                   | Tools | What they do                                                                                                           |
 |---------------------------|-------|------------------------------------------------------------------------------------------------------------------------|
-| `jira-core`               | 24    | Read, search, create, write, edit, assign, transition, comment on, label, delete and check permissions on issues       |
+| `jira-core`               | 26    | Read, search, create, write, edit, assign, transition, comment on, label, delete and check permissions on issues       |
 | `jira-jql`                | 4     | Check JQL queries and look up their fields, functions and values                                                       |
 | `jira-properties`         | 4     | Entity properties on issues, projects, comments and users                                                              |
 | `jira-users`              | 5     | Find Jira users, groups and who can be assigned                                                                        |
@@ -359,11 +359,11 @@ description ends with a `Mirrors \`jiraiya <subcommand>\`` reference, and each
 corresponding CLI subcommand's `--help` names its tool, following
 [STYLE-0029](STYLE_GUIDE.md#style-0029-mcp-tool--parameter-description-checklist).
 
-### Jira: core (22 tools)
+### Jira: core (24 tools)
 
 | Tool                   | Purpose                                                                                                                                                                                                                                                                                                       |
 |------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `jira_read`            | Fetch an issue as JFM or ADF, or one `section` of its description. `fields` (IDs or names) or `all_fields` add custom and other fields. The assignee, the reporter and user-valued fields come with their account IDs.                                                                                        |
+| `jira_read`            | Fetch an issue as JFM or ADF, or one `section` of its description (or of a rich-text `field`). `fields` (IDs or names) or `all_fields` add custom and other fields. The assignee, the reporter and user-valued fields come with their account IDs.                                                            |
 | `jira_read_to_file`    | `jira_read` into a local file (`output_file`, with `overwrite`); returns a summary. See [`*_to_file` tools](#_to_file-tools).                                                                                                                                                                                 |
 | `jira_read_many`       | Fetch several issues by key or ID in one call (Jira Cloud's bulk read): `{key, content}` each, `content` as `jira_read` returns it, or `{key, error}` for a key not found or not visible. Takes `jira_read`'s `format`, `fields` and `all_fields`.                                                            |
 | `jira_search`          | JQL search. Pass raw `jql`, or the `project` / `assignee` / `status` filters (AND-ed), not both, or a saved filter's `filter_id` on its own. `has_more` says the limit cut the results. `fields` adds fields to each issue; `count: true` returns a count.                                                    |
@@ -371,15 +371,17 @@ corresponding CLI subcommand's `--help` names its tool, following
 | `jira_clone`           | Clone an issue: the fields its create screen accepts (each one not copied is warned of), a `Cloners` link and, if asked, sub-tasks (`subtask_type`, `subtask_custom_fields`), links, attachments.                                                                                                             |
 | `jira_bulk_create`     | Create many issues and link them in one call. See [Bulk create](#bulk-create-jira_bulk_create).                                                                                                                                                                                                               |
 | `jira_write`           | Update an issue's description, `assignee`, `reporter`, or raw-id `fields`; a JFM document also applies edited frontmatter.                                                                                                                                                                                    |
-| `jira_patch`           | Edit one part of the description in place: replace the body under a heading (`section`), append to it, or replace text (`find`/`replace`), keeping the rest identical in ADF. See [Section edits](#section-edits-_patch-tools).                                                                               |
-| `jira_edit`            | Set fields by display name or id (labels, selects, cascading selects, numbers, rich text, time tracking, parent, sprint ID, user pickers by account ID, components and versions by name or ID), coercing values to the API shape; `null` or `""` clears it. Mirrors `jiraiya jira write --set-field`.  |
-| `jira_edit_meta`       | List the fields an issue's edit screen accepts, required-first: `field_id`, `name`, `required`, `schema_type`, `operations`, `allowed_values` (with IDs and cascading `children`) and `default_value`; optional `search` filters by field name or ID.                                                          |
-| `jira_permissions`     | Check the authenticated user's Jira permissions globally, on a `project`, or on an `issue` (keys, IDs, or URLs). Optional `permissions` tests specific keys (omitting it checks a curated standard set for the scope); returns `all_allowed` and per-permission `have_permission`. Jira Cloud only.              |
+| `jira_patch`           | Edit one part of the description or a rich-text `field` in place: replace the body under a heading (`section`), append to it, or replace text (`find`/`replace`), keeping the rest identical in ADF. See [Section edits](#section-edits-_patch-tools).                                                        |
+| `jira_edit`            | Set fields by display name or id (labels, selects, cascading selects, numbers, rich text, time tracking, parent, sprint ID, user pickers by account ID, components and versions by name or ID), coercing values to the API shape; `null` or `""` clears it. Mirrors `jiraiya jira write --set-field`.         |
+| `jira_edit_meta`       | List the fields an issue's edit screen accepts, required-first: `field_id`, `name`, `required`, `schema_type`, `operations`, `allowed_values` (with IDs and cascading `children`) and `default_value`; optional `search` filters by field name or ID.                                                         |
+| `jira_permissions`     | Check the authenticated user's Jira permissions globally, on a `project`, or on an `issue` (keys, IDs, or URLs). Optional `permissions` tests specific keys (omitting it checks a curated standard set for the scope); returns `all_allowed` and per-permission `have_permission`. Jira Cloud only.           |
 | `jira_assign`          | Assign an issue (`user`: a display name or email, looked up among the users who can be assigned it; an account ID; `me`; `none` to unassign; `default`). An ambiguous name is refused with the candidates listed. `dry_run`.                                                                                  |
 | `jira_transition`      | Transition, with optional `resolution`, `custom_fields`, `comment` ([public on a service project](#comments-on-a-service-management-project)) and its `visibility`, checked against the screen. `list: true` lists transitions instead.                                                                       |
 | `jira_transition_list` | List the transitions available from the issue's current status.                                                                                                                                                                                                                                               |
 | `jira_comment`         | List (`action: list`, with `author_account_id`, JFM `body` by default or raw `body_adf` with `format: "adf"`) or add (`add`) comments. `add` takes `visibility` (`{type: "role"\|"group", value}` or `identifier`), `internal` ([service projects](#comments-on-a-service-management-project)) and `dry_run`. |
+| `jira_comment_read`    | Read one comment as JFM or ADF, or one `section` of it as a marked `jira-section` view with a `digest`.                                                                                                                                                                                                       |
 | `jira_comment_edit`    | Edit a comment, and optionally its `visibility` restriction (same shape), or remove the restriction with `clear_visibility: true`. Fails if Jira does not apply that change.                                                                                                                                  |
+| `jira_comment_patch`   | Edit one part of a comment body in place (`section` or `find`/`replace`), keeping the rest of its ADF and its visibility restriction as they are. See [Section edits](#section-edits-_patch-tools).                                                                                                           |
 | `jira_comment_delete`  | Delete a comment. Requires `confirm: true`.                                                                                                                                                                                                                                                                   |
 | `jira_dev`             | Development information (pull requests, branches, repositories) linked to an issue. Not with an OAuth login.                                                                                                                                                                                                  |
 | `jira_user_search`     | Resolve a display name or email to an `accountId`.                                                                                                                                                                                                                                                            |
@@ -1066,7 +1068,8 @@ the like) are refused, since its output carries the protocol.
 
 ### Section reads
 
-`jira_read`, `confluence_read`, `confluence_blog_read` and their `*_to_file`
+`jira_read` (with optional `field` for a rich-text field), `jira_comment_read`,
+`confluence_read`, `confluence_blog_read` and their `*_to_file`
 siblings take `section` (with `level` and `occurrence`) to return only the
 section under a heading: the one a [`*_patch` tool](#section-edits-_patch-tools)
 names with the same parameters. A client that wants to change one section need
@@ -1076,21 +1079,24 @@ works with it. The answer is returned whole.
 
 The result is a JFM document marked as one section
 (`type: confluence-section` or `jira-section`). Every tool that takes a whole
-body refuses it, so it cannot be written over the rest of the page. A `*_patch`
-tool of the same heading takes it back, edited, as `content`; its `version`
-then defaults to the one read. A Jira description has no version, so a Jira
-section read carries a `digest` of the section's body instead, and `jira_patch`
-refuses to replace a section that has changed since, unless
+body refuses it, so it cannot be written over the rest of the page, issue or
+comment. A `*_patch` tool of the same heading (and `field` or `comment_id`)
+takes it back, edited, as `content`; its `version` then defaults to the one
+read. Jira content has no version, so a Jira section read carries a `digest` of
+the section's body instead, and `jira_patch` and `jira_comment_patch` refuse to
+replace a section that has changed since, unless
 `overwrite_changed_section: true`. A read with no `digest` is accepted with a
 warning. See [section reads](specs/jfm.md#section-reads).
 
 ### Section edits (`*_patch` tools)
 
-`confluence_patch`, `confluence_blog_patch` and `jira_patch` change one part of
-a page, a blog post or an issue's description without sending the whole body
-through the conversation. The tool reads the current ADF, makes the edit there,
-and writes it back, so everything outside the edited part keeps its exact ADF:
-inline-comment highlights, macros, `localId`s, and nodes JFM cannot spell.
+`confluence_patch`, `confluence_blog_patch`, `jira_patch` (for the description
+or a rich-text `field`) and `jira_comment_patch` change one part of a page, a
+blog post, an issue's description or rich-text field, or a comment without
+sending the whole body through the conversation. The tool reads the current ADF,
+makes the edit there, and writes it back, so everything outside the edited part
+keeps its exact ADF: inline-comment highlights, macros, `localId`s, and nodes
+JFM cannot spell.
 
 - `section` and `content` replace the body of the section under a heading.
   `content` may be a [section read](#section-reads) of it. The
@@ -1139,9 +1145,11 @@ reference by rebuilding it from storage format, while any unknown media that
 cannot be matched is refused unless `unlink_media: true`. A published page or
 blog post whose draft in the Confluence editor differs from it is refused unless
 `overwrite_editor_draft: true`. Jira cannot make an update conditional, so
-`jira_patch` reads the description again just before the update and refuses the
-edit if it has changed. A change made between that read and the update is still
-overwritten. Only the description is sent.
+`jira_patch` and `jira_comment_patch` read the target body again just before the
+update and refuse the edit if it has changed. A change made between that read
+and the update is still overwritten. Only the edited field or comment body is
+sent, and `jira_comment_patch` keeps the comment's visibility restriction
+untouched (refusing an edit that leaves the comment blank).
 
 ### Version messages
 
@@ -1372,8 +1380,8 @@ These tools accept `dry_run`, mirroring the CLI's `--dry-run`: `jira_create`,
 `jira_filter_delete`, `jira_filter_share_remove`, `jira_label_remove`,
 `jira_worklog_delete`, `jira_watcher_remove`, `jira_vote_remove`, `jira_move`,
 `jira_bulk_transition`, `jira_bulk_edit`, `jira_bulk_delete`, `jira_bulk_watch`,
-`jira_bulk_unwatch`, `jira_patch`, `confluence_create`, `confluence_write`,
-`confluence_patch`, `confluence_delete`, `confluence_set_owner`,
+`jira_bulk_unwatch`, `jira_patch`, `jira_comment_patch`, `confluence_create`,
+`confluence_write`, `confluence_patch`, `confluence_delete`, `confluence_set_owner`,
 `confluence_publish`,
 `confluence_restore`, `confluence_push`, `confluence_blog_create`,
 `confluence_blog_write`, `confluence_blog_patch`, `confluence_blog_delete`,
@@ -2041,7 +2049,7 @@ than the cap by that much:
 | `confluence_set_owner`                                                                                            | what was done; the `warning:` lines before it can be cut                                                  |
 | the same five `confluence_blog_*` tools                                                                           | as above                                                                                                  |
 | `confluence_status_set`, `confluence_status_clear`                                                                | what was done; the `warning:` lines before it can be cut                                                  |
-| `confluence_patch`, `confluence_blog_patch`, `jira_patch`                                                         | `id` to `version`; the `warnings` before and `edit`, `target`, `matches` and `diff` after can be cut      |
+| `confluence_patch`, `confluence_blog_patch`, `jira_patch`, `jira_comment_patch`                                   | `id` (and `key` or `field`) to `version`; `warnings` before and `edit`, `target`, `matches`, `diff` after |
 | `jira_create`, `jira_clone`, `confluence_comment_delete`                                                          | all but the `warnings` list the answer opens with: a new key, a clone's `failed` and `clones`, the delete |
 | `jira_write`                                                                                                      | the first line, such as `Updated PROJ-1.`; the changes listed after it can be cut                         |
 | `jira_comment_edit`, `jira_sprint_create`, `jira_version_create`, `jira_component_create`                         | the first line, the `id`; the content echoed after it can be cut                                          |
@@ -2064,8 +2072,9 @@ of `jira_comment` and `jira_transition`. The tools that only write local files
 `confluence_attachment_download` and `confluence_download`) are capped like
 reads.
 
-`jira_read`, `jira_read_many`, `confluence_read`, `confluence_blog_read`,
-`confluence_template_read` and `atlassian_convert` return a document whole,
+`jira_read`, `jira_read_many`, `jira_comment_read`, `confluence_read`,
+`confluence_blog_read`, `confluence_template_read` and `atlassian_convert`
+return a document whole,
 since one cut short and written back would delete the rest of the issue or page.
 A rendered read (`rendered: true`, see [Rendered reads](#rendered-reads)) or
 storage-format read (`format: "storage"`, see
