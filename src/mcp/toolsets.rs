@@ -169,6 +169,7 @@ pub const TOOLSETS: &[Toolset] = &[
         description: "Work logged on issues",
         tools: &[
             "jira_worklog_list",
+            "jira_worklog_timesheet",
             "jira_worklog_add",
             "jira_worklog_update",
             "jira_worklog_delete",

@@ -54,6 +54,7 @@ use crate::atlassian::confluence_types::{
 };
 use crate::atlassian::jira_permissions::JiraPermissionsCheck;
 use crate::atlassian::jira_property::JiraEntityProperty;
+use crate::atlassian::jira_timesheet::JiraTimesheet;
 use crate::atlassian::jira_types::{
     AgileBoardConfig, AgileBoardList, AgileEpicList, AgileIssueResults, AgileSprint,
     AgileSprintList, CreateMeta, IssueEditMeta, JiraDevStatus, JiraDevStatusSummary,
@@ -726,6 +727,12 @@ impl JsonlSerialize for JiraVotes {
 impl JsonlSerialize for JiraWorklogList {
     fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
         write_items_jsonl(self.worklogs.iter(), out)
+    }
+}
+
+impl JsonlSerialize for JiraTimesheet {
+    fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
+        write_items_jsonl(self.entries.iter(), out)
     }
 }
 
@@ -1694,6 +1701,46 @@ mod tests {
         let out = jsonl_string(&list);
         assert_eq!(out.lines().count(), 1);
         assert!(out.contains("\"id\":\"w1\""));
+    }
+
+    #[test]
+    fn jira_timesheet_jsonl() {
+        use crate::atlassian::jira_timesheet::TimesheetEntry;
+
+        let sheet = JiraTimesheet {
+            from: "2026-04-01".into(),
+            to: "2026-04-07".into(),
+            time_zone: "UTC".into(),
+            user: None,
+            jql: "worklogDate >= \"2026-03-31\"".into(),
+            total_seconds: 3600,
+            total_time_spent: "1h".into(),
+            entry_count: 1,
+            issue_count: 1,
+            issues_scanned: 1,
+            has_more: false,
+            by_issue: vec![],
+            by_date: vec![],
+            by_author: vec![],
+            entries: vec![TimesheetEntry {
+                date: "2026-04-02".into(),
+                started: "2026-04-02T09:00:00.000+0000".into(),
+                issue_key: "PROJ-1".into(),
+                issue_summary: "Fix login".into(),
+                worklog_id: "100".into(),
+                author: "Alice".into(),
+                author_account_id: Some("acct-1".into()),
+                time_spent: "1h".into(),
+                time_spent_seconds: 3600,
+                comment: None,
+                comment_unrendered: None,
+                visibility: None,
+            }],
+        };
+        let out = jsonl_string(&sheet);
+        assert_eq!(out.lines().count(), 1);
+        assert!(out.contains("\"worklog_id\":\"100\""));
+        assert!(out.contains("\"issue_key\":\"PROJ-1\""));
     }
 
     #[test]

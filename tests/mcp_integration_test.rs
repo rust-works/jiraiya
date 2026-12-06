@@ -87,6 +87,7 @@ async fn list_tools_includes_jira_extension_tools() -> Result<()> {
         "jira_watcher_add",
         "jira_watcher_remove",
         "jira_worklog_list",
+        "jira_worklog_timesheet",
         "jira_worklog_add",
     ] {
         assert!(
@@ -389,6 +390,10 @@ async fn jira_extension_tools_route_through_mcp() -> Result<()> {
             serde_json::json!({"key": "PROJ-1", "account_id": "0123456789abcdef01234567", "confirm": true}),
         ),
         ("jira_worklog_list", serde_json::json!({"key": "PROJ-1"})),
+        (
+            "jira_worklog_timesheet",
+            serde_json::json!({"from": "2026-04-01", "to": "2026-04-07"}),
+        ),
         (
             "jira_worklog_add",
             serde_json::json!({"key": "PROJ-1", "time_spent": "1h"}),

@@ -241,7 +241,7 @@ pub enum JiraSubcommands {
     Watcher(watcher::WatcherCommand),
     /// Reads, adds and withdraws your vote on a JIRA issue.
     Vote(vote::VoteCommand),
-    /// Manages worklogs (time tracking) on a JIRA issue.
+    /// Manages worklogs (time tracking) on JIRA issues and cross-issue timesheets.
     Worklog(worklog::WorklogCommand),
     /// JIRA user operations (search by name or email).
     User(user::UserCommand),
