@@ -322,7 +322,7 @@ Every tool is in at least one toolset.
 | `jira-properties`         | 4     | Entity properties on issues, projects, comments and users                                                              |
 | `jira-users`              | 5     | Find Jira users, groups and who can be assigned                                                                        |
 | `jira-agile`              | 16    | Boards, epics, sprints, the backlog and ranking                                                                        |
-| `jira-links`              | 8     | Issue links, remote links and parents                                                                                  |
+| `jira-links`              | 9     | Issue links, remote links and parents                                                                                  |
 | `jira-attachments`        | 5     | Issue attachments                                                                                                      |
 | `jira-worklogs`           | 5     | Work logged on issues                                                                                                  |
 | `jira-watchers`           | 6     | Issue watchers and votes                                                                                               |
@@ -397,7 +397,7 @@ the query with Jira's JQL parser first, so a query that names an unknown field,
 project or value is an error with Jira's message (`Jira rejected the JQL query:
 ...`), not an empty result. See [Searching](user-guide.md#searching).
 
-### Jira: everything else (104 tools)
+### Jira: everything else (105 tools)
 
 | Family      | Tools                                                                                                                                                                                                                                                                      |
 |-------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -413,7 +413,7 @@ project or value is an error with Jira's message (`Jira rejected the JQL query:
 | Epics       | `jira_epic_progress` (children, status-category and story-point progress, optional `include_subtasks`, and cross-project issue-link dependencies; select by `keys`, `project`, or `board_id` with optional `done`; Jira Cloud only)                                        |
 | Sprints     | `jira_sprint_list` (`total`, `has_more`), `jira_sprint_read`, `jira_sprint_issues` (`fields` as for boards), `jira_sprint_add`, `jira_sprint_create`, `jira_sprint_update`, `jira_sprint_delete`                                                                           |
 | Backlog     | `jira_backlog_add` (out of sprints, or to a board's backlog), `jira_issue_rank` (before or after an issue)                                                                                                                                                                 |
-| Links       | `jira_link_list`, `jira_link_types`, `jira_link_create`, `jira_link_parent`, `jira_link_remove`, `jira_link_remote_list`, `jira_link_remote_create`, `jira_link_remote_delete`                                                                                             |
+| Links       | `jira_link_list`, `jira_link_types`, `jira_link_create`, `jira_link_parent`, `jira_link_remove`, `jira_link_remote_list`, `jira_link_remote_create`, `jira_link_remote_delete`, `jira_link_confluence`                                                                       |
 | Labels      | `jira_label_list` (site labels on Jira Cloud, optional `search`, `limit`, `total`, `has_more`), `jira_label_add`, `jira_label_remove` (incremental; report what changed and what was already so)                                                                           |
 | History     | `jira_changelog` (one issue), `jira_changelog_many` (several: `{key, entries}` or `{key, error}` each; Jira Cloud's bulk changelog read, times in UTC)                                                                                                                     |
 | Attachments | `jira_attachment_list`, `jira_attachment_upload`, `jira_attachment_download`, `jira_attachment_images`, `jira_attachment_delete`                                                                                                                                           |
@@ -1389,7 +1389,7 @@ These behave as the CLI does:
 These tools accept `dry_run`, mirroring the CLI's `--dry-run`: `jira_create`,
 `jira_clone`, `jira_write`, `jira_edit`, `jira_assign`, `jira_notify`,
 `jira_link_create`, `jira_link_parent`, `jira_link_remove`,
-`jira_link_remote_create`, `jira_link_remote_delete`, `jira_delete`,
+`jira_link_remote_create`, `jira_link_remote_delete`, `jira_link_confluence`, `jira_delete`,
 `jira_comment` (add), `jira_comment_delete`, `jira_attachment_delete`,
 `jira_sprint_delete`, `jira_version_release`, `jira_version_merge`,
 `jira_version_delete`, `jira_component_delete`,
@@ -1533,6 +1533,7 @@ where that call would fail before writing. These read from the site:
 | `jira_link_parent`              | the issue and the new parent (and both projects, for another project's epic); with `remove`, the issue alone                                                                                                      |
 | `jira_link_remove`              | the link, to name it                                                                                                                                                                                              |
 | `jira_link_remote_delete`       | the remote link, to name it                                                                                                                                                                                       |
+| `jira_link_confluence`          | the Confluence page metadata, to resolve its canonical URL and title                                                                                                                                              |
 | `jira_watcher_remove`           | the issue's watchers, to name the watcher and tell whether they watch                                                                                                                                             |
 | `jira_vote_remove`              | the issue's votes, to tell whether you have voted                                                                                                                                                                 |
 | `jira_delete`                   | the issue and its sub-tasks                                                                                                                                                                                       |
