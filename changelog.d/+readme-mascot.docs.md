@@ -1,1 +1,0 @@
-- **The README has a mascot**: the kanji 油 (abura, oil) brushed on Jiraiya's toad-summoning scroll in ukiyo-e style, drawn to read on both light and dark pages. `scripts/mascot.py` regenerates `docs/images/jiraiya.svg`.
