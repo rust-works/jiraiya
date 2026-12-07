@@ -12,7 +12,7 @@ It is a second binary, built only with the `mcp` Cargo feature, so a plain
 
 ```bash
 cargo install jiraiya --features mcp
-# or, until the crate is published:
+# or, from the repository:
 cargo install --git https://github.com/rust-works/jiraiya --features mcp
 ```
 

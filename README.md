@@ -29,7 +29,9 @@ It ships two binaries:
   server exposing the same operations as tools, for Claude Code, Claude
   Desktop and other MCP clients.
 
-jiraiya was extracted from [omni-dev](https://github.com/rust-works/omni-dev).
+jiraiya was extracted from [omni-dev](https://github.com/rust-works/omni-dev). If
+you used `omni-dev atlassian`, see
+[migrating from omni-dev](docs/migrating-from-omni-dev.md).
 
 ## Install
 
@@ -44,8 +46,7 @@ cargo install jiraiya --features mcp
 cargo install --git https://github.com/rust-works/jiraiya --features mcp
 ```
 
-The crate is not yet published to crates.io; until it is, use the `--git`
-form. Building from source needs Rust 1.92 or newer.
+Building from source needs Rust 1.92 or newer.
 
 Release archives (`jiraiya-linux.tar.gz`, `jiraiya-linux-arm64.tar.gz`,
 `jiraiya-macos-arm64.tar.gz`, `jiraiya-windows.zip`) are attached to each
@@ -362,6 +363,7 @@ RUST_LOG=jiraiya=debug jiraiya jira read PROJ-123
 ## Documentation
 
 - [User guide](docs/user-guide.md): the Jira and Confluence commands
+- [Migrating from omni-dev](docs/migrating-from-omni-dev.md)
 - [Troubleshooting](docs/troubleshooting.md)
 - [Shell completion](docs/shell-completion.md)
 - [Configuration](docs/configuration.md): `settings.json`, profiles,
