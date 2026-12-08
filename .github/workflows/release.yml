@@ -11,8 +11,9 @@ name: Release
 # `publish-release` as workflow artifacts, and that job creates the GitHub
 # release with all of them at once. A failed leg therefore leaves no release
 # and no crate, and `gh run rerun --failed` resumes from it. The crate goes to
-# crates.io last, so it never names a version whose archives are missing, and
-# `check-crate` has already packaged and built it the way `cargo publish` will.
+# crates.io last, so it never names a version whose archives are missing.
+# `check-crate` has already packaged and built it, so `publish-crates` packages
+# it again and uploads it without building it.
 #
 # Dry runs. A manual dispatch (`gh workflow run release.yml --ref <branch>`,
 # optionally with `-f tag=vX.Y.Z`) and a pull request that changes this
@@ -50,7 +51,8 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name != 'push' }}
 
-# Read-only by default; only `publish-release` writes (it creates the release).
+# Read-only by default. Only `publish-release` writes to the repository (it
+# creates the release), and only `publish-crates` may request an OIDC token.
 permissions:
   contents: read
 
@@ -87,10 +89,11 @@ jobs:
           python3 scripts/check_release_tag.py --derive
         fi
 
-  # `cargo publish --dry-run` packages the crate and builds the package, as the
-  # real publish will, so a lockfile or packaging failure stops the run before
-  # the GitHub release exists. (It cannot tell whether crates.io already has
-  # the version; the tag check against Cargo.toml is the guard for that.)
+  # `cargo publish --dry-run` packages the crate and builds the package, so a
+  # lockfile, packaging or build failure stops the run before the GitHub release
+  # exists. This is the only build of the package: `publish-crates` skips it.
+  # (It cannot tell whether crates.io already has the version; the tag check
+  # against Cargo.toml is the guard for that.)
   check-crate:
     name: Check Crate Package
     needs: check-version
@@ -260,18 +263,36 @@ jobs:
           --notes "See [CHANGELOG.md](https://github.com/$GITHUB_REPOSITORY/blob/$TAG/CHANGELOG.md) for the changes in this release." \
           jiraiya-linux.tar.gz jiraiya-linux-arm64.tar.gz jiraiya-macos-arm64.tar.gz jiraiya-windows.zip SHA256SUMS
 
+  # Trusted Publishing (https://crates.io/docs/trusted-publishing): no registry
+  # token is stored. The auth action exchanges this job's OIDC identity for a
+  # crates.io token that lasts 30 minutes, and revokes it when the job ends. The
+  # `jiraiya` crate's settings on crates.io must name this repository and this
+  # file, `release.yml`, with no environment: renaming the file, or giving the
+  # job an `environment:`, means changing that setting too.
   publish-crates:
     name: Publish to crates.io
     runs-on: ubuntu-latest
     needs: publish-release
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    # These replace the workflow's permissions rather than add to them, so the
+    # read the checkout needs is repeated. `id-token: write` allows the OIDC
+    # token to be requested.
+    permissions:
+      contents: read
+      id-token: write
     steps:
     - uses: actions/checkout@v7
     - uses: dtolnay/rust-toolchain@stable
-    # `--locked` packages and verifies against Cargo.lock as committed. The
-    # token goes through the environment, where cargo reads it, rather than the
-    # command line.
+    - name: Authenticate with crates.io
+      id: auth
+      uses: rust-lang/crates-io-auth-action@v1
+    # `--no-verify`: package and upload without building. `check-crate` built the
+    # package from this commit earlier in the run, and a build here would run
+    # dependencies' build scripts and procedural macros in a job that can publish
+    # the crate. `--locked` still fails if Cargo.lock is out of date with
+    # Cargo.toml. The token goes through the environment, where cargo reads it,
+    # rather than the command line.
     - name: Publish
       env:
-        CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-      run: cargo publish --locked
+        CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+      run: cargo publish --locked --no-verify

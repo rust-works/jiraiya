@@ -130,7 +130,7 @@ PUBLISH_JOBS = ("publish-release", "publish-crates")
 
 
 class ReleaseWorkflowTests(unittest.TestCase):
-    """The ordering and safety properties of release.yml (issues 158 and 213)."""
+    """The ordering and safety properties of release.yml (issues 158, 213, 857 and 858)."""
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -154,6 +154,11 @@ class ReleaseWorkflowTests(unittest.TestCase):
             elif current is not None:
                 jobs[current] += line + "\n"
         return jobs
+
+    def job_code(self, job: str) -> str:
+        """A job's block without comment lines, including those that introduce the next job."""
+        lines = self.jobs[job].splitlines()
+        return "".join(line + "\n" for line in lines if line.strip() and not line.lstrip().startswith("#"))
 
     def needs(self, job: str) -> str:
         match = re.search(r"^    needs:\s*(.+)$", self.jobs[job], re.MULTILINE)
@@ -201,10 +206,41 @@ class ReleaseWorkflowTests(unittest.TestCase):
             with self.subTest(job=job):
                 self.assertIsNone(self.job_if(job))
 
-    def test_secrets_are_used_only_by_the_guarded_jobs(self) -> None:
-        self.assertEqual(self.code.count("secrets."), 2)
-        self.assertIn("secrets.GITHUB_TOKEN", self.jobs["publish-release"])
-        self.assertIn("secrets.CARGO_REGISTRY_TOKEN", self.jobs["publish-crates"])
+    def test_the_only_secret_is_the_release_job_s_github_token(self) -> None:
+        # No stored registry token: `secrets.`, `secrets[...]`, `toJSON(secrets)`
+        # and `secrets: inherit` would all show up here.
+        self.assertEqual(re.findall(r"\bsecrets\b\S*", self.code), ["secrets.GITHUB_TOKEN"])
+        self.assertIn("secrets.GITHUB_TOKEN", self.job_code("publish-release"))
+
+    def test_the_crate_is_published_with_trusted_publishing(self) -> None:
+        publish = self.job_code("publish-crates")
+        # Job-level permissions replace the workflow's, so both are spelled out.
+        self.assertIn("    permissions:\n      contents: read\n      id-token: write\n    steps:\n", publish)
+        self.assertIn(
+            "    - name: Authenticate with crates.io\n"
+            "      id: auth\n"
+            "      uses: rust-lang/crates-io-auth-action@v1\n"
+            "    - name: Publish\n"
+            "      env:\n"
+            "        CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}\n"
+            "      run: cargo publish --locked --no-verify\n",
+            publish,
+        )
+        # The short-lived token is the only value cargo is ever given.
+        self.assertEqual(self.code.count("CARGO_REGISTRY_TOKEN"), 1)
+        # The trusted publisher on crates.io names no environment.
+        self.assertNotIn("environment:", publish)
+
+    def test_only_publish_crates_can_request_an_oidc_token(self) -> None:
+        self.assertEqual(self.code.count("id-token"), 1)
+        self.assertIn("id-token: write", self.job_code("publish-crates"))
+        self.assertNotIn("write-all", self.code)
+
+    def test_the_publish_job_builds_nothing(self) -> None:
+        # A build would run dependencies' build scripts and procedural macros in
+        # a job that can publish. The one command it runs packages and uploads.
+        runs = re.findall(r"(?m)^[\s-]*run:\s*(.+)$", self.job_code("publish-crates"))
+        self.assertEqual(runs, ["cargo publish --locked --no-verify"])
 
     def test_a_dispatch_never_offers_a_publish_switch(self) -> None:
         dispatch = self.on.split("  workflow_dispatch:", 1)[1].split("\n  pull_request:", 1)[0]
@@ -245,7 +281,9 @@ class ReleaseWorkflowTests(unittest.TestCase):
             self.assertNotIn(action, self.text)
 
     def test_the_crate_is_packaged_before_the_release_is_created(self) -> None:
-        self.assertIn("cargo publish --locked --dry-run", self.jobs["check-crate"])
+        # With its build: `publish-crates` relies on this one and does not repeat it.
+        self.assertRegex(self.job_code("check-crate"), r"(?m)^      run: cargo publish --locked --dry-run$")
+        self.assertEqual(self.code.count("--no-verify"), 1)
 
     def test_builds_and_publishes_are_locked(self) -> None:
         # Every such command is a one-line `run:`; comments mention them too.

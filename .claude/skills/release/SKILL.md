@@ -12,6 +12,7 @@ This skill performs the complete end-to-end release process for jiraiya, from ve
 - **`main` is protected and merges through a merge queue that rebases.** Release preparation goes through a pull request. Never `git push origin main`, never `gh pr merge --admin`.
 - **Commit hashes change on merge.** Create the tag only **after** the merge, on the rebased commit found by subject on `origin/main`. Never tag a local commit.
 - **One artefact, one commit, one tag.** The crate is versioned in `Cargo.toml` (and `Cargo.lock`), its notes live in `CHANGELOG.md`, and its tag is `vX.Y.Z`.
+- **No tag without a trusted publisher.** crates.io must already trust `release.yml` (see [Trusted Publishing](#trusted-publishing)). Without that, `publish-crates` fails after the GitHub release is public.
 
 ## Execution Steps
 
@@ -169,6 +170,7 @@ This skill performs the complete end-to-end release process for jiraiya, from ve
     On any failure, `git tag -d vX.Y.Z`, fix it in a follow-up pull request and start again from Phase 5. Do not push a bad tag.
 
 17. **Push the Tag**
+    First make sure the trusted publisher is configured (see [Trusted Publishing](#trusted-publishing)). It cannot be read without a crates.io login, so unless an earlier release was published through it and nothing has changed since, ask a crate owner to confirm it, and wait for the answer. No dry run exercises it.
     ```bash
     git push origin vX.Y.Z
     ```
@@ -270,7 +272,24 @@ Pushing a `v*` tag triggers:
 - **Do NOT manually run `gh release create`** - CI handles this automatically
 - The release workflow creates the GitHub release from the tag, only after every archive is built
 - Cross-platform binaries (Linux x86_64 and arm64, macOS arm64, Windows) are built with `--locked` and attached with `SHA256SUMS`
-- crates.io publication (`cargo publish --locked`) uses the `CARGO_REGISTRY_TOKEN` repository secret
+- crates.io publication (`cargo publish --locked --no-verify`) uses Trusted Publishing; no registry token is stored (below)
+
+## Trusted Publishing
+
+`publish-crates` authenticates with [Trusted Publishing](https://crates.io/docs/trusted-publishing). `rust-lang/crates-io-auth-action` exchanges the job's GitHub OIDC identity for a crates.io token that lasts 30 minutes, and revokes it when the job ends. The workflow reads no registry secret.
+
+A crate owner has to configure this on crates.io **before the next tag**, under the `jiraiya` crate's Settings, Trusted Publishing, Add (publisher GitHub):
+
+| Field             | Value         |
+|-------------------|---------------|
+| Repository owner  | `rust-works`  |
+| Repository name   | `jiraiya`     |
+| Workflow filename | `release.yml` |
+| Environment name  | leave empty   |
+
+crates.io matches these against the run, so renaming `release.yml`, moving or renaming the repository, or giving `publish-crates` an `environment:` means changing the setting at the same time.
+
+`publish-crates` does not build the crate (`--no-verify`). The build is `check-crate`'s, from the same commit earlier in the run, so no dependency's build script or procedural macro runs in the job that can publish.
 
 ## Commands Reference
 
@@ -325,7 +344,7 @@ git push --delete origin vX.Y.Z
 
 ### `publish-crates` Failed After the GitHub Release Exists
 
-`publish-crates` is the last job, so when it fails the GitHub release is already public, with every archive, and crates.io has no `X.Y.Z`. `cargo install jiraiya` keeps getting the previous version until this is resolved. Read the failure first:
+`publish-crates` is the last job, so when it fails the GitHub release is already public, with every archive, and usually crates.io has no `X.Y.Z`. `cargo install jiraiya` keeps getting the previous version until this is resolved. Read the failure first, and note which step failed:
 
 ```bash
 gh run view <run_id> --log-failed
@@ -333,19 +352,27 @@ gh run view <run_id> --log-failed
 
 Then act on the cause:
 
-| Cause in the log                                                                                          | Action                                                                                      |
-|-----------------------------------------------------------------------------------------------------------|---------------------------------------------------------------------------------------------|
-| Network error, timeout, crates.io 5xx or outage                                                           | `gh run rerun <run_id> --failed`                                                            |
-| `401`/`403`, or the token is missing, expired, revoked or lacks the publish-update scope                  | Replace the `CARGO_REGISTRY_TOKEN` repository secret, then `gh run rerun <run_id> --failed` |
-| The version already exists on crates.io                                                                   | Check where the existing crate came from (below)                                            |
-| A build or verification failure that `check-crate` did not catch (for example, a dependency yanked since) | A patch release (below)                                                                     |
+| Step and message in the log                                                                                                                                                                             | Action                                                                                                                                                                                        |
+|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| Any step: network error, timeout, crates.io 5xx or outage (including `Failed to load OIDC key set`)                                                                                                     | `gh run rerun <run_id> --failed`                                                                                                                                                              |
+| `Authenticate with crates.io`, status 400: `No Trusted Publishing config found`, or the config `does not match` the workflow filename, environment or repository owner ID, or `requires an environment` | A crate owner adds or corrects the trusted publisher ([Trusted Publishing](#trusted-publishing); for an owner ID mismatch, delete it and add it again), then `gh run rerun <run_id> --failed` |
+| `Publish`, `403`: `The provided access token is not valid for crate`                                                                                                                                    | The `jiraiya` crate lacks the trusted publisher (another crate names this workflow): add it, then `gh run rerun <run_id> --failed`                                                            |
+| `Publish`, `401`/`403`: `Invalid authentication token` or another refusal of the token                                                                                                                  | `gh run rerun <run_id> --failed`, which gets a new token. If it repeats, publish by hand                                                                                                      |
+| `Authenticate with crates.io`: `Please ensure the 'id-token' permission is set to 'write'`, or the action itself cannot run                                                                             | A re-run uses the same workflow file: publish by hand, then fix `release.yml` on `main`. If the action failed to download or GitHub's OIDC service was down, re-run instead                   |
+| The version already exists on crates.io                                                                                                                                                                 | Check where the existing crate came from (below)                                                                                                                                              |
+| The post step only: `Failed to revoke token`, after `Publish` succeeded                                                                                                                                 | The crate is published: do not re-run. The token expires by itself within 30 minutes. Continue with Phase 8                                                                                   |
+| `Publish`: cargo cannot package the crate, or crates.io rejects the package itself                                                                                                                      | A patch release (below)                                                                                                                                                                       |
 
-`gh run rerun --failed` re-runs only `publish-crates`, because `publish-release` succeeded. It uses the tag's commit and workflow, and reads the secrets as they are now, so a replaced token takes effect. GitHub allows re-runs for 30 days after the run. After that, publish from the tag by hand, in a clean checkout of it, with a crates.io token of your own:
+`gh run rerun <run_id> --failed` re-runs only `publish-crates`, because `publish-release` succeeded. It uses the tag's commit and workflow, so a change to `release.yml` on `main` has no effect on it. It authenticates afresh, and crates.io applies the trusted publisher as it is now, so a corrected setting takes effect. It uploads without building, relying on the `check-crate` result from the original run. GitHub allows re-runs for 30 days after the run.
+
+**Publishing by hand.** When a re-run is no longer possible, or cannot authenticate, publish from the tag, in a clean checkout of it, with a crates.io token of your own (scope `publish-update`):
 
 ```bash
 git worktree add --detach "$HOME/wrk/work-trees/jiraiya/vX.Y.Z" vX.Y.Z
 cd "$HOME/wrk/work-trees/jiraiya/vX.Y.Z" && cargo publish --locked
 ```
+
+crates.io refuses a token of your own (`can only be published using Trusted Publishing`) if the crate's settings require Trusted Publishing. A crate owner has to turn that requirement off for the publish, and back on afterwards.
 
 **The version already exists.** This can happen when an earlier attempt uploaded the crate and then reported a failure. The crate records the commit it was packaged from, so compare that commit with the tag:
 
@@ -367,5 +394,5 @@ The same SHA means the crate and the release match: nothing more to do. A differ
 jiraiya issue 213 weighed publishing the crate before the GitHub release, which would leave nothing public when `publish-crates` fails, and kept this order:
 
 - A crates.io version is permanent: it can be yanked but never replaced or reused. A GitHub release can still be edited or deleted. The irreversible step should be the last one, after everything that can be undone has succeeded.
-- Swapping the order only swaps one half-published state (a release with no crate) for the other (a crate with no archives). The failures that are likely here (token, network, crates.io outage) are repaired by re-running the one job either way.
-- `check-crate` already runs `cargo publish --locked --dry-run` before the release exists. The dry run of Phase 5 runs it on the release branch before the tag does. What neither can see is crates.io itself (an existing version, the token), and the steps above cover that.
+- Swapping the order only swaps one half-published state (a release with no crate) for the other (a crate with no archives). The failures that are likely here (authentication, network, crates.io outage) are repaired by re-running the one job either way, after correcting the trusted publisher if that was the cause.
+- `check-crate` already runs `cargo publish --locked --dry-run` before the release exists, and its build is the one `publish-crates` relies on. The dry run of Phase 5 runs it on the release branch before the tag does. What neither can see is crates.io itself (an existing version, the trusted publisher), and the steps above cover that.
