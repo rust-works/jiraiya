@@ -1157,6 +1157,16 @@ const SENSITIVE_HEADER_MARKERS: &[&str] = &[
     "credential",
 ];
 
+/// Whether a header name is secret-bearing (in [`SENSITIVE_HEADERS`] or
+/// containing any [`SENSITIVE_HEADER_MARKERS`] substring, case-insensitive).
+fn is_sensitive_header_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    SENSITIVE_HEADERS.contains(&lower.as_str())
+        || SENSITIVE_HEADER_MARKERS
+            .iter()
+            .any(|marker| lower.contains(marker))
+}
+
 /// Replaces sensitive header values with `REDACTED`, and gives the others the
 /// URL redaction.
 ///
@@ -1171,14 +1181,9 @@ pub fn redact_headers(headers: &BTreeMap<String, String>) -> BTreeMap<String, St
     headers
         .iter()
         .map(|(name, value)| {
-            let lower = name.to_ascii_lowercase();
-            let redacted = SENSITIVE_HEADERS.contains(&lower.as_str())
-                || SENSITIVE_HEADER_MARKERS
-                    .iter()
-                    .any(|marker| lower.contains(marker));
             (
                 name.clone(),
-                if redacted {
+                if is_sensitive_header_name(name) {
                     "REDACTED".to_string()
                 } else {
                     redact_urls_in_text(value)
@@ -1208,16 +1213,15 @@ fn is_secretish_flag(name: &str) -> bool {
             .any(|segment| SECRETISH_FLAG_WORDS.contains(&segment.as_str()))
 }
 
-/// Scrubs one `--header` value (`Name: Value`): values of [`SENSITIVE_HEADERS`]
-/// are redacted keeping the name, other headers pass through (`None`), and a
-/// value with no colon is redacted wholesale.
+/// Scrubs one `--header` value (`Name: Value`): values whose header name is
+/// sensitive ([`is_sensitive_header_name`]) are redacted keeping the name,
+/// other headers pass through (`None`), and a value with no colon is redacted
+/// wholesale.
 fn scrub_header_arg(value: &str) -> Option<String> {
     let Some((name, _)) = value.split_once(':') else {
         return Some("REDACTED".to_string());
     };
-    SENSITIVE_HEADERS
-        .contains(&name.trim().to_ascii_lowercase().as_str())
-        .then(|| format!("{}: REDACTED", name.trim()))
+    is_sensitive_header_name(name.trim()).then(|| format!("{}: REDACTED", name.trim()))
 }
 
 /// Returns the scrubbed replacement for the value of flag `--<name>`, or
@@ -1300,7 +1304,7 @@ const MAX_LOGGED_ARG_DEPTH: usize = 6;
 
 /// Word segments that always mark an MCP argument key as secret-bearing
 /// (unless the key ends in `file`/`path`).
-const SECRETISH_ARG_WORDS: &[&str] = &["token", "secret", "password", "passwd", "apikey"];
+const SECRETISH_ARG_WORDS: &[&str] = &["token", "secret", "password", "passwd", "apikey", "pat"];
 
 /// Companion segments that make a `*_key` argument name secret-bearing
 /// (e.g. `api_key`, `private_key`, `signing_key`), without catching Atlassian
@@ -1354,11 +1358,11 @@ const CONTENT_MAP_ARG_KEYS: &[&str] = &[
 ];
 
 /// Splits a parameter or JSON key into lowercased word segments across `-`,
-/// `_`, and camelCase boundaries (so `privateKey`, `private_key` and
-/// `private-key` all yield `["private", "key"]`).
+/// `_`, `.`, space, and camelCase boundaries (so `privateKey`, `private_key`,
+/// `private.key`, and `Private Key` all yield `["private", "key"]`).
 fn key_word_segments(key: &str) -> Vec<String> {
     let mut segments = Vec::new();
-    for part in key.split(['-', '_']) {
+    for part in key.split(['-', '_', '.', ' ']) {
         if part.is_empty() {
             continue;
         }
@@ -1387,16 +1391,15 @@ fn key_word_segments(key: &str) -> Vec<String> {
 
 /// Whether an MCP argument or nested JSON key looks secret-bearing.
 ///
-/// Covers [`sensitive_body_key`] plus segmented forms (snake/kebab/camelCase)
-/// while keeping Atlassian identifier keys (`key`, `space_key`,
+/// Covers [`sensitive_body_key`] plus segmented forms (snake/kebab/dot/space/
+/// camelCase) while keeping Atlassian identifier keys (`key`, `space_key`,
 /// `property_key`, `template_key`, `current_issue_key`) intact and exempting
 /// path-bearing `*_file`/`*_path` names unless matched by
 /// [`sensitive_body_key`].
-fn sensitive_mcp_arg_key(key: &str) -> bool {
+fn sensitive_mcp_arg_key(key: &str, segments: &[String]) -> bool {
     if sensitive_body_key(key) {
         return true;
     }
-    let segments = key_word_segments(key);
     let takes_path = matches!(segments.last().map(String::as_str), Some("file" | "path"));
     if takes_path {
         return false;
@@ -1410,19 +1413,19 @@ fn sensitive_mcp_arg_key(key: &str) -> bool {
                 .any(|seg| SECRET_KEY_QUALIFIERS.contains(&seg.as_str())))
 }
 
-/// Whether `key` at nesting `depth` holds site content omitted by default.
-/// Top-level `value` (entity property payloads) is omitted; nested `value`
-/// (such as `visibility.value`) is kept.
-fn is_content_arg_key(key: &str, depth: usize) -> bool {
-    let lower = key.to_ascii_lowercase();
-    CONTENT_ARG_KEYS.contains(&lower.as_str()) || (depth == 0 && lower == "value")
+/// Whether `normalized` (lowercased snake-case join of [`key_word_segments`])
+/// at nesting `depth` holds site content omitted by default. Top-level `value`
+/// (entity property payloads) is omitted; nested `value` (such as
+/// `visibility.value`) is kept.
+fn is_content_arg_key(normalized: &str, depth: usize) -> bool {
+    CONTENT_ARG_KEYS.contains(&normalized) || (depth == 0 && normalized == "value")
 }
 
-/// Whether `key` names a field/variable write map whose object values are
-/// omitted by default while keeping the map's keys.
-fn is_content_map_arg_key(key: &str) -> bool {
-    let lower = key.to_ascii_lowercase();
-    CONTENT_MAP_ARG_KEYS.contains(&lower.as_str())
+/// Whether `normalized` (lowercased snake-case join of [`key_word_segments`])
+/// names a field/variable write map whose object values are omitted by default
+/// while keeping the map's keys.
+fn is_content_map_arg_key(normalized: &str) -> bool {
+    CONTENT_MAP_ARG_KEYS.contains(&normalized)
 }
 
 /// Compact O(1) placeholder for a non-null omitted MCP argument value.
@@ -1459,13 +1462,20 @@ fn scrub_mcp_entry(
     depth: usize,
     bodies_enabled: bool,
 ) -> (String, serde_json::Value) {
+    if raw_key.len() > MAX_RECORDABLE_BODY_BYTES {
+        return (
+            format!("<{} bytes, too large to record>", raw_key.len()),
+            serde_json::Value::String("REDACTED".to_string()),
+        );
+    }
     let redacted_key = redact_urls_in_text(raw_key);
+    let segments = key_word_segments(&redacted_key);
     let bounded_key = if bodies_enabled {
         truncate_utf8(redacted_key.clone(), MAX_LOGGED_BODY_BYTES)
     } else {
         truncate_utf8(redacted_key.clone(), MAX_LOGGED_ARG_STRING_BYTES)
     };
-    if sensitive_mcp_arg_key(&redacted_key) {
+    if sensitive_mcp_arg_key(&redacted_key, &segments) {
         return (
             bounded_key,
             serde_json::Value::String("REDACTED".to_string()),
@@ -1488,11 +1498,15 @@ fn scrub_mcp_entry(
         }
     }
     if !bodies_enabled {
-        if is_content_arg_key(&redacted_key, depth) {
+        let normalized = segments.join("_");
+        if is_content_arg_key(&normalized, depth) {
             return (bounded_key, omitted_summary(value));
         }
-        if is_content_map_arg_key(&redacted_key) {
+        if is_content_map_arg_key(&normalized) {
             if let serde_json::Value::Object(map) = value {
+                if depth + 1 >= MAX_LOGGED_ARG_DEPTH {
+                    return (bounded_key, omitted_summary(value));
+                }
                 return (bounded_key, scrub_mcp_content_map(map));
             }
         }
@@ -1509,9 +1523,17 @@ fn scrub_mcp_entry(
 fn scrub_mcp_content_map(map: &serde_json::Map<String, serde_json::Value>) -> serde_json::Value {
     let mut out = serde_json::Map::new();
     for (raw_key, value) in map.iter().take(MAX_LOGGED_ARG_ITEMS) {
+        if raw_key.len() > MAX_RECORDABLE_BODY_BYTES {
+            out.insert(
+                format!("<{} bytes, too large to record>", raw_key.len()),
+                serde_json::Value::String("REDACTED".to_string()),
+            );
+            continue;
+        }
         let redacted_key = redact_urls_in_text(raw_key);
+        let segments = key_word_segments(&redacted_key);
         let bounded_key = truncate_utf8(redacted_key.clone(), MAX_LOGGED_ARG_STRING_BYTES);
-        let scrubbed = if sensitive_mcp_arg_key(&redacted_key) {
+        let scrubbed = if sensitive_mcp_arg_key(&redacted_key, &segments) {
             serde_json::Value::String("REDACTED".to_string())
         } else {
             omitted_summary(value)
@@ -3980,6 +4002,93 @@ mod tests {
             wide_out["a_arr"][0][0][0][0][0],
             "<array (1 items), omitted>"
         );
+    }
+
+    #[test]
+    fn scrub_mcp_arguments_catches_spaced_dotted_pat_header_camel_content_and_oversized_keys() {
+        let input = args_map(serde_json::json!({
+            "API Key": "s3cret-space-1",
+            "Secret Value": "s3cret-space-2",
+            "Token ID": "s3cret-space-3",
+            "Password Hash": "s3cret-space-4",
+            "api.key": "s3cret-dot-1",
+            "ssh.key": "s3cret-dot-2",
+            "private.key": "s3cret-dot-3",
+            "token.value": "s3cret-dot-4",
+            "pat": "s3cret-pat-1",
+            "atlassian_pat": "s3cret-pat-2",
+            "jiraPat": "s3cret-pat-3",
+            "path": "/tmp/ok",
+            "patch": "ok",
+            "pattern": "*.md",
+            "header": "X-Auth-Token: s3cret-hdr",
+            "anchorText": "Quoted page excerpt",
+            "versionMessage": "Refusal camelCase typo",
+            "customFields": {"API Key": "s3cret-cf", "Team": "Core"},
+            "custom-fields": {"Note": "Kebab typo"},
+            "fields": {"API Key": "s3cret-fld", "ssh.key": "s3cret-ssh", "Priority": "High"},
+            "deep_map": {"a": {"b": {"c": {"d": {"fields": {"k": "v"}}}}}},
+        }));
+
+        let out = scrub_mcp_arguments(&input, false);
+        let serialized = serde_json::to_string(&out).unwrap();
+        assert!(!serialized.contains("s3cret"), "{serialized}");
+
+        for secret_key in [
+            "API Key",
+            "Secret Value",
+            "Token ID",
+            "Password Hash",
+            "api.key",
+            "ssh.key",
+            "private.key",
+            "token.value",
+            "pat",
+            "atlassian_pat",
+            "jiraPat",
+        ] {
+            assert_eq!(out[secret_key], "REDACTED", "key={secret_key}");
+        }
+        assert_eq!(out["path"], "/tmp/ok");
+        assert_eq!(out["patch"], "ok");
+        assert_eq!(out["pattern"], "*.md");
+        assert_eq!(out["header"], "X-Auth-Token: REDACTED");
+        assert_eq!(out["anchorText"], "<19 bytes, omitted>");
+        assert_eq!(out["versionMessage"], "<22 bytes, omitted>");
+        assert_eq!(
+            out["customFields"],
+            serde_json::json!({"API Key": "REDACTED", "Team": "<4 bytes, omitted>"})
+        );
+        assert_eq!(
+            out["custom-fields"],
+            serde_json::json!({"Note": "<10 bytes, omitted>"})
+        );
+        assert_eq!(
+            out["fields"],
+            serde_json::json!({
+                "API Key": "REDACTED",
+                "ssh.key": "REDACTED",
+                "Priority": "<4 bytes, omitted>",
+            })
+        );
+        assert_eq!(
+            out["deep_map"]["a"]["b"]["c"]["d"]["fields"],
+            "<object (1 keys), omitted>"
+        );
+
+        // Oversized (> 4 MiB) object keys fail closed without scanning.
+        let huge_key = "k".repeat(MAX_RECORDABLE_BODY_BYTES + 1);
+        let huge_key_label = format!("<{} bytes, too large to record>", huge_key.len());
+        let mut huge_nested = serde_json::Map::new();
+        huge_nested.insert(huge_key.clone(), serde_json::json!("s3cret-nested"));
+        let mut huge_input = BTreeMap::new();
+        huge_input.insert(huge_key, serde_json::json!("s3cret-top"));
+        huge_input.insert("fields".to_string(), serde_json::Value::Object(huge_nested));
+
+        let huge_out = scrub_mcp_arguments(&huge_input, false);
+        assert_eq!(huge_out[&huge_key_label], "REDACTED");
+        assert_eq!(huge_out["fields"][&huge_key_label], "REDACTED");
+        assert!(!serde_json::to_string(&huge_out).unwrap().contains("s3cret"));
     }
 
     #[test]
