@@ -10,7 +10,8 @@
 //!   site, which is mapped back to the gateway); a redirect to any other host,
 //!   such as the media host a Jira attachment is stored on, is followed
 //!   *without* it, and never regains it;
-//! - only a `GET` follows a redirect, and only a few times;
+//! - only a `GET` follows a redirect, and only a few times, unless it is sent
+//!   with [`Redirects::Keep`] to read where the redirect points;
 //! - a 401 first refreshes the token and sends the request once more
 //!   ([`Session::refresh_after_unauthorized`]), and one that says the token's
 //!   scopes do not match becomes an error naming the scopes the operation needs;
@@ -52,6 +53,16 @@ pub(crate) struct OAuthTransport {
     granted: Vec<String>,
 }
 
+/// Whether a `GET` follows the redirects it is answered with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Redirects {
+    /// Follow them, as every request does unless it says otherwise.
+    Follow,
+    /// Return the redirect itself, for a caller that only reads its
+    /// `Location` (such as the media ID of a Jira attachment).
+    Keep,
+}
+
 /// A response, and whether the request that got it was still on the gateway.
 struct Followed {
     response: Response,
@@ -86,23 +97,37 @@ impl OAuthTransport {
     /// `hop` sends one request, to the URL it is given with the header it is
     /// given (none off the gateway), and returns its response, retries and
     /// logging included. It is called once the token is had, after any wait
-    /// for a refresh, and an error it returns is returned as it is.
+    /// for a refresh, and an error it returns is returned as it is. A `GET`
+    /// follows the redirects it is answered with unless `redirects` is
+    /// [`Redirects::Keep`].
     ///
     /// # Errors
     ///
     /// When the URL is not one OAuth may send to, no token can be had, a
     /// refresh fails, or the operation needs a scope the token lacks.
-    pub(crate) async fn send<F, Fut>(&self, method: &Method, url: &str, hop: F) -> Result<Response>
+    pub(crate) async fn send<F, Fut>(
+        &self,
+        method: &Method,
+        url: &str,
+        redirects: Redirects,
+        hop: F,
+    ) -> Result<Response>
     where
         F: Fn(Url, Option<HeaderValue>) -> Fut + Send + Sync,
         Fut: Future<Output = Result<Response>> + Send,
     {
-        let mut response = self.send_marked(method, url, hop).await?;
+        let mut response = self.send_marked(method, url, redirects, hop).await?;
         response.extensions_mut().insert(OAuthResponse);
         Ok(response)
     }
 
-    async fn send_marked<F, Fut>(&self, method: &Method, url: &str, hop: F) -> Result<Response>
+    async fn send_marked<F, Fut>(
+        &self,
+        method: &Method,
+        url: &str,
+        redirects: Redirects,
+        hop: F,
+    ) -> Result<Response>
     where
         F: Fn(Url, Option<HeaderValue>) -> Fut + Send + Sync,
         Fut: Future<Output = Result<Response>> + Send,
@@ -117,7 +142,7 @@ impl OAuthTransport {
                 let status = StatusCode::UNAUTHORIZED.as_u16();
                 return Err(NotResent { status }.into());
             }
-            let followed = self.follow(method, url, &token, &hop).await?;
+            let followed = self.follow(method, url, &token, redirects, &hop).await?;
             if !followed.on_gateway || followed.response.status() != StatusCode::UNAUTHORIZED {
                 return Ok(followed.response);
             }
@@ -146,6 +171,7 @@ impl OAuthTransport {
         method: &Method,
         url: &str,
         token: &Token,
+        redirects: Redirects,
         hop: &F,
     ) -> Result<Followed>
     where
@@ -162,7 +188,8 @@ impl OAuthTransport {
                 None
             };
             let response = hop(target.clone(), auth).await?;
-            let redirected = matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308);
+            let redirected = redirects == Redirects::Follow
+                && matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308);
             let location = response
                 .headers()
                 .get(LOCATION)
@@ -360,7 +387,7 @@ mod tests {
         let url = format!("{}/rest/api/3/myself", fx.site());
         let response = fx
             .transport(&[], 3600)
-            .send(&Method::GET, &url, hop)
+            .send(&Method::GET, &url, Redirects::Follow, hop)
             .await
             .unwrap();
         assert_eq!(response.text().await.unwrap(), "me");
@@ -379,7 +406,7 @@ mod tests {
         let url = format!("{}/wiki/api/v2/pages?limit=1", fx.site());
         let response = fx
             .transport(&[], 3600)
-            .send(&Method::GET, &url, hop)
+            .send(&Method::GET, &url, Redirects::Follow, hop)
             .await
             .unwrap();
         assert_eq!(response.status(), 200);
@@ -391,7 +418,7 @@ mod tests {
         let url = format!("{}/wiki/download/attachments/1/x.txt", fx.site());
         let error = fx
             .transport(&[], 3600)
-            .send(&Method::GET, &url, hop)
+            .send(&Method::GET, &url, Redirects::Follow, hop)
             .await
             .unwrap_err();
         assert!(format!("{error:#}").contains("does not accept an OAuth token"));
@@ -404,7 +431,7 @@ mod tests {
         let url = format!("{}/rest/api/3/myself", fx.other.uri());
         let error = fx
             .transport(&[], 3600)
-            .send(&Method::GET, &url, hop)
+            .send(&Method::GET, &url, Redirects::Follow, hop)
             .await
             .unwrap_err();
         assert!(format!("{error:#}").contains("not the site this login is for"));
@@ -433,7 +460,7 @@ mod tests {
         let url = format!("{}/rest/api/3/attachment/content/1", fx.site());
         let response = fx
             .transport(&[], 3600)
-            .send(&Method::GET, &url, hop)
+            .send(&Method::GET, &url, Redirects::Follow, hop)
             .await
             .unwrap();
         assert_eq!(response.text().await.unwrap(), "bytes");
@@ -469,7 +496,7 @@ mod tests {
         let url = format!("{}/rest/api/3/start", fx.site());
         let response = fx
             .transport(&[], 3600)
-            .send(&Method::GET, &url, hop)
+            .send(&Method::GET, &url, Redirects::Follow, hop)
             .await
             .unwrap();
         assert_eq!(response.status(), 200);
@@ -501,7 +528,7 @@ mod tests {
         let url = format!("{}/rest/api/3/old", fx.site());
         let response = fx
             .transport(&[], 3600)
-            .send(&Method::GET, &url, hop)
+            .send(&Method::GET, &url, Redirects::Follow, hop)
             .await
             .unwrap();
         assert_eq!(response.status(), 200);
@@ -525,7 +552,7 @@ mod tests {
         let url = format!("{}/rest/api/3/old", fx.site());
         let response = fx
             .transport(&[], 3600)
-            .send(&Method::GET, &url, hop)
+            .send(&Method::GET, &url, Redirects::Follow, hop)
             .await
             .unwrap();
         assert_eq!(response.status(), 200);
@@ -541,7 +568,7 @@ mod tests {
         let url = format!("{}/rest/api/3/loop", fx.site());
         let error = fx
             .transport(&[], 3600)
-            .send(&Method::GET, &url, hop)
+            .send(&Method::GET, &url, Redirects::Follow, hop)
             .await
             .unwrap_err();
         assert!(format!("{error:#}").contains("more than 5 times"));
@@ -561,7 +588,7 @@ mod tests {
         let url = format!("{}/rest/api/3/x", fx.site());
         let error = fx
             .transport(&[], 3600)
-            .send(&Method::GET, &url, hop)
+            .send(&Method::GET, &url, Redirects::Follow, hop)
             .await
             .unwrap_err();
         assert!(format!("{error:#}").contains("file URL"));
@@ -577,7 +604,7 @@ mod tests {
         let url = format!("{}/rest/api/3/x", fx.site());
         let error = fx
             .transport(&[], 3600)
-            .send(&Method::GET, &url, hop)
+            .send(&Method::GET, &url, Redirects::Follow, hop)
             .await
             .unwrap_err();
         assert!(format!("{error:#}").contains("not a URL"));
@@ -594,10 +621,37 @@ mod tests {
         let url = format!("{}/rest/api/3/issue", fx.site());
         let response = fx
             .transport(&[], 3600)
-            .send(&Method::POST, &url, post_hop)
+            .send(&Method::POST, &url, Redirects::Follow, post_hop)
             .await
             .unwrap();
         assert_eq!(response.status(), 302);
+        assert!(fx.other.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_get_that_keeps_redirects_returns_the_redirect_unfollowed() {
+        let fx = Fixture::new().await;
+        let media = format!("{}/file/abc/binary", fx.other.uri());
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "/ex/jira/{CLOUD}/rest/api/3/attachment/content/1"
+            )))
+            .and(header_exists("authorization"))
+            .respond_with(redirect_to(&media))
+            .expect(1)
+            .mount(&fx.gateway)
+            .await;
+        let url = format!("{}/rest/api/3/attachment/content/1", fx.site());
+        let response = fx
+            .transport(&[], 3600)
+            .send(&Method::GET, &url, Redirects::Keep, hop)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 302);
+        assert_eq!(
+            response.headers().get(LOCATION).unwrap().to_str().unwrap(),
+            media
+        );
         assert!(fx.other.received_requests().await.unwrap().is_empty());
     }
 
@@ -611,7 +665,7 @@ mod tests {
         let url = format!("{}/rest/api/3/x", fx.site());
         let response = fx
             .transport(&[], 3600)
-            .send(&Method::GET, &url, hop)
+            .send(&Method::GET, &url, Redirects::Follow, hop)
             .await
             .unwrap();
         assert_eq!(response.status(), 302);
@@ -649,7 +703,7 @@ mod tests {
         let url = format!("{}/rest/api/3/myself", fx.site());
         let response = fx
             .transport(&[], 3600)
-            .send(&Method::GET, &url, hop)
+            .send(&Method::GET, &url, Redirects::Follow, hop)
             .await
             .unwrap();
         assert_eq!(response.text().await.unwrap(), "ok");
@@ -684,7 +738,8 @@ mod tests {
         let url = format!("{}/rest/api/3/issue", fx.site());
         let error = interrupt::scope(
             cancelled(),
-            fx.transport(&[], 3600).send(&Method::POST, &url, post_hop),
+            fx.transport(&[], 3600)
+                .send(&Method::POST, &url, Redirects::Follow, post_hop),
         )
         .await
         .unwrap_err();
@@ -719,7 +774,7 @@ mod tests {
         let url = format!("{}/rest/api/3/myself", fx.site());
         let response = fx
             .transport(&[], 3600)
-            .send(&Method::GET, &url, hop)
+            .send(&Method::GET, &url, Redirects::Follow, hop)
             .await
             .unwrap();
         assert_eq!(response.status(), 401);
@@ -751,7 +806,7 @@ mod tests {
         let url = format!("{}/rest/api/3/myself", fx.site());
         let error = fx
             .transport(&["read:jira-work"], 3600)
-            .send(&Method::GET, &url, hop)
+            .send(&Method::GET, &url, Redirects::Follow, hop)
             .await
             .unwrap_err();
         let text = format!("{error:#}");
@@ -790,7 +845,7 @@ mod tests {
         let url = format!("{}/rest/api/3/myself", fx.site());
         let response = fx
             .transport(&[], 5)
-            .send(&Method::GET, &url, hop)
+            .send(&Method::GET, &url, Redirects::Follow, hop)
             .await
             .unwrap();
         assert_eq!(response.status(), 200);

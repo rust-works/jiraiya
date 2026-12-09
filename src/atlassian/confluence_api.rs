@@ -1504,6 +1504,12 @@ impl ConfluenceApi {
         Self { client }
     }
 
+    /// The client this API sends its requests with, given back.
+    #[must_use]
+    pub fn into_client(self) -> AtlassianClient {
+        self.client
+    }
+
     /// Base URL of the Confluence instance this client targets.
     pub(crate) fn instance_url(&self) -> &str {
         self.client.instance_url()

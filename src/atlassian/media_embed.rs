@@ -1,0 +1,1756 @@
+//! Embeds Jira and Confluence attachments as images in JFM bodies.
+//!
+//! JFM embeds an uploaded file as `![alt](){type=file id=<media-id> collection=…}`.
+//! The `id` there is the file's Atlassian Media Services UUID, not the
+//! attachment ID. Jira's REST API reveals it only through the redirect that
+//! `GET /rest/api/3/attachment/content/{id}` answers with
+//! ([`AtlassianClient::get_attachment_media_ref`]), with an empty collection.
+//! Confluence reports it as the attachment's `fileId`, with the collection
+//! `contentId-<page id>`. [`AttachmentStore`] hides the difference.
+//!
+//! This module closes that gap in three places:
+//!
+//! - [`describe_uploaded`] adds `media_id`, `collection` and a ready-made
+//!   `jfm` snippet to freshly uploaded Jira attachments, and
+//!   [`confluence_jfm`] the `jfm` snippet to a Confluence one.
+//! - [`embed_images`] rewrites `![alt](attachment:<id-or-filename>)` in a JFM
+//!   body into the media form before the body is converted to ADF.
+//! - With [`EmbedOptions::upload_images`] it also uploads images referenced
+//!   by a local path (`![alt](img/shot.png)`) and embeds them.
+//!
+//! `confluence push` publishes the local images of a whole folder of pages
+//! ([`crate::atlassian::confluence_push`]); this module serves the tools that
+//! write one body: a Jira description or comment, a Confluence page or
+//! comment.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+
+use anyhow::{anyhow, bail, Context, Result};
+use serde::Serialize;
+
+use crate::atlassian::attrs::{format_kv, parse_attrs, Attrs};
+use crate::atlassian::client::AtlassianClient;
+use crate::atlassian::confluence_api::ConfluenceApi;
+use crate::atlassian::confluence_types::ConfluenceAttachment;
+use crate::atlassian::fence::{classify_lines, FenceLine};
+use crate::atlassian::jira_types::JiraAttachment;
+use crate::atlassian::warnings;
+
+/// The prefix of an image target that names an attachment of the issue or
+/// page being written.
+pub const ATTACHMENT_SCHEME: &str = "attachment:";
+
+/// The most attachment filenames an "unknown attachment" error lists.
+const MAX_LISTED_FILENAMES: usize = 20;
+
+/// The longest Media Services file ID accepted from a redirect.
+const MAX_MEDIA_ID_LEN: usize = 64;
+
+/// The Media Services reference behind an attachment: what an ADF `media`
+/// node names it by.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MediaRef {
+    /// Media Services file UUID (the `id` of an ADF `media` node).
+    pub media_id: String,
+    /// Media Services collection: empty for a Jira attachment,
+    /// `contentId-<page id>` for a Confluence one.
+    pub collection: String,
+}
+
+/// Reads the `Location` of the attachment-content redirect.
+///
+/// It points at `https://api.media.atlassian.com/file/<media-id>/binary?…`:
+/// the path segment after `file` is the media ID and the `collection` query
+/// parameter (absent or empty for a Jira attachment) the collection.
+///
+/// # Errors
+///
+/// When the location is not an absolute URL or has no media ID. The error
+/// never repeats the URL, whose query carries a short-lived access token.
+pub fn parse_media_location(location: &str) -> Result<MediaRef> {
+    let url = url::Url::parse(location.trim())
+        .map_err(|_| anyhow!("the redirect location is not an absolute URL"))?;
+    let segments: Vec<&str> = url
+        .path_segments()
+        .map(Iterator::collect)
+        .unwrap_or_default();
+    let media_id = segments
+        .iter()
+        .position(|segment| *segment == "file")
+        .and_then(|index| segments.get(index + 1))
+        .filter(|segment| is_media_id(segment))
+        .ok_or_else(|| anyhow!("the redirect location has no `/file/<media-id>/` path"))?;
+    let collection = url
+        .query_pairs()
+        .find(|(name, _)| name == "collection")
+        .map(|(_, value)| value.into_owned())
+        .unwrap_or_default();
+    Ok(MediaRef {
+        media_id: (*media_id).to_string(),
+        collection,
+    })
+}
+
+/// Whether `segment` looks like a Media Services file ID (a UUID).
+fn is_media_id(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment.len() <= MAX_MEDIA_ID_LEN
+        && segment.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+}
+
+/// The JFM image that embeds `media`, e.g.
+/// `![shot.png](){type=file id=0f6c… collection=}`.
+#[must_use]
+pub fn jfm_media_snippet(alt: &str, media: &MediaRef) -> String {
+    format!(
+        "![{}](){}",
+        sanitize_alt(alt),
+        media_attr_block(media, None)
+    )
+}
+
+/// `alt` without the brackets that would end the alt text of `![alt](…)`.
+fn sanitize_alt(alt: &str) -> String {
+    alt.chars().filter(|c| !matches!(c, '[' | ']')).collect()
+}
+
+/// The `{type=file id=… collection=…}` block, keeping the other attributes
+/// of `extra` (such as `width` or `layout`) after the media triple, in the
+/// order they were written.
+fn media_attr_block(media: &MediaRef, extra: Option<&Attrs>) -> String {
+    let mut parts = vec![
+        "type=file".to_string(),
+        format_kv("id", &media.media_id),
+        format_kv("collection", &media.collection),
+    ];
+    if let Some(extra) = extra {
+        let mut seen: HashMap<&str, usize> = HashMap::new();
+        for key in extra.keys_in_order() {
+            if matches!(key, "type" | "id" | "collection") {
+                continue;
+            }
+            let occurrence = seen.entry(key).or_insert(0);
+            let values = extra.get_all(key);
+            match values.get(*occurrence) {
+                Some(value) => parts.push(format_kv(key, value)),
+                None if extra.has_flag(key) => parts.push(key.to_string()),
+                None => {}
+            }
+            *occurrence += 1;
+        }
+    }
+    format!("{{{}}}", parts.join(" "))
+}
+
+// ── Finding images in a JFM body ────────────────────────────────────
+
+/// One `![alt](target){attrs}` in a JFM body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ImageRef<'a> {
+    /// Byte offset of the leading `!`.
+    pub start: usize,
+    /// Byte offset just past the image, a trailing `{…}` block included.
+    pub end: usize,
+    /// The alt text between the brackets.
+    pub alt: &'a str,
+    /// The target between the parentheses, angle brackets removed.
+    pub target: &'a str,
+    /// The attribute block right after the image, if any.
+    pub attrs: Option<Attrs>,
+}
+
+/// What an image target points at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ImageTarget<'a> {
+    /// `attachment:<id-or-filename>`: an attachment of the issue or page.
+    Attachment(&'a str),
+    /// A local file path (no URL scheme).
+    LocalPath(&'a str),
+    /// A URL, an anchor, or an already embedded `()` media node.
+    Other,
+}
+
+/// Classifies an image target.
+pub(crate) fn classify_target(target: &str) -> ImageTarget<'_> {
+    let target = target.trim();
+    if let Some(spec) = target.strip_prefix(ATTACHMENT_SCHEME) {
+        return ImageTarget::Attachment(spec.trim());
+    }
+    if target.is_empty() || target.starts_with('#') || has_url_scheme(target) {
+        return ImageTarget::Other;
+    }
+    ImageTarget::LocalPath(target)
+}
+
+/// Whether `target` starts with a URL scheme such as `https:` or `data:`, or
+/// is protocol-relative. A single letter before the colon is a Windows drive
+/// (`C:\…`), not a scheme.
+fn has_url_scheme(target: &str) -> bool {
+    if target.starts_with("//") {
+        return true;
+    }
+    let Some((scheme, _)) = target.split_once(':') else {
+        return false;
+    };
+    scheme.len() > 1
+        && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
+/// Finds every image in `markdown` outside fenced code blocks and inline code
+/// spans.
+pub(crate) fn find_image_refs(markdown: &str) -> Vec<ImageRef<'_>> {
+    let lines: Vec<&str> = markdown.split_inclusive('\n').collect();
+    let bare: Vec<&str> = lines
+        .iter()
+        .map(|line| line.trim_end_matches(['\n', '\r']))
+        .collect();
+    let kinds = classify_lines(&bare);
+    let mut refs = Vec::new();
+    let mut offset = 0;
+    for (line, kind) in lines.iter().zip(kinds) {
+        if kind == FenceLine::Text {
+            scan_line(line, offset, &mut refs);
+        }
+        offset += line.len();
+    }
+    refs
+}
+
+/// Collects the images of one line, outside code spans.
+fn scan_line<'a>(line: &'a str, offset: usize, refs: &mut Vec<ImageRef<'a>>) {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'`' => i = skip_code_span(line, i),
+            b'!' if bytes.get(i + 1) == Some(&b'[') => {
+                if let Some(image) = parse_image_at(line, i) {
+                    i = image.end;
+                    refs.push(ImageRef {
+                        start: offset + image.start,
+                        end: offset + image.end,
+                        ..image
+                    });
+                } else {
+                    i += 2;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+}
+
+/// The index just past the code span that opens at `start`, or past the
+/// backtick run when it is not closed on the line.
+fn skip_code_span(line: &str, start: usize) -> usize {
+    let run = line[start..].chars().take_while(|c| *c == '`').count();
+    let delimiter = &line[start..start + run];
+    let after = start + run;
+    line[after..]
+        .find(delimiter)
+        .map_or(after, |pos| after + pos + run)
+}
+
+/// Reads `![alt](target){attrs}` at `start` (the `!`). The offsets of the
+/// result are relative to `line`.
+fn parse_image_at(line: &str, start: usize) -> Option<ImageRef<'_>> {
+    let alt_start = start + 2;
+    let alt_len = line[alt_start..].find("](")?;
+    let alt = &line[alt_start..alt_start + alt_len];
+    let paren_open = alt_start + alt_len + 1;
+    let paren_close = find_closing_paren(line, paren_open)?;
+    let raw_target = line[paren_open + 1..paren_close].trim();
+    let target = raw_target
+        .strip_prefix('<')
+        .and_then(|t| t.strip_suffix('>'))
+        .unwrap_or(raw_target);
+    let mut end = paren_close + 1;
+    let mut attrs = None;
+    if line[end..].starts_with('{') {
+        if let Some((attrs_end, parsed)) = parse_attrs(line, end) {
+            end = attrs_end;
+            attrs = Some(parsed);
+        }
+    }
+    Some(ImageRef {
+        start,
+        end,
+        alt,
+        target,
+        attrs,
+    })
+}
+
+/// The `)` that closes the `(` at `open`, nested parentheses counted.
+fn find_closing_paren(line: &str, open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (index, c) in line[open..].char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(open + index);
+                }
+            }
+            '\n' => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether `markdown` holds an image [`embed_images`] would rewrite: an
+/// `attachment:` reference or, with `upload_images`, a local path.
+///
+/// Lets a caller skip the attachment listing, and so any request, for a body
+/// with nothing to embed.
+#[must_use]
+pub fn has_embeddable_images(markdown: &str, upload_images: bool) -> bool {
+    find_image_refs(markdown)
+        .iter()
+        .any(|image| match classify_target(image.target) {
+            ImageTarget::Attachment(_) => true,
+            ImageTarget::LocalPath(_) => upload_images,
+            ImageTarget::Other => false,
+        })
+}
+
+// ── Attachment stores ───────────────────────────────────────────────
+
+/// An attachment an image can embed, from Jira or Confluence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmbedAttachment {
+    /// Attachment ID (Jira `246725`, Confluence `att12345`).
+    pub id: String,
+    /// File name (for Confluence, the attachment title).
+    pub filename: String,
+    /// File size in bytes, when known.
+    pub size: Option<u64>,
+    /// The media reference, when the listing already gives it (Confluence).
+    pub media: Option<MediaRef>,
+}
+
+impl From<JiraAttachment> for EmbedAttachment {
+    fn from(attachment: JiraAttachment) -> Self {
+        Self {
+            id: attachment.id,
+            filename: attachment.filename,
+            size: Some(attachment.size),
+            media: None,
+        }
+    }
+}
+
+/// Where the attachments of the content being written live: a Jira issue or
+/// a Confluence page.
+pub trait AttachmentStore: Sync {
+    /// Names the container in messages, e.g. `PROJ-123` or `page 12345`.
+    fn container(&self) -> String;
+    /// Lists every attachment of the container.
+    fn list(&self) -> impl Future<Output = Result<Vec<EmbedAttachment>>> + Send;
+    /// Uploads `files` as new attachments, returned in the order of `files`.
+    fn upload(
+        &self,
+        files: &[PathBuf],
+    ) -> impl Future<Output = Result<Vec<EmbedAttachment>>> + Send;
+    /// Reads the media reference that embeds `attachment`.
+    fn media_ref(
+        &self,
+        attachment: &EmbedAttachment,
+    ) -> impl Future<Output = Result<MediaRef>> + Send;
+}
+
+/// The attachments of a Jira issue.
+///
+/// The media ID comes from the attachment-content redirect
+/// ([`AtlassianClient::get_attachment_media_ref`]); the collection is empty.
+pub struct JiraAttachmentStore<'a> {
+    client: &'a AtlassianClient,
+    issue_key: &'a str,
+}
+
+impl<'a> JiraAttachmentStore<'a> {
+    /// A store for the attachments of `issue_key`.
+    #[must_use]
+    pub fn new(client: &'a AtlassianClient, issue_key: &'a str) -> Self {
+        Self { client, issue_key }
+    }
+}
+
+impl AttachmentStore for JiraAttachmentStore<'_> {
+    fn container(&self) -> String {
+        self.issue_key.to_string()
+    }
+
+    async fn list(&self) -> Result<Vec<EmbedAttachment>> {
+        let attachments = self.client.get_attachments(self.issue_key).await?;
+        Ok(attachments.into_iter().map(EmbedAttachment::from).collect())
+    }
+
+    async fn upload(&self, files: &[PathBuf]) -> Result<Vec<EmbedAttachment>> {
+        let created = self
+            .client
+            .upload_attachments(self.issue_key, files)
+            .await?;
+        Ok(created.into_iter().map(EmbedAttachment::from).collect())
+    }
+
+    async fn media_ref(&self, attachment: &EmbedAttachment) -> Result<MediaRef> {
+        self.client.get_attachment_media_ref(&attachment.id).await
+    }
+}
+
+/// The attachments of a Confluence page (or blog post).
+///
+/// Confluence gives the media ID as the attachment's `fileId`; the collection
+/// is `contentId-<page id>`.
+pub struct ConfluenceAttachmentStore<'a> {
+    api: &'a ConfluenceApi,
+    page_id: &'a str,
+}
+
+impl<'a> ConfluenceAttachmentStore<'a> {
+    /// A store for the attachments of page `page_id`.
+    #[must_use]
+    pub fn new(api: &'a ConfluenceApi, page_id: &'a str) -> Self {
+        Self { api, page_id }
+    }
+}
+
+/// The media collection of the attachments of Confluence page `page_id`.
+#[must_use]
+pub fn confluence_collection(page_id: &str) -> String {
+    format!("contentId-{page_id}")
+}
+
+/// `attachment`, with the media reference its `fileId` gives.
+fn confluence_embed_attachment(attachment: ConfluenceAttachment, page_id: &str) -> EmbedAttachment {
+    EmbedAttachment {
+        media: attachment.file_id.map(|media_id| MediaRef {
+            media_id,
+            collection: confluence_collection(page_id),
+        }),
+        id: attachment.id,
+        filename: attachment.title,
+        size: attachment.file_size,
+    }
+}
+
+impl AttachmentStore for ConfluenceAttachmentStore<'_> {
+    fn container(&self) -> String {
+        format!("page {}", self.page_id)
+    }
+
+    async fn list(&self) -> Result<Vec<EmbedAttachment>> {
+        // A limit of 0 lists every attachment.
+        let listed = self.api.list_attachments(self.page_id, None, 0).await?;
+        Ok(listed
+            .results
+            .into_iter()
+            .map(|a| confluence_embed_attachment(a, self.page_id))
+            .collect())
+    }
+
+    async fn upload(&self, files: &[PathBuf]) -> Result<Vec<EmbedAttachment>> {
+        let mut created = Vec::with_capacity(files.len());
+        for file in files {
+            let attachment = self
+                .api
+                .upload_attachment(self.page_id, file, None, None, true)
+                .await?;
+            created.push(confluence_embed_attachment(attachment, self.page_id));
+        }
+        Ok(created)
+    }
+
+    async fn media_ref(&self, attachment: &EmbedAttachment) -> Result<MediaRef> {
+        if let Some(media) = &attachment.media {
+            return Ok(media.clone());
+        }
+        let fetched = self.api.get_attachment(&attachment.id).await?;
+        let page_id = fetched.page_id.clone();
+        let page_id = page_id.as_deref().unwrap_or(self.page_id);
+        confluence_embed_attachment(fetched, page_id)
+            .media
+            .ok_or_else(|| {
+                anyhow!(
+                    "Confluence gives no file ID for attachment {}",
+                    attachment.id
+                )
+            })
+    }
+}
+
+// ── Resolving attachments ───────────────────────────────────────────
+
+/// The attachment `spec` names: an attachment ID, else an exact filename.
+///
+/// Several attachments of one filename resolve to the newest (the highest ID:
+/// Jira numbers attachments in ascending order), with a warning. Confluence
+/// holds one attachment per filename on a page, so a Confluence filename never
+/// matches twice.
+pub(crate) fn resolve_attachment<'a>(
+    attachments: &'a [EmbedAttachment],
+    container: &str,
+    spec: &str,
+) -> Result<(&'a EmbedAttachment, Option<String>)> {
+    if spec.is_empty() {
+        bail!(
+            "`{ATTACHMENT_SCHEME}` needs an attachment ID or filename, e.g. `attachment:shot.png`"
+        );
+    }
+    if let Some(attachment) = attachments.iter().find(|a| a.id == spec) {
+        return Ok((attachment, None));
+    }
+    let matches: Vec<&EmbedAttachment> =
+        attachments.iter().filter(|a| a.filename == spec).collect();
+    match matches.as_slice() {
+        [] => Err(unknown_attachment_error(attachments, container, spec)),
+        [only] => Ok((only, None)),
+        several => {
+            let newest = newest_attachment(several.iter().copied())
+                .ok_or_else(|| anyhow!("No attachment matches `{spec}`"))?;
+            let warning = format!(
+                "`{ATTACHMENT_SCHEME}{spec}` matches {} attachments on {container}; \
+                 embedding the newest (id {})",
+                several.len(),
+                newest.id
+            );
+            Ok((newest, Some(warning)))
+        }
+    }
+}
+
+/// The attachment with the highest ID, the digits of the ID compared as a
+/// number (`10010` after `9999`).
+fn newest_attachment<'a>(
+    attachments: impl Iterator<Item = &'a EmbedAttachment>,
+) -> Option<&'a EmbedAttachment> {
+    attachments.max_by_key(|a| {
+        let digits: String = a.id.chars().filter(char::is_ascii_digit).collect();
+        (digits.parse::<u64>().unwrap_or(0), a.id.clone())
+    })
+}
+
+/// The error for an `attachment:` reference that matches nothing.
+fn unknown_attachment_error(
+    attachments: &[EmbedAttachment],
+    container: &str,
+    spec: &str,
+) -> anyhow::Error {
+    if attachments.is_empty() {
+        return anyhow!(
+            "Unknown attachment `{ATTACHMENT_SCHEME}{spec}`: {container} has no attachments \
+             (upload the file first, or embed a local path with `upload_images`). Nothing was \
+             sent"
+        );
+    }
+    let mut names: Vec<&str> = attachments.iter().map(|a| a.filename.as_str()).collect();
+    names.sort_unstable();
+    names.dedup();
+    let more = names.len().saturating_sub(MAX_LISTED_FILENAMES);
+    names.truncate(MAX_LISTED_FILENAMES);
+    let suffix = if more > 0 {
+        format!(", … and {more} more")
+    } else {
+        String::new()
+    };
+    anyhow!(
+        "Unknown attachment `{ATTACHMENT_SCHEME}{spec}`: no attachment of {container} has that \
+         ID or filename. Nothing was sent. Attachments: {}{suffix}",
+        names.join(", ")
+    )
+}
+
+// ── Upload results ──────────────────────────────────────────────────
+
+/// An uploaded attachment, and what it takes to embed it in JFM.
+#[derive(Debug, Clone, Serialize)]
+pub struct EmbeddableAttachment<T> {
+    /// The attachment as the API returned it.
+    #[serde(flatten)]
+    pub attachment: T,
+    /// Media Services file UUID, or `None` when it could not be read.
+    pub media_id: Option<String>,
+    /// Media Services collection (empty for a Jira attachment,
+    /// `contentId-<page id>` for a Confluence one), or `None` when the media
+    /// ID could not be read.
+    pub collection: Option<String>,
+    /// The JFM image that embeds it, e.g.
+    /// `![shot.png](){type=file id=… collection=}`.
+    pub jfm: Option<String>,
+}
+
+impl<T> EmbeddableAttachment<T> {
+    /// `attachment`, with the outcome of its media lookup. A failed lookup
+    /// is reported as a warning ([`warnings::report`]).
+    fn new(attachment: T, id: &str, filename: &str, media: Result<MediaRef>) -> Self {
+        match media {
+            Ok(media) => Self {
+                jfm: Some(jfm_media_snippet(filename, &media)),
+                media_id: Some(media.media_id),
+                collection: Some(media.collection),
+                attachment,
+            },
+            Err(err) => {
+                warnings::report(format!(
+                    "Could not read the media ID of attachment {id} ({filename}): {err:#}. The \
+                     upload succeeded; embed it with `![alt]({ATTACHMENT_SCHEME}{id})`."
+                ));
+                Self {
+                    attachment,
+                    media_id: None,
+                    collection: None,
+                    jfm: None,
+                }
+            }
+        }
+    }
+}
+
+/// Reads the media reference of each uploaded Jira attachment.
+///
+/// A failed lookup does not fail the upload: that attachment gets no
+/// `media_id`, and a warning names the `attachment:` form to embed it with.
+pub async fn describe_uploaded(
+    client: &AtlassianClient,
+    attachments: Vec<JiraAttachment>,
+) -> Vec<EmbeddableAttachment<JiraAttachment>> {
+    let mut described = Vec::with_capacity(attachments.len());
+    for attachment in attachments {
+        let media = client.get_attachment_media_ref(&attachment.id).await;
+        let id = attachment.id.clone();
+        let filename = attachment.filename.clone();
+        described.push(EmbeddableAttachment::new(attachment, &id, &filename, media));
+    }
+    described
+}
+
+/// The JFM image that embeds Confluence attachment `attachment` of page
+/// `page_id`, e.g. `![shot.png](){type=file id=<fileId> collection=contentId-<page_id>}`.
+///
+/// `None` when Confluence gave no `fileId` (as Server and Data Center do not).
+#[must_use]
+pub fn confluence_jfm(attachment: &ConfluenceAttachment, page_id: &str) -> Option<String> {
+    let page_id = attachment.page_id.as_deref().unwrap_or(page_id);
+    let embed = confluence_embed_attachment(attachment.clone(), page_id);
+    embed
+        .media
+        .filter(|media| !media.media_id.is_empty())
+        .map(|media| jfm_media_snippet(&embed.filename, &media))
+}
+
+// ── Rewriting a JFM body ────────────────────────────────────────────
+
+/// Options for [`embed_images`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EmbedOptions<'a> {
+    /// Upload the images a local path names, and embed them. Off by default:
+    /// an upload writes to the issue or page.
+    pub upload_images: bool,
+    /// The directory a relative image path resolves against: that of the
+    /// body file. `None` accepts only absolute paths.
+    pub base_dir: Option<&'a Path>,
+    /// Resolve the references without uploading anything: local images stay
+    /// as they are, and a warning lists them.
+    pub dry_run: bool,
+}
+
+/// The result of [`embed_images`].
+#[derive(Debug, Clone, Default)]
+pub struct EmbedOutcome {
+    /// The body, every resolvable image rewritten to the media form.
+    pub markdown: String,
+    /// What the caller should be told: an ambiguous filename, a skipped
+    /// upload.
+    pub warnings: Vec<String>,
+    /// The attachments uploaded for local images.
+    pub uploaded: Vec<EmbedAttachment>,
+}
+
+/// Rewrites the `attachment:` references (and, with
+/// [`EmbedOptions::upload_images`], the local image paths) of a JFM body into
+/// embedded media, using the attachments of `store`.
+///
+/// Every `attachment:` reference and local path is checked before anything is
+/// uploaded, so a bad one fails the call without writing. A local image whose
+/// filename and size match an attachment reuses it instead of uploading it
+/// again, and a file named twice is uploaded once. The body comes back
+/// unchanged, without any request, when there is nothing to embed.
+///
+/// # Errors
+///
+/// For an `attachment:` reference that matches nothing, a local image that
+/// cannot be read, or a failed listing, upload or media lookup.
+pub async fn embed_images<S: AttachmentStore>(
+    store: &S,
+    markdown: &str,
+    options: EmbedOptions<'_>,
+) -> Result<EmbedOutcome> {
+    let images = find_image_refs(markdown);
+    let wanted = |image: &ImageRef<'_>| match classify_target(image.target) {
+        ImageTarget::Attachment(_) => true,
+        ImageTarget::LocalPath(_) => options.upload_images,
+        ImageTarget::Other => false,
+    };
+    if !images.iter().any(wanted) {
+        return Ok(EmbedOutcome {
+            markdown: markdown.to_string(),
+            ..EmbedOutcome::default()
+        });
+    }
+
+    let container = store.container();
+    let attachments = store.list().await?;
+    let mut warnings = Vec::new();
+
+    // The `attachment:` references first, so a bad one fails before any upload.
+    let mut resolved: HashMap<usize, EmbedAttachment> = HashMap::new();
+    for (index, image) in images.iter().enumerate() {
+        if let ImageTarget::Attachment(spec) = classify_target(image.target) {
+            let (attachment, warning) = resolve_attachment(&attachments, &container, spec)?;
+            resolved.insert(index, attachment.clone());
+            warnings.extend(warning);
+        }
+    }
+
+    let mut uploaded: Vec<EmbedAttachment> = Vec::new();
+    if options.upload_images {
+        let local = upload_local_images(
+            store,
+            &container,
+            &images,
+            &attachments,
+            options,
+            &mut warnings,
+        )
+        .await?;
+        for (index, attachment) in local {
+            let is_new = !attachments.iter().any(|a| a.id == attachment.id)
+                && !uploaded.iter().any(|a| a.id == attachment.id);
+            if is_new {
+                uploaded.push(attachment.clone());
+            }
+            resolved.insert(index, attachment);
+        }
+    }
+
+    let mut media_refs: HashMap<String, MediaRef> = HashMap::new();
+    let mut rewritten = String::with_capacity(markdown.len());
+    let mut copied_to = 0;
+    for (index, image) in images.iter().enumerate() {
+        let Some(attachment) = resolved.get(&index) else {
+            continue;
+        };
+        let media = if let Some(media) = media_refs.get(&attachment.id) {
+            media.clone()
+        } else {
+            let media = store.media_ref(attachment).await.with_context(|| {
+                format!(
+                    "Failed to read the media ID of attachment {} for the image `{}`",
+                    attachment.id, image.target
+                )
+            })?;
+            media_refs.insert(attachment.id.clone(), media.clone());
+            media
+        };
+        rewritten.push_str(&markdown[copied_to..image.start]);
+        rewritten.push_str(&format!("![{}]()", image.alt));
+        rewritten.push_str(&media_attr_block(&media, image.attrs.as_ref()));
+        copied_to = image.end;
+    }
+    rewritten.push_str(&markdown[copied_to..]);
+
+    Ok(EmbedOutcome {
+        markdown: rewritten,
+        warnings,
+        uploaded,
+    })
+}
+
+/// Embeds the images of a JFM body for a write tool or command, reporting
+/// what it uploaded and any warning through [`warnings::report`].
+///
+/// `body_path` is the file the body was read from, against whose directory a
+/// relative image path resolves; `None` or `-` for an inline body or stdin.
+/// The body comes back unchanged, without any request, when there is nothing
+/// to embed.
+///
+/// # Errors
+///
+/// As [`embed_images`].
+pub async fn embed_body<S: AttachmentStore>(
+    store: &S,
+    body: String,
+    body_path: Option<&Path>,
+    upload_images: bool,
+    dry_run: bool,
+) -> Result<String> {
+    if !has_embeddable_images(&body, upload_images) {
+        return Ok(body);
+    }
+    let base_dir = body_base_dir(body_path);
+    let outcome = embed_images(
+        store,
+        &body,
+        EmbedOptions {
+            upload_images,
+            base_dir: base_dir.as_deref(),
+            dry_run,
+        },
+    )
+    .await?;
+    if !outcome.uploaded.is_empty() {
+        let names: Vec<String> = outcome
+            .uploaded
+            .iter()
+            .map(|a| format!("{} (id {})", a.filename, a.id))
+            .collect();
+        warnings::report(format!(
+            "Uploaded {} image(s) to {}: {}",
+            names.len(),
+            store.container(),
+            names.join(", ")
+        ));
+    }
+    for warning in outcome.warnings {
+        warnings::report(warning);
+    }
+    Ok(outcome.markdown)
+}
+
+/// A local image file the body names.
+struct LocalImage {
+    path: PathBuf,
+    filename: String,
+    size: u64,
+}
+
+/// Uploads (or reuses) the local images of `images`, returning the attachment
+/// each image, by index, resolves to. A dry run uploads nothing and lists the
+/// images it would upload in a warning.
+async fn upload_local_images<S: AttachmentStore>(
+    store: &S,
+    container: &str,
+    images: &[ImageRef<'_>],
+    attachments: &[EmbedAttachment],
+    options: EmbedOptions<'_>,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<(usize, EmbedAttachment)>> {
+    let mut resolved = Vec::new();
+    let mut by_path: HashMap<PathBuf, EmbedAttachment> = HashMap::new();
+    let mut pending: Vec<(usize, LocalImage)> = Vec::new();
+
+    for (index, image) in images.iter().enumerate() {
+        let ImageTarget::LocalPath(raw) = classify_target(image.target) else {
+            continue;
+        };
+        let local = local_image(raw, options.base_dir)?;
+        if let Some(existing) = by_path.get(&local.path) {
+            resolved.push((index, existing.clone()));
+            continue;
+        }
+        let reusable = newest_attachment(
+            attachments
+                .iter()
+                .filter(|a| a.filename == local.filename && a.size == Some(local.size)),
+        );
+        if let Some(existing) = reusable {
+            by_path.insert(local.path.clone(), existing.clone());
+            resolved.push((index, existing.clone()));
+        } else {
+            pending.push((index, local));
+        }
+    }
+
+    // Each file once; a later reference to it reuses the first upload.
+    let mut files: Vec<PathBuf> = Vec::new();
+    for (_, local) in &pending {
+        if !files.contains(&local.path) {
+            files.push(local.path.clone());
+        }
+    }
+    if files.is_empty() {
+        return Ok(resolved);
+    }
+    if options.dry_run {
+        let names: Vec<String> = files.iter().map(|p| p.display().to_string()).collect();
+        warnings.push(format!(
+            "Dry run: would upload {} local image(s) to {container}: {}",
+            names.len(),
+            names.join(", ")
+        ));
+        return Ok(resolved);
+    }
+
+    let created = store.upload(&files).await?;
+    if created.len() != files.len() {
+        bail!(
+            "Got {} attachment(s) back for {} uploaded image(s) on {container}",
+            created.len(),
+            files.len()
+        );
+    }
+    for (path, attachment) in files.into_iter().zip(created) {
+        by_path.insert(path, attachment);
+    }
+    for (index, local) in pending {
+        let attachment = by_path
+            .get(&local.path)
+            .ok_or_else(|| anyhow!("Uploaded image {} is missing", local.path.display()))?;
+        resolved.push((index, attachment.clone()));
+    }
+    Ok(resolved)
+}
+
+/// Resolves a local image path against `base_dir` and reads its metadata.
+fn local_image(raw: &str, base_dir: Option<&Path>) -> Result<LocalImage> {
+    let raw_path = Path::new(raw);
+    let path = if raw_path.is_absolute() {
+        raw_path.to_path_buf()
+    } else if let Some(base) = base_dir {
+        base.join(raw_path)
+    } else {
+        bail!(
+            "Cannot resolve the relative image path `{raw}`: give the body as a file \
+             (`body_path`/`content_path`, or a file argument) so it resolves against the \
+             file's directory, or use an absolute path"
+        );
+    };
+    let metadata = std::fs::metadata(&path)
+        .with_context(|| format!("Failed to read image file {}", path.display()))?;
+    if !metadata.is_file() {
+        bail!("Image path {} is not a file", path.display());
+    }
+    let filename = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .ok_or_else(|| anyhow!("Image path {} has no filename", path.display()))?;
+    Ok(LocalImage {
+        path,
+        filename,
+        size: metadata.len(),
+    })
+}
+
+/// The directory relative image paths of a body file resolve against: the
+/// file's own. `None` for stdin (`-`) or an inline body.
+#[must_use]
+pub fn body_base_dir(body_path: Option<&Path>) -> Option<PathBuf> {
+    let path = body_path.filter(|p| !p.as_os_str().is_empty() && *p != Path::new("-"))?;
+    let parent = path.parent()?;
+    Some(if parent.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        parent.to_path_buf()
+    })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use crate::atlassian::convert::{adf_to_markdown, markdown_to_adf};
+
+    const MEDIA_ID: &str = "3f1c9a2e-5b7d-4e8f-9a0b-1c2d3e4f5a6b";
+
+    fn attachment(id: &str, filename: &str, size: u64) -> JiraAttachment {
+        JiraAttachment {
+            id: id.to_string(),
+            filename: filename.to_string(),
+            mime_type: "image/png".to_string(),
+            size,
+            content_url: format!("https://org.atlassian.net/attachment/content/{id}"),
+        }
+    }
+
+    fn embed(id: &str, filename: &str) -> EmbedAttachment {
+        EmbedAttachment {
+            id: id.to_string(),
+            filename: filename.to_string(),
+            size: Some(1),
+            media: None,
+        }
+    }
+
+    fn media_location(media_id: &str) -> String {
+        format!(
+            "https://api.media.atlassian.com/file/{media_id}/binary?token=SECRET-TOKEN&client=abc&collection=&max-age=2592000"
+        )
+    }
+
+    fn client(server: &MockServer) -> AtlassianClient {
+        AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap()
+    }
+
+    fn with_upload(dir: &Path, dry_run: bool) -> EmbedOptions<'_> {
+        EmbedOptions {
+            upload_images: true,
+            base_dir: Some(dir),
+            dry_run,
+        }
+    }
+
+    async fn mount_attachments(server: &MockServer, attachments: serde_json::Value) {
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"fields": {"attachment": attachments}})),
+            )
+            .mount(server)
+            .await;
+    }
+
+    async fn mount_media_redirect(server: &MockServer, attachment_id: &str, media_id: &str) {
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "/rest/api/3/attachment/content/{attachment_id}"
+            )))
+            .respond_with(
+                ResponseTemplate::new(303).insert_header("Location", media_location(media_id)),
+            )
+            .mount(server)
+            .await;
+    }
+
+    async fn refuse_uploads(server: &MockServer) {
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/PROJ-1/attachments"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .expect(0)
+            .mount(server)
+            .await;
+    }
+
+    async fn mount_upload_of_x(server: &MockServer) {
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/PROJ-1/attachments"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"id": "300", "filename": "x.png", "mimeType": "image/png", "size": 3, "content": "https://x/300"}
+            ])))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    // ── parse_media_location ────────────────────────────────────────
+
+    #[test]
+    fn parse_media_location_with_empty_collection() {
+        let media = parse_media_location(&media_location(MEDIA_ID)).unwrap();
+        assert_eq!(media.media_id, MEDIA_ID);
+        assert_eq!(media.collection, "");
+    }
+
+    #[test]
+    fn parse_media_location_with_collection() {
+        let media = parse_media_location(&format!(
+            "https://api.media.atlassian.com/file/{MEDIA_ID}/binary?collection=contentId-123&token=x"
+        ))
+        .unwrap();
+        assert_eq!(media.media_id, MEDIA_ID);
+        assert_eq!(media.collection, "contentId-123");
+    }
+
+    #[test]
+    fn parse_media_location_without_collection() {
+        let media = parse_media_location(&format!(
+            "https://api.media.atlassian.com/file/{MEDIA_ID}/binary?token=x"
+        ))
+        .unwrap();
+        assert_eq!(media.collection, "");
+    }
+
+    #[test]
+    fn parse_media_location_rejects_relative_url() {
+        let err = parse_media_location(&format!("/file/{MEDIA_ID}/binary")).unwrap_err();
+        assert!(err.to_string().contains("not an absolute URL"));
+    }
+
+    #[test]
+    fn parse_media_location_rejects_missing_file_segment() {
+        let err = parse_media_location("https://api.media.atlassian.com/upload?token=SECRET-TOKEN")
+            .unwrap_err();
+        assert!(err.to_string().contains("/file/<media-id>/"));
+    }
+
+    #[test]
+    fn parse_media_location_rejects_non_uuid_media_id() {
+        let err = parse_media_location(
+            "https://api.media.atlassian.com/file/not a uuid!/binary?token=SECRET-TOKEN",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("/file/<media-id>/"));
+    }
+
+    #[test]
+    fn parse_media_location_errors_never_echo_the_token() {
+        for bad in [
+            "https://api.media.atlassian.com/nope?token=SECRET-TOKEN",
+            "not a url token=SECRET-TOKEN",
+        ] {
+            let err = parse_media_location(bad).unwrap_err();
+            assert!(!format!("{err:#}").contains("SECRET-TOKEN"));
+        }
+    }
+
+    // ── snippets ────────────────────────────────────────────────────
+
+    #[test]
+    fn jfm_media_snippet_writes_an_empty_collection() {
+        let media = MediaRef {
+            media_id: MEDIA_ID.to_string(),
+            collection: String::new(),
+        };
+        assert_eq!(
+            jfm_media_snippet("dcs33220_01.png", &media),
+            format!("![dcs33220_01.png](){{type=file id={MEDIA_ID} collection=}}")
+        );
+    }
+
+    #[test]
+    fn jfm_media_snippet_strips_brackets_from_alt() {
+        let media = MediaRef {
+            media_id: MEDIA_ID.to_string(),
+            collection: "c".to_string(),
+        };
+        assert!(jfm_media_snippet("a[1].png", &media).starts_with("![a1.png]()"));
+    }
+
+    #[test]
+    fn media_attr_block_keeps_other_attributes_in_order() {
+        let media = MediaRef {
+            media_id: "m".to_string(),
+            collection: "c".to_string(),
+        };
+        let (_, attrs) = parse_attrs("{layout=wide id=old width=300 border-color=red}", 0).unwrap();
+        assert_eq!(
+            media_attr_block(&media, Some(&attrs)),
+            "{type=file id=m collection=c layout=wide width=300 border-color=red}"
+        );
+    }
+
+    // ── classify_target / find_image_refs ───────────────────────────
+
+    #[test]
+    fn classify_target_variants() {
+        assert_eq!(
+            classify_target("attachment:246725"),
+            ImageTarget::Attachment("246725")
+        );
+        assert_eq!(
+            classify_target("attachment: shot.png "),
+            ImageTarget::Attachment("shot.png")
+        );
+        assert_eq!(
+            classify_target("img/x.png"),
+            ImageTarget::LocalPath("img/x.png")
+        );
+        assert_eq!(
+            classify_target("C:\\shots\\x.png"),
+            ImageTarget::LocalPath("C:\\shots\\x.png")
+        );
+        assert_eq!(classify_target("https://e.com/x.png"), ImageTarget::Other);
+        assert_eq!(classify_target("//e.com/x.png"), ImageTarget::Other);
+        assert_eq!(
+            classify_target("data:image/png;base64,AA"),
+            ImageTarget::Other
+        );
+        assert_eq!(classify_target("#anchor"), ImageTarget::Other);
+        assert_eq!(classify_target(""), ImageTarget::Other);
+    }
+
+    #[test]
+    fn find_image_refs_reads_alt_target_and_attrs() {
+        let md = "Intro\n\n![Shot](attachment:a.png){width=400 layout=wide}\n";
+        let refs = find_image_refs(md);
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].alt, "Shot");
+        assert_eq!(refs[0].target, "attachment:a.png");
+        assert_eq!(refs[0].attrs.as_ref().unwrap().get("width"), Some("400"));
+        assert_eq!(
+            &md[refs[0].start..refs[0].end],
+            "![Shot](attachment:a.png){width=400 layout=wide}"
+        );
+    }
+
+    #[test]
+    fn find_image_refs_skips_code() {
+        let md = "```\n![a](attachment:in-fence.png)\n```\n\
+                  `![b](attachment:in-span.png)` and ![c](attachment:real.png)\n\
+                  ~~~~md\n![d](attachment:tilde.png)\n~~~~\n";
+        let targets: Vec<&str> = find_image_refs(md).iter().map(|r| r.target).collect();
+        assert_eq!(targets, vec!["attachment:real.png"]);
+    }
+
+    #[test]
+    fn find_image_refs_reads_crlf_bodies() {
+        let md = "```\r\n![a](attachment:in-fence.png)\r\n```\r\n![c](attachment:real.png)\r\n";
+        let refs = find_image_refs(md);
+        assert_eq!(refs.len(), 1);
+        assert_eq!(&md[refs[0].start..refs[0].end], "![c](attachment:real.png)");
+    }
+
+    #[test]
+    fn find_image_refs_handles_angle_brackets_nested_parens_and_several_per_line() {
+        let md = "![a](<my shot.png>) ![b](img/x (1).png) ![c]()\n";
+        let targets: Vec<&str> = find_image_refs(md).iter().map(|r| r.target).collect();
+        assert_eq!(targets, vec!["my shot.png", "img/x (1).png", ""]);
+    }
+
+    #[test]
+    fn has_embeddable_images_respects_upload_flag() {
+        assert!(has_embeddable_images("![a](attachment:1)", false));
+        assert!(!has_embeddable_images("![a](img/x.png)", false));
+        assert!(has_embeddable_images("![a](img/x.png)", true));
+        assert!(!has_embeddable_images("![a](https://e.com/x.png)", true));
+        assert!(!has_embeddable_images(
+            "![a](){type=file id=x collection=}",
+            true
+        ));
+    }
+
+    // ── resolve_attachment ──────────────────────────────────────────
+
+    #[test]
+    fn resolve_attachment_by_id() {
+        let list = vec![embed("246725", "a.png"), embed("2", "b.png")];
+        let (found, warning) = resolve_attachment(&list, "PROJ-1", "246725").unwrap();
+        assert_eq!(found.filename, "a.png");
+        assert!(warning.is_none());
+    }
+
+    #[test]
+    fn resolve_attachment_by_filename() {
+        let list = vec![embed("1", "a.png"), embed("2", "b.png")];
+        let (found, warning) = resolve_attachment(&list, "PROJ-1", "b.png").unwrap();
+        assert_eq!(found.id, "2");
+        assert!(warning.is_none());
+    }
+
+    #[test]
+    fn resolve_attachment_ambiguous_filename_takes_newest_with_warning() {
+        let list = vec![
+            embed("9", "a.png"),
+            embed("100", "a.png"),
+            embed("12", "a.png"),
+        ];
+        let (found, warning) = resolve_attachment(&list, "PROJ-1", "a.png").unwrap();
+        assert_eq!(found.id, "100");
+        let warning = warning.unwrap();
+        assert!(warning.contains("matches 3 attachments"));
+        assert!(warning.contains("id 100"));
+    }
+
+    #[test]
+    fn resolve_attachment_unknown_lists_available_files() {
+        let list = vec![embed("1", "a.png"), embed("2", "b.png")];
+        let err = resolve_attachment(&list, "PROJ-1", "c.png").unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("Unknown attachment `attachment:c.png`"));
+        assert!(msg.contains("Nothing was sent"));
+        assert!(msg.contains("a.png, b.png"));
+    }
+
+    #[test]
+    fn resolve_attachment_unknown_on_issue_without_attachments() {
+        let err = resolve_attachment(&[], "PROJ-1", "c.png").unwrap_err();
+        assert!(err.to_string().contains("PROJ-1 has no attachments"));
+    }
+
+    #[test]
+    fn resolve_attachment_rejects_empty_spec() {
+        let err = resolve_attachment(&[embed("1", "a.png")], "PROJ-1", "").unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("needs an attachment ID or filename"));
+    }
+
+    #[test]
+    fn newest_attachment_compares_digits_numerically() {
+        let list = [embed("att99", "a.png"), embed("att100", "a.png")];
+        assert_eq!(newest_attachment(list.iter()).unwrap().id, "att100");
+    }
+
+    // ── body_base_dir ───────────────────────────────────────────────
+
+    #[test]
+    fn body_base_dir_variants() {
+        assert_eq!(body_base_dir(None), None);
+        assert_eq!(body_base_dir(Some(Path::new("-"))), None);
+        assert_eq!(
+            body_base_dir(Some(Path::new("body.md"))),
+            Some(PathBuf::from("."))
+        );
+        assert_eq!(
+            body_base_dir(Some(Path::new("notes/body.md"))),
+            Some(PathBuf::from("notes"))
+        );
+    }
+
+    // ── round trip ──────────────────────────────────────────────────
+
+    #[test]
+    fn media_with_an_empty_collection_round_trips() {
+        let jfm = format!("![shot.png](){{type=file id={MEDIA_ID} collection=}}\n");
+        let adf = markdown_to_adf(&jfm).unwrap();
+        let media = &adf.content[0].content.as_ref().unwrap()[0];
+        assert_eq!(media.attrs.as_ref().unwrap()["collection"], "");
+        assert_eq!(media.attrs.as_ref().unwrap()["id"], MEDIA_ID);
+
+        let back = adf_to_markdown(&adf).unwrap();
+        assert!(
+            back.contains(&format!("id={MEDIA_ID} collection=")),
+            "{back}"
+        );
+        assert_eq!(markdown_to_adf(&back).unwrap(), adf);
+    }
+
+    #[test]
+    fn media_with_a_quoted_empty_collection_reads_the_same() {
+        let bare = format!("![s](){{type=file id={MEDIA_ID} collection= width=300}}\n");
+        let quoted = format!("![s](){{type=file id={MEDIA_ID} collection=\"\" width=300}}\n");
+        let adf = markdown_to_adf(&quoted).unwrap();
+        assert_eq!(adf, markdown_to_adf(&bare).unwrap());
+        let media = &adf.content[0].content.as_ref().unwrap()[0];
+        assert_eq!(media.attrs.as_ref().unwrap()["collection"], "");
+        assert_eq!(media.attrs.as_ref().unwrap()["width"], 300);
+    }
+
+    // ── describe_uploaded ───────────────────────────────────────────
+
+    #[tokio::test]
+    async fn describe_uploaded_adds_media_fields() {
+        let server = MockServer::start().await;
+        mount_media_redirect(&server, "10001", MEDIA_ID).await;
+        let (described, warnings) = warnings::collect(describe_uploaded(
+            &client(&server),
+            vec![attachment("10001", "shot.png", 4)],
+        ))
+        .await;
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(described[0].media_id.as_deref(), Some(MEDIA_ID));
+        assert_eq!(described[0].collection.as_deref(), Some(""));
+        assert_eq!(
+            described[0].jfm.as_deref(),
+            Some(format!("![shot.png](){{type=file id={MEDIA_ID} collection=}}").as_str())
+        );
+        let json = serde_json::to_value(&described[0]).unwrap();
+        assert_eq!(json["filename"], "shot.png");
+        assert_eq!(json["media_id"], MEDIA_ID);
+    }
+
+    #[tokio::test]
+    async fn describe_uploaded_failed_lookup_warns_instead_of_failing() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/attachment/content/10001"))
+            .respond_with(ResponseTemplate::new(404).set_body_string("gone"))
+            .mount(&server)
+            .await;
+        let (described, warnings) = warnings::collect(describe_uploaded(
+            &client(&server),
+            vec![attachment("10001", "shot.png", 4)],
+        ))
+        .await;
+        assert_eq!(described.len(), 1);
+        assert!(described[0].media_id.is_none());
+        assert!(described[0].jfm.is_none());
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("attachment:10001"));
+    }
+
+    // ── embed_images (Jira) ─────────────────────────────────────────
+
+    #[tokio::test]
+    async fn embed_images_without_references_makes_no_request() {
+        let server = MockServer::start().await;
+        let client = client(&server);
+        let md = "Plain ![x](https://e.com/x.png) text\n";
+        let outcome = embed_images(
+            &JiraAttachmentStore::new(&client, "PROJ-1"),
+            md,
+            EmbedOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.markdown, md);
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn embed_images_resolves_attachment_by_filename_and_id() {
+        let server = MockServer::start().await;
+        mount_attachments(
+            &server,
+            serde_json::json!([
+                {"id": "246725", "filename": "dcs33220_01.png", "mimeType": "image/png", "size": 10, "content": "https://x/1"},
+                {"id": "246726", "filename": "other.png", "mimeType": "image/png", "size": 10, "content": "https://x/2"}
+            ]),
+        )
+        .await;
+        mount_media_redirect(&server, "246725", MEDIA_ID).await;
+        let other_media = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        mount_media_redirect(&server, "246726", other_media).await;
+
+        let md = "Before\n\n![Step 1](attachment:dcs33220_01.png)\n\n![b](attachment:246726){width=300}\n\n```\n![c](attachment:ignored.png)\n```\n";
+        let client = client(&server);
+        let outcome = embed_images(
+            &JiraAttachmentStore::new(&client, "PROJ-1"),
+            md,
+            EmbedOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            outcome.markdown,
+            format!(
+                "Before\n\n![Step 1](){{type=file id={MEDIA_ID} collection=}}\n\n\
+                 ![b](){{type=file id={other_media} collection= width=300}}\n\n\
+                 ```\n![c](attachment:ignored.png)\n```\n"
+            )
+        );
+        assert!(outcome.warnings.is_empty());
+        assert!(outcome.uploaded.is_empty());
+
+        let adf = markdown_to_adf(&outcome.markdown).unwrap();
+        let first = &adf.content[1].content.as_ref().unwrap()[0];
+        assert_eq!(first.node_type, "media");
+        assert_eq!(first.attrs.as_ref().unwrap()["id"], MEDIA_ID);
+        assert_eq!(first.attrs.as_ref().unwrap()["collection"], "");
+    }
+
+    #[tokio::test]
+    async fn embed_images_unknown_attachment_fails_before_any_upload() {
+        let server = MockServer::start().await;
+        mount_attachments(&server, serde_json::json!([])).await;
+        refuse_uploads(&server).await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("x.png"), b"png").unwrap();
+
+        let client = client(&server);
+        let err = embed_images(
+            &JiraAttachmentStore::new(&client, "PROJ-1"),
+            "![a](attachment:missing.png)\n![b](x.png)\n",
+            with_upload(dir.path(), false),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("Unknown attachment"));
+    }
+
+    #[tokio::test]
+    async fn embed_images_uploads_local_images_once() {
+        let server = MockServer::start().await;
+        mount_attachments(&server, serde_json::json!([])).await;
+        mount_upload_of_x(&server).await;
+        mount_media_redirect(&server, "300", MEDIA_ID).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("img")).unwrap();
+        std::fs::write(dir.path().join("img").join("x.png"), b"png").unwrap();
+
+        let client = client(&server);
+        let outcome = embed_images(
+            &JiraAttachmentStore::new(&client, "PROJ-1"),
+            "![one](img/x.png)\n\n![two](img/x.png)\n",
+            with_upload(dir.path(), false),
+        )
+        .await
+        .unwrap();
+        let embedded = format!("(){{type=file id={MEDIA_ID} collection=}}");
+        assert_eq!(
+            outcome.markdown,
+            format!("![one]{embedded}\n\n![two]{embedded}\n")
+        );
+        assert_eq!(outcome.uploaded.len(), 1);
+        assert_eq!(outcome.uploaded[0].id, "300");
+    }
+
+    #[tokio::test]
+    async fn embed_images_reuses_attachment_with_same_name_and_size() {
+        let server = MockServer::start().await;
+        mount_attachments(
+            &server,
+            serde_json::json!([
+                {"id": "7", "filename": "x.png", "mimeType": "image/png", "size": 3, "content": "https://x/7"},
+                {"id": "8", "filename": "x.png", "mimeType": "image/png", "size": 999, "content": "https://x/8"}
+            ]),
+        )
+        .await;
+        refuse_uploads(&server).await;
+        mount_media_redirect(&server, "7", MEDIA_ID).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("x.png"), b"png").unwrap();
+
+        let client = client(&server);
+        let outcome = embed_images(
+            &JiraAttachmentStore::new(&client, "PROJ-1"),
+            "![x](x.png)\n",
+            with_upload(dir.path(), false),
+        )
+        .await
+        .unwrap();
+        assert!(outcome.markdown.contains(MEDIA_ID));
+        assert!(outcome.uploaded.is_empty());
+    }
+
+    #[tokio::test]
+    async fn embed_images_dry_run_uploads_nothing() {
+        let server = MockServer::start().await;
+        mount_attachments(&server, serde_json::json!([])).await;
+        refuse_uploads(&server).await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("x.png"), b"png").unwrap();
+
+        let client = client(&server);
+        let outcome = embed_images(
+            &JiraAttachmentStore::new(&client, "PROJ-1"),
+            "![x](x.png)\n",
+            with_upload(dir.path(), true),
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.markdown, "![x](x.png)\n");
+        assert!(outcome.warnings[0].contains("Dry run: would upload 1 local image(s)"));
+    }
+
+    #[tokio::test]
+    async fn embed_images_relative_path_without_base_dir_errors() {
+        let server = MockServer::start().await;
+        mount_attachments(&server, serde_json::json!([])).await;
+        let client = client(&server);
+        let err = embed_images(
+            &JiraAttachmentStore::new(&client, "PROJ-1"),
+            "![x](img/x.png)\n",
+            EmbedOptions {
+                upload_images: true,
+                base_dir: None,
+                dry_run: false,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("Cannot resolve the relative image path"));
+    }
+
+    #[tokio::test]
+    async fn embed_images_missing_local_file_errors() {
+        let server = MockServer::start().await;
+        mount_attachments(&server, serde_json::json!([])).await;
+        let dir = tempfile::tempdir().unwrap();
+        let client = client(&server);
+        let err = embed_images(
+            &JiraAttachmentStore::new(&client, "PROJ-1"),
+            "![x](nope.png)\n",
+            with_upload(dir.path(), false),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("Failed to read image file"));
+    }
+
+    #[tokio::test]
+    async fn embed_body_skips_bodies_without_images() {
+        let server = MockServer::start().await;
+        let client = client(&server);
+        let store = JiraAttachmentStore::new(&client, "PROJ-1");
+        let body = embed_body(&store, "plain".to_string(), None, true, false)
+            .await
+            .unwrap();
+        assert_eq!(body, "plain");
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn embed_body_reports_what_it_uploaded() {
+        let server = MockServer::start().await;
+        mount_attachments(&server, serde_json::json!([])).await;
+        mount_upload_of_x(&server).await;
+        mount_media_redirect(&server, "300", MEDIA_ID).await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("x.png"), b"png").unwrap();
+        let body_path = dir.path().join("body.md");
+
+        let client = client(&server);
+        let store = JiraAttachmentStore::new(&client, "PROJ-1");
+        let (body, warnings) = warnings::collect(embed_body(
+            &store,
+            "![x](x.png)\n".to_string(),
+            Some(&body_path),
+            true,
+            false,
+        ))
+        .await;
+        assert!(body.unwrap().contains(MEDIA_ID));
+        assert_eq!(
+            warnings,
+            vec!["Uploaded 1 image(s) to PROJ-1: x.png (id 300)".to_string()]
+        );
+    }
+
+    // ── Confluence ──────────────────────────────────────────────────
+
+    fn confluence_api(server: &MockServer) -> ConfluenceApi {
+        ConfluenceApi::new(client(server))
+    }
+
+    #[tokio::test]
+    async fn confluence_store_lists_every_attachment_with_media_from_file_id() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/12345/attachments"))
+            .and(query_param("cursor", "next-1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": [{"id": "att2", "title": "b.png", "fileSize": 4, "fileId": "f-2"}]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/12345/attachments"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": [{"id": "att1", "title": "a.png", "fileSize": 3, "fileId": "f-1"}],
+                "_links": {"next": "/wiki/api/v2/pages/12345/attachments?cursor=next-1"}
+            })))
+            .mount(&server)
+            .await;
+
+        let api = confluence_api(&server);
+        let store = ConfluenceAttachmentStore::new(&api, "12345");
+        let list = store.list().await.unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].filename, "a.png");
+        assert_eq!(
+            list[1].media,
+            Some(MediaRef {
+                media_id: "f-2".to_string(),
+                collection: "contentId-12345".to_string(),
+            })
+        );
+        assert_eq!(store.container(), "page 12345");
+    }
+
+    #[tokio::test]
+    async fn confluence_store_media_ref_fetches_a_missing_file_id() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/attachments/att7"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "att7", "title": "x.png", "pageId": "12345", "fileId": "f-7"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let api = confluence_api(&server);
+        let store = ConfluenceAttachmentStore::new(&api, "12345");
+        let media = store.media_ref(&embed("att7", "x.png")).await.unwrap();
+        assert_eq!(media.media_id, "f-7");
+        assert_eq!(media.collection, "contentId-12345");
+    }
+
+    #[tokio::test]
+    async fn confluence_store_media_ref_without_file_id_errors() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/attachments/att7"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "att7", "title": "x.png"
+            })))
+            .mount(&server)
+            .await;
+        let api = confluence_api(&server);
+        let store = ConfluenceAttachmentStore::new(&api, "12345");
+        let err = store.media_ref(&embed("att7", "x.png")).await.unwrap_err();
+        assert!(err.to_string().contains("no file ID for attachment att7"));
+    }
+
+    #[tokio::test]
+    async fn embed_images_with_confluence_resolves_and_uploads() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/12345/attachments"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": [{"id": "att1", "title": "existing.png", "fileSize": 3, "fileId": "f-1"}]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/wiki/rest/api/content/12345/child/attachment"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": [{
+                    "id": "att2",
+                    "title": "new.png",
+                    "extensions": {"mediaType": "image/png", "fileSize": 3, "fileId": "f-2"},
+                    "container": {"id": "12345"}
+                }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("new.png"), b"png").unwrap();
+
+        let api = confluence_api(&server);
+        let store = ConfluenceAttachmentStore::new(&api, "12345");
+        let outcome = embed_images(
+            &store,
+            "![a](attachment:existing.png)\n\n![b](new.png)\n",
+            with_upload(dir.path(), false),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            outcome.markdown,
+            "![a](){type=file id=f-1 collection=contentId-12345}\n\n\
+             ![b](){type=file id=f-2 collection=contentId-12345}\n"
+        );
+        assert_eq!(outcome.uploaded.len(), 1);
+        assert_eq!(outcome.uploaded[0].id, "att2");
+    }
+
+    #[test]
+    fn confluence_jfm_embeds_the_file_id_in_the_pages_collection() {
+        let attachment = ConfluenceAttachment {
+            id: "att2".to_string(),
+            title: "new.png".to_string(),
+            media_type: Some("image/png".to_string()),
+            file_size: Some(3),
+            download_url: None,
+            version: Some(1),
+            page_id: Some("12345".to_string()),
+            file_id: Some("f-2".to_string()),
+        };
+        assert_eq!(
+            confluence_jfm(&attachment, "99").as_deref(),
+            Some("![new.png](){type=file id=f-2 collection=contentId-12345}")
+        );
+        let without_page = ConfluenceAttachment {
+            page_id: None,
+            ..attachment.clone()
+        };
+        assert_eq!(
+            confluence_jfm(&without_page, "99").as_deref(),
+            Some("![new.png](){type=file id=f-2 collection=contentId-99}")
+        );
+        let without_file_id = ConfluenceAttachment {
+            file_id: None,
+            ..attachment
+        };
+        assert_eq!(confluence_jfm(&without_file_id, "99"), None);
+    }
+}
