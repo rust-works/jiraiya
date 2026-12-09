@@ -683,6 +683,8 @@ mod server_tests {
         .await;
         let record = invocation_of("jira_bulk_watch", &submit).unwrap();
         assert_eq!(record.exit_code, Some(130));
+        assert_eq!(record.mcp_arguments["keys"], serde_json::json!(["PROJ-1"]));
+        assert_eq!(record.mcp_arguments["wait"], true);
         let error = record.error.unwrap();
         assert_eq!(
             error,

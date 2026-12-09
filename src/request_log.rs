@@ -149,6 +149,9 @@ pub struct LogRecord {
     /// When `source = mcp`, the tool name that drove the run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_tool: Option<String>,
+    /// When `source = mcp`, the scrubbed arguments passed to the tool call.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mcp_arguments: BTreeMap<String, serde_json::Value>,
 
     // --- `kind: "http"` fields ---
     /// Coarse service tag (`jira`/`confluence`/…) for fast filtering.
@@ -799,6 +802,8 @@ pub struct InvocationOutcome {
     pub command: Vec<String>,
     /// Full argv.
     pub command_line: Vec<String>,
+    /// Raw MCP tool arguments (scrubbed, redacted and bounded before writing).
+    pub mcp_arguments: BTreeMap<String, serde_json::Value>,
     /// Process exit code.
     pub exit_code: i32,
     /// Rendered error chain, when the command failed.
@@ -813,22 +818,28 @@ pub struct InvocationOutcome {
 
 /// Appends one `kind: "invocation"` record from the active context.
 pub fn record_invocation(outcome: InvocationOutcome) {
-    record_invocation_with(outcome, std::env::vars());
+    record_invocation_in(&SystemEnv, outcome, std::env::vars());
 }
 
-/// [`record_invocation`] with the environment to snapshot passed in as
-/// `vars`, so a test can supply `JIRAIYA_*` variables without changing the
-/// process's own.
-fn record_invocation_with(
+/// [`record_invocation`], reading `JIRAIYA_LOG_DISABLE` and
+/// `JIRAIYA_LOG_BODIES` through `env` (STYLE-0028) and taking the environment
+/// snapshot as `vars`, so a test can supply log flags and `JIRAIYA_*`
+/// variables without changing the process's own.
+fn record_invocation_in(
+    env: &impl EnvSource,
     outcome: InvocationOutcome,
     vars: impl Iterator<Item = (String, String)>,
 ) {
+    if disabled_with(env) {
+        return;
+    }
     let ctx = current_context();
     let mut rec = LogRecord::new(RecordKind::Invocation, ctx.invocation_id);
     rec.source = Some(ctx.source);
     rec.mcp_tool = ctx.mcp_tool;
     rec.command = outcome.command;
     rec.command_line = scrub_argv(&outcome.command_line);
+    rec.mcp_arguments = scrub_mcp_arguments(&outcome.mcp_arguments, bodies_enabled_with(env));
     rec.exit_code = Some(outcome.exit_code);
     rec.error = outcome.error.as_deref().map(redact_urls_in_text);
     rec.duration_ms = Some(outcome.duration.as_millis() as u64);
@@ -838,7 +849,7 @@ fn record_invocation_with(
         .into_iter()
         .map(|(key, value)| (key, redact_url(&value)))
         .collect();
-    record(&rec);
+    record_with(env, &rec);
 }
 
 /// Optional, non-secret extras for an HTTP record. Bodies/headers are gated,
@@ -1067,21 +1078,27 @@ fn sensitive_body_key(key: &str) -> bool {
             .any(|word| lower.contains(word))
 }
 
-/// Cuts `body` to [`MAX_LOGGED_BODY_BYTES`] at a character boundary, noting
-/// the full size, or returns it whole when it fits.
-fn bound_body(body: String) -> String {
-    if body.len() <= MAX_LOGGED_BODY_BYTES {
-        return body;
+/// Cuts `text` to `max_bytes` at a UTF-8 character boundary, noting the full
+/// byte size, or returns it whole when it fits.
+fn truncate_utf8(text: String, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text;
     }
-    let mut end = MAX_LOGGED_BODY_BYTES;
-    while !body.is_char_boundary(end) {
+    let mut end = max_bytes;
+    while !text.is_char_boundary(end) {
         end -= 1;
     }
     format!(
         "{}…[truncated: {} bytes in total]",
-        &body[..end],
-        body.len()
+        &text[..end],
+        text.len()
     )
+}
+
+/// Cuts `body` to [`MAX_LOGGED_BODY_BYTES`] at a character boundary, noting
+/// the full size, or returns it whole when it fits.
+fn bound_body(body: String) -> String {
+    truncate_utf8(body, MAX_LOGGED_BODY_BYTES)
 }
 
 /// The headers of `headers` as name/value text for [`HttpExtra`].
@@ -1140,6 +1157,16 @@ const SENSITIVE_HEADER_MARKERS: &[&str] = &[
     "credential",
 ];
 
+/// Whether a header name is secret-bearing (in [`SENSITIVE_HEADERS`] or
+/// containing any [`SENSITIVE_HEADER_MARKERS`] substring, case-insensitive).
+fn is_sensitive_header_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    SENSITIVE_HEADERS.contains(&lower.as_str())
+        || SENSITIVE_HEADER_MARKERS
+            .iter()
+            .any(|marker| lower.contains(marker))
+}
+
 /// Replaces sensitive header values with `REDACTED`, and gives the others the
 /// URL redaction.
 ///
@@ -1154,14 +1181,9 @@ pub fn redact_headers(headers: &BTreeMap<String, String>) -> BTreeMap<String, St
     headers
         .iter()
         .map(|(name, value)| {
-            let lower = name.to_ascii_lowercase();
-            let redacted = SENSITIVE_HEADERS.contains(&lower.as_str())
-                || SENSITIVE_HEADER_MARKERS
-                    .iter()
-                    .any(|marker| lower.contains(marker));
             (
                 name.clone(),
-                if redacted {
+                if is_sensitive_header_name(name) {
                     "REDACTED".to_string()
                 } else {
                     redact_urls_in_text(value)
@@ -1191,16 +1213,15 @@ fn is_secretish_flag(name: &str) -> bool {
             .any(|segment| SECRETISH_FLAG_WORDS.contains(&segment.as_str()))
 }
 
-/// Scrubs one `--header` value (`Name: Value`): values of [`SENSITIVE_HEADERS`]
-/// are redacted keeping the name, other headers pass through (`None`), and a
-/// value with no colon is redacted wholesale.
+/// Scrubs one `--header` value (`Name: Value`): values whose header name is
+/// sensitive ([`is_sensitive_header_name`]) are redacted keeping the name,
+/// other headers pass through (`None`), and a value with no colon is redacted
+/// wholesale.
 fn scrub_header_arg(value: &str) -> Option<String> {
     let Some((name, _)) = value.split_once(':') else {
         return Some("REDACTED".to_string());
     };
-    SENSITIVE_HEADERS
-        .contains(&name.trim().to_ascii_lowercase().as_str())
-        .then(|| format!("{}: REDACTED", name.trim()))
+    is_sensitive_header_name(name.trim()).then(|| format!("{}: REDACTED", name.trim()))
 }
 
 /// Returns the scrubbed replacement for the value of flag `--<name>`, or
@@ -1265,6 +1286,351 @@ fn scrub_flag_secrets(argv: &[String]) -> Vec<String> {
                 }
             }
         }
+    }
+    out
+}
+
+/// Maximum bytes kept for a single non-omitted MCP argument string when
+/// `JIRAIYA_LOG_BODIES` is off.
+const MAX_LOGGED_ARG_STRING_BYTES: usize = 512;
+
+/// Maximum entries kept in an MCP argument array or object when
+/// `JIRAIYA_LOG_BODIES` is off.
+const MAX_LOGGED_ARG_ITEMS: usize = 50;
+
+/// Maximum nesting depth walked in MCP arguments when `JIRAIYA_LOG_BODIES` is
+/// off; deeper containers are summarized as omitted.
+const MAX_LOGGED_ARG_DEPTH: usize = 6;
+
+/// Word segments that always mark an MCP argument key as secret-bearing
+/// (unless the key ends in `file`/`path`).
+const SECRETISH_ARG_WORDS: &[&str] = &["token", "secret", "password", "passwd", "apikey", "pat"];
+
+/// Companion segments that make a `*_key` argument name secret-bearing
+/// (e.g. `api_key`, `private_key`, `signing_key`), without catching Atlassian
+/// identifiers such as `key`, `space_key` or `property_key`.
+const SECRET_KEY_QUALIFIERS: &[&str] = &[
+    "api",
+    "private",
+    "secret",
+    "access",
+    "auth",
+    "signing",
+    "session",
+    "ssh",
+    "encryption",
+    "master",
+    "client",
+];
+
+/// Argument keys whose values hold site content or user prose and are omitted
+/// by default (kept, still secret-redacted, with `JIRAIYA_LOG_BODIES=1`).
+const CONTENT_ARG_KEYS: &[&str] = &[
+    "anchor_text",
+    "body",
+    "comment",
+    "content",
+    "description",
+    "document",
+    "edits",
+    "find",
+    "message",
+    "replace",
+    "replacement",
+    "subject",
+    "version_message",
+];
+
+/// Argument keys whose JSON object values map field/variable names to
+/// arbitrary written content: by default the keys are kept and each non-null
+/// value is omitted (or redacted when its key is secret-bearing). `fields` is
+/// only treated this way when its value is an object; read/search tools pass
+/// an array of field names, which is kept.
+const CONTENT_MAP_ARG_KEYS: &[&str] = &[
+    "add_fields",
+    "custom_fields",
+    "fields",
+    "remove_fields",
+    "set_fields",
+    "subtask_custom_fields",
+    "subtask_fields",
+    "variables",
+];
+
+/// Splits a parameter or JSON key into lowercased word segments across `-`,
+/// `_`, `.`, space, and camelCase boundaries (so `privateKey`, `private_key`,
+/// `private.key`, and `Private Key` all yield `["private", "key"]`).
+fn key_word_segments(key: &str) -> Vec<String> {
+    let mut segments = Vec::new();
+    for part in key.split(['-', '_', '.', ' ']) {
+        if part.is_empty() {
+            continue;
+        }
+        let chars: Vec<char> = part.chars().collect();
+        let mut start = 0;
+        for i in 1..chars.len() {
+            let prev = chars[i - 1];
+            let curr = chars[i];
+            let next = chars.get(i + 1).copied();
+            let starts_word = (curr.is_uppercase()
+                && (prev.is_lowercase() || prev.is_ascii_digit()))
+                || (curr.is_uppercase()
+                    && prev.is_uppercase()
+                    && next.is_some_and(char::is_lowercase));
+            if starts_word {
+                let word: String = chars[start..i].iter().collect();
+                segments.push(word.to_ascii_lowercase());
+                start = i;
+            }
+        }
+        let tail: String = chars[start..].iter().collect();
+        segments.push(tail.to_ascii_lowercase());
+    }
+    segments
+}
+
+/// Whether an MCP argument or nested JSON key looks secret-bearing.
+///
+/// Covers [`sensitive_body_key`] plus segmented forms (snake/kebab/dot/space/
+/// camelCase) while keeping Atlassian identifier keys (`key`, `space_key`,
+/// `property_key`, `template_key`, `current_issue_key`) intact and exempting
+/// path-bearing `*_file`/`*_path` names unless matched by
+/// [`sensitive_body_key`].
+fn sensitive_mcp_arg_key(key: &str, segments: &[String]) -> bool {
+    if sensitive_body_key(key) {
+        return true;
+    }
+    let takes_path = matches!(segments.last().map(String::as_str), Some("file" | "path"));
+    if takes_path {
+        return false;
+    }
+    segments
+        .iter()
+        .any(|seg| SECRETISH_ARG_WORDS.contains(&seg.as_str()))
+        || (segments.iter().any(|seg| seg == "key")
+            && segments
+                .iter()
+                .any(|seg| SECRET_KEY_QUALIFIERS.contains(&seg.as_str())))
+}
+
+/// Whether `normalized` (lowercased snake-case join of [`key_word_segments`])
+/// at nesting `depth` holds site content omitted by default. Top-level `value`
+/// (entity property payloads) is omitted; nested `value` (such as
+/// `visibility.value`) is kept.
+fn is_content_arg_key(normalized: &str, depth: usize) -> bool {
+    CONTENT_ARG_KEYS.contains(&normalized) || (depth == 0 && normalized == "value")
+}
+
+/// Whether `normalized` (lowercased snake-case join of [`key_word_segments`])
+/// names a field/variable write map whose object values are omitted by default
+/// while keeping the map's keys.
+fn is_content_map_arg_key(normalized: &str) -> bool {
+    CONTENT_MAP_ARG_KEYS.contains(&normalized)
+}
+
+/// Compact O(1) placeholder for a non-null omitted MCP argument value.
+fn omitted_summary(value: &serde_json::Value) -> serde_json::Value {
+    let summary = match value {
+        serde_json::Value::String(s) => format!("<{} bytes, omitted>", s.len()),
+        serde_json::Value::Object(map) => format!("<object ({} keys), omitted>", map.len()),
+        serde_json::Value::Array(items) => format!("<array ({} items), omitted>", items.len()),
+        serde_json::Value::Bool(_) | serde_json::Value::Number(_) => "<omitted>".to_string(),
+        serde_json::Value::Null => return serde_json::Value::Null,
+    };
+    serde_json::Value::String(summary)
+}
+
+/// Scrubs a single kept MCP argument string: rejects multi-megabyte values
+/// before scanning, redacts URLs, and truncates to the active byte limit.
+fn scrub_mcp_string(text: &str, bodies_enabled: bool) -> serde_json::Value {
+    if text.len() > MAX_RECORDABLE_BODY_BYTES {
+        return serde_json::Value::String(format!("<{} bytes, too large to record>", text.len()));
+    }
+    let redacted = redact_urls_in_text(text);
+    let limit = if bodies_enabled {
+        MAX_LOGGED_BODY_BYTES
+    } else {
+        MAX_LOGGED_ARG_STRING_BYTES
+    };
+    serde_json::Value::String(truncate_utf8(redacted, limit))
+}
+
+/// Scrubs one key/value pair of an MCP arguments object at nesting `depth`.
+fn scrub_mcp_entry(
+    raw_key: &str,
+    value: &serde_json::Value,
+    depth: usize,
+    bodies_enabled: bool,
+) -> (String, serde_json::Value) {
+    if raw_key.len() > MAX_RECORDABLE_BODY_BYTES {
+        return (
+            format!("<{} bytes, too large to record>", raw_key.len()),
+            serde_json::Value::String("REDACTED".to_string()),
+        );
+    }
+    let redacted_key = redact_urls_in_text(raw_key);
+    let segments = key_word_segments(&redacted_key);
+    let bounded_key = if bodies_enabled {
+        truncate_utf8(redacted_key.clone(), MAX_LOGGED_BODY_BYTES)
+    } else {
+        truncate_utf8(redacted_key.clone(), MAX_LOGGED_ARG_STRING_BYTES)
+    };
+    if sensitive_mcp_arg_key(&redacted_key, &segments) {
+        return (
+            bounded_key,
+            serde_json::Value::String("REDACTED".to_string()),
+        );
+    }
+    if redacted_key.eq_ignore_ascii_case("header") {
+        if let serde_json::Value::String(text) = value {
+            if text.len() > MAX_RECORDABLE_BODY_BYTES {
+                return (
+                    bounded_key,
+                    serde_json::Value::String(format!(
+                        "<{} bytes, too large to record>",
+                        text.len()
+                    )),
+                );
+            }
+            let scrubbed = scrub_header_arg(text);
+            let next = scrubbed.as_deref().unwrap_or(text.as_str());
+            return (bounded_key, scrub_mcp_string(next, bodies_enabled));
+        }
+    }
+    if !bodies_enabled {
+        let normalized = segments.join("_");
+        if is_content_arg_key(&normalized, depth) {
+            return (bounded_key, omitted_summary(value));
+        }
+        if is_content_map_arg_key(&normalized) {
+            if let serde_json::Value::Object(map) = value {
+                if depth + 1 >= MAX_LOGGED_ARG_DEPTH {
+                    return (bounded_key, omitted_summary(value));
+                }
+                return (bounded_key, scrub_mcp_content_map(map));
+            }
+        }
+    }
+    (
+        bounded_key,
+        scrub_mcp_value(value, depth + 1, bodies_enabled),
+    )
+}
+
+/// Scrubs a write-payload map (e.g. `fields`, `custom_fields`, `variables`)
+/// when `JIRAIYA_LOG_BODIES` is off: keeps the URL-redacted keys, redacts
+/// secret-bearing keys, and summarizes all other non-null values as omitted.
+fn scrub_mcp_content_map(map: &serde_json::Map<String, serde_json::Value>) -> serde_json::Value {
+    let mut out = serde_json::Map::new();
+    for (raw_key, value) in map.iter().take(MAX_LOGGED_ARG_ITEMS) {
+        if raw_key.len() > MAX_RECORDABLE_BODY_BYTES {
+            out.insert(
+                format!("<{} bytes, too large to record>", raw_key.len()),
+                serde_json::Value::String("REDACTED".to_string()),
+            );
+            continue;
+        }
+        let redacted_key = redact_urls_in_text(raw_key);
+        let segments = key_word_segments(&redacted_key);
+        let bounded_key = truncate_utf8(redacted_key.clone(), MAX_LOGGED_ARG_STRING_BYTES);
+        let scrubbed = if sensitive_mcp_arg_key(&redacted_key, &segments) {
+            serde_json::Value::String("REDACTED".to_string())
+        } else {
+            omitted_summary(value)
+        };
+        out.insert(bounded_key, scrubbed);
+    }
+    if map.len() > MAX_LOGGED_ARG_ITEMS {
+        out.insert(
+            "…".to_string(),
+            serde_json::Value::String(format!("[truncated: {} keys in total]", map.len())),
+        );
+    }
+    serde_json::Value::Object(out)
+}
+
+/// Scrubs a single MCP argument value at nesting `depth`.
+fn scrub_mcp_value(
+    value: &serde_json::Value,
+    depth: usize,
+    bodies_enabled: bool,
+) -> serde_json::Value {
+    match value {
+        serde_json::Value::String(text) => scrub_mcp_string(text, bodies_enabled),
+        serde_json::Value::Array(items) => {
+            if !bodies_enabled && depth >= MAX_LOGGED_ARG_DEPTH {
+                return omitted_summary(value);
+            }
+            let limit = if bodies_enabled {
+                items.len()
+            } else {
+                MAX_LOGGED_ARG_ITEMS
+            };
+            let mut out: Vec<serde_json::Value> = items
+                .iter()
+                .take(limit)
+                .map(|item| scrub_mcp_value(item, depth + 1, bodies_enabled))
+                .collect();
+            if !bodies_enabled && items.len() > MAX_LOGGED_ARG_ITEMS {
+                out.push(serde_json::Value::String(format!(
+                    "…[truncated: {} items in total]",
+                    items.len()
+                )));
+            }
+            serde_json::Value::Array(out)
+        }
+        serde_json::Value::Object(map) => {
+            if !bodies_enabled && depth >= MAX_LOGGED_ARG_DEPTH {
+                return omitted_summary(value);
+            }
+            let limit = if bodies_enabled {
+                map.len()
+            } else {
+                MAX_LOGGED_ARG_ITEMS
+            };
+            let mut out = serde_json::Map::new();
+            for (raw_key, val) in map.iter().take(limit) {
+                let (k, v) = scrub_mcp_entry(raw_key, val, depth, bodies_enabled);
+                out.insert(k, v);
+            }
+            if !bodies_enabled && map.len() > MAX_LOGGED_ARG_ITEMS {
+                out.insert(
+                    "…".to_string(),
+                    serde_json::Value::String(format!("[truncated: {} keys in total]", map.len())),
+                );
+            }
+            serde_json::Value::Object(out)
+        }
+        serde_json::Value::Bool(_) | serde_json::Value::Number(_) | serde_json::Value::Null => {
+            value.clone()
+        }
+    }
+}
+
+/// Scrubs an MCP tool call's arguments before writing them to an invocation
+/// record: always redacts secret-bearing keys and secret URL parameters; by
+/// default omits content-bearing values and bounds string/collection sizes;
+/// when `bodies_enabled` (`JIRAIYA_LOG_BODIES=1`), keeps content-bearing
+/// values redacted and bounded to [`MAX_LOGGED_BODY_BYTES`].
+fn scrub_mcp_arguments(
+    arguments: &BTreeMap<String, serde_json::Value>,
+    bodies_enabled: bool,
+) -> BTreeMap<String, serde_json::Value> {
+    let limit = if bodies_enabled {
+        arguments.len()
+    } else {
+        MAX_LOGGED_ARG_ITEMS
+    };
+    let mut out = BTreeMap::new();
+    for (raw_key, value) in arguments.iter().take(limit) {
+        let (k, v) = scrub_mcp_entry(raw_key, value, 0, bodies_enabled);
+        out.insert(k, v);
+    }
+    if !bodies_enabled && arguments.len() > MAX_LOGGED_ARG_ITEMS {
+        out.insert(
+            "…".to_string(),
+            serde_json::Value::String(format!("[truncated: {} keys in total]", arguments.len())),
+        );
     }
     out
 }
@@ -2631,6 +2997,7 @@ mod tests {
             record_invocation(InvocationOutcome {
                 command: vec!["jira".to_string(), "read".to_string()],
                 command_line: vec!["jiraiya".to_string()],
+                mcp_arguments: BTreeMap::new(),
                 exit_code: 0,
                 error: None,
                 duration: Duration::from_millis(3),
@@ -2695,6 +3062,7 @@ mod tests {
             record_invocation(InvocationOutcome {
                 command: vec!["jira".to_string(), "read".to_string()],
                 command_line: vec!["jiraiya".to_string()],
+                mcp_arguments: BTreeMap::new(),
                 exit_code: 1,
                 error: Some(format!("Failed to read the issue: {failure}")),
                 duration: Duration::from_millis(3),
@@ -2749,7 +3117,8 @@ mod tests {
                     HttpExtra::default(),
                 );
             }
-            record_invocation_with(
+            record_invocation_in(
+                &crate::test_support::env::MapEnv::new(),
                 InvocationOutcome {
                     command: vec!["jira".to_string(), "read".to_string()],
                     command_line: argv(&[
@@ -2759,6 +3128,7 @@ mod tests {
                         &format!("--url={}", cases[1].0),
                         cases[2].0,
                     ]),
+                    mcp_arguments: BTreeMap::new(),
                     exit_code: 1,
                     error: Some(format!(
                         "Failed: {}, then {}; then {}.",
@@ -3273,5 +3643,534 @@ mod tests {
             );
         });
         assert!(test_sink::records_for(&id).is_empty());
+    }
+
+    // --- rust-works/jiraiya#863: MCP tool arguments on invocation records ---
+
+    fn args_map(value: serde_json::Value) -> BTreeMap<String, serde_json::Value> {
+        value
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn mcp_arguments_is_skipped_when_empty_and_round_trips_when_present() {
+        let empty = LogRecord::new(RecordKind::Invocation, "i".to_string());
+        let line = serde_json::to_string(&empty).unwrap();
+        assert!(!line.contains("mcp_arguments"), "{line}");
+
+        let mut rec = LogRecord::new(RecordKind::Invocation, "i".to_string());
+        rec.mcp_arguments = args_map(serde_json::json!({
+            "key": "PROJ-1",
+            "confirm": true,
+            "expected_count": 3,
+        }));
+        let line = serde_json::to_string(&rec).unwrap();
+        let back: LogRecord = serde_json::from_str(&line).unwrap();
+        assert_eq!(back.mcp_arguments, rec.mcp_arguments);
+    }
+
+    #[test]
+    fn scrub_mcp_arguments_keeps_identifiers_flags_and_read_fields() {
+        let input = args_map(serde_json::json!({
+            "key": "PROJ-123",
+            "id": "456789",
+            "space_key": "ENG",
+            "property_key": "my.prop",
+            "template_key": "tpl-1",
+            "current_issue_key": "PROJ-100",
+            "jql": "project = PROJ AND status != Done",
+            "confirm": true,
+            "dry_run": false,
+            "expected_count": 5,
+            "profile": "work",
+            "instance": "https://example.atlassian.net",
+            "content_path": "/tmp/page.md",
+            "fields": ["summary", "status"],
+            "visibility": {"type": "role", "value": "Developers"},
+            "private": true,
+            "general_access": "read",
+        }));
+        assert_eq!(scrub_mcp_arguments(&input, false), input);
+    }
+
+    #[test]
+    fn scrub_mcp_arguments_redacts_secrets_and_urls_with_or_without_bodies() {
+        let input = args_map(serde_json::json!({
+            "key": "https://user:s3cret-a@example.atlassian.net/browse/PROJ-1?access_token=s3cret-b&page=2",
+            "api_token": "s3cret-c",
+            "client_secret": "s3cret-d",
+            "password": "s3cret-e",
+            "passwd": "s3cret-f",
+            "private_key": "s3cret-g",
+            "privateKey": "s3cret-h",
+            "apiKey": "s3cret-i",
+            "accessToken": "s3cret-j",
+            "oauth2Token": "s3cret-k",
+            "x-amz-signature": "s3cret-l",
+            "authorization": "Bearer s3cret-m",
+            "cookie": "sid=s3cret-n",
+            "credential": "s3cret-o",
+            "auth": "s3cret-p",
+            "jwt": "s3cret-q",
+            "sas": "s3cret-r",
+            "sig": "s3cret-s",
+            "secret_note": "s3cret-t",
+            "token_value": "s3cret-u",
+            "token_file": "/tmp/my-token.txt",
+            "header": "Authorization: Bearer s3cret-v",
+            "https://example.invalid/?token=s3cret-w": "ok",
+            "nested": {
+                "signing_key": "s3cret-x",
+                "url": "https://example.invalid/p?a=1;token=s3cret-y"
+            }
+        }));
+
+        for bodies_enabled in [false, true] {
+            let out = scrub_mcp_arguments(&input, bodies_enabled);
+            let serialized = serde_json::to_string(&out).unwrap();
+            assert!(
+                !serialized.contains("s3cret"),
+                "bodies_enabled={bodies_enabled}: {serialized}"
+            );
+            assert_eq!(
+                out["key"],
+                "https://user:REDACTED@example.atlassian.net/browse/PROJ-1?access_token=REDACTED&page=2"
+            );
+            for secret_key in [
+                "api_token",
+                "client_secret",
+                "password",
+                "passwd",
+                "private_key",
+                "privateKey",
+                "apiKey",
+                "accessToken",
+                "oauth2Token",
+                "x-amz-signature",
+                "authorization",
+                "cookie",
+                "credential",
+                "auth",
+                "jwt",
+                "sas",
+                "sig",
+                "secret_note",
+                "token_value",
+            ] {
+                assert_eq!(
+                    out[secret_key], "REDACTED",
+                    "key={secret_key}, bodies_enabled={bodies_enabled}"
+                );
+            }
+            assert_eq!(out["token_file"], "/tmp/my-token.txt");
+            assert_eq!(out["header"], "Authorization: REDACTED");
+            assert_eq!(out["https://example.invalid/?token=REDACTED"], "ok");
+            assert_eq!(out["nested"]["signing_key"], "REDACTED");
+            assert_eq!(
+                out["nested"]["url"],
+                "https://example.invalid/p?a=1;token=REDACTED"
+            );
+        }
+
+        // Non-sensitive and colonless header strings mirror CLI argv scrubbing.
+        let ok_header = args_map(serde_json::json!({
+            "header": "Content-Type: application/json"
+        }));
+        assert_eq!(
+            scrub_mcp_arguments(&ok_header, false)["header"],
+            "Content-Type: application/json"
+        );
+        let bare_header = args_map(serde_json::json!({"header": "no-colon-secret"}));
+        assert_eq!(
+            scrub_mcp_arguments(&bare_header, false)["header"],
+            "REDACTED"
+        );
+    }
+
+    #[test]
+    fn scrub_mcp_arguments_omits_content_and_write_maps_by_default() {
+        let input = args_map(serde_json::json!({
+            "id": "12345",
+            "body": "Private comment text",
+            "content": "# Page body\nConfidential",
+            "document": "---\ntitle: X\n---\nSecret",
+            "description": "Issue details",
+            "comment": "Transition note",
+            "find": "customer@example.com",
+            "replace": "redacted@example.com",
+            "replacement": "other",
+            "anchor_text": "quoted page text",
+            "subject": "Notification subject",
+            "message": "Restore note",
+            "version_message": "Edited section",
+            "edits": {"priority": {"priorityId": "2"}},
+            "value": {"secret_field": "abc", "count": 2},
+            "fields": {
+                "Priority": "High",
+                "Labels": ["a", "b"],
+                "Acceptance Criteria": "Sensitive spec",
+                "Cleared": null,
+                "api_token": "s3cret"
+            },
+            "custom_fields": {"Team": "Core", "score": 5},
+            "set_fields": {"Summary": "New"},
+            "variables": {"owner": "Alice"},
+            "issues": [
+                {
+                    "project": "PROJ",
+                    "issue_type": "Bug",
+                    "summary": "Login fails",
+                    "description": "Stack trace...",
+                    "custom_fields": {"Region": "APAC"}
+                }
+            ]
+        }));
+
+        let out = scrub_mcp_arguments(&input, false);
+        assert_eq!(out["id"], "12345");
+        assert_eq!(out["body"], "<20 bytes, omitted>");
+        assert_eq!(out["content"], "<24 bytes, omitted>");
+        assert_eq!(out["document"], "<23 bytes, omitted>");
+        assert_eq!(out["description"], "<13 bytes, omitted>");
+        assert_eq!(out["comment"], "<15 bytes, omitted>");
+        assert_eq!(out["find"], "<20 bytes, omitted>");
+        assert_eq!(out["replace"], "<20 bytes, omitted>");
+        assert_eq!(out["replacement"], "<5 bytes, omitted>");
+        assert_eq!(out["anchor_text"], "<16 bytes, omitted>");
+        assert_eq!(out["subject"], "<20 bytes, omitted>");
+        assert_eq!(out["message"], "<12 bytes, omitted>");
+        assert_eq!(out["version_message"], "<14 bytes, omitted>");
+        assert_eq!(out["edits"], "<object (1 keys), omitted>");
+        assert_eq!(out["value"], "<object (2 keys), omitted>");
+        assert_eq!(
+            out["fields"],
+            serde_json::json!({
+                "Priority": "<4 bytes, omitted>",
+                "Labels": "<array (2 items), omitted>",
+                "Acceptance Criteria": "<14 bytes, omitted>",
+                "Cleared": null,
+                "api_token": "REDACTED"
+            })
+        );
+        assert_eq!(
+            out["custom_fields"],
+            serde_json::json!({"Team": "<4 bytes, omitted>", "score": "<omitted>"})
+        );
+        assert_eq!(
+            out["set_fields"],
+            serde_json::json!({"Summary": "<3 bytes, omitted>"})
+        );
+        assert_eq!(
+            out["variables"],
+            serde_json::json!({"owner": "<5 bytes, omitted>"})
+        );
+        assert_eq!(
+            out["issues"],
+            serde_json::json!([{
+                "project": "PROJ",
+                "issue_type": "Bug",
+                "summary": "Login fails",
+                "description": "<14 bytes, omitted>",
+                "custom_fields": {"Region": "<4 bytes, omitted>"}
+            }])
+        );
+
+        // Null on a content key stays null rather than turning into a placeholder.
+        let with_null = args_map(serde_json::json!({"body": null, "value": [1, 2, 3]}));
+        let scrubbed_null = scrub_mcp_arguments(&with_null, false);
+        assert_eq!(scrubbed_null["body"], serde_json::Value::Null);
+        assert_eq!(scrubbed_null["value"], "<array (3 items), omitted>");
+    }
+
+    #[test]
+    fn scrub_mcp_arguments_keeps_content_redacted_when_bodies_enabled() {
+        let long_body = "x".repeat(MAX_LOGGED_BODY_BYTES + 100);
+        let input = args_map(serde_json::json!({
+            "content": "See https://example.invalid/?token=s3cret-1",
+            "body": long_body,
+            "value": {"api_key": "s3cret-2", "note": "kept"},
+            "fields": {"Acceptance Criteria": "Ship it", "password": "s3cret-3"}
+        }));
+
+        let out = scrub_mcp_arguments(&input, true);
+        let serialized = serde_json::to_string(&out).unwrap();
+        assert!(!serialized.contains("s3cret"), "{serialized}");
+        assert_eq!(
+            out["content"],
+            "See https://example.invalid/?token=REDACTED"
+        );
+        assert!(out["body"].as_str().unwrap().ends_with(&format!(
+            "…[truncated: {} bytes in total]",
+            MAX_LOGGED_BODY_BYTES + 100
+        )));
+        assert_eq!(
+            out["value"],
+            serde_json::json!({"api_key": "REDACTED", "note": "kept"})
+        );
+        assert_eq!(
+            out["fields"],
+            serde_json::json!({"Acceptance Criteria": "Ship it", "password": "REDACTED"})
+        );
+    }
+
+    #[test]
+    fn scrub_mcp_arguments_bounds_strings_collections_depth_and_oversize_values() {
+        // Multibyte UTF-8 right across the 512-byte boundary.
+        let multibyte = "é".repeat(300); // 600 bytes (2 bytes per char)
+                                         // A URL secret positioned past byte 500 must be redacted BEFORE truncation.
+        let url_near_cap = format!(
+            "{} https://user:s3cret-boundary@example.invalid/?token=s3cret-tail",
+            "a".repeat(500)
+        );
+        let huge = "z".repeat(MAX_RECORDABLE_BODY_BYTES + 1);
+        let many_items: Vec<i32> = (0..60).collect();
+        let mut many_keys = serde_json::Map::new();
+        for i in 0..60 {
+            many_keys.insert(format!("k{i:02}"), serde_json::json!(i));
+        }
+        let deep = serde_json::json!({"a": {"b": {"c": {"d": {"e": {"f": {"g": "too-deep"}}}}}}});
+
+        let input = args_map(serde_json::json!({
+            "title": multibyte,
+            "jql": url_near_cap,
+            "huge": huge,
+            "header": huge,
+            "keys": many_items,
+            "bag": many_keys,
+            "fields": many_keys,
+            "deep": deep,
+        }));
+
+        let out = scrub_mcp_arguments(&input, false);
+        let serialized = serde_json::to_string(&out).unwrap();
+        assert!(!serialized.contains("s3cret"), "{serialized}");
+        assert!(!serialized.contains("too-deep"), "{serialized}");
+
+        let title = out["title"].as_str().unwrap();
+        assert!(
+            title.ends_with("…[truncated: 600 bytes in total]"),
+            "{title}"
+        );
+
+        assert_eq!(
+            out["huge"],
+            format!(
+                "<{} bytes, too large to record>",
+                MAX_RECORDABLE_BODY_BYTES + 1
+            )
+        );
+        assert_eq!(
+            out["header"],
+            format!(
+                "<{} bytes, too large to record>",
+                MAX_RECORDABLE_BODY_BYTES + 1
+            )
+        );
+
+        let keys = out["keys"].as_array().unwrap();
+        assert_eq!(keys.len(), MAX_LOGGED_ARG_ITEMS + 1);
+        assert_eq!(keys.last().unwrap(), "…[truncated: 60 items in total]");
+
+        let bag = out["bag"].as_object().unwrap();
+        assert_eq!(bag.len(), MAX_LOGGED_ARG_ITEMS + 1);
+        assert_eq!(bag["…"], "[truncated: 60 keys in total]");
+
+        let fields = out["fields"].as_object().unwrap();
+        assert_eq!(fields.len(), MAX_LOGGED_ARG_ITEMS + 1);
+        assert_eq!(fields["…"], "[truncated: 60 keys in total]");
+
+        assert_eq!(
+            out["deep"]["a"]["b"]["c"]["d"]["e"],
+            "<object (1 keys), omitted>"
+        );
+
+        // Deep array past depth bound and top-level map > MAX_LOGGED_ARG_ITEMS.
+        let deep_array = serde_json::json!([[[[[[["too-deep-array"]]]]]]]);
+        let mut wide = BTreeMap::new();
+        for i in 0..60 {
+            wide.insert(format!("arg_{i:02}"), serde_json::json!(i));
+        }
+        wide.insert("a_arr".to_string(), deep_array);
+        let wide_out = scrub_mcp_arguments(&wide, false);
+        assert_eq!(wide_out.len(), MAX_LOGGED_ARG_ITEMS + 1);
+        assert_eq!(wide_out["…"], "[truncated: 61 keys in total]");
+        assert_eq!(
+            wide_out["a_arr"][0][0][0][0][0],
+            "<array (1 items), omitted>"
+        );
+    }
+
+    #[test]
+    fn scrub_mcp_arguments_catches_spaced_dotted_pat_header_camel_content_and_oversized_keys() {
+        let input = args_map(serde_json::json!({
+            "API Key": "s3cret-space-1",
+            "Secret Value": "s3cret-space-2",
+            "Token ID": "s3cret-space-3",
+            "Password Hash": "s3cret-space-4",
+            "api.key": "s3cret-dot-1",
+            "ssh.key": "s3cret-dot-2",
+            "private.key": "s3cret-dot-3",
+            "token.value": "s3cret-dot-4",
+            "pat": "s3cret-pat-1",
+            "atlassian_pat": "s3cret-pat-2",
+            "jiraPat": "s3cret-pat-3",
+            "path": "/tmp/ok",
+            "patch": "ok",
+            "pattern": "*.md",
+            "header": "X-Auth-Token: s3cret-hdr",
+            "anchorText": "Quoted page excerpt",
+            "versionMessage": "Refusal camelCase typo",
+            "customFields": {"API Key": "s3cret-cf", "Team": "Core"},
+            "custom-fields": {"Note": "Kebab typo"},
+            "fields": {"API Key": "s3cret-fld", "ssh.key": "s3cret-ssh", "Priority": "High"},
+            "deep_map": {"a": {"b": {"c": {"d": {"fields": {"k": "v"}}}}}},
+        }));
+
+        let out = scrub_mcp_arguments(&input, false);
+        let serialized = serde_json::to_string(&out).unwrap();
+        assert!(!serialized.contains("s3cret"), "{serialized}");
+
+        for secret_key in [
+            "API Key",
+            "Secret Value",
+            "Token ID",
+            "Password Hash",
+            "api.key",
+            "ssh.key",
+            "private.key",
+            "token.value",
+            "pat",
+            "atlassian_pat",
+            "jiraPat",
+        ] {
+            assert_eq!(out[secret_key], "REDACTED", "key={secret_key}");
+        }
+        assert_eq!(out["path"], "/tmp/ok");
+        assert_eq!(out["patch"], "ok");
+        assert_eq!(out["pattern"], "*.md");
+        assert_eq!(out["header"], "X-Auth-Token: REDACTED");
+        assert_eq!(out["anchorText"], "<19 bytes, omitted>");
+        assert_eq!(out["versionMessage"], "<22 bytes, omitted>");
+        assert_eq!(
+            out["customFields"],
+            serde_json::json!({"API Key": "REDACTED", "Team": "<4 bytes, omitted>"})
+        );
+        assert_eq!(
+            out["custom-fields"],
+            serde_json::json!({"Note": "<10 bytes, omitted>"})
+        );
+        assert_eq!(
+            out["fields"],
+            serde_json::json!({
+                "API Key": "REDACTED",
+                "ssh.key": "REDACTED",
+                "Priority": "<4 bytes, omitted>",
+            })
+        );
+        assert_eq!(
+            out["deep_map"]["a"]["b"]["c"]["d"]["fields"],
+            "<object (1 keys), omitted>"
+        );
+
+        // Oversized (> 4 MiB) object keys fail closed without scanning.
+        let huge_key = "k".repeat(MAX_RECORDABLE_BODY_BYTES + 1);
+        let huge_key_label = format!("<{} bytes, too large to record>", huge_key.len());
+        let mut huge_nested = serde_json::Map::new();
+        huge_nested.insert(huge_key.clone(), serde_json::json!("s3cret-nested"));
+        let mut huge_input = BTreeMap::new();
+        huge_input.insert(huge_key, serde_json::json!("s3cret-top"));
+        huge_input.insert("fields".to_string(), serde_json::Value::Object(huge_nested));
+
+        let huge_out = scrub_mcp_arguments(&huge_input, false);
+        assert_eq!(huge_out[&huge_key_label], "REDACTED");
+        assert_eq!(huge_out["fields"][&huge_key_label], "REDACTED");
+        assert!(!serde_json::to_string(&huge_out).unwrap().contains("s3cret"));
+    }
+
+    #[test]
+    fn record_invocation_in_respects_disable_and_bodies_env_flags() {
+        let disabled_env = crate::test_support::env::MapEnv::new().with("JIRAIYA_LOG_DISABLE", "1");
+        let ctx = RequestLogContext::mcp("confluence_write");
+        let disabled_id = ctx.invocation_id.clone();
+        CTX.sync_scope(ctx, || {
+            record_invocation_in(
+                &disabled_env,
+                InvocationOutcome {
+                    command: vec!["confluence_write".to_string()],
+                    command_line: Vec::new(),
+                    mcp_arguments: args_map(serde_json::json!({"id": "1", "content": "secret"})),
+                    exit_code: 0,
+                    error: None,
+                    duration: Duration::from_millis(1),
+                    context: BTreeMap::new(),
+                },
+                std::iter::empty(),
+            );
+        });
+        assert!(test_sink::records_for(&disabled_id).is_empty());
+
+        let sample_args = || {
+            args_map(serde_json::json!({
+                "id": "123",
+                "dry_run": true,
+                "content": "Page body https://h/?token=s3cret-1",
+                "api_token": "s3cret-2"
+            }))
+        };
+
+        // Default: bodies off.
+        let default_env = crate::test_support::env::MapEnv::new();
+        let ctx = RequestLogContext::mcp("confluence_write");
+        let default_id = ctx.invocation_id.clone();
+        CTX.sync_scope(ctx, || {
+            record_invocation_in(
+                &default_env,
+                InvocationOutcome {
+                    command: vec!["confluence_write".to_string()],
+                    command_line: Vec::new(),
+                    mcp_arguments: sample_args(),
+                    exit_code: 0,
+                    error: None,
+                    duration: Duration::from_millis(2),
+                    context: BTreeMap::new(),
+                },
+                std::iter::empty(),
+            );
+        });
+        let rec = &test_sink::records_for(&default_id)[0];
+        assert_eq!(rec.mcp_arguments["id"], "123");
+        assert_eq!(rec.mcp_arguments["dry_run"], true);
+        assert_eq!(rec.mcp_arguments["content"], "<35 bytes, omitted>");
+        assert_eq!(rec.mcp_arguments["api_token"], "REDACTED");
+
+        // Opt-in: JIRAIYA_LOG_BODIES=1 keeps content (still redacted).
+        let bodies_env = crate::test_support::env::MapEnv::new().with("JIRAIYA_LOG_BODIES", "1");
+        let ctx = RequestLogContext::mcp("confluence_write");
+        let bodies_id = ctx.invocation_id.clone();
+        CTX.sync_scope(ctx, || {
+            record_invocation_in(
+                &bodies_env,
+                InvocationOutcome {
+                    command: vec!["confluence_write".to_string()],
+                    command_line: Vec::new(),
+                    mcp_arguments: sample_args(),
+                    exit_code: 0,
+                    error: None,
+                    duration: Duration::from_millis(2),
+                    context: BTreeMap::new(),
+                },
+                std::iter::empty(),
+            );
+        });
+        let rec = &test_sink::records_for(&bodies_id)[0];
+        assert_eq!(
+            rec.mcp_arguments["content"],
+            "Page body https://h/?token=REDACTED"
+        );
+        assert_eq!(rec.mcp_arguments["api_token"], "REDACTED");
     }
 }
