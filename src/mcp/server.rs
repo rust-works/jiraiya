@@ -1,5 +1,6 @@
 //! MCP server setup: tool router composition and protocol capabilities.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use rmcp::{
@@ -186,6 +187,14 @@ impl ServerHandler for JiraiyaServer {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
         let tool = request.name.to_string();
+        // Capture the arguments as received, before pasted-URL resolution
+        // rewrites keys/IDs or target extraction removes `profile`/`instance`,
+        // so both normal and refused calls log what the caller asked for.
+        let raw_arguments: BTreeMap<String, serde_json::Value> = request
+            .arguments
+            .as_ref()
+            .map(|args| args.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .unwrap_or_default();
         let registered = self.tool_router.get(&tool);
         let rejection = self.tool_access.refusal(&tool).or_else(|| {
             registered.and_then(|attr| {
@@ -290,6 +299,7 @@ impl ServerHandler for JiraiyaServer {
                 request_log::record_invocation(request_log::InvocationOutcome {
                     command: vec![tool],
                     command_line: Vec::new(),
+                    mcp_arguments: raw_arguments,
                     exit_code,
                     error,
                     duration: started.elapsed(),
@@ -1545,5 +1555,215 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("unknown field `type`"), "{err}");
+    }
+
+    /// Minimal rmcp client for driving [`JiraiyaServer::call_tool`] over an
+    /// in-memory duplex transport in invocation-logging tests.
+    #[derive(Clone, Default)]
+    struct LogTestClient;
+
+    impl rmcp::ClientHandler for LogTestClient {}
+
+    async fn connect_server(
+        server: JiraiyaServer,
+    ) -> (
+        rmcp::service::RunningService<rmcp::RoleClient, LogTestClient>,
+        rmcp::service::RunningService<rmcp::RoleServer, JiraiyaServer>,
+    ) {
+        use rmcp::service::ServiceExt;
+
+        let (server_transport, client_transport) = tokio::io::duplex(64 * 1024);
+        let (server_service, client_service) = tokio::join!(
+            server.serve(server_transport),
+            LogTestClient.serve(client_transport),
+        );
+        (client_service.unwrap(), server_service.unwrap())
+    }
+
+    fn call_params(tool: &str, arguments: serde_json::Value) -> rmcp::model::CallToolRequestParams {
+        rmcp::model::CallToolRequestParams::new(tool.to_string())
+            .with_arguments(arguments.as_object().unwrap().clone())
+    }
+
+    /// rust-works/jiraiya#863: MCP invocation records capture scrubbed tool
+    /// arguments on successful calls (omitting body content by default) and on
+    /// refused calls (unknown arguments, missing `confirm`, invalid target,
+    /// hidden tool, and pasted URLs before resolution/extraction).
+    #[tokio::test]
+    async fn call_tool_records_scrubbed_mcp_arguments_on_normal_and_refused_calls() {
+        use crate::request_log::{test_sink, RecordKind};
+
+        let (client, _server) = Box::pin(connect_server(JiraiyaServer::new())).await;
+
+        // 1. Successful offline call: keeps non-content flags, omits `content`.
+        let res = client
+            .call_tool(call_params(
+                "atlassian_convert",
+                serde_json::json!({
+                    "direction": "to-adf",
+                    "content": "# Secret Page 863-OK\nDo not copy to log",
+                    "compact": true,
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_ne!(res.is_error, Some(true), "{res:?}");
+        let ok_records = test_sink::records_matching(|r| {
+            r.kind == RecordKind::Invocation
+                && r.mcp_tool.as_deref() == Some("atlassian_convert")
+                && r.mcp_arguments.get("compact") == Some(&serde_json::json!(true))
+                && r.mcp_arguments.get("content") == Some(&serde_json::json!("<39 bytes, omitted>"))
+        });
+        assert!(
+            !ok_records.is_empty(),
+            "expected atlassian_convert invocation record"
+        );
+        let ok_rec = ok_records.last().unwrap();
+        assert_eq!(ok_rec.exit_code, Some(0));
+        assert_eq!(ok_rec.mcp_arguments["direction"], "to-adf");
+        assert!(
+            !serde_json::to_string(ok_rec)
+                .unwrap()
+                .contains("Secret Page 863-OK"),
+            "content body must not leak into invocation record"
+        );
+
+        // 2. Refused call (unknown argument + secret + secret-bearing URL).
+        let res = client
+            .call_tool(call_params(
+                "jira_read",
+                serde_json::json!({
+                    "key": "https://user:s3cret-863u@example.invalid/browse/PROJ-8631?token=s3cret-863q",
+                    "dryRun": true,
+                    "api_token": "s3cret-863t",
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.is_error, Some(true));
+        let refused_unknown = test_sink::records_matching(|r| {
+            r.kind == RecordKind::Invocation
+                && r.mcp_tool.as_deref() == Some("jira_read")
+                && r.mcp_arguments.get("dryRun") == Some(&serde_json::json!(true))
+        });
+        assert_eq!(refused_unknown.len(), 1, "{refused_unknown:?}");
+        let rec = &refused_unknown[0];
+        assert_eq!(rec.exit_code, Some(1));
+        assert_eq!(
+            rec.mcp_arguments["key"],
+            "https://user:REDACTED@example.invalid/browse/PROJ-8631?token=REDACTED"
+        );
+        assert_eq!(rec.mcp_arguments["api_token"], "REDACTED");
+        assert!(!serde_json::to_string(rec).unwrap().contains("s3cret-863"));
+
+        // 3. Refused call (missing `confirm` on a destructive tool, no HTTP sent).
+        let res = client
+            .call_tool(call_params(
+                "jira_delete",
+                serde_json::json!({"key": "PROJ-8632", "confirm": false}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.is_error, Some(true));
+        let refused_confirm = test_sink::records_matching(|r| {
+            r.kind == RecordKind::Invocation
+                && r.mcp_tool.as_deref() == Some("jira_delete")
+                && r.mcp_arguments.get("key") == Some(&serde_json::json!("PROJ-8632"))
+        });
+        assert_eq!(refused_confirm.len(), 1, "{refused_confirm:?}");
+        assert_eq!(refused_confirm[0].exit_code, Some(1));
+        assert_eq!(refused_confirm[0].mcp_arguments["confirm"], false);
+
+        // 4. Refused call (invalid target parameter type — captured before take_target strips it).
+        let res = client
+            .call_tool(call_params(
+                "jira_read",
+                serde_json::json!({"key": "PROJ-8633", "instance": 7}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.is_error, Some(true));
+        let refused_target = test_sink::records_matching(|r| {
+            r.kind == RecordKind::Invocation
+                && r.mcp_tool.as_deref() == Some("jira_read")
+                && r.mcp_arguments.get("key") == Some(&serde_json::json!("PROJ-8633"))
+        });
+        assert_eq!(refused_target.len(), 1, "{refused_target:?}");
+        assert_eq!(refused_target[0].exit_code, Some(1));
+        assert_eq!(refused_target[0].mcp_arguments["instance"], 7);
+
+        // 5. Pasted URL + profile: recorded as received before resolution/extraction.
+        let pasted = "https://example.invalid/browse/PROJ-8634?access_token=s3cret-863p";
+        let res = client
+            .call_tool(call_params(
+                "jira_read",
+                serde_json::json!({"key": pasted, "profile": "missing-profile-8634"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.is_error, Some(true));
+        let pasted_recs = test_sink::records_matching(|r| {
+            r.kind == RecordKind::Invocation
+                && r.mcp_tool.as_deref() == Some("jira_read")
+                && r.mcp_arguments.get("profile")
+                    == Some(&serde_json::json!("missing-profile-8634"))
+        });
+        assert_eq!(pasted_recs.len(), 1, "{pasted_recs:?}");
+        assert_eq!(
+            pasted_recs[0].mcp_arguments["key"],
+            "https://example.invalid/browse/PROJ-8634?access_token=REDACTED"
+        );
+        assert!(!serde_json::to_string(&pasted_recs[0])
+            .unwrap()
+            .contains("s3cret-863p"));
+
+        // 6. Empty arguments omit `mcp_arguments` on the wire.
+        let before_ids: std::collections::BTreeSet<String> = test_sink::records_matching(|r| {
+            r.kind == RecordKind::Invocation
+                && r.mcp_tool.as_deref() == Some("atlassian_auth_status")
+        })
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
+        let _ = client
+            .call_tool(rmcp::model::CallToolRequestParams::new(
+                "atlassian_auth_status".to_string(),
+            ))
+            .await
+            .unwrap();
+        let after: Vec<_> = test_sink::records_matching(|r| {
+            r.kind == RecordKind::Invocation
+                && r.mcp_tool.as_deref() == Some("atlassian_auth_status")
+                && !before_ids.contains(&r.id)
+        });
+        assert_eq!(after.len(), 1, "{after:?}");
+        assert!(after[0].mcp_arguments.is_empty());
+        assert!(!serde_json::to_string(&after[0])
+            .unwrap()
+            .contains("mcp_arguments"));
+
+        // 7. Hidden tool (read-only server) still records the refused arguments.
+        let ro_server = JiraiyaServer::with_tool_selection(&ToolSelection {
+            read_only: true,
+            ..ToolSelection::default()
+        })
+        .unwrap();
+        let (ro_client, _ro_server) = Box::pin(connect_server(ro_server)).await;
+        let res = ro_client
+            .call_tool(call_params(
+                "jira_delete",
+                serde_json::json!({"key": "PROJ-8635", "confirm": true}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.is_error, Some(true));
+        let refused_hidden = test_sink::records_matching(|r| {
+            r.kind == RecordKind::Invocation
+                && r.mcp_tool.as_deref() == Some("jira_delete")
+                && r.mcp_arguments.get("key") == Some(&serde_json::json!("PROJ-8635"))
+        });
+        assert_eq!(refused_hidden.len(), 1, "{refused_hidden:?}");
+        assert_eq!(refused_hidden[0].exit_code, Some(1));
+        assert_eq!(refused_hidden[0].mcp_arguments["confirm"], true);
     }
 }
