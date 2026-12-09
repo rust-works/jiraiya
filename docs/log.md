@@ -11,9 +11,11 @@ One JSON object per line (NDJSON). A `kind` field distinguishes the two record
 types:
 
 - **`kind: "invocation"`**: one per CLI run, and one per `jiraiya-mcp` tool
-  call. It holds the resolved command path, the argv (with secret-bearing
-  values redacted), exit code, duration, any top-level error, and a snapshot
-  of the `JIRAIYA_*` environment variables.
+  call. It holds the resolved command path, the scrubbed CLI argv
+  (`command_line`, for CLI runs) or scrubbed tool arguments (`mcp_arguments`,
+  for MCP calls, including refused and cancelled calls), exit code, duration,
+  any top-level error, and a snapshot of the `JIRAIYA_*` environment
+  variables.
 - **`kind: "http"`**: one per outbound request, recorded inside the client's
   retry loop so retries and transport failures appear too. A request is
   recorded once its response arrives, so one that a
@@ -56,14 +58,14 @@ machine.
 
 These are read from the process environment only, not from `settings.json`.
 
-| Variable                 | Effect                                                                                                                          |
-|--------------------------|---------------------------------------------------------------------------------------------------------------------------------|
-| `JIRAIYA_LOG_FILE`       | Override the log path.                                                                                                          |
-| `JIRAIYA_LOG_DISABLE=1`  | Disable logging entirely.                                                                                                       |
-| `JIRAIYA_LOG_BODIES=1`   | Record request and response bodies, redacted and cut to 64 KiB (off by default; they contain your Jira/Confluence content).     |
-| `JIRAIYA_LOG_HEADERS=1`  | Record request and response headers, with sensitive ones redacted.                                                              |
-| `JIRAIYA_LOG_MAX_SIZE`   | Rotate on write once the file would exceed this size, e.g. `10mb` (Unix only; see [Rotation](#automatic-size-capped-rotation)). |
-| `JIRAIYA_LOG_KEEP_FILES` | Number of rotated files to keep when rotation is on (default `3`).                                                              |
+| Variable                 | Effect                                                                                                                                             |
+|--------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------|
+| `JIRAIYA_LOG_FILE`       | Override the log path.                                                                                                                             |
+| `JIRAIYA_LOG_DISABLE=1`  | Disable logging entirely.                                                                                                                          |
+| `JIRAIYA_LOG_BODIES=1`   | Record HTTP bodies and content-bearing MCP tool arguments, redacted and cut to 64 KiB (off by default; they contain your Jira/Confluence content). |
+| `JIRAIYA_LOG_HEADERS=1`  | Record request and response headers, with sensitive ones redacted.                                                                                 |
+| `JIRAIYA_LOG_MAX_SIZE`   | Rotate on write once the file would exceed this size, e.g. `10mb` (Unix only; see [Rotation](#automatic-size-capped-rotation)).                    |
+| `JIRAIYA_LOG_KEEP_FILES` | Number of rotated files to keep when rotation is on (default `3`).                                                                                 |
 
 Boolean variables accept `1`/`true`/`yes` and `0`/`false`/`no`.
 
@@ -275,6 +277,32 @@ No secret material is written, on any code path:
   `key` segment has its value redacted (flags ending in `-file` or `-path`
   carry paths and are exempt), and every argument then gets the URL
   redaction above.
+- MCP tool call arguments (`mcp_arguments`) are captured as received (before
+  pasted-URL resolution or `profile`/`instance` extraction, and on refused
+  calls too) and scrubbed before writing:
+  - Any key at any depth whose name looks secret-bearing (by the JSON body
+    rules above or carrying a `token`, `secret`, `password`, `passwd`,
+    `apikey`, or qualified `*_key` segment such as `private_key` or
+    `signing_key`, while keeping Atlassian identifier keys such as `key`,
+    `space_key`, `property_key` and `*_file`/`*_path` paths) has its value
+    replaced with `REDACTED`. Every remaining key and string value gets the
+    URL redaction above.
+  - Because `log_search` lets an MCP client read the log back, content-bearing
+    arguments (`body`, `content`, `document`, `description`, `comment`,
+    `find`, `replace`, `replacement`, `anchor_text`, `subject`, `message`,
+    `version_message`, `edits`, and top-level `value`) are omitted by default
+    and recorded as a size or shape summary (such as `<1420 bytes, omitted>`),
+    and write-payload maps (`fields` when an object, `custom_fields`,
+    `set_fields`, `add_fields`, `remove_fields`, `subtask_fields`,
+    `subtask_custom_fields`, `variables`) keep only their keys while omitting
+    their non-null values. Identifiers, flags, queries, counts and paths (such
+    as `key`, `id`, `jql`, `confirm`, `dry_run`, `expected_count`, `profile`,
+    `instance`, `content_path`, and read-side `fields` lists) are kept, with
+    strings cut to 512 bytes, arrays and objects cut to 50 entries, and
+    nesting past 6 levels omitted.
+  - With `JIRAIYA_LOG_BODIES=1`, content-bearing arguments and write-payload
+    map values are recorded too, still secret- and URL-redacted, with strings
+    cut to 64 KiB (and strings over 4 MiB summarised as too large to record).
 - The `error` of every record gets the URL redaction above for each URL it
   names. A failed request's error names the full request URL; it keeps the
   URL, with the values of secret-looking parameters replaced. The `error` of
