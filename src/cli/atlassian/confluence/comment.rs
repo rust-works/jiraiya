@@ -20,6 +20,7 @@ use crate::atlassian::editor_draft::OnEditorDraft;
 use crate::atlassian::inline_comment::{
     audit_inline_comments, reanchor_inline_comment, CommentDrift, DriftStatus, ReanchorOutcome,
 };
+use crate::atlassian::media_embed::{has_embeddable_images, ConfluenceAttachmentStore};
 use crate::atlassian::request_url::path_segment;
 use crate::atlassian::section_view::refuse_view;
 use crate::atlassian::warnings;
@@ -27,7 +28,8 @@ use crate::cli::atlassian::format::{
     print_listing, write_listing, Cell, ContentFormat, Listing, OutputFormat, Table,
 };
 use crate::cli::atlassian::helpers::{
-    create_client, input_name, print_new_warnings, print_write_warnings, read_input,
+    create_client, embed_input_images, input_name, print_new_warnings, print_write_warnings,
+    read_input, UPLOAD_IMAGES_HELP,
 };
 use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
@@ -224,21 +226,28 @@ pub struct AddCommand {
     /// refused.
     #[arg(long)]
     pub unlink_media: bool,
+
+    #[arg(long, help = UPLOAD_IMAGES_HELP)]
+    pub upload_images: bool,
 }
 
 impl AddCommand {
-    /// Reads input, converts to ADF, and posts the comment.
+    /// Reads input, embeds its images, converts it to ADF, and posts the
+    /// comment.
     pub async fn execute(self) -> Result<()> {
         let content_type = ConfluenceContentType::from_blog_flag(self.blog);
-        let adf = parse_comment_input(
-            self.file.as_deref(),
-            self.format,
-            CommentWrite::Add(content_type, &self.id),
-            self.unlink_media,
-        )?;
-
-        let (client, _instance_url) = create_client()?;
-        let api = ConfluenceApi::new(client);
+        let (adf, api) = read_comment_with_images(
+            CommentInput {
+                file: self.file.as_deref(),
+                format: self.format,
+                write: CommentWrite::Add(content_type, &self.id),
+                unlink_media: self.unlink_media,
+            },
+            Some(&self.id),
+            self.upload_images,
+        )
+        .await?;
+        let api = api_or_new(api)?;
         run_add_comment(&api, content_type, &self.id, &adf, &mut io::stdout()).await
     }
 }
@@ -277,21 +286,28 @@ pub struct AddInlineCommand {
     /// refused.
     #[arg(long)]
     pub unlink_media: bool,
+
+    #[arg(long, help = UPLOAD_IMAGES_HELP)]
+    pub upload_images: bool,
 }
 
 impl AddInlineCommand {
-    /// Reads input, resolves the anchor, and posts the inline comment.
+    /// Reads input, embeds its images, resolves the anchor, and posts the
+    /// inline comment.
     pub async fn execute(self) -> Result<()> {
         let content_type = ConfluenceContentType::from_blog_flag(self.blog);
-        let adf = parse_comment_input(
-            self.file.as_deref(),
-            self.format,
-            CommentWrite::Add(content_type, &self.id),
-            self.unlink_media,
-        )?;
-
-        let (client, _instance_url) = create_client()?;
-        let api = ConfluenceApi::new(client);
+        let (adf, api) = read_comment_with_images(
+            CommentInput {
+                file: self.file.as_deref(),
+                format: self.format,
+                write: CommentWrite::Add(content_type, &self.id),
+                unlink_media: self.unlink_media,
+            },
+            Some(&self.id),
+            self.upload_images,
+        )
+        .await?;
+        let api = api_or_new(api)?;
         run_add_inline(
             &api,
             content_type,
@@ -637,19 +653,33 @@ pub struct EditCommand {
     /// refused.
     #[arg(long)]
     pub unlink_media: bool,
+
+    /// ID of the page (or blog post) the comment is on. Needed only to embed
+    /// images (`attachment:` references or `--upload-images`), which resolve
+    /// against that page's attachments.
+    #[arg(long, value_parser = pasted_url::content_id)]
+    pub page_id: Option<String>,
+
+    #[arg(long, help = UPLOAD_IMAGES_HELP)]
+    pub upload_images: bool,
 }
 
 impl EditCommand {
-    /// Reads input, converts to ADF, and updates the comment.
+    /// Reads input, embeds its images, converts it to ADF, and updates the
+    /// comment.
     pub async fn execute(self) -> Result<()> {
-        let adf = parse_comment_input(
-            self.file.as_deref(),
-            self.format,
-            CommentWrite::Edit(self.kind.into(), &self.comment_id),
-            self.unlink_media,
-        )?;
-        let (client, _instance_url) = create_client()?;
-        let api = ConfluenceApi::new(client);
+        let (adf, api) = read_comment_with_images(
+            CommentInput {
+                file: self.file.as_deref(),
+                format: self.format,
+                write: CommentWrite::Edit(self.kind.into(), &self.comment_id),
+                unlink_media: self.unlink_media,
+            },
+            self.page_id.as_deref(),
+            self.upload_images,
+        )
+        .await?;
+        let api = api_or_new(api)?;
         api.update_page_comment(
             &self.comment_id,
             self.kind.into(),
@@ -906,13 +936,84 @@ fn parse_comment_input(
     unlink_media: bool,
 ) -> Result<ValidatedAdfDocument> {
     let input = read_input(file)?;
+    parse_comment_text(
+        &input,
+        CommentInput {
+            file,
+            format,
+            write,
+            unlink_media,
+        },
+    )
+}
+
+/// Where a comment body comes from and how it is checked.
+struct CommentInput<'a> {
+    /// The input file, `None` or `-` for stdin.
+    file: Option<&'a str>,
+    /// Its format.
+    format: ContentFormat,
+    /// The write the body is for.
+    write: CommentWrite<'a>,
+    /// Whether media Confluence cannot find is unlinked rather than refused.
+    unlink_media: bool,
+}
+
+/// The API `made` holds, or one with a new client.
+fn api_or_new(made: Option<ConfluenceApi>) -> Result<ConfluenceApi> {
+    match made {
+        Some(api) => Ok(api),
+        None => Ok(ConfluenceApi::new(create_client()?.0)),
+    }
+}
+
+/// Reads a comment body, embeds its images in page `page_id`
+/// (`attachment:` references and, with `upload_images`, local paths) and
+/// parses it as [`parse_comment_input`] does.
+///
+/// A body with nothing to embed is parsed before any client is made, and
+/// `None` comes back for the API; otherwise the API the embedding used comes
+/// back. Embedding needs `page_id`: without it such a body is refused.
+async fn read_comment_with_images(
+    input: CommentInput<'_>,
+    page_id: Option<&str>,
+    upload_images: bool,
+) -> Result<(ValidatedAdfDocument, Option<ConfluenceApi>)> {
+    let text = read_input(input.file)?;
+    if !matches!(input.format, ContentFormat::Jfm) || !has_embeddable_images(&text, upload_images) {
+        return Ok((parse_comment_text(&text, input)?, None));
+    }
+    let Some(page_id) = page_id else {
+        anyhow::bail!(
+            "Embedding images in a comment needs `--page-id`, the page the comment is on: its \
+             attachments are what `attachment:` names and where `--upload-images` uploads. \
+             Nothing was sent"
+        );
+    };
+    let (client, _instance_url) = create_client()?;
+    let api = ConfluenceApi::new(client);
+    let store = ConfluenceAttachmentStore::new(&api, page_id);
+    let text = embed_input_images(&store, text, input.file, upload_images, false).await?;
+    let adf = parse_comment_text(&text, input)?;
+    Ok((adf, Some(api)))
+}
+
+/// Parses comment `text` read from `input.file`, as [`parse_comment_input`]
+/// does.
+fn parse_comment_text(text: &str, input: CommentInput<'_>) -> Result<ValidatedAdfDocument> {
+    let CommentInput {
+        file,
+        format,
+        write,
+        unlink_media,
+    } = input;
 
     let validated: ValidatedAdfDocument = match format {
-        ContentFormat::Jfm => body_to_validated_adf(&input)?,
+        ContentFormat::Jfm => body_to_validated_adf(text)?,
         ContentFormat::Adf => {
-            refuse_view(&input)?;
+            refuse_view(text)?;
             let adf: AdfDocument =
-                serde_json::from_str(&input).context("Failed to parse ADF JSON input")?;
+                serde_json::from_str(text).context("Failed to parse ADF JSON input")?;
             ValidatedAdfDocument::try_new(adf)?
         }
     };
@@ -1735,6 +1836,7 @@ mod tests {
                 file: None,
                 format: ContentFormat::Jfm,
                 unlink_media: false,
+                upload_images: false,
             }),
         };
         assert!(matches!(cmd.command, CommentSubcommands::Add(_)));
@@ -1751,6 +1853,7 @@ mod tests {
                 anchor_text: "phrase".to_string(),
                 match_index: None,
                 unlink_media: false,
+                upload_images: false,
             }),
         };
         assert!(matches!(cmd.command, CommentSubcommands::AddInline(_)));
@@ -1796,6 +1899,8 @@ mod tests {
                 file: None,
                 format: ContentFormat::Jfm,
                 unlink_media: false,
+                page_id: None,
+                upload_images: false,
             }),
         };
         assert!(matches!(cmd.command, CommentSubcommands::Edit(_)));
@@ -2296,6 +2401,8 @@ mod tests {
                 file: Some(file.to_string_lossy().into_owned()),
                 format: ContentFormat::Jfm,
                 unlink_media: false,
+                page_id: None,
+                upload_images: false,
             }),
         }
         .execute()
@@ -2800,6 +2907,7 @@ mod tests {
             file: Some(body_path.to_str().unwrap().to_string()),
             format: ContentFormat::Jfm,
             unlink_media: false,
+            upload_images: false,
         };
         assert!(cmd.execute().await.is_err());
     }
@@ -2831,6 +2939,7 @@ mod tests {
                 file: Some(body_path.to_str().unwrap().to_string()),
                 format: ContentFormat::Jfm,
                 unlink_media: false,
+                upload_images: false,
             }),
         };
         let result = cmd.execute().await;
@@ -2855,6 +2964,7 @@ mod tests {
             anchor_text: "phrase".to_string(),
             match_index: None,
             unlink_media: false,
+            upload_images: false,
         };
         assert!(cmd.execute().await.is_err());
     }
@@ -2913,6 +3023,7 @@ mod tests {
                 anchor_text: "the anchor".to_string(),
                 match_index: None,
                 unlink_media: false,
+                upload_images: false,
             }),
         };
         let result = cmd.execute().await;
@@ -2980,6 +3091,7 @@ mod tests {
                 anchor_text: "the anchor".to_string(),
                 match_index: None,
                 unlink_media: false,
+                upload_images: false,
             }),
         };
         let result = cmd.execute().await;
@@ -4417,6 +4529,7 @@ mod tests {
                     file: file.clone(),
                     format: format.clone(),
                     unlink_media,
+                    upload_images: false,
                 }),
                 "Refusing to comment on page 12345: the comment's body holds 2 media",
             ),
@@ -4429,6 +4542,7 @@ mod tests {
                     anchor_text: "the anchor".to_string(),
                     match_index: None,
                     unlink_media,
+                    upload_images: false,
                 }),
                 "Refusing to comment on page 12345: the comment's body holds 2 media",
             ),
@@ -4450,6 +4564,8 @@ mod tests {
                     format: format.clone(),
                     expected_version: None,
                     unlink_media,
+                    page_id: None,
+                    upload_images: false,
                 }),
                 "Refusing to edit footer comment 555: the new body holds 2 media",
             ),

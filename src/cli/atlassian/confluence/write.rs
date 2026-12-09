@@ -20,12 +20,13 @@ use crate::atlassian::confluence_write::{
 };
 use crate::atlassian::editor_draft::{check_write_draft, OnEditorDraft};
 use crate::atlassian::inline_comment::{check_write_anchors, OnDetach};
+use crate::atlassian::media_embed::{has_embeddable_images, ConfluenceAttachmentStore};
 use crate::atlassian::pasted_url::offline_reason;
 use crate::atlassian::recheck::recheck_write_with_media;
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::{
-    confirm_apply, create_client, print_dry_run, print_new_warnings, print_version_message,
-    print_write_warnings, read_input,
+    confirm_apply, create_client, embed_input_images, print_dry_run, print_new_warnings,
+    print_version_message, print_write_warnings, read_input, UPLOAD_IMAGES_HELP,
 };
 use crate::cli::atlassian::pasted_url;
 use crate::utils::terminal::{self, safe_eprintln, safe_println};
@@ -91,12 +92,55 @@ pub struct WriteCommand {
     pub force: bool,
 
     /// Shows what would change without writing. Reads the page to compare it
-    /// with the document.
+    /// with the document. With `--upload-images` nothing is uploaded.
     #[arg(long)]
     pub dry_run: bool,
+
+    #[arg(long, help = UPLOAD_IMAGES_HELP)]
+    pub upload_images: bool,
 }
 
 impl WriteCommand {
+    /// Embeds the images of JFM `input` in page `self.id` (`attachment:`
+    /// references and, with `--upload-images`, local paths), and returns it
+    /// with what gives the client: the one the embedding made, or
+    /// `make_client` when nothing needed embedding.
+    async fn embed_images<F>(
+        &self,
+        input: String,
+        make_client: F,
+    ) -> Result<(String, impl FnOnce() -> Result<(AtlassianClient, String)>)>
+    where
+        F: FnOnce() -> Result<(AtlassianClient, String)>,
+    {
+        let embeds = matches!(self.format, ContentFormat::Jfm)
+            && has_embeddable_images(&input, self.upload_images);
+        let (input, made, make_client) = if embeds {
+            let (client, instance_url) = make_client()?;
+            let api = ConfluenceApi::new(client);
+            let input = {
+                let store = ConfluenceAttachmentStore::new(&api, &self.id);
+                embed_input_images(
+                    &store,
+                    input,
+                    self.file.as_deref(),
+                    self.upload_images,
+                    self.dry_run,
+                )
+                .await?
+            };
+            (input, Some((api.into_client(), instance_url)), None)
+        } else {
+            (input, None, Some(make_client))
+        };
+        let give = move || match (made, make_client) {
+            (Some(made), _) => Ok(made),
+            (None, Some(make_client)) => make_client(),
+            (None, None) => anyhow::bail!("No Atlassian client was made"),
+        };
+        Ok((input, give))
+    }
+
     /// Reads input and pushes to the Confluence page.
     pub async fn execute(self) -> Result<()> {
         self.execute_as(ConfluenceContentType::Page).await
@@ -131,6 +175,7 @@ impl WriteCommand {
     {
         check_version_message(self.message.as_deref())?;
         let input = read_input(self.file.as_deref())?;
+        let (input, make_client) = self.embed_images(input, make_client).await?;
         let content = match self.format {
             ContentFormat::Jfm => PageContent::from_document(&input)?,
             ContentFormat::Adf => PageContent::from_adf_json(&input)?,
@@ -483,6 +528,7 @@ mod tests {
             overwrite_editor_draft: false,
             force: true,
             dry_run: false,
+            upload_images: false,
         }
     }
 

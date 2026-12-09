@@ -20,12 +20,13 @@ use crate::atlassian::jira_types::{EditMeta, FieldSelection};
 use crate::atlassian::jira_write::{
     compare_description_field, plan_document_fields, DescriptionEffect, JiraDocument,
 };
+use crate::atlassian::media_embed::{has_embeddable_images, JiraAttachmentStore};
 use crate::atlassian::pasted_url::{check_unread_pasted_urls, offline_reason};
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::{
-    create_client, prepare_write, print_jira_document_dry_run, print_jira_fields_dry_run,
-    print_jira_offline_dry_run, read_input, run_write_jira_document,
-    run_write_jira_with_resolved_fields, FieldPreview,
+    create_client, embed_input_images, prepare_write, print_jira_document_dry_run,
+    print_jira_fields_dry_run, print_jira_offline_dry_run, read_input, run_write_jira_document,
+    run_write_jira_with_resolved_fields, FieldPreview, UPLOAD_IMAGES_HELP,
 };
 use crate::cli::atlassian::pasted_url;
 use crate::utils::terminal::safe_eprintln;
@@ -108,8 +109,12 @@ pub struct WriteCommand {
     /// does not exist or cannot hold the issue, and the issue is read to
     /// compare a description set that way, or to check the archived versions
     /// of Fix versions or Affects versions. Otherwise no API calls are made.
+    /// With `--upload-images` nothing is uploaded.
     #[arg(long)]
     pub dry_run: bool,
+
+    #[arg(long, help = UPLOAD_IMAGES_HELP)]
+    pub upload_images: bool,
 }
 
 impl WriteCommand {
@@ -159,6 +164,24 @@ impl WriteCommand {
 
         if !skip_body && matches!(self.format, ContentFormat::Jfm) {
             let input = read_input(self.file.as_deref())?;
+            if has_embeddable_images(&input, self.upload_images) {
+                let client = make_client()?;
+                let input = {
+                    let store = JiraAttachmentStore::new(&client, &self.key);
+                    embed_input_images(
+                        &store,
+                        input,
+                        self.file.as_deref(),
+                        self.upload_images,
+                        self.dry_run,
+                    )
+                    .await?
+                };
+                let document = JiraDocument::parse(&input)?;
+                return self
+                    .write_document(&document, &scalars, || Ok(client))
+                    .await;
+            }
             let document = JiraDocument::parse(&input)?;
             return self.write_document(&document, &scalars, make_client).await;
         }
@@ -465,6 +488,7 @@ mod tests {
             set_fields: vec![],
             force: true,
             dry_run: false,
+            upload_images: false,
         }
     }
 

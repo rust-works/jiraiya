@@ -40,11 +40,12 @@ use crate::atlassian::confluence_media::{
 };
 use crate::atlassian::confluence_task::{TaskPage, TaskQuery, TaskStatus};
 use crate::atlassian::confluence_types::{
-    check_page_title, ChildPage, CommentKind, ConfluenceAttachmentPage, ConfluenceComment,
-    ConfluenceContentType, ConfluenceLongTask, ConfluenceSpacePage, ContentParent, CopiedPage,
-    CopyDestination, CopyItem, CopyOptions, CrossSpaceMove, GeneralAccess, MovePosition,
-    NewContentOptions, NewFolder, PageStatus, PageSummaryPage, RestrictionReadOptions,
-    SearchExcerpt, TitleOptions, WatchTarget, WatcherListOptions, PAGE_CONTENT_TYPE,
+    check_page_title, ChildPage, CommentKind, ConfluenceAttachment, ConfluenceAttachmentPage,
+    ConfluenceComment, ConfluenceContentType, ConfluenceLongTask, ConfluenceSpacePage,
+    ContentParent, CopiedPage, CopyDestination, CopyItem, CopyOptions, CrossSpaceMove,
+    GeneralAccess, MovePosition, NewContentOptions, NewFolder, PageStatus, PageSummaryPage,
+    RestrictionReadOptions, SearchExcerpt, TitleOptions, WatchTarget, WatcherListOptions,
+    PAGE_CONTENT_TYPE,
 };
 use crate::atlassian::confluence_write::{
     check_target, check_version_message, describes_other_target, draft_message_warning,
@@ -62,6 +63,9 @@ use crate::atlassian::editor_draft::{check_restore_draft, check_write_draft, OnE
 use crate::atlassian::inline_comment::{
     audit_inline_comments, check_restore_anchors, check_write_anchors, reanchor_inline_comment,
     OnDetach,
+};
+use crate::atlassian::media_embed::{
+    confluence_jfm, embed_body, has_embeddable_images, ConfluenceAttachmentStore,
 };
 use crate::atlassian::pasted_url::offline_reason;
 use crate::atlassian::request_url::path_segment;
@@ -333,6 +337,15 @@ pub struct ConfluenceWriteParams {
     /// page. Defaults to `false`.
     #[serde(default)]
     pub dry_run: bool,
+    /// Uploads the images a local path names in the JFM body (e.g.
+    /// `![shot](img/shot.png)`, relative to the `content_path` file's directory)
+    /// as attachments of the page and embeds them, reusing an attachment of
+    /// the same name and size. Without it, local image paths are sent as they
+    /// are; `![alt](attachment:<id or filename>)` is embedded either way.
+    /// Defaults to `false`. A dry run
+    /// uploads nothing.
+    #[serde(default)]
+    pub upload_images: bool,
 }
 
 /// Parameters for the `confluence_delete` tool.
@@ -891,6 +904,14 @@ pub struct ConfluenceCommentAddParams {
     /// refused. Defaults to `false`.
     #[serde(default)]
     pub unlink_media: bool,
+    /// Uploads the images a local path names in the JFM body (e.g.
+    /// `![shot](img/shot.png)`, relative to the `content_path` file's directory)
+    /// as attachments of the page and embeds them, reusing an attachment of
+    /// the same name and size. Without it, local image paths are sent as they
+    /// are; `![alt](attachment:<id or filename>)` is embedded either way.
+    /// Defaults to `false`.
+    #[serde(default)]
+    pub upload_images: bool,
 }
 
 /// Parameters for the `confluence_comment_add_inline` tool.
@@ -927,6 +948,14 @@ pub struct ConfluenceCommentAddInlineParams {
     /// refused. Defaults to `false`.
     #[serde(default)]
     pub unlink_media: bool,
+    /// Uploads the images a local path names in the JFM body (e.g.
+    /// `![shot](img/shot.png)`, relative to the `content_path` file's directory)
+    /// as attachments of the page and embeds them, reusing an attachment of
+    /// the same name and size. Without it, local image paths are sent as they
+    /// are; `![alt](attachment:<id or filename>)` is embedded either way.
+    /// Defaults to `false`.
+    #[serde(default)]
+    pub upload_images: bool,
 }
 
 /// Parameters for the `confluence_comment_replies` tool.
@@ -1048,6 +1077,19 @@ pub struct ConfluenceCommentEditParams {
     /// refused. Defaults to `false`.
     #[serde(default)]
     pub unlink_media: bool,
+    /// ID of the page (or blog post) the comment is on. Needed only to embed
+    /// images (`attachment:` references or `upload_images`), which resolve
+    /// against that page's attachments.
+    #[serde(default)]
+    pub page_id: Option<String>,
+    /// Uploads the images a local path names in the JFM body (e.g.
+    /// `![shot](img/shot.png)`, relative to the `content_path` file's directory)
+    /// as attachments of the page and embeds them, reusing an attachment of
+    /// the same name and size. Without it, local image paths are sent as they
+    /// are; `![alt](attachment:<id or filename>)` is embedded either way.
+    /// Defaults to `false`.
+    #[serde(default)]
+    pub upload_images: bool,
 }
 
 /// Parameters for the `confluence_comment_delete` tool.
@@ -2847,6 +2889,37 @@ pub async fn get_users_yaml(client: &AtlassianClient, account_ids: &[String]) ->
     to_yaml(&results)
 }
 
+/// Embeds the `attachment:` references (and, with `upload_images`, the local
+/// images) of the JFM `content` bound for page `page_id` ([`embed_body`]).
+///
+/// `content_path` is the file the content was read from, if any: relative
+/// image paths resolve against its directory. Content with nothing to embed
+/// comes back as it is, without a request.
+pub(super) async fn embed_page_images(
+    api: &ConfluenceApi,
+    page_id: &str,
+    content: String,
+    content_path: Option<&str>,
+    upload_images: bool,
+    dry_run: bool,
+) -> Result<String> {
+    if !has_embeddable_images(&content, upload_images) {
+        return Ok(content);
+    }
+    let content_path = content_path
+        .map(|path| resolve_local_path(path, "content_path"))
+        .transpose()?;
+    let store = ConfluenceAttachmentStore::new(api, page_id);
+    embed_body(
+        &store,
+        content,
+        content_path.as_deref(),
+        upload_images,
+        dry_run,
+    )
+    .await
+}
+
 /// Uploads a file as an attachment and returns YAML for the resulting attachment.
 ///
 /// `file_path` is resolved with [`resolve_local_path`], so a file that cannot
@@ -2866,7 +2939,18 @@ pub async fn upload_attachment_result(
     let attachment = api
         .hint_page_or_blog_post(uploaded, page_id, ATTACHMENTS_MCP)
         .await?;
-    to_yaml(&attachment)
+    let jfm = confluence_jfm(&attachment, page_id);
+    to_yaml(&UploadedAttachment { attachment, jfm })
+}
+
+/// What [`upload_attachment_result`] returns: the attachment, and the JFM
+/// image that embeds it when Confluence gave its `file_id`.
+#[derive(Serialize)]
+struct UploadedAttachment {
+    #[serde(flatten)]
+    attachment: ConfluenceAttachment,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    jfm: Option<String>,
 }
 
 /// Uploads a new binary version of an existing attachment and returns YAML.
@@ -3708,6 +3792,10 @@ impl JiraiyaServer {
                        path the server reads) — not both. Prefer `content_path` when the body is \
                        already on disk: emitting a large body inline is slow, and pages routinely \
                        exceed that threshold; the inline form is fine for short bodies. \
+                       In JFM content, `![alt](attachment:<id or filename>)` embeds an attachment \
+                       of the page as an image, and `upload_images: true` uploads and embeds \
+                       images given by a local path (relative to `content_path`'s directory; not \
+                       in a dry run), as for `confluence_comment_add`. \
                        JFM content that opens with a `---` line (after any byte-order mark or \
                        blank lines) is a document with frontmatter, checked against the page: its \
                        title and body are written, one describing another page, site or content type is \
@@ -3750,6 +3838,23 @@ impl JiraiyaServer {
             "content",
         )
         .map_err(tool_error)?;
+        let content = if matches!(format, ContentFormat::Jfm)
+            && has_embeddable_images(&content, params.upload_images)
+        {
+            let (client, _url) = create_client().map_err(tool_error)?;
+            embed_page_images(
+                &ConfluenceApi::new(client),
+                &params.id,
+                content,
+                params.content_path.as_deref(),
+                params.upload_images,
+                params.dry_run,
+            )
+            .await
+            .map_err(tool_error)?
+        } else {
+            content
+        };
         let text = write_content(
             ConfluenceContentType::Page,
             &params.id,
@@ -4729,6 +4834,11 @@ impl JiraiyaServer {
                        path the server reads) — not both. \
                        A blank body (no content, or only empty \
                        paragraphs and whitespace) is refused before anything is sent. \
+                       `![alt](attachment:<id or filename>)` in the body embeds an attachment of \
+                       the page as an image (an unknown one fails before anything is sent); with \
+                       `upload_images: true` an image given by a local path (relative to \
+                       `content_path`'s directory) is uploaded to the page and embedded, reusing \
+                       an attachment of the same name and size. \
                        For inline (anchored) comments, use \
                        `confluence_comment_add_inline`. Returns YAML with the content's `id` \
                        and the new comment's `comment_id`. Mirrors \
@@ -4753,6 +4863,16 @@ impl JiraiyaServer {
         .map_err(tool_error)?;
         let (client, _url) = create_client().map_err(tool_error)?;
         let api = ConfluenceApi::new(client);
+        let content = embed_page_images(
+            &api,
+            &params.id,
+            content,
+            params.content_path.as_deref(),
+            params.upload_images,
+            false,
+        )
+        .await
+        .map_err(tool_error)?;
         let yaml = add_comment_result(
             &api,
             ConfluenceContentType::from_blog_flag(params.blog),
@@ -4776,6 +4896,9 @@ impl JiraiyaServer {
                        path the server reads) — not both. \
                        A blank body (no content, or only empty \
                        paragraphs and whitespace) is refused before anything is sent. \
+                       `![alt](attachment:<id or filename>)` embeds an attachment of the page as \
+                       an image, and `upload_images: true` uploads and embeds images given by a \
+                       local path, as for `confluence_comment_add`. \
                        `anchor_text` must match the on-page text \
                        exactly; if it appears multiple times, pass `match_index` \
                        (1-based) to pick which occurrence. Errors if the anchor \
@@ -4804,6 +4927,16 @@ impl JiraiyaServer {
         .map_err(tool_error)?;
         let (client, _url) = create_client().map_err(tool_error)?;
         let api = ConfluenceApi::new(client);
+        let content = embed_page_images(
+            &api,
+            &params.id,
+            content,
+            params.content_path.as_deref(),
+            params.upload_images,
+            false,
+        )
+        .await
+        .map_err(tool_error)?;
         let yaml = add_inline_comment_result(
             &api,
             ConfluenceContentType::from_blog_flag(params.blog),
@@ -4827,7 +4960,9 @@ impl JiraiyaServer {
                        new body replaces the current text; supply it as `content` (inline) OR \
                        `content_path` (a filesystem path the server reads) — not both. A blank \
                        body (no content, or only empty paragraphs and whitespace) is refused \
-                       before anything is sent. Pass \
+                       before anything is sent. To embed images as for \
+                       `confluence_comment_add` (`attachment:` references, `upload_images`), \
+                       pass `page_id`, the page the comment is on. Pass \
                        the comment's `version` as `expected_version` to fail instead of \
                        overwriting a change made since you read it. A body holding media \
                        whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`, as \
@@ -4853,8 +4988,28 @@ impl JiraiyaServer {
         )
         .map_err(tool_error)?;
         let kind = parse_comment_kind(&params.kind).map_err(tool_error)?;
+        if params.page_id.is_none() && has_embeddable_images(&content, params.upload_images) {
+            return Err(tool_error(anyhow::anyhow!(
+                "Embedding images in a comment needs `page_id`, the page the comment is on: \
+                 its attachments are what `attachment:` names and where `upload_images` \
+                 uploads. Nothing was sent"
+            )));
+        }
         let (client, _url) = create_client().map_err(tool_error)?;
         let api = ConfluenceApi::new(client);
+        let content = match params.page_id.as_deref() {
+            Some(page_id) => embed_page_images(
+                &api,
+                page_id,
+                content,
+                params.content_path.as_deref(),
+                params.upload_images,
+                false,
+            )
+            .await
+            .map_err(tool_error)?,
+            None => content,
+        };
         let yaml = edit_comment_result(
             &api,
             &params.comment_id,
@@ -5361,9 +5516,11 @@ impl JiraiyaServer {
                        `minor_edit` (default false) marks the upload as minor. \
                        Fails without uploading if the page already has an attachment with \
                        that name in any case: `confluence_attachment_update` adds a version. \
-                       Returns YAML describing the new attachment (including its media `file_id` \
-                       UUID on Cloud; to embed an uploaded image in JFM, write \
-                       `![alt](){type=file id=<file_id> collection=contentId-<page_id>}`). \
+                       Returns YAML describing the new attachment, including on Cloud its media \
+                       `file_id` UUID and `jfm`, the JFM image that embeds it \
+                       (`![alt](){type=file id=<file_id> collection=contentId-<page_id>}`); \
+                       `![alt](attachment:<id or filename>)` also embeds it in \
+                       `confluence_write` and the comment tools. \
                        Mirrors `jiraiya confluence attachment upload`.",
         annotations(
             title = "Upload Confluence attachment",
@@ -11218,6 +11375,7 @@ mod tests {
                 content: Some("New body".to_string()),
                 content_path: None,
                 format: None,
+                upload_images: false,
             }))
             .await
             .unwrap();
@@ -11276,6 +11434,7 @@ mod tests {
                 content: None,
                 content_path: Some(path.to_str().unwrap().to_string()),
                 format: None,
+                upload_images: false,
             }))
             .await
             .unwrap();
@@ -11336,6 +11495,7 @@ mod tests {
             content: Some(content.to_string()),
             content_path: None,
             format: None,
+            upload_images: false,
         }
     }
 
@@ -11670,6 +11830,7 @@ mod tests {
             ),
             content_path: None,
             format: None,
+            upload_images: false,
         }
     }
 
@@ -11918,6 +12079,7 @@ mod tests {
             content: Some("The rollout plan, rewritten".to_string()),
             content_path: None,
             format: None,
+            upload_images: false,
         }
     }
 
@@ -12099,6 +12261,7 @@ mod tests {
                 content: Some("inline".to_string()),
                 content_path: Some("/tmp/whatever.md".to_string()),
                 format: None,
+                upload_images: false,
             }))
             .await
             .unwrap_err();
@@ -12125,6 +12288,7 @@ mod tests {
                 content: None,
                 content_path: None,
                 format: None,
+                upload_images: false,
             }))
             .await
             .unwrap_err();
@@ -12150,6 +12314,7 @@ mod tests {
                 content: Some("body".to_string()),
                 content_path: None,
                 format: Some("xml".to_string()),
+                upload_images: false,
             }))
             .await;
         let err = result.unwrap_err();
@@ -12175,6 +12340,7 @@ mod tests {
                 content: Some("body".to_string()),
                 content_path: None,
                 format: None,
+                upload_images: false,
             }))
             .await;
         assert!(result.is_err());
@@ -13630,6 +13796,130 @@ mod tests {
     }
 
     // ── add_comment_result ─────────────────────────────────────────
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_comment_add_embeds_an_attachment_reference() {
+        let _lock = env_lock();
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_page_attachments(
+            &server,
+            "12345",
+            serde_json::json!([{"id": "att1", "title": "shot.png", "fileSize": 3, "fileId": "f-1"}]),
+        )
+        .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/wiki/api/v2/footer-comments"))
+            .and(wiremock::matchers::body_string_contains("f-1"))
+            .and(wiremock::matchers::body_string_contains("contentId-12345"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": "c9"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let _env = EnvGuard::set(&server.uri());
+
+        let result = JiraiyaServer::new()
+            .confluence_comment_add(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "id": "12345",
+                    "content": "![Step 1](attachment:shot.png)\n\nSee above.\n"
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert!(!result.is_error.unwrap_or(false));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_comment_add_with_an_unknown_attachment_posts_nothing() {
+        let _lock = env_lock();
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_page_attachments(&server, "12345", serde_json::json!([])).await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/wiki/api/v2/footer-comments"))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let _env = EnvGuard::set(&server.uri());
+
+        let error = JiraiyaServer::new()
+            .confluence_comment_add(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "id": "12345",
+                    "content": "![x](attachment:missing.png)"
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap_err();
+        assert!(error.message.contains("Unknown attachment"), "{error:?}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_comment_edit_embedding_needs_page_id() {
+        let _lock = env_lock();
+        let server = wiremock::MockServer::start().await;
+        let _env = EnvGuard::set(&server.uri());
+
+        let error = JiraiyaServer::new()
+            .confluence_comment_edit(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "comment_id": "c9",
+                    "kind": "footer",
+                    "content": "![x](attachment:shot.png)"
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap_err();
+        assert!(error.message.contains("needs `page_id`"), "{error:?}");
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn upload_attachment_result_adds_the_jfm_that_embeds_it() {
+        use wiremock::matchers::{method, path};
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_page_attachments(&server, "12345", serde_json::json!([])).await;
+        wiremock::Mock::given(method("POST"))
+            .and(path("/wiki/rest/api/content/12345/child/attachment"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [{
+                        "id": "att2",
+                        "title": "shot.png",
+                        "extensions": {"mediaType": "image/png", "fileSize": 3, "fileId": "f-2"},
+                        "container": {"id": "12345"}
+                    }]
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shot.png");
+        tokio::fs::write(&path, b"png").await.unwrap();
+
+        let yaml = upload_attachment_result(
+            &phase2d_mock_api(&server),
+            "12345",
+            path.to_str().unwrap(),
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+
+        assert!(yaml.contains("file_id: f-2"), "{yaml}");
+        assert!(
+            yaml.contains(r#"jfm: "![shot.png](){type=file id=f-2 collection=contentId-12345}""#),
+            "{yaml}"
+        );
+    }
 
     #[tokio::test]
     async fn add_comment_result_converts_markdown_and_posts() {
@@ -16963,6 +17253,8 @@ mod tests {
                 content: Some("revised".to_string()),
                 content_path: None,
                 unlink_media: false,
+                page_id: None,
+                upload_images: false,
             }))
             .await
             .unwrap();

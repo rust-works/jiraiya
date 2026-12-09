@@ -20,13 +20,15 @@ use crate::atlassian::jira_api::{jira_content_item, JiraCommentApi};
 use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_marks::check_marks;
 use crate::atlassian::jira_types::{JiraComment, JiraVisibility, JiraVisibilityChange};
+use crate::atlassian::media_embed::{has_embeddable_images, JiraAttachmentStore};
 use crate::atlassian::request_url::path_segment;
 use crate::atlassian::section_view::{refuse_view, JiraSectionTarget};
 use crate::cli::atlassian::format::{
     print_listing, Cell, ContentFormat, Listing, OutputFormat, Table,
 };
 use crate::cli::atlassian::helpers::{
-    confirm_apply, create_client, input_name, output_text, read_input,
+    confirm_apply, create_client, embed_input_images, input_name, output_text, read_input,
+    UPLOAD_IMAGES_HELP,
 };
 use crate::cli::atlassian::jira::comment_audience::NewComment;
 use crate::cli::atlassian::jira::visibility::{
@@ -262,16 +264,37 @@ pub struct AddCommand {
     /// the issue's project type, and warns as the command would.
     #[arg(long)]
     pub dry_run: bool,
+
+    #[arg(long, help = UPLOAD_IMAGES_HELP, conflicts_with = "internal")]
+    pub upload_images: bool,
 }
 
 impl AddCommand {
-    /// Reads input, converts to ADF, and posts the comment.
+    /// Reads input, embeds its images, converts it to ADF, and posts the
+    /// comment.
     pub async fn execute(self) -> Result<()> {
-        let adf = parse_comment_input(self.file.as_deref(), self.format)?;
+        let file = self.file.as_deref();
+        let input = read_input(file)?;
+        // An internal comment is plain text, so it embeds nothing.
+        let embeds = matches!(self.format, ContentFormat::Jfm)
+            && !self.internal
+            && has_embeddable_images(&input, self.upload_images);
+        let early = if embeds {
+            None
+        } else {
+            Some(parse_comment_text(&input, file, &self.format)?)
+        };
+        let (client, _instance_url) = create_client()?;
+        let adf = if let Some(adf) = early {
+            adf
+        } else {
+            let store = JiraAttachmentStore::new(&client, &self.key);
+            let input =
+                embed_input_images(&store, input, file, self.upload_images, self.dry_run).await?;
+            parse_comment_text(&input, file, &self.format)?
+        };
         let visibility = self.visibility.into_visibility("comment")?;
         let comment = NewComment::new(&adf, visibility.as_ref(), self.internal, Caller::Cli)?;
-
-        let (client, _instance_url) = create_client()?;
         run_add_comment(
             &client,
             &self.key,
@@ -308,15 +331,33 @@ pub struct EditCommand {
     /// when omitted.
     #[command(flatten)]
     pub visibility: VisibilityEditArgs,
+
+    #[arg(long, help = UPLOAD_IMAGES_HELP)]
+    pub upload_images: bool,
 }
 
 impl EditCommand {
-    /// Reads input, converts to ADF, and updates the comment.
+    /// Reads input, embeds its images, converts it to ADF, and updates the
+    /// comment.
     pub async fn execute(self) -> Result<()> {
-        let adf = parse_comment_input(self.file.as_deref(), self.format)?;
+        let file = self.file.as_deref();
+        let input = read_input(file)?;
+        let embeds = matches!(self.format, ContentFormat::Jfm)
+            && has_embeddable_images(&input, self.upload_images);
+        let early = if embeds {
+            None
+        } else {
+            Some(parse_comment_text(&input, file, &self.format)?)
+        };
         let visibility = self.visibility.into_change("comment")?;
-
         let (client, _instance_url) = create_client()?;
+        let adf = if let Some(adf) = early {
+            adf
+        } else {
+            let store = JiraAttachmentStore::new(&client, &self.key);
+            let input = embed_input_images(&store, input, file, self.upload_images, false).await?;
+            parse_comment_text(&input, file, &self.format)?
+        };
         run_edit_comment(
             &client,
             &self.key,
@@ -487,15 +528,24 @@ impl DeleteCommand {
 
 /// Parses the input file into a validated ADF document. A blank body is
 /// refused (see [`check_comment_body`]).
+#[cfg(test)]
 fn parse_comment_input(file: Option<&str>, format: ContentFormat) -> Result<ValidatedAdfDocument> {
-    let input = read_input(file)?;
+    parse_comment_text(&read_input(file)?, file, &format)
+}
 
+/// Parses `input`, read from `file`, into a validated ADF document. A blank
+/// body is refused (see [`check_comment_body`]).
+fn parse_comment_text(
+    input: &str,
+    file: Option<&str>,
+    format: &ContentFormat,
+) -> Result<ValidatedAdfDocument> {
     let validated: ValidatedAdfDocument = match format {
-        ContentFormat::Jfm => body_to_validated_adf(&input)?,
+        ContentFormat::Jfm => body_to_validated_adf(input)?,
         ContentFormat::Adf => {
-            refuse_view(&input)?;
+            refuse_view(input)?;
             let adf: AdfDocument =
-                serde_json::from_str(&input).context("Failed to parse ADF JSON input")?;
+                serde_json::from_str(input).context("Failed to parse ADF JSON input")?;
             ValidatedAdfDocument::try_new(adf)?
         }
     };
@@ -1033,6 +1083,7 @@ mod tests {
                 visibility: VisibilityArgs::default(),
                 internal: false,
                 dry_run: false,
+                upload_images: false,
             }),
         };
         assert!(matches!(cmd.command, CommentSubcommands::Add(_)));
@@ -1047,6 +1098,7 @@ mod tests {
                 file: None,
                 format: ContentFormat::Jfm,
                 visibility: VisibilityEditArgs::default(),
+                upload_images: false,
             }),
         };
         assert!(matches!(cmd.command, CommentSubcommands::Edit(_)));
@@ -2128,6 +2180,7 @@ mod tests {
                 file: Some(file.to_str().unwrap().to_string()),
                 format: ContentFormat::Jfm,
                 visibility,
+                upload_images: false,
             }),
         }
         .execute()
@@ -2167,6 +2220,7 @@ mod tests {
                 visibility: role_args(),
                 internal: false,
                 dry_run: false,
+                upload_images: false,
             }),
         }
         .execute()
@@ -2245,6 +2299,7 @@ mod tests {
                     visibility: VisibilityArgs::default(),
                     internal: false,
                     dry_run: false,
+                    upload_images: false,
                 }),
                 CommentSubcommands::Edit(EditCommand {
                     key: "PROJ-1".to_string(),
@@ -2252,6 +2307,7 @@ mod tests {
                     file: path(),
                     format: ContentFormat::Jfm,
                     visibility: VisibilityEditArgs::default(),
+                    upload_images: false,
                 }),
             ] {
                 let error = CommentCommand { command }.execute().await.unwrap_err();

@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read, Write};
+use std::path::Path;
 
 use anyhow::{anyhow, bail, Context, Result};
 
@@ -38,6 +39,7 @@ use crate::atlassian::jira_types::{FieldSelection, JiraIssue};
 use crate::atlassian::jira_write::{
     compare_description_field, plan_document_fields, DescriptionEffect, FieldPlan, JiraDocument,
 };
+use crate::atlassian::media_embed::{embed_body, AttachmentStore};
 use crate::atlassian::recheck::{check_write_of, reread_for_write, Replaced};
 use crate::atlassian::warnings;
 use crate::cli::confirm::ask;
@@ -1113,6 +1115,27 @@ pub fn read_input(file: Option<&str>) -> Result<String> {
             fs::read_to_string(path).with_context(|| format!("Failed to read file: {path}"))
         }
     }
+}
+
+/// The help of `--upload-images` on the commands that write a JFM body.
+pub(crate) const UPLOAD_IMAGES_HELP: &str = "Uploads the images a local path names in the JFM \
+     body (e.g. `![shot](img/shot.png)`, relative to the input file's directory) as \
+     attachments and embeds them, reusing an attachment of the same name and size. Without \
+     it local image paths are sent as they are; `![alt](attachment:<id or filename>)` is \
+     embedded either way";
+
+/// Embeds the `attachment:` references (and, with `upload_images`, the local
+/// images) of the JFM `input` read from `file` (`None` or `-` for stdin),
+/// using the attachments of `store` ([`embed_body`]). What it uploads, and any
+/// warning, is printed on stderr.
+pub(crate) async fn embed_input_images<S: AttachmentStore>(
+    store: &S,
+    input: String,
+    file: Option<&str>,
+    upload_images: bool,
+    dry_run: bool,
+) -> Result<String> {
+    embed_body(store, input, file.map(Path::new), upload_images, dry_run).await
 }
 
 /// What a message calls the input [`read_input`] reads for `file`.
