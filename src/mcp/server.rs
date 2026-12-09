@@ -1721,6 +1721,7 @@ mod tests {
         let before_ids: std::collections::BTreeSet<String> = test_sink::records_matching(|r| {
             r.kind == RecordKind::Invocation
                 && r.mcp_tool.as_deref() == Some("atlassian_auth_status")
+                && r.mcp_arguments.is_empty()
         })
         .into_iter()
         .map(|r| r.id)
@@ -1734,15 +1735,44 @@ mod tests {
         let after: Vec<_> = test_sink::records_matching(|r| {
             r.kind == RecordKind::Invocation
                 && r.mcp_tool.as_deref() == Some("atlassian_auth_status")
+                && r.mcp_arguments.is_empty()
                 && !before_ids.contains(&r.id)
         });
         assert_eq!(after.len(), 1, "{after:?}");
-        assert!(after[0].mcp_arguments.is_empty());
         assert!(!serde_json::to_string(&after[0])
             .unwrap()
             .contains("mcp_arguments"));
 
-        // 7. Hidden tool (read-only server) still records the refused arguments.
+        // 7. Unknown tool (protocol error) still records its scrubbed arguments.
+        let err = client
+            .call_tool(call_params(
+                "nonexistent_tool_863",
+                serde_json::json!({
+                    "key": "PROJ-8636",
+                    "api_token": "s3cret-863u2",
+                    "content": "Unknown tool body",
+                }),
+            ))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("tool not found"), "{err}");
+        let unknown_tool_recs = test_sink::records_matching(|r| {
+            r.kind == RecordKind::Invocation
+                && r.mcp_tool.as_deref() == Some("nonexistent_tool_863")
+        });
+        assert_eq!(unknown_tool_recs.len(), 1, "{unknown_tool_recs:?}");
+        assert_eq!(unknown_tool_recs[0].exit_code, Some(1));
+        assert_eq!(unknown_tool_recs[0].mcp_arguments["key"], "PROJ-8636");
+        assert_eq!(unknown_tool_recs[0].mcp_arguments["api_token"], "REDACTED");
+        assert_eq!(
+            unknown_tool_recs[0].mcp_arguments["content"],
+            "<17 bytes, omitted>"
+        );
+        assert!(!serde_json::to_string(&unknown_tool_recs[0])
+            .unwrap()
+            .contains("s3cret-863u2"));
+
+        // 8. Hidden tool (read-only server) still records the refused arguments.
         let ro_server = JiraiyaServer::with_tool_selection(&ToolSelection {
             read_only: true,
             ..ToolSelection::default()

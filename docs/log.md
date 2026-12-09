@@ -282,27 +282,30 @@ No secret material is written, on any code path:
   calls too) and scrubbed before writing:
   - Any key at any depth whose name looks secret-bearing (by the JSON body
     rules above or carrying a `token`, `secret`, `password`, `passwd`,
-    `apikey`, or qualified `*_key` segment such as `private_key` or
-    `signing_key`, while keeping Atlassian identifier keys such as `key`,
-    `space_key`, `property_key` and `*_file`/`*_path` paths) has its value
-    replaced with `REDACTED`. Every remaining key and string value gets the
+    `apikey`, `pat`, or qualified `*_key` segment such as `private_key`,
+    `API Key`, `api.key`, or `signing_key`, while keeping Atlassian
+    identifier keys such as `key`, `space_key`, `property_key` and
+    `*_file`/`*_path` paths not already matched by the JSON body rules) has
+    its value replaced with `REDACTED`. A `header` string applies the header
+    redaction rules above, and every remaining key and string value gets the
     URL redaction above.
   - Because `log_search` lets an MCP client read the log back, content-bearing
     arguments (`body`, `content`, `document`, `description`, `comment`,
     `find`, `replace`, `replacement`, `anchor_text`, `subject`, `message`,
-    `version_message`, `edits`, and top-level `value`) are omitted by default
-    and recorded as a size or shape summary (such as `<1420 bytes, omitted>`),
-    and write-payload maps (`fields` when an object, `custom_fields`,
-    `set_fields`, `add_fields`, `remove_fields`, `subtask_fields`,
-    `subtask_custom_fields`, `variables`) keep only their keys while omitting
-    their non-null values. Identifiers, flags, queries, counts and paths (such
-    as `key`, `id`, `jql`, `confirm`, `dry_run`, `expected_count`, `profile`,
-    `instance`, `content_path`, and read-side `fields` lists) are kept, with
-    strings cut to 512 bytes, arrays and objects cut to 50 entries, and
-    nesting past 6 levels omitted.
+    `version_message`, `edits`, and top-level `value`, in snake-, kebab-, or
+    camelCase) are omitted by default and recorded as a size or shape summary
+    (such as `<1420 bytes, omitted>`), and write-payload maps (`fields` when
+    an object, `custom_fields`, `set_fields`, `add_fields`, `remove_fields`,
+    `subtask_fields`, `subtask_custom_fields`, `variables`) keep only their
+    keys while omitting their non-null values. Identifiers, flags, queries,
+    counts and paths (such as `key`, `id`, `jql`, `confirm`, `dry_run`,
+    `expected_count`, `profile`, `instance`, `content_path`, and read-side
+    `fields` lists) are kept, with strings cut to 512 bytes, arrays and
+    objects cut to 50 entries, and nesting past 6 levels omitted.
   - With `JIRAIYA_LOG_BODIES=1`, content-bearing arguments and write-payload
-    map values are recorded too, still secret- and URL-redacted, with strings
-    cut to 64 KiB (and strings over 4 MiB summarised as too large to record).
+    map values are recorded too (lifting the default 50-entry and 6-level
+    bounds), still secret- and URL-redacted, with strings cut to 64 KiB (and
+    strings over 4 MiB summarised as too large to record).
 - The `error` of every record gets the URL redaction above for each URL it
   names. A failed request's error names the full request URL; it keeps the
   URL, with the values of secret-looking parameters replaced. The `error` of
@@ -323,7 +326,9 @@ by `, ` and sensitive values redacted (see [Redaction](#redaction)). Headers
 the HTTP library adds while sending, such as `content-length` and
 `accept-encoding`, are not in the record.
 
-`JIRAIYA_LOG_BODIES=1` records each request's body and its response's body:
+`JIRAIYA_LOG_BODIES=1` records each HTTP request's body, its response's body,
+and content-bearing MCP tool arguments (see [Redaction](#redaction) for MCP
+argument rules):
 
 - A text body (`text/*`, JSON, XML or form data, or a body with no type that
   is valid UTF-8) is recorded as text, with secret-looking values redacted,
