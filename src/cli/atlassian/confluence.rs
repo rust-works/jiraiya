@@ -532,6 +532,7 @@ mod tests {
                 overwrite_editor_draft: false,
                 force: false,
                 dry_run: false,
+                upload_images: false,
             }),
             instance: crate::cli::atlassian::InstanceArg::default(),
         };

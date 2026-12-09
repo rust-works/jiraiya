@@ -8,6 +8,7 @@ use clap::{Parser, Subcommand};
 
 use crate::atlassian::confluence_api::{ConfluenceApi, ContentRemoval, ATTACHMENTS_CLI};
 use crate::atlassian::confluence_types::{ConfluenceAttachment, ConfluenceAttachmentPage};
+use crate::atlassian::media_embed::confluence_jfm;
 use crate::atlassian::recheck::recheck_attachment_removal;
 use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::format::{print_listing, Cell, Column, Listing, OutputFormat, Table};
@@ -183,6 +184,9 @@ async fn run_upload(
         .hint_page_or_blog_post(uploaded, page_id, ATTACHMENTS_CLI)
         .await?;
     print_upload_confirmation(&attachment, page_id);
+    if let Some(jfm) = confluence_jfm(&attachment, page_id) {
+        safe_println!("  jfm: {}", terminal::line(&jfm));
+    }
     Ok(())
 }
 

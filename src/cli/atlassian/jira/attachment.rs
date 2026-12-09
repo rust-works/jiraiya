@@ -10,6 +10,7 @@ use clap::{Parser, Subcommand};
 
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_types::JiraAttachment;
+use crate::atlassian::media_embed::{describe_uploaded, EmbeddableAttachment};
 use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::format::{print_listing, Cell, Listing, OutputFormat, Table};
 use crate::cli::atlassian::helpers::create_client;
@@ -41,7 +42,7 @@ pub struct AttachmentCommand {
 pub enum AttachmentSubcommands {
     /// Lists an issue's attachments without downloading them (mirrors the `jira_attachment_list` MCP tool).
     List(ListCommand),
-    /// Uploads one or more files as attachments to an issue (mirrors the `jira_attachment_upload` MCP tool).
+    /// Uploads one or more files as attachments to an issue and prints the JFM image that embeds each (mirrors the `jira_attachment_upload` MCP tool).
     Upload(UploadCommand),
     /// Downloads all attachments (or filtered by pattern) (mirrors the `jira_attachment_download` MCP tool).
     Download(DownloadCommand),
@@ -125,19 +126,33 @@ impl UploadCommand {
     }
 }
 
-/// Uploads the given files to an issue and prints the created attachments.
+/// Uploads the given files to an issue and prints the created attachments,
+/// each with the JFM image that embeds it when its media ID could be read (a
+/// warning says when it could not).
 async fn run_upload(client: &AtlassianClient, key: &str, files: &[PathBuf]) -> Result<()> {
     let attachments = client.upload_attachments(key, files).await?;
-    safe_println!("Uploaded {} file(s) to {key}:", attachments.len());
-    for attachment in &attachments {
-        safe_println!(
-            "  {} (id={}, {})",
+    let described = describe_uploaded(client, attachments).await;
+    safe_println!("{}", format_upload_report(key, &described).trim_end());
+    Ok(())
+}
+
+/// The report [`run_upload`] prints: a line per attachment, and under it the
+/// `jfm:` image that embeds it, when known.
+fn format_upload_report(key: &str, uploaded: &[EmbeddableAttachment<JiraAttachment>]) -> String {
+    let mut report = format!("Uploaded {} file(s) to {key}:\n", uploaded.len());
+    for described in uploaded {
+        let attachment = &described.attachment;
+        report.push_str(&format!(
+            "  {} (id={}, {})\n",
             terminal::line(&attachment.filename),
             attachment.id,
             format_size(attachment.size)
-        );
+        ));
+        if let Some(jfm) = &described.jfm {
+            report.push_str(&format!("    jfm: {}\n", terminal::line(jfm)));
+        }
     }
-    Ok(())
+    report
 }
 
 /// Deletes an attachment by ID.
@@ -847,6 +862,37 @@ mod tests {
                 .unwrap();
         let result = run_upload(&client, "PROJ-1", &[file]).await;
         assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
+    fn format_upload_report_prints_jfm_when_known() {
+        let attachment = |id: &str| JiraAttachment {
+            id: id.to_string(),
+            filename: "shot.png".to_string(),
+            mime_type: "image/png".to_string(),
+            size: 5,
+            content_url: String::new(),
+        };
+        let uploaded = [
+            EmbeddableAttachment {
+                attachment: attachment("10001"),
+                media_id: Some("m-1".to_string()),
+                collection: Some(String::new()),
+                jfm: Some("![shot.png](){type=file id=m-1 collection=}".to_string()),
+            },
+            EmbeddableAttachment {
+                attachment: attachment("10002"),
+                media_id: None,
+                collection: None,
+                jfm: None,
+            },
+        ];
+        let report = format_upload_report("PROJ-1", &uploaded);
+        assert_eq!(
+            report,
+            "Uploaded 2 file(s) to PROJ-1:\n  shot.png (id=10001, 5 B)\n    jfm: \
+             ![shot.png](){type=file id=m-1 collection=}\n  shot.png (id=10002, 5 B)\n"
+        );
     }
 
     // ── DeleteCommand::execute_with_io (wiremock, injected IO) ────────

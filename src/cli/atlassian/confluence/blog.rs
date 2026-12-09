@@ -487,6 +487,7 @@ impl From<WriteBlogCommand> for WriteCommand {
             message: cmd.message,
             force: cmd.force,
             dry_run: cmd.dry_run,
+            upload_images: false,
         }
     }
 }

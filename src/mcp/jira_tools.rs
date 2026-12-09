@@ -55,6 +55,7 @@ use crate::atlassian::jira_types::{
     JiraVersionDateChange, JiraVersionEdit, JiraVersionRelease, JiraVisibilityChange, JiraWorklog,
     WorklogEstimate, WorklogEstimateMode, WorklogWrite, WorklogWriteOptions,
 };
+use crate::atlassian::media_embed::{describe_uploaded, EmbeddableAttachment};
 use crate::atlassian::request_url::{path_segment, query_value};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::jira::changelog::collect_changelogs;
@@ -183,8 +184,8 @@ pub struct AttachmentDeleteParams {
 struct UploadResult {
     /// Issue the files were attached to.
     key: String,
-    /// Metadata for each created attachment.
-    uploaded: Vec<JiraAttachment>,
+    /// Metadata for each created attachment, with what embeds it in JFM.
+    uploaded: Vec<EmbeddableAttachment<JiraAttachment>>,
 }
 
 /// Lists an issue's attachments (without downloading them) as YAML.
@@ -292,6 +293,10 @@ fn resolve_output_dir(requested: Option<&str>) -> Result<PathBuf> {
 /// Uploads the given files to an issue and returns YAML metadata for each
 /// created attachment. Each path is resolved with [`resolve_local_path`], so a
 /// file that cannot be read is reported by its absolute path.
+///
+/// Each attachment also gets its `media_id`, `collection` and a `jfm` image
+/// that embeds it ([`describe_uploaded`]); when the media ID cannot be read
+/// they are null and a warning says so, and the upload still succeeds.
 pub(crate) async fn attachment_upload_yaml(
     client: &AtlassianClient,
     key: &str,
@@ -302,6 +307,7 @@ pub(crate) async fn attachment_upload_yaml(
         .map(|path| resolve_local_path(path, "file_paths"))
         .collect::<Result<Vec<PathBuf>>>()?;
     let uploaded = client.upload_attachments(key, &files).await?;
+    let uploaded = describe_uploaded(client, uploaded).await;
     let result = UploadResult {
         key: key.to_string(),
         uploaded,
@@ -3261,7 +3267,14 @@ impl JiraiyaServer {
                        working directory. Each is streamed from disk and rides a single \
                        multipart request. Returns YAML \
                        metadata (id, filename, mime_type, size, content_url) for each created \
-                       attachment. Mirrors `jiraiya jira attachment upload`.",
+                       attachment, with its `media_id`, `collection` (empty for Jira) and `jfm`, \
+                       the JFM image that embeds it (e.g. \
+                       `![shot.png](){type=file id=<media_id> collection=}`), to paste into a \
+                       comment or description. When the media ID cannot be read they are null \
+                       and a warning says so; the upload still succeeded, and \
+                       `![alt](attachment:<id>)` embeds it in `jira_comment`, \
+                       `jira_comment_edit` or `jira_write`. Mirrors `jiraiya jira attachment \
+                       upload`.",
         annotations(
             title = "Upload Jira attachments",
             read_only_hint = false,
@@ -6043,6 +6056,89 @@ mod tests {
         assert!(yaml.contains("key: PROJ-1"));
         assert!(yaml.contains("log.txt"));
         assert!(yaml.contains("10001"));
+    }
+
+    #[tokio::test]
+    async fn attachment_upload_yaml_adds_media_id_collection_and_jfm() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/PROJ-1/attachments"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"id": "10001", "filename": "shot.png", "mimeType": "image/png", "size": 5, "content": "https://example.com/10001"}
+            ])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/attachment/content/10001"))
+            .respond_with(ResponseTemplate::new(303).insert_header(
+                "Location",
+                "https://api.media.atlassian.com/file/0f6c2a1e-1111-2222-3333-444455556666/binary?token=t&collection=",
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("shot.png");
+        fs::write(&file, b"hello").unwrap();
+
+        let client = mock_client(&server.uri());
+        let (yaml, warnings) = crate::atlassian::warnings::collect(attachment_upload_yaml(
+            &client,
+            "PROJ-1",
+            &[file.to_string_lossy().into_owned()],
+        ))
+        .await;
+        let yaml = yaml.unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(yaml.contains("filename: shot.png"), "{yaml}");
+        assert!(
+            yaml.contains("media_id: 0f6c2a1e-1111-2222-3333-444455556666"),
+            "{yaml}"
+        );
+        assert!(yaml.contains("collection: ''"), "{yaml}");
+        assert!(
+            yaml.contains(
+                "jfm: '![shot.png](){type=file id=0f6c2a1e-1111-2222-3333-444455556666 collection=}'"
+            ),
+            "{yaml}"
+        );
+        assert!(!yaml.contains("token=t"), "{yaml}");
+    }
+
+    #[tokio::test]
+    async fn attachment_upload_yaml_media_lookup_failure_still_succeeds() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/PROJ-1/attachments"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"id": "10001", "filename": "shot.png", "mimeType": "image/png", "size": 5, "content": "https://example.com/10001"}
+            ])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/attachment/content/10001"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("bytes"))
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("shot.png");
+        fs::write(&file, b"hello").unwrap();
+
+        let client = mock_client(&server.uri());
+        let (yaml, warnings) = crate::atlassian::warnings::collect(attachment_upload_yaml(
+            &client,
+            "PROJ-1",
+            &[file.to_string_lossy().into_owned()],
+        ))
+        .await;
+        let yaml = yaml.unwrap();
+        assert!(yaml.contains("id: '10001'"), "{yaml}");
+        assert!(yaml.contains("media_id: null"), "{yaml}");
+        assert!(yaml.contains("jfm: null"), "{yaml}");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("attachment:10001"), "{warnings:?}");
     }
 
     #[tokio::test]

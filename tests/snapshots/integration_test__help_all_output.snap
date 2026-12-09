@@ -1,6 +1,5 @@
 ---
 source: tests/integration_test.rs
-assertion_line: 19
 expression: help_output
 ---
 jiraiya - CLI and MCP server for Jira and Confluence, reading and writing them as JFM markdown.
@@ -862,6 +861,7 @@ Options:
       --blog             The ID is a blog post's
       --format <FORMAT>  Input format [default: jfm] [possible values: jfm, adf]
       --unlink-media     Posts a body holding media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which Confluence stores as `UNKNOWN_ATTACHMENT`, a broken reference. Without it such a comment is refused
+      --upload-images    Uploads the images a local path names in the JFM body (e.g. `![shot](img/shot.png)`, relative to the input file's directory) as attachments and embeds them, reusing an attachment of the same name and size. Without it local image paths are sent as they are; `![alt](attachment:<id or filename>)` is embedded either way
   -h, --help             Print help (see more with '--help')
 
 
@@ -883,6 +883,7 @@ Options:
       --anchor-text <ANCHOR_TEXT>  Exact text on the page or blog post that the comment should anchor to
       --match-index <MATCH_INDEX>  1-based occurrence to anchor to when `--anchor-text` appears more than once on the page or blog post, not counting code blocks, which cannot hold comments. Required for ambiguous anchors; rejected if out of range
       --unlink-media               Posts a body holding media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which Confluence stores as `UNKNOWN_ATTACHMENT`, a broken reference. Without it such a comment is refused
+      --upload-images              Uploads the images a local path names in the JFM body (e.g. `![shot](img/shot.png)`, relative to the input file's directory) as attachments and embeds them, reusing an attachment of the same name and size. Without it local image paths are sent as they are; `![alt](attachment:<id or filename>)` is embedded either way
   -h, --help                       Print help (see more with '--help')
 
 
@@ -939,6 +940,8 @@ Options:
       --format <FORMAT>             Input format [default: jfm] [possible values: jfm, adf]
       --expected-version <VERSION>  The `version` the new body was written from (from `comment list -o yaml`). The edit fails if the comment has changed since
       --unlink-media                Edits with a body holding media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which Confluence stores as `UNKNOWN_ATTACHMENT`, unlinking them. Without it such an edit is refused
+      --page-id <PAGE_ID>           ID of the page (or blog post) the comment is on. Needed only to embed images (`attachment:` references or `--upload-images`), which resolve against that page's attachments
+      --upload-images               Uploads the images a local path names in the JFM body (e.g. `![shot](img/shot.png)`, relative to the input file's directory) as attachments and embeds them, reusing an attachment of the same name and size. Without it local image paths are sent as they are; `![alt](attachment:<id or filename>)` is embedded either way
   -h, --help                        Print help (see more with '--help')
 
 
@@ -2735,7 +2738,8 @@ Options:
       --overwrite-editor-draft  Writes even though the page's draft in the Confluence editor differs from the page, discarding unpublished changes it may hold. Without it such a write is refused
       --message <TEXT>          A message to store with the new version, which `confluence history` shows. A write with a message is sent even when the document has the page's own title and body, except to a draft, which keeps no message
       --force                   Skips the confirmation prompt
-      --dry-run                 Shows what would change without writing. Reads the page to compare it with the document
+      --dry-run                 Shows what would change without writing. Reads the page to compare it with the document. With `--upload-images` nothing is uploaded
+      --upload-images           Uploads the images a local path names in the JFM body (e.g. `![shot](img/shot.png)`, relative to the input file's directory) as attachments and embeds them, reusing an attachment of the same name and size. Without it local image paths are sent as they are; `![alt](attachment:<id or filename>)` is embedded either way
   -h, --help                    Print help (see more with '--help')
 
 
@@ -2890,7 +2894,7 @@ Usage: attachment <COMMAND>
 
 Commands:
   list      Lists an issue's attachments without downloading them (mirrors the `jira_attachment_list` MCP tool)
-  upload    Uploads one or more files as attachments to an issue (mirrors the `jira_attachment_upload` MCP tool)
+  upload    Uploads one or more files as attachments to an issue and prints the JFM image that embeds each (mirrors the `jira_attachment_upload` MCP tool)
   download  Downloads all attachments (or filtered by pattern) (mirrors the `jira_attachment_download` MCP tool)
   images    Downloads only image attachments (mirrors the `jira_attachment_images` MCP tool)
   delete    Deletes an attachment by ID (mirrors the `jira_attachment_delete` MCP tool)
@@ -2970,9 +2974,9 @@ Options:
 
 ================================================================================
 
-jiraiya jira attachment upload - Uploads one or more files as attachments to an issue (mirrors the `jira_attachment_upload` MCP tool)
+jiraiya jira attachment upload - Uploads one or more files as attachments to an issue and prints the JFM image that embeds each (mirrors the `jira_attachment_upload` MCP tool)
 
-Uploads one or more files as attachments to an issue (mirrors the `jira_attachment_upload` MCP tool)
+Uploads one or more files as attachments to an issue and prints the JFM image that embeds each (mirrors the `jira_attachment_upload` MCP tool)
 
 Usage: upload <KEY> <FILES>...
 
@@ -3453,6 +3457,8 @@ Options:
           Adds an internal comment, not shown to customers, to a Jira Service Management request. The body must be plain text
       --dry-run
           Prints the request that would add the comment without sending it. Reads the issue's project type, and warns as the command would
+      --upload-images
+          Uploads the images a local path names in the JFM body (e.g. `![shot](img/shot.png)`, relative to the input file's directory) as attachments and embeds them, reusing an attachment of the same name and size. Without it local image paths are sent as they are; `![alt](attachment:<id or filename>)` is embedded either way
   -h, --help
           Print help (see more with '--help')
 
@@ -3499,6 +3505,8 @@ Options:
           Group ID, instead of a name (Atlassian prefers IDs for groups). Pair with `--visibility-type group`
       --clear-visibility
           Removes the comment's restriction, so everyone who can see the issue can see it. Conflicts with `--visibility-type`
+      --upload-images
+          Uploads the images a local path names in the JFM body (e.g. `![shot](img/shot.png)`, relative to the input file's directory) as attachments and embeds them, reusing an attachment of the same name and size. Without it local image paths are sent as they are; `![alt](attachment:<id or filename>)` is embedded either way
   -h, --help
           Print help (see more with '--help')
 
@@ -6030,7 +6038,8 @@ Options:
       --reporter <ACCOUNT_ID>   Sets the reporter `accountId`. The empty string `""` clears it where the project allows an issue without one; there is no automatic reporter
       --set-field <NAME=VALUE>  Set a custom field inline: `--set-field "NAME=VALUE"`. Can be used multiple times. VALUE is text, read by the field's type: a number field takes a number, rich-text fields take JFM markdown, and array fields (labels, components, versions) take comma-separated values (`Labels=a,b,c`) or a list (`Labels=[a, b]`), and a user-valued custom field takes an account ID (a list of them for a multi-user field), never a display name. A version picker takes a version's name or ID, and a components or versions list one for each value (sent as `{"id": ...}`); a name its edit screen does not list is refused, unless it is an archived version the issue holds in Fix versions or Affects versions. So is an unlisted numeric ID the project does not have, and an archived version added to either field (Jira keeps one the list leaves out, which is warned of). Time tracking takes a mapping (`{originalEstimate: 2h, remainingEstimate: 1h}`), cascading selects take a parent option or `{value: Parent, child: Child}` (or IDs), and the Sprint field takes a positive numeric sprint ID. An empty VALUE clears the field. Overrides values from the frontmatter `custom_fields:` map for the same name. Setting the description this way needs `--no-content` (or no FILE), since a document's body is the description; it is sent only when it differs from the issue's
       --force                   Skips the confirmation prompt
-      --dry-run                 Shows what would change without writing. With a document or a raw ADF body, reads the issue to compare it; with `--set-field`, reads its edit screen to check the values, a new parent is read and refused when it does not exist or cannot hold the issue, and the issue is read to compare a description set that way, or to check the archived versions of Fix versions or Affects versions. Otherwise no API calls are made
+      --dry-run                 Shows what would change without writing. With a document or a raw ADF body, reads the issue to compare it; with `--set-field`, reads its edit screen to check the values, a new parent is read and refused when it does not exist or cannot hold the issue, and the issue is read to compare a description set that way, or to check the archived versions of Fix versions or Affects versions. Otherwise no API calls are made. With `--upload-images` nothing is uploaded
+      --upload-images           Uploads the images a local path names in the JFM body (e.g. `![shot](img/shot.png)`, relative to the input file's directory) as attachments and embeds them, reusing an attachment of the same name and size. Without it local image paths are sent as they are; `![alt](attachment:<id or filename>)` is embedded either way
   -h, --help                    Print help (see more with '--help')
 
 

@@ -56,6 +56,7 @@ use crate::atlassian::jira_types::{
 use crate::atlassian::jira_write::{
     compare_description_field, plan_document_fields, DescriptionEffect, FieldPlan, JiraDocument,
 };
+use crate::atlassian::media_embed::{embed_body, has_embeddable_images, JiraAttachmentStore};
 use crate::atlassian::request_url::path_segment;
 use crate::atlassian::section_view::{section_document, section_document_for, JiraSectionTarget};
 use crate::atlassian::transition_fields::resolve_transition_fields;
@@ -71,6 +72,7 @@ use super::catalogue_cache::CatalogueCache;
 use super::content_input::{name_blank_comment_file, require_content_input, resolve_content_input};
 use super::dry_run::{dry_run_delete_yaml, dry_run_outcome_yaml, dry_run_request_yaml};
 use super::error::tool_error;
+use super::local_path::resolve_local_path;
 use super::output_file::{prepare_output_file, OutputFile};
 use super::patch_tools::{SectionReadParams, SECTION_NOT_ADF};
 use super::server::JiraiyaServer;
@@ -353,6 +355,15 @@ pub struct JiraWriteParams {
     /// body) without updating the issue. Defaults to `false`.
     #[serde(default)]
     pub dry_run: bool,
+    /// Uploads the images a local path names in the JFM body (e.g.
+    /// `![shot](img/shot.png)`, relative to the `content_path` file's directory)
+    /// as attachments of the issue and embeds them, reusing an attachment of
+    /// the same name and size. Without it, local image paths are sent as they
+    /// are; `![alt](attachment:<id or filename>)` is embedded either way.
+    /// Defaults to `false`. A dry run
+    /// uploads nothing.
+    #[serde(default)]
+    pub upload_images: bool,
 }
 
 /// Parameters for the `jira_edit` tool.
@@ -518,6 +529,15 @@ pub struct JiraCommentParams {
     /// returns the raw ADF JSON as `body_adf`.
     #[serde(default)]
     pub format: Option<String>,
+    /// Uploads the images a local path names in the JFM body (e.g.
+    /// `![shot](img/shot.png)`, relative to the `body_path` file's directory)
+    /// as attachments of the issue and embeds them, reusing an attachment of
+    /// the same name and size. Without it, local image paths are sent as they
+    /// are; `![alt](attachment:<id or filename>)` is embedded either way.
+    /// Defaults to `false`. `action = "add"` only;
+    /// a dry run uploads nothing.
+    #[serde(default)]
+    pub upload_images: bool,
 }
 
 /// A visibility restriction, as the `jira_comment` (add),
@@ -657,6 +677,14 @@ pub struct JiraCommentEditParams {
     /// issue can read it. Not with `visibility`.
     #[serde(default)]
     pub clear_visibility: bool,
+    /// Uploads the images a local path names in the JFM body (e.g.
+    /// `![shot](img/shot.png)`, relative to the `body_path` file's directory)
+    /// as attachments of the issue and embeds them, reusing an attachment of
+    /// the same name and size. Without it, local image paths are sent as they
+    /// are; `![alt](attachment:<id or filename>)` is embedded either way.
+    /// Defaults to `false`.
+    #[serde(default)]
+    pub upload_images: bool,
 }
 
 /// Parameters for the `jira_comment_delete` tool.
@@ -728,6 +756,36 @@ pub struct JiraUserGetParams {
     /// (e.g. `557058:00ce7e71-9edc-47da-a0c6-f796533ae2cd`), or on Jira
     /// Server/Data Center user names.
     pub account_ids: Vec<String>,
+}
+
+// ── image embedding ───────────────────────────────────────────────────────
+
+/// Embeds the `attachment:` references (and, with `upload_images`, the local
+/// images) of the JFM `body` bound for issue `key` ([`embed_body`]).
+///
+/// `body_path` is the value of the `param` parameter the body was read from,
+/// if any: relative image paths resolve against its directory.
+async fn embed_issue_images(
+    client: &AtlassianClient,
+    key: &str,
+    body: Option<String>,
+    (param, body_path): (&str, Option<&str>),
+    upload_images: bool,
+    dry_run: bool,
+) -> Result<Option<String>> {
+    let Some(body) = body else {
+        return Ok(None);
+    };
+    if !has_embeddable_images(&body, upload_images) {
+        return Ok(Some(body));
+    }
+    let body_path = body_path
+        .map(|path| resolve_local_path(path, param))
+        .transpose()?;
+    let store = JiraAttachmentStore::new(client, key);
+    embed_body(&store, body, body_path.as_deref(), upload_images, dry_run)
+        .await
+        .map(Some)
 }
 
 // ── format helpers ─────────────────────────────────────────────────────────
@@ -2396,7 +2454,11 @@ impl JiraiyaServer {
                        default, or raw ADF JSON when `format = \"adf\"`); omit it to leave the \
                        description unchanged. Supply the description as `content` (inline) OR \
                        `content_path` (a filesystem path the server reads) — not both; prefer the \
-                       path form when the body is already on disk. JFM is GitHub-style markdown — \
+                       path form when the body is already on disk. In JFM content, \
+                       `![alt](attachment:<id or filename>)` embeds an attachment of the issue as \
+                       an image, and `upload_images: true` uploads and embeds images given by a \
+                       local path (relative to `content_path`'s directory; not in a dry run), as \
+                       for `jira_comment`. JFM is GitHub-style markdown — \
                        see resource `jiraiya://specs/jfm` for syntax. Whatever its form, `content` is \
                        compared with the issue's description and sent only when it differs in \
                        content, as is a `description` in `fields`; when that leaves nothing to \
@@ -2452,6 +2514,19 @@ impl JiraiyaServer {
         )
         .map_err(tool_error)?;
         let (client, _instance_url) = create_client().map_err(tool_error)?;
+        let content = match format {
+            ReadFormat::Jfm => embed_issue_images(
+                &client,
+                &params.key,
+                content,
+                ("content_path", params.content_path.as_deref()),
+                params.upload_images,
+                params.dry_run,
+            )
+            .await
+            .map_err(tool_error)?,
+            ReadFormat::Adf => content,
+        };
         let text = run_jira_write(
             &client,
             &self.catalogue_cache,
@@ -2679,6 +2754,11 @@ impl JiraiyaServer {
                        `jiraiya://specs/jfm`). Supply the body as `body` (inline) OR `body_path` \
                        (a filesystem path the server reads) — not both. A blank body (no \
                        content, or only empty paragraphs and whitespace) is refused before anything is sent. \
+                       `![alt](attachment:<id or filename>)` in the body embeds an attachment of \
+                       the issue as an image (the newest when a filename matches several; an \
+                       unknown one fails before anything is sent); with `upload_images: true` an \
+                       image given by a local path (relative to `body_path`'s directory) is \
+                       uploaded and embedded, reusing an attachment of the same name and size. \
                        With `add`, optional \
                        `visibility = {type: \"group\"|\"role\", value: <name>}` (or \
                        `identifier: <group id>` instead of `value`) restricts the new comment to \
@@ -2712,6 +2792,21 @@ impl JiraiyaServer {
             resolve_content_input(params.body.as_deref(), params.body_path.as_deref(), "body")
                 .map_err(tool_error)?;
         let (client, _instance_url) = create_client().map_err(tool_error)?;
+        // An internal comment is plain text, so it embeds nothing.
+        let body = if params.action == "add" && !params.internal {
+            embed_issue_images(
+                &client,
+                &params.key,
+                body,
+                ("body_path", params.body_path.as_deref()),
+                params.upload_images,
+                params.dry_run,
+            )
+            .await
+            .map_err(tool_error)?
+        } else {
+            body
+        };
         let text = run_jira_comment(
             &client,
             &params.key,
@@ -2791,7 +2886,9 @@ impl JiraiyaServer {
                        `jira_comment_patch`. `body` is JFM markdown (see \
                        resource `jiraiya://specs/jfm`) and replaces the current comment text; \
                        supply it as `body` (inline) OR `body_path` (a filesystem path the server \
-                       reads) — not both. \
+                       reads) — not both. `![alt](attachment:<id or filename>)` embeds an \
+                       attachment of the issue as an image, and `upload_images: true` uploads and \
+                       embeds images given by a local path, as for `jira_comment`. \
                        A blank body (no content, or only empty \
                        paragraphs and whitespace) is refused before anything is sent. \
                        Optional \
@@ -2820,6 +2917,17 @@ impl JiraiyaServer {
             require_content_input(params.body.as_deref(), params.body_path.as_deref(), "body")
                 .map_err(tool_error)?;
         let (client, _instance_url) = create_client().map_err(tool_error)?;
+        let body = embed_issue_images(
+            &client,
+            &params.key,
+            Some(body),
+            ("body_path", params.body_path.as_deref()),
+            params.upload_images,
+            false,
+        )
+        .await
+        .map_err(tool_error)?
+        .unwrap_or_default();
         let text = run_jira_comment_edit(
             &client,
             &params.key,
@@ -9160,6 +9268,7 @@ mod tests {
                 body_path: Some(path.to_str().unwrap().to_string()),
                 visibility: None,
                 clear_visibility: false,
+                upload_images: false,
             }))
             .await
             .unwrap();
@@ -9239,6 +9348,7 @@ mod tests {
                 body_path: None,
                 visibility: None,
                 clear_visibility: false,
+                upload_images: false,
             }))
             .await
             .unwrap_err();
@@ -9396,6 +9506,229 @@ mod tests {
         .unwrap();
         let result = JiraiyaServer::new()
             .jira_comment(Parameters(params))
+            .await
+            .unwrap();
+        assert!(!result.is_error.unwrap_or(false));
+    }
+
+    const EMBED_MEDIA_ID: &str = "0f6c2a1e-1111-2222-3333-444455556666";
+
+    /// Lists `shot.png` (attachment 246725) on PROJ-1 and redirects its
+    /// content to [`EMBED_MEDIA_ID`].
+    async fn mount_embeddable_attachment(server: &MockServer) {
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1"))
+            .and(wiremock::matchers::query_param("fields", "attachment"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "fields": {"attachment": [
+                    {"id": "246725", "filename": "shot.png", "mimeType": "image/png", "size": 3, "content": "https://x/246725"}
+                ]}
+            })))
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/attachment/content/246725"))
+            .respond_with(ResponseTemplate::new(303).insert_header(
+                "Location",
+                format!(
+                    "https://api.media.atlassian.com/file/{EMBED_MEDIA_ID}/binary?token=t&collection="
+                )
+                .as_str(),
+            ))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn jira_comment_add_embeds_an_attachment_reference() {
+        let _lock = env_lock();
+        let server = MockServer::start().await;
+        mount_project_type(&server, "PROJ-1", "software").await;
+        mount_embeddable_attachment(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/PROJ-1/comment"))
+            .and(wiremock::matchers::body_string_contains(EMBED_MEDIA_ID))
+            .and(wiremock::matchers::body_string_contains("mediaSingle"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": "1"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let _env = EnvGuard::set(&server.uri());
+
+        let params: JiraCommentParams = serde_json::from_value(serde_json::json!({
+            "key": "PROJ-1",
+            "action": "add",
+            "body": "![Step 1](attachment:shot.png)\n\nTest result above.\n"
+        }))
+        .unwrap();
+        let result = JiraiyaServer::new()
+            .jira_comment(Parameters(params))
+            .await
+            .unwrap();
+        assert!(!result.is_error.unwrap_or(false));
+    }
+
+    #[tokio::test]
+    async fn jira_comment_add_with_an_unknown_attachment_posts_nothing() {
+        let _lock = env_lock();
+        let server = MockServer::start().await;
+        mount_project_type(&server, "PROJ-1", "software").await;
+        mount_embeddable_attachment(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/PROJ-1/comment"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": "1"})))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let _env = EnvGuard::set(&server.uri());
+
+        let params: JiraCommentParams = serde_json::from_value(serde_json::json!({
+            "key": "PROJ-1",
+            "action": "add",
+            "body": "![x](attachment:missing.png)"
+        }))
+        .unwrap();
+        let error = JiraiyaServer::new()
+            .jira_comment(Parameters(params))
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .message
+                .contains("Unknown attachment `attachment:missing.png`"),
+            "{error:?}"
+        );
+        assert!(error.message.contains("shot.png"), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn jira_comment_add_uploads_local_images_from_the_body_files_directory() {
+        let _lock = env_lock();
+        let server = MockServer::start().await;
+        mount_project_type(&server, "PROJ-1", "software").await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1"))
+            .and(wiremock::matchers::query_param("fields", "attachment"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"fields": {"attachment": []}})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/PROJ-1/attachments"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"id": "300", "filename": "shot.png", "mimeType": "image/png", "size": 3, "content": "https://x/300"}
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/attachment/content/300"))
+            .respond_with(
+                ResponseTemplate::new(303).insert_header(
+                    "Location",
+                    format!("https://api.media.atlassian.com/file/{EMBED_MEDIA_ID}/binary?token=t")
+                        .as_str(),
+                ),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/PROJ-1/comment"))
+            .and(wiremock::matchers::body_string_contains(EMBED_MEDIA_ID))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": "1"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let _env = EnvGuard::set(&server.uri());
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("img")).unwrap();
+        std::fs::write(dir.path().join("img").join("shot.png"), b"png").unwrap();
+        let body_path = dir.path().join("comment.md");
+        std::fs::write(
+            &body_path,
+            "![Step 1](img/shot.png)\n\nTest result above.\n",
+        )
+        .unwrap();
+
+        let params: JiraCommentParams = serde_json::from_value(serde_json::json!({
+            "key": "PROJ-1",
+            "action": "add",
+            "body_path": body_path.to_str().unwrap(),
+            "upload_images": true
+        }))
+        .unwrap();
+        let result = JiraiyaServer::new()
+            .jira_comment(Parameters(params))
+            .await
+            .unwrap();
+        assert!(!result.is_error.unwrap_or(false));
+    }
+
+    #[tokio::test]
+    async fn jira_comment_add_without_upload_images_uploads_nothing() {
+        let _lock = env_lock();
+        let server = MockServer::start().await;
+        mount_project_type(&server, "PROJ-1", "software").await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/PROJ-1/attachments"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .expect(0)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/PROJ-1/comment"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": "1"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let _env = EnvGuard::set(&server.uri());
+
+        let params: JiraCommentParams = serde_json::from_value(serde_json::json!({
+            "key": "PROJ-1",
+            "action": "add",
+            "body": "See ![shot](https://example.com/shot.png) here."
+        }))
+        .unwrap();
+        let result = JiraiyaServer::new()
+            .jira_comment(Parameters(params))
+            .await
+            .unwrap();
+        assert!(!result.is_error.unwrap_or(false));
+    }
+
+    #[tokio::test]
+    async fn jira_comment_edit_embeds_an_attachment_reference() {
+        let _lock = env_lock();
+        let server = MockServer::start().await;
+        mount_embeddable_attachment(&server).await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/PROJ-1/comment/100"))
+            .and(wiremock::matchers::body_string_contains(EMBED_MEDIA_ID))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "100",
+                "author": {"displayName": "Me"},
+                "created": "2026-04-01T10:00:00.000+0000",
+                "updated": "2026-05-10T12:00:00.000+0000",
+                "body": null
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let _env = EnvGuard::set(&server.uri());
+
+        let result = JiraiyaServer::new()
+            .jira_comment_edit(Parameters(JiraCommentEditParams {
+                key: "PROJ-1".to_string(),
+                comment_id: "100".to_string(),
+                body: Some("Now with ![shot](attachment:246725)".to_string()),
+                body_path: None,
+                visibility: None,
+                clear_visibility: false,
+                upload_images: false,
+            }))
             .await
             .unwrap();
         assert!(!result.is_error.unwrap_or(false));
