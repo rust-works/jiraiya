@@ -51,6 +51,7 @@ fn main() {
     request_log::record_invocation(InvocationOutcome {
         command,
         command_line: argv,
+        mcp_arguments: std::collections::BTreeMap::new(),
         exit_code,
         error,
         duration: start.elapsed(),
