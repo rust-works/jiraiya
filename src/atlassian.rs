@@ -82,6 +82,7 @@ pub mod jira_workflow_screen;
 pub mod jira_write;
 pub mod jql_check;
 pub mod jql_reference;
+pub mod media_embed;
 pub mod oauth;
 pub mod pasted_url;
 pub(crate) mod query_literal;

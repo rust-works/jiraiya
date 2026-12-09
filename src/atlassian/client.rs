@@ -71,7 +71,8 @@ use crate::atlassian::jira_types::{
     CONFLUENCE_DEFAULT_APPLICATION_NAME, CONFLUENCE_DEFAULT_RELATIONSHIP, TEXTAREA_CUSTOM_TYPE,
 };
 use crate::atlassian::jira_types::{JiraProfileTimeZone, WorklogWrite, WorklogWriteOptions};
-use crate::atlassian::oauth::transport::{OAuthResponse, OAuthTransport};
+use crate::atlassian::media_embed::{parse_media_location, MediaRef};
+use crate::atlassian::oauth::transport::{OAuthResponse, OAuthTransport, Redirects};
 use crate::atlassian::query_literal::cql_literal;
 use crate::atlassian::request_url::{
     confluence_next_url, list_items, path_segment, query_list, query_value,
@@ -547,6 +548,9 @@ fn is_adf_document_value(value: &serde_json::Value) -> bool {
 /// one is sent any other way.
 pub struct AtlassianClient {
     client: Client,
+    /// The same, but one that never follows a redirect, for a request that
+    /// only reads where a redirect points ([`Redirects::Keep`]).
+    unfollowed: Client,
     instance_url: String,
     /// The `Authorization` header of an API token or a personal access token.
     /// Not sent under OAuth, whose token is attached per request by `oauth`.
@@ -12380,6 +12384,119 @@ mod tests {
         assert!(err.to_string().contains("404"));
     }
 
+    /// Mounts the attachment-content route of attachment 10001 on `server`.
+    async fn mount_attachment_content(
+        server: &wiremock::MockServer,
+        response: wiremock::ResponseTemplate,
+    ) {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/attachment/content/10001",
+            ))
+            .respond_with(response)
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn get_attachment_media_ref_reads_the_redirect_without_following_it() {
+        let server = wiremock::MockServer::start().await;
+        let media = wiremock::MockServer::start().await;
+        let location = format!(
+            "{}/file/0f6c2a1e-1111-2222-3333-444455556666/binary?token=secret-token&client=c1&collection=&max-age=2592000",
+            media.uri()
+        );
+        mount_attachment_content(
+            &server,
+            wiremock::ResponseTemplate::new(303).insert_header("location", location.as_str()),
+        )
+        .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let media_ref = client.get_attachment_media_ref("10001").await.unwrap();
+
+        assert_eq!(media_ref.media_id, "0f6c2a1e-1111-2222-3333-444455556666");
+        assert_eq!(media_ref.collection, "");
+        assert!(
+            media.received_requests().await.unwrap().is_empty(),
+            "the media file was downloaded"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_attachment_media_ref_refuses_content_served_directly() {
+        let server = wiremock::MockServer::start().await;
+        mount_attachment_content(
+            &server,
+            wiremock::ResponseTemplate::new(200).set_body_string("bytes"),
+        )
+        .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let err = client.get_attachment_media_ref("10001").await.unwrap_err();
+        assert!(err.to_string().contains("no media ID"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn get_attachment_media_ref_api_error() {
+        let server = wiremock::MockServer::start().await;
+        mount_attachment_content(
+            &server,
+            wiremock::ResponseTemplate::new(404).set_body_string("Not Found"),
+        )
+        .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let err = client.get_attachment_media_ref("10001").await.unwrap_err();
+        assert!(format!("{err:#}").contains("404"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn get_attachment_media_ref_needs_a_location() {
+        let server = wiremock::MockServer::start().await;
+        mount_attachment_content(&server, wiremock::ResponseTemplate::new(302)).await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let err = client.get_attachment_media_ref("10001").await.unwrap_err();
+        assert!(err.to_string().contains("without a `Location`"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn get_attachment_media_ref_never_shows_the_location() {
+        let server = wiremock::MockServer::start().await;
+        mount_attachment_content(
+            &server,
+            wiremock::ResponseTemplate::new(302).insert_header(
+                "location",
+                "https://media.example/nofile?token=secret-token",
+            ),
+        )
+        .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let err = client.get_attachment_media_ref("10001").await.unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("attachment 10001"), "{message}");
+        assert!(!message.contains("secret-token"), "{message}");
+        assert!(!message.contains("media.example"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn get_attachment_media_ref_is_refused_on_server_dc_without_a_request() {
+        let server = wiremock::MockServer::start().await;
+        let client = AtlassianClient::with_auth(
+            &server.uri(),
+            &AtlassianAuth::Bearer {
+                token: "pat".into(),
+            },
+        )
+        .unwrap();
+        let err = client.get_attachment_media_ref("10001").await.unwrap_err();
+        assert!(err.to_string().contains("Server/Data Center"), "{err:#}");
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn upload_attachments_success() {
         let server = wiremock::MockServer::start().await;
@@ -15917,6 +16034,7 @@ impl AtlassianClient {
         // An OAuth client follows redirects itself, to keep the token off any
         // host but the gateway.
         let client = http_client(!matches!(auth, AtlassianAuth::OAuth(_)))?;
+        let unfollowed = http_client(false)?;
         let header = match auth {
             AtlassianAuth::Basic { email, api_token } => {
                 let encoded = base64::engine::general_purpose::STANDARD
@@ -15943,6 +16061,7 @@ impl AtlassianClient {
         auth_header.set_sensitive(true);
         Ok(Self {
             client,
+            unfollowed,
             instance_url,
             auth_header,
             oauth,
@@ -16032,19 +16151,25 @@ impl AtlassianClient {
     }
 
     /// A request for `url` carrying the Basic or Bearer credentials.
-    fn request(&self, method: Method, url: &str) -> RequestBuilder {
-        self.request_with(method, url, Some(&self.auth_header))
+    fn request(&self, method: Method, url: &str, redirects: Redirects) -> RequestBuilder {
+        self.request_with(method, url, Some(&self.auth_header), redirects)
     }
 
     /// A request for `url` carrying `authorization`, if any: the one place the
-    /// HTTP client is used.
+    /// HTTP client is used. With [`Redirects::Keep`] a redirect is returned
+    /// as it is instead of followed.
     fn request_with(
         &self,
         method: Method,
         url: &str,
         authorization: Option<&HeaderValue>,
+        redirects: Redirects,
     ) -> RequestBuilder {
-        let request = self.client.request(method, url);
+        let http = match redirects {
+            Redirects::Follow => &self.client,
+            Redirects::Keep => &self.unfollowed,
+        };
+        let request = http.request(method, url);
         match authorization {
             Some(value) => request.header("Authorization", value),
             None => request,
@@ -16076,6 +16201,25 @@ impl AtlassianClient {
         B: Fn(RequestBuilder) -> Fut + Send + Sync,
         Fut: Future<Output = Result<RequestBuilder>> + Send,
     {
+        self.send_via_with(method, url, label, Redirects::Follow, check, build)
+            .await
+    }
+
+    /// [`Self::send_via`], following a redirect only when `redirects` says so.
+    async fn send_via_with<C, B, Fut>(
+        &self,
+        method: Method,
+        url: &str,
+        label: &str,
+        redirects: Redirects,
+        check: C,
+        build: B,
+    ) -> Result<reqwest::Response>
+    where
+        C: Fn() -> Result<()> + Send + Sync,
+        B: Fn(RequestBuilder) -> Fut + Send + Sync,
+        Fut: Future<Output = Result<RequestBuilder>> + Send,
+    {
         // Every operation a test sends must be in the OAuth scope table.
         #[cfg(test)]
         crate::atlassian::oauth::scopes::require_listed(method.as_str(), url);
@@ -16085,7 +16229,7 @@ impl AtlassianClient {
         let Some(oauth) = &self.oauth else {
             check()?;
             return send_with_retry_rebuilt(
-                move || build(self.request(method_ref.clone(), url)),
+                move || build(self.request(method_ref.clone(), url, redirects)),
                 Self::log_capture(),
                 |attempt| self.log_request(method_ref.as_str(), url, attempt),
             )
@@ -16094,8 +16238,11 @@ impl AtlassianClient {
         };
         // Boxed, so that the larger state of this path is not carried in the
         // future of every request.
-        Box::pin(
-            oauth.send(&method, url, |target, authorization| async move {
+        Box::pin(oauth.send(
+            &method,
+            url,
+            redirects,
+            |target, authorization| async move {
                 let target = &target;
                 let authorization = &authorization;
                 check()?;
@@ -16105,6 +16252,7 @@ impl AtlassianClient {
                             method_ref.clone(),
                             target.as_str(),
                             authorization.as_ref(),
+                            redirects,
                         ))
                     },
                     Self::log_capture(),
@@ -16112,8 +16260,8 @@ impl AtlassianClient {
                 )
                 .await
                 .map_err(|error| transport_error(error, label))
-            }),
-        )
+            },
+        ))
         .await
     }
 
@@ -21257,6 +21405,56 @@ impl AtlassianClient {
         .await?;
 
         Ok(entries.into_iter().map(JiraAttachment::from).collect())
+    }
+
+    /// Reads the Media Services reference of Jira attachment `attachment_id`:
+    /// the `id` (and empty `collection`) an ADF `media` node embeds it with.
+    ///
+    /// Jira's REST API names it only in the redirect that
+    /// `GET /rest/api/3/attachment/content/{id}` answers with, so this sends
+    /// that request without following the redirect and reads its `Location`
+    /// ([`parse_media_location`]). The file itself is never downloaded, and
+    /// the `Location` (whose query carries a short-lived media token) is never
+    /// shown. Jira Cloud only: Server and Data Center have no media IDs.
+    pub async fn get_attachment_media_ref(&self, attachment_id: &str) -> Result<MediaRef> {
+        self.require_jira_cloud("Reading an attachment's media ID", ServerDcGap::CloudOnly)?;
+        let url = self.jira_api_url(&format!(
+            "attachment/content/{}",
+            path_segment("attachment ID", attachment_id)?
+        ));
+        let response = self
+            .send_via_with(
+                Method::GET,
+                &url,
+                "GET",
+                Redirects::Keep,
+                || Ok(()),
+                |request| std::future::ready(Ok(request)),
+            )
+            .await?;
+        let status = response.status();
+        if status.is_success() {
+            anyhow::bail!(
+                "Jira served attachment {attachment_id} directly instead of redirecting to \
+                 its media file, so it names no media ID"
+            );
+        }
+        if !status.is_redirection() {
+            Self::ensure_success(response).await?;
+            anyhow::bail!("Jira answered {status} for the content of attachment {attachment_id}");
+        }
+        let location = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Jira redirected the content of attachment {attachment_id} without a \
+                     `Location`"
+                )
+            })?;
+        parse_media_location(location)
+            .with_context(|| format!("Failed to read the media ID of attachment {attachment_id}"))
     }
 
     /// Deletes a JIRA attachment by ID.
