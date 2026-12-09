@@ -2305,6 +2305,21 @@ jiraiya jira attachment delete 10042
 `list` shows the attachment IDs that `delete` takes, without downloading
 anything.
 
+`upload` prints, under each attachment, a `jfm:` line with the image that
+embeds it in a comment or description (`![name](){type=file id=… collection=}`).
+To embed an attachment without copying that line, write
+`![alt](attachment:<id or filename>)` in the body of `jira comment add`,
+`jira comment edit` or `jira write`; with `--upload-images`, an image given by
+a local path, relative to the input file, is uploaded and embedded too:
+
+```bash
+jiraiya jira comment add PROJ-123 notes.md                    # ![Step 1](attachment:shot.png)
+jiraiya jira comment add PROJ-123 notes.md --upload-images    # ![Step 1](img/shot.png)
+```
+
+A reference to no attachment of the issue fails, and nothing is sent. See
+"Embedding attachments by name" in the [JFM specification](specs/jfm.md).
+
 `download` and `images` write to the current directory unless `--output-dir` is
 given. They never replace a file: if any destination exists, nothing is
 downloaded, unless `--overwrite` is passed. Attachments that share a name are
@@ -4534,6 +4549,13 @@ jiraiya confluence attachment restore att98765                 # from the trash;
   ```markdown
   ![Diagram](){type=file id=UUID collection=contentId-12345678}
   ```
+
+  It also prints that image as a `jfm:` line, and `confluence write` and the
+  `comment add`, `add-inline` and `edit` commands (`edit` with `--page-id`)
+  embed `![alt](attachment:<id or filename>)` as an attachment of the page,
+  and with `--upload-images` upload and embed images given by a local path,
+  relative to the input file. See "Embedding attachments by name" in the
+  [JFM specification](specs/jfm.md).
 
   For a non-image file, embed it inline with
   `:media-inline[]{id=UUID collection=contentId-12345678}` instead (Confluence
