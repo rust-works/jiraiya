@@ -73,7 +73,7 @@ nix = { version = "0.32", default-features = false, features = ["fs", "hostname"
 # (rust-works/jiraiya#240, ADR-0091). Already in the tree for Windows targets
 # via tokio; the console-mode calls are the crate's only `unsafe`.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_System_Console"] }
 
 [features]
 mcp = ["dep:rmcp"]
