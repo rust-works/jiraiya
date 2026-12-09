@@ -57,9 +57,19 @@ list that starts with a nested `taskList`. The schema allows both.
 
 The test builds only documents Atlassian could produce, so it sets aside
 attributes Atlassian's schema requires and jiraiya's own relaxes (a
-`placeholder` with no text, for one). It does not run against real pages or
-the server's own rewriting of a body on save, and it goes from ADF to JFM and
-back, not the other way.
+`placeholder` with no text, for one). It goes from ADF to JFM and back, not
+the other way, and it does not cover the server's own rewriting of a body on
+save.
+
+`tests/jfm_corpus_round_trip_test.rs` runs the same check on a directory of
+real ADF bodies (`JIRAIYA_ROUND_TRIP_CORPUS`, ignored without it, since
+bodies from a live site can hold account IDs). Run by hand on the 190 pages
+and blog posts of the project's Confluence test site, 186 came back identical,
+four differed only in what an unchanged write sets aside, none changed in
+content, and two held a node (a `mediaGroup`, and code-marked text containing
+a line break) only as `adf-unsupported` JSON, intact but not editable as
+Markdown. Most of those pages are jiraiya's own test pages, so this is
+server-stored ADF, not a sample of what people write.
 
 ### 2. Anchored review comments survive edits
 
