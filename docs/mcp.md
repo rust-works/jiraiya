@@ -2183,9 +2183,11 @@ listings for fewer results with `limit`.
   call can select with `profile` holds. Variables exported in your shell
   are not visible unless the client launched the server from that shell; use
   `settings.json` or the client's `env` block instead.
-- **Every call is logged.** Each tool call writes an invocation record (and
-  its HTTP requests) to the [request log](log.md) with `source: mcp`;
-  `jiraiya log --query 'source:mcp'` shows them.
+- **Every call is logged.** Each tool call writes an invocation record with
+  its scrubbed arguments (`mcp_arguments`, secrets redacted and
+  content-bearing bodies omitted by default) and its HTTP requests to the
+  [request log](log.md) with `source: mcp`; `jiraiya log --query 'source:mcp'`
+  shows them.
 
 ## See also
 
