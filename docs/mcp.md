@@ -1282,6 +1282,19 @@ attachments where they are, or create with `unlink_media: true` and then
 `filename` where the local file is named otherwise (see
 [Media on a New Page or Blog Post](specs/jfm.md#media-on-a-new-page-or-blog-post)).
 
+`jira_attachment_upload` adds to each attachment its `media_id`, `collection`
+(empty for Jira) and `jfm`, the image that embeds it in a comment or
+description; when the media ID cannot be read they are null, with a warning,
+and the upload still succeeded.
+
+The write tools that take one JFM body (`jira_comment` add, `jira_comment_edit`,
+`jira_write`, `confluence_write`, `confluence_comment_add`,
+`confluence_comment_add_inline`, and `confluence_comment_edit` given `page_id`)
+embed `![alt](attachment:<id or filename>)` as an attachment of the issue or
+page, and with `upload_images: true` upload and embed images given by a local
+path, relative to the `body_path`/`content_path` file. See "Embedding
+attachments by name" in the JFM specification.
+
 Attachment uploads (`jira_attachment_upload`, `confluence_attachment_upload`,
 `confluence_attachment_update`) always read from disk. Their `file_paths` and
 `file_path` resolve as the `*_path` parameters do, and a file that cannot be
@@ -1292,8 +1305,8 @@ is sent.
 names without regard to case, so a name the page already has, in any case, is
 refused before anything is sent: `confluence_attachment_update` adds a version.
 On Cloud its YAML response includes the attachment's media `file_id` UUID (also
-available from `confluence_attachment_list`); to embed an uploaded image in a
-page's JFM body, write
+available from `confluence_attachment_list`) and `jfm`, the image that embeds
+it; to embed an uploaded image in a page's JFM body, write
 `![alt](){type=file id=<file_id> collection=contentId-<page_id>}` (or
 `:media-inline[]{id=<file_id> collection=contentId-<page_id>}` for non-image
 files) and apply it with `confluence_write`. When `confluence_write` or

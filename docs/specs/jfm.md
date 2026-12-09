@@ -3338,6 +3338,66 @@ To embed an attachment uploaded to a Confluence page (or blog post):
    `confluence_write`). `confluence push` automates this for local markdown
    image links when pushing a directory tree.
 
+#### Embedding attachments by name
+
+The `id` of a file image is the file's Media Services UUID, which neither
+product shows as the attachment's ID:
+
+| Product    | Media `id`                                                         | `collection`         |
+|------------|--------------------------------------------------------------------|----------------------|
+| Jira       | named only by the redirect of `GET /rest/api/3/attachment/content/{id}` | empty (`collection=`) |
+| Confluence | the attachment's `fileId` (`file_id`)                              | `contentId-<pageId>` |
+
+The write tools and commands that take one JFM body resolve it for you. An
+image whose target is `attachment:` followed by an attachment ID or an exact
+filename names an attachment of the issue or page being written, and is
+rewritten into the file image before the body is converted:
+
+```text
+![Step 1](attachment:dcs33220_01.png){width=400}
+
+![Step 2](attachment:246725)
+```
+
+is sent as
+
+```markdown
+![Step 1](){type=file id=0f6c2a1e-1111-2222-3333-444455556666 collection= width=400}
+
+![Step 2](){type=file id=7d3b9c4e-aaaa-bbbb-cccc-ddddeeeeffff collection=}
+```
+
+- An ID is matched first, then an exact filename. Several Jira attachments of
+  one name resolve to the newest (the highest ID), with a warning. Confluence
+  holds one attachment per name on a page.
+- A reference that matches no attachment fails the write, listing the
+  attachments there, and nothing is sent.
+- Attributes written after the image (`width`, `layout`, …) are kept;
+  `type`, `id` and `collection` are replaced.
+- Images in fenced code blocks and inline code are left alone.
+- With `upload_images` (MCP) or `--upload-images` (CLI), an image whose target
+  is a local path, `![shot](img/shot.png)`, is uploaded as an attachment and
+  embedded the same way. A relative path resolves against the directory of the
+  body file (`body_path`, `content_path` or the input file); an inline or
+  stdin body takes only absolute paths. A file of the same name and size as an
+  attachment already there reuses it, and a file named twice is uploaded once.
+  A dry run uploads nothing and lists what it would upload. Without the flag,
+  local paths are sent as they are.
+
+| Body                         | MCP                                                                 | CLI                                                     |
+|------------------------------|---------------------------------------------------------------------|---------------------------------------------------------|
+| Jira comment                 | `jira_comment` (`add`), `jira_comment_edit`                         | `jira comment add`, `jira comment edit`                 |
+| Jira description             | `jira_write`                                                        | `jira write`                                            |
+| Confluence page              | `confluence_write`                                                  | `confluence write`                                      |
+| Confluence comment           | `confluence_comment_add`, `confluence_comment_add_inline`, `confluence_comment_edit` (with `page_id`) | `confluence comment add`, `add-inline`, `edit` (with `--page-id`) |
+
+An upload returns the ready-made image too: `jira_attachment_upload` adds
+`media_id`, `collection` (empty) and `jfm` to each attachment, and
+`confluence_attachment_upload` adds `jfm`; the CLI's `attachment upload`
+commands print a `jfm:` line. When the media ID of a Jira upload cannot be
+read, those fields are null, a warning says so, and the upload still counts:
+`![alt](attachment:<id>)` embeds it later.
+
 The `occurrenceKey` attribute is preserved when present on the ADF `media`
 node:
 
