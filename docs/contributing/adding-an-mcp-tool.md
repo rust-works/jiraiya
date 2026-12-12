@@ -1,7 +1,7 @@
 # Adding an MCP tool
 
 `jiraiya-mcp` exposes operations to MCP clients through `rmcp` tool routers; the
-architecture is recorded in [ADR-0021](../adrs/adr-0021.md). This recipe adds a
+architecture is recorded in [ADR-0002](../adrs/adr-0002.md). This recipe adds a
 tool end to end, using `jira_watcher_list` in
 [`src/mcp/jira_tools.rs`](../../src/mcp/jira_tools.rs) as the example. The rules
 behind it are [STYLE-0026](../STYLE_GUIDE.md#style-0026-mcp-tool-and-resource-authoring-conventions)
@@ -117,7 +117,7 @@ In the CLI command's doc comment, add the reverse reference,
 
 - **Delete, remove or revoke:** take `confirm: bool` and refuse unless it is
   true, *before* creating the client, so that the refusal needs no credentials
-  ([ADR-0027](../adrs/adr-0027.md)).
+  ([ADR-0007](../adrs/adr-0007.md)).
 - **Create or write:** consider a `dry_run` parameter that returns the request
   with [`dry_run_request_yaml`](../../src/mcp/dry_run.rs). A dry run should fail
   wherever the real call would fail before writing.

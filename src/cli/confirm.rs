@@ -1,8 +1,8 @@
 //! Shared confirmation and dry-run helper for destructive CLI commands, the
-//! guard of ADR-0027.
+//! guard of ADR-0007.
 //!
 //! The Jira and Confluence commands use it. It sits at the CLI root, rather
-//! than under `src/cli/atlassian/` where ADR-0027 placed it, because omni-dev,
+//! than under `src/cli/atlassian/` where ADR-0007 placed it, because omni-dev,
 //! which this code was taken from, promoted it there for a command outside
 //! Atlassian (omni-dev issue #1465).
 

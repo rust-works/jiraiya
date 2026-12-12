@@ -3,7 +3,7 @@
 //! console's `CTRL_C_EVENT` or `CTRL_BREAK_EVENT`.
 //!
 //! This module holds the crate's only `unsafe` code, the two console-mode
-//! calls (ADR-0091, `docs/adrs/adr-0091.md`). Everything else
+//! calls (ADR-0011, `docs/adrs/adr-0011.md`). Everything else
 //! here, the handle and the Ctrl-C handler included, goes through safe std
 //! and tokio APIs.
 

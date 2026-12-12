@@ -725,7 +725,7 @@ mod tests {
 
     /// Every tool that deletes, removes or revokes takes an optional `confirm`
     /// boolean that defaults to `false`, and says so in its description
-    /// (ADR-0027). Each can be previewed with `dry_run` too, and says that as
+    /// (ADR-0007). Each can be previewed with `dry_run` too, and says that as
     /// well (rust-works/jiraiya#541).
     #[test]
     fn every_destructive_tool_requires_confirm() {

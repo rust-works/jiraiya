@@ -20,7 +20,7 @@
 //! `node_type` is not in the table is treated as opaque and its children are
 //! not validated, and a child whose type the model does not know at all is
 //! accepted under any parent (counting toward the parent's arity). This
-//! preserves the round-trip guarantee of ADR-0020's `adf-unsupported` escape
+//! preserves the round-trip guarantee of ADR-0001's `adf-unsupported` escape
 //! hatch — the validator never rejects a document just because it contains a
 //! node type the snapshot doesn't know about, such as one restored from an
 //! `adf-unsupported` block (issue #136). A *known* type in the wrong place is
@@ -39,7 +39,7 @@
 //!
 //! # Coverage in this slice
 //!
-//! - Allowed-children sets for every container node type (PR #717 / ADR-0023).
+//! - Allowed-children sets for every container node type (PR #717 / ADR-0003).
 //! - Per-term quantifiers (`?`, `*`, `+`, exact, range) and per-parent term
 //!   sequences (PR #733). Empty `bulletList`, two-`media` `mediaSingle`,
 //!   `layoutSection` with no columns, etc. are all flagged via
@@ -1070,7 +1070,7 @@ pub(crate) const STAGE0_ENTRIES: &[ModelEntry] = &[
 /// the walker, regardless of whether the parent's allowed-children set lists
 /// them. Atlassian's renderer uses these to wrap content the schema doesn't
 /// know how to validate; flagging them as violations would be noisy and would
-/// break the round-trip guarantee of [ADR-0020]'s `adf-unsupported` fenced
+/// break the round-trip guarantee of [ADR-0001]'s `adf-unsupported` fenced
 /// block.
 const UNSUPPORTED_NODES: &[&str] = &["unsupportedBlock", "unsupportedInline"];
 

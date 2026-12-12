@@ -2,8 +2,8 @@
 //!
 //! Each handler constructs an [`AtlassianClient`] via the shared
 //! `create_client()` helper, dispatches to the underlying client method, and
-//! serializes the result as YAML (the AI-friendly default per ADR-0020 /
-//! ADR-0021). Errors from the client — including missing credentials — are
+//! serializes the result as YAML (the AI-friendly default per ADR-0001 /
+//! ADR-0002). Errors from the client — including missing credentials — are
 //! surfaced via [`super::error::tool_error`] rather than panicking.
 
 use std::collections::BTreeSet;

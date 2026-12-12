@@ -3753,7 +3753,7 @@ fn try_dispatch_inline_directive(
             // Round-trips an unsupported inline node emitted by
             // `render_non_text_inline_body`: the full node JSON rides in the
             // `json` attribute (the inline mirror of the block-level
-            // ```adf-unsupported``` fence reader, ADR-0029 / issue #1117).
+            // ```adf-unsupported``` fence reader, ADR-0008 / issue #1117).
             // Deserialize it straight back into the original node; a malformed
             // or missing payload falls through to plain text, exactly like the
             // block reader degrading to a normal code block.
@@ -6265,7 +6265,7 @@ const UNSUPPORTED_INLINE: &str = ":adf-unsupported[]";
 
 /// Preserves an inline node that has no JFM form as JSON in an
 /// `:adf-unsupported[]{json="…"}` directive — the inline mirror of the
-/// block-level ```adf-unsupported``` fence (ADR-0029).  Read back by
+/// block-level ```adf-unsupported``` fence (ADR-0008).  Read back by
 /// `try_dispatch_inline_directive`, so a read → edit → write round-trips
 /// instead of collapsing to a lossy `<!-- unsupported inline -->` comment
 /// (issue #1117).
