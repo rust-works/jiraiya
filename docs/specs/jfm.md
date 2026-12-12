@@ -2725,10 +2725,13 @@ bullet as `- `, every task as `- [ ] ` or `- [x] `, and an ordered list from
 the number it starts at.
 
 A `taskList` nested in another is written indented under the item before it,
-and ends in an attributes line when it has a `localId`. After an item with no
-text it always ends in one (`{list=separate}` when it has no `localId`), because
-an indented list under such an item without one is read as that item's own
-sub-items, the form some Confluence pages have.
+and ends in an attributes line when it has a `localId`. Task items indented
+under an item are read as such a nested `taskList`, which follows the item in
+the outer list, whether the item has text or not: `- [ ]` followed by
+`  - [x] a` is an empty `taskItem` and then a `taskList` holding `a`. ADF has
+no task item that holds task items (the schema refuses a `taskItem` inside a
+`taskItem`, and so do Confluence and Jira), so a `taskItem` holding `taskItem`s,
+when one is read, is written the same way and reads back as the valid list.
 
 ### Conversion warnings
 

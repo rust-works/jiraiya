@@ -562,6 +562,45 @@ type V2Reads = &'static [(&'static str, &'static str)];
 /// The reads for what a page or folder can go under, or be moved.
 const TREE_READS: V2Reads = &[("page", "pages"), ("folder", "folders")];
 
+/// The reads for what a move names: the page and folder reads, then those of
+/// the other content of the tree that can move, whose scopes an OAuth login
+/// need not have ([`ConfluenceApi::read_content_space`]).
+const MOVE_READS: V2Reads = &[
+    ("page", "pages"),
+    ("folder", "folders"),
+    ("whiteboard", "whiteboards"),
+    ("database", "databases"),
+    ("embed", "embeds"),
+];
+
+/// Whether the v2 read of `content_type` needs a scope outside the default
+/// OAuth login's (rust-works/jiraiya#758).
+fn needs_opt_in_scope(content_type: &str) -> bool {
+    matches!(content_type, "whiteboard" | "database" | "embed")
+}
+
+/// The read among [`MOVE_READS`] of content of `content_type`, or all of them
+/// when the type is not known. None for a type they do not have, as a slide.
+fn move_reads_of(content_type: Option<&str>) -> V2Reads {
+    let Some(content_type) = content_type else {
+        return MOVE_READS;
+    };
+    MOVE_READS
+        .iter()
+        .position(|(known, _)| *known == content_type)
+        .map_or(&[], |at| &MOVE_READS[at..=at])
+}
+
+/// A v2 read that was refused, as an OAuth login is for lack of a scope.
+struct RefusedRead {
+    content_type: &'static str,
+    collection: &'static str,
+    /// What refused it: the status, or that the token's scopes do not cover it.
+    cause: String,
+    /// Whether it says the token's scopes do not cover the read.
+    scope_mismatch: bool,
+}
+
 /// The reads for telling whether content whose restrictions are not found is in
 /// the trash.
 const TRASHABLE_READS: V2Reads = &[
@@ -3428,8 +3467,11 @@ impl ConfluenceApi {
         }
 
         // It has moved, so a failure to read it back is not a failure of the
-        // move. Its type says which endpoint serves it.
-        let after = self.read_content_space(page_id).await;
+        // move. Its type says which endpoint serves it, and the type learned
+        // before the move says which read to ask.
+        let after = self
+            .read_content_space_as(page_id, move_reads_of(content_type.as_deref()))
+            .await;
         let content_type = after
             .as_ref()
             .ok()
@@ -3459,30 +3501,46 @@ impl ConfluenceApi {
                 self.get_ancestor_ids(page_id).await,
             ),
         };
-        let unread: Vec<String> = [
-            item.as_ref().err(),
-            ancestors.as_ref().err(),
-            space_key.as_ref().err(),
-        ]
-        .into_iter()
-        .flatten()
-        .map(|error| format!("{error:#}"))
-        .collect();
         let moved = capitalised(move_noun(content_type.as_deref()));
-        let mut warnings = Vec::new();
-        if let Err(error) = &from_space {
-            warnings.push(format!(
-                "{moved} {page_id} was moved, but the space it was in could not be read \
-                 beforehand: {error:#}"
-            ));
-        }
-        if !unread.is_empty() {
-            warnings.push(format!(
-                "{moved} {page_id} was moved, but its new position could not be read back: {}",
-                unread.join("; ")
-            ));
-        }
-        let warning = (!warnings.is_empty()).then(|| warnings.join(" "));
+        let warning = if space_key.as_ref().err().is_some_and(is_scope_mismatch) {
+            // What could not be read for the scopes is one thing, said once
+            // and briefly: the errors of reading it back repeat it, or come of
+            // not knowing what moved.
+            let left = if from_space.is_err() {
+                "the space it left and where it is now"
+            } else {
+                "where it is now"
+            };
+            Some(format!(
+                "{moved} {page_id} was moved, but {left} could not be read: {} (see \
+                 docs/oauth.md).",
+                self.lacked_move_scopes()
+            ))
+        } else {
+            let unread: Vec<String> = [
+                item.as_ref().err(),
+                ancestors.as_ref().err(),
+                space_key.as_ref().err(),
+            ]
+            .into_iter()
+            .flatten()
+            .map(|error| format!("{error:#}"))
+            .collect();
+            let mut warnings = Vec::new();
+            if let Err(error) = &from_space {
+                warnings.push(format!(
+                    "{moved} {page_id} was moved, but the space it was in could not be read \
+                     beforehand: {error:#}"
+                ));
+            }
+            if !unread.is_empty() {
+                warnings.push(format!(
+                    "{moved} {page_id} was moved, but its new position could not be read back: {}",
+                    unread.join("; ")
+                ));
+            }
+            (!warnings.is_empty()).then(|| warnings.join(" "))
+        };
         let (title, parent_id) = match item {
             Ok((title, parent_id)) => (Some(title), parent_id),
             Err(_) => (None, None),
@@ -3514,9 +3572,12 @@ impl ConfluenceApi {
         match cross_space {
             // Refused, the move needs both spaces, and fails without them.
             CrossSpaceMove::Refuse(hint) => {
-                let (content_type, from_space) =
-                    self.read_before_move(page_id, MoveRole::Source).await?;
-                let (_, to_space) = self.read_before_move(target_id, MoveRole::Target).await?;
+                let (content_type, from_space) = self
+                    .read_before_move(page_id, MoveRole::Source, hint)
+                    .await?;
+                let (_, to_space) = self
+                    .read_before_move(target_id, MoveRole::Target, hint)
+                    .await?;
                 if from_space != to_space {
                     let noun = move_noun(content_type.as_deref());
                     let hint = hint
@@ -3564,14 +3625,39 @@ impl ConfluenceApi {
 
     /// Reads what moves, or its target, before a move that needs its space,
     /// and returns its type and space key. A failure means nothing was moved.
-    async fn read_before_move(&self, id: &str, role: MoveRole) -> Result<(Option<String>, String)> {
+    /// One for the scopes of an OAuth login also says `hint`, how to move
+    /// without the space.
+    async fn read_before_move(
+        &self,
+        id: &str,
+        role: MoveRole,
+        hint: Option<&str>,
+    ) -> Result<(Option<String>, String)> {
         let name = match role {
             MoveRole::Source => "page or folder",
             MoveRole::Target => "target",
         };
-        let unread = || format!("Failed to read the space of {name} {id}; nothing was moved");
+        let failed =
+            |what: &str| format!("Failed to read the space of {what} {id}; nothing was moved");
+        let unread = || failed(name);
         let content = self.read_content_space(id).await.map_err(|error| {
             match error.downcast_ref::<AtlassianError>() {
+                Some(AtlassianError::OAuthScopeMismatch(why)) => {
+                    let hint = hint.map_or_else(String::new, |hint| {
+                        format!(
+                            " To move it without those scopes, {hint}: that also drops the \
+                             check that keeps a move within one space."
+                        )
+                    });
+                    // What could not be read is not known to be a page or
+                    // folder.
+                    let what = match role {
+                        MoveRole::Source => "content",
+                        MoveRole::Target => name,
+                    };
+                    anyhow::Error::from(AtlassianError::OAuthScopeMismatch(format!("{why}{hint}")))
+                        .context(failed(what))
+                }
                 Some(AtlassianError::ApiRequestFailed {
                     status: status @ (403 | 404),
                     body,
@@ -3602,6 +3688,20 @@ impl ConfluenceApi {
         content_id: &str,
         reads: V2Reads,
     ) -> Option<(&'static str, ConfluenceV2ContentState)> {
+        self.read_v2_content_noting(content_id, reads, &mut Vec::new())
+            .await
+    }
+
+    /// [`Self::read_v2_content`], going on to the next of `reads` when one that
+    /// needs a scope outside the default OAuth login's is refused (a 401 for
+    /// the scope, or a 403), and noting it in `refused`. Any other refusal
+    /// still ends the reads.
+    async fn read_v2_content_noting(
+        &self,
+        content_id: &str,
+        reads: V2Reads,
+        refused: &mut Vec<RefusedRead>,
+    ) -> Option<(&'static str, ConfluenceV2ContentState)> {
         if content_id.is_empty() || !content_id.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
@@ -3611,6 +3711,15 @@ impl ConfluenceApi {
                 Ok(response) => response,
                 Err(error) => {
                     debug!(%error, collection, "The v2 read of the content failed");
+                    if needs_opt_in_scope(content_type) && is_scope_mismatch(&error) {
+                        refused.push(RefusedRead {
+                            content_type,
+                            collection,
+                            cause: "HTTP 401, scope does not match".to_string(),
+                            scope_mismatch: true,
+                        });
+                        continue;
+                    }
                     return None;
                 }
             };
@@ -3626,6 +3735,15 @@ impl ConfluenceApi {
                 }
                 // No content of this type has the ID.
                 404 => {}
+                status @ (401 | 403) if needs_opt_in_scope(content_type) => {
+                    debug!(status, collection, "The v2 read of the content was refused");
+                    refused.push(RefusedRead {
+                        content_type,
+                        collection,
+                        cause: format!("HTTP {status}"),
+                        scope_mismatch: false,
+                    });
+                }
                 status => {
                     debug!(status, collection, "The v2 read of the content was refused");
                     return None;
@@ -3651,9 +3769,33 @@ impl ConfluenceApi {
 
     /// The type, status, space and title of a page, folder or other content
     /// item, whatever it is, on Confluence Cloud, as for the two a move names.
-    /// The v2 reads are used where they give the type, status and space.
+    /// The v2 reads are used where they give the type, status and space: a
+    /// page's, a folder's, and then a whiteboard's, a database's and an
+    /// embed's, which an OAuth login may lack the scopes for (it does by
+    /// default, rust-works/jiraiya#873). The v1 read answers for what none of
+    /// them does.
+    ///
+    /// # Errors
+    ///
+    /// When no read answers and some were refused: for an OAuth login that
+    /// lacks their scopes, [`AtlassianError::OAuthScopeMismatch`] naming the
+    /// types and the scopes, and otherwise the failure of the v1 read with the
+    /// refusals said.
     async fn read_content_space(&self, content_id: &str) -> Result<ConfluenceContentSpaceResponse> {
-        if let Some((content_type, state)) = self.read_v2_content(content_id, TREE_READS).await {
+        self.read_content_space_as(content_id, MOVE_READS).await
+    }
+
+    /// [`Self::read_content_space`], asking only the v2 `reads`.
+    async fn read_content_space_as(
+        &self,
+        content_id: &str,
+        reads: V2Reads,
+    ) -> Result<ConfluenceContentSpaceResponse> {
+        let mut refused = Vec::new();
+        if let Some((content_type, state)) = self
+            .read_v2_content_noting(content_id, reads, &mut refused)
+            .await
+        {
             match self.resolve_space_key(&state.space_id).await {
                 Ok(key) => {
                     return Ok(ConfluenceContentSpaceResponse {
@@ -3663,10 +3805,110 @@ impl ConfluenceApi {
                         space: Some(ConfluenceContentSpace { key }),
                     })
                 }
-                Err(error) => debug!(%error, "The space of the v2 content could not be read"),
+                Err(error) => {
+                    debug!(%error, "The space of the v2 content could not be read");
+                    // What it is is known, so no refused read is to blame.
+                    refused.clear();
+                }
             }
         }
-        self.read_v1_content(content_id).await
+        match self.read_v1_content(content_id).await {
+            // Not found, gone or refused, as the v1 read is for what it is
+            // not asked: it does not say what the content is.
+            Err(error) if !refused.is_empty() && (is_gone(&error) || is_refusal(&error)) => {
+                Err(self.unread_content_error(content_id, reads, &refused, error))
+            }
+            content => content,
+        }
+    }
+
+    /// The scopes this OAuth login lacks to read the content a move can name
+    /// besides pages and folders, as said after a move.
+    fn lacked_move_scopes(&self) -> String {
+        let mut scopes = Vec::new();
+        for (content_type, collection) in MOVE_READS {
+            if needs_opt_in_scope(content_type) {
+                scopes.extend(self.lacked_read_scopes(collection));
+            }
+        }
+        if scopes.is_empty() {
+            "Atlassian refused this OAuth login the read for its scopes".to_string()
+        } else {
+            format!("this OAuth login lacks {}", sentence_list(&scopes, "and"))
+        }
+    }
+
+    /// The scopes to read content of v2 `collection` that the login was not
+    /// granted, each quoted.
+    fn lacked_read_scopes(&self, collection: &str) -> Vec<String> {
+        let path = format!("/wiki/api/v2/{collection}/{{id}}");
+        let needed = oauth_scopes::scopes_of("GET", &path);
+        oauth_scopes::missing(needed, self.client.oauth_granted())
+            .iter()
+            .map(|scope| format!("`{scope}`"))
+            .collect()
+    }
+
+    /// Why none of the v2 `reads`, some of them `refused`, nor the v1 read,
+    /// which answered `v1_error`, found content `content_id`.
+    fn unread_content_error(
+        &self,
+        content_id: &str,
+        reads: V2Reads,
+        refused: &[RefusedRead],
+        v1_error: anyhow::Error,
+    ) -> anyhow::Error {
+        let described = |content_type: &str| {
+            OtherContent::from_type(content_type).map_or("a page", OtherContent::described)
+        };
+        let tried: Vec<String> = reads
+            .iter()
+            .map(|(content_type, _)| described(content_type).to_string())
+            .collect();
+        let tried = sentence_list(&tried, "or");
+        // The types whose scopes are lacked, those scopes, and the other
+        // refusals.
+        let mut unscoped = Vec::new();
+        let mut scopes = Vec::new();
+        let mut otherwise = Vec::new();
+        for read in refused {
+            let what = described(read.content_type);
+            // Credentials other than an OAuth login's grant no scopes to lack.
+            let lacked = if read.scope_mismatch || !self.client.oauth_granted().is_empty() {
+                self.lacked_read_scopes(read.collection)
+            } else {
+                Vec::new()
+            };
+            if lacked.is_empty() {
+                otherwise.push(format!("{what} ({})", read.cause));
+            } else {
+                unscoped.push(what.to_string());
+                scopes.extend(lacked);
+            }
+        }
+        let otherwise = sentence_list(&otherwise, "and");
+        if scopes.is_empty() {
+            return v1_error.context(format!(
+                "No read as {tried} found content {content_id}. Refused: {otherwise}."
+            ));
+        }
+        let otherwise = if otherwise.is_empty() {
+            otherwise
+        } else {
+            format!(" Also refused: {otherwise}.")
+        };
+        AtlassianError::OAuthScopeMismatch(format!(
+            "No read as {tried} found content {content_id}: Atlassian refused this OAuth login \
+             the reads of {}, which need {}, and the v1 read said: {v1_error:#}.{otherwise} If it \
+             is {}, add the scopes to the app under Permissions in the Atlassian developer \
+             console, then run `jiraiya login --scope` naming them with every other scope \
+             wanted (see docs/oauth.md). If it is not, they will not help: it may not exist, \
+             not be yours to view, or be of another type, such as a slide.",
+            sentence_list(&unscoped, "and"),
+            sentence_list(&scopes, "and"),
+            sentence_list(&unscoped, "or"),
+        ))
+        .into()
     }
 
     /// Reads the type, status and space of a page, folder or other content
@@ -13028,16 +13270,24 @@ mod tests {
     }
 
     /// Mounts the read-back of content 12345 from v2 `collection`: itself, then
-    /// its ancestors, each answered with the status and body given. A folder is
-    /// asked for in v2 before the move and for its type after it too; these
-    /// bodies do not say enough, so v1 answers those two reads.
+    /// its ancestors, each answered with the status and body given. A folder,
+    /// whiteboard, database or embed is asked for in v2 before the move and for
+    /// its type after it too; these bodies do not say enough, so v1 answers
+    /// those two reads.
     async fn mount_container_read_back(
         server: &wiremock::MockServer,
         collection: &str,
         item: (u16, serde_json::Value),
         ancestors: (u16, serde_json::Value),
     ) {
-        let item_reads = if collection == "folders" { 3 } else { 1 };
+        let item_reads = if matches!(
+            collection,
+            "folders" | "whiteboards" | "databases" | "embeds"
+        ) {
+            3
+        } else {
+            1
+        };
         for (path, (status, body), reads) in [
             (format!("/wiki/api/v2/{collection}/12345"), item, item_reads),
             (
@@ -26393,6 +26643,518 @@ mod oauth_container_tests {
         assert_eq!(moved.parent_id.as_deref(), Some("9"));
         assert_eq!(moved.space_key.as_deref(), Some("ENG"));
         assert_eq!(moved.warning, None);
+    }
+
+    /// How many GETs of `wiki_path` the site was sent.
+    async fn requests(site: &OAuthSite, wiki_path: &str) -> usize {
+        let wanted = gateway_path("confluence", wiki_path);
+        site.server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| request.method == wiremock::http::Method::GET)
+            .filter(|request| request.url.path() == wanted)
+            .count()
+    }
+
+    /// Whether the site was sent a `PUT`, as a move is.
+    async fn moved(site: &OAuthSite) -> bool {
+        site.server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .any(|request| request.method == wiremock::http::Method::PUT)
+    }
+
+    /// The read of a content item of the tree in space 98 (`ENG`).
+    fn v2_state(title: &str) -> ResponseTemplate {
+        json(serde_json::json!({
+            "id": "123", "status": "current", "spaceId": "98", "title": title
+        }))
+    }
+
+    async fn space_eng(site: &OAuthSite) {
+        get(
+            site,
+            "/wiki/api/v2/spaces/98",
+            json(serde_json::json!({"id": "98", "key": "ENG"})),
+        )
+        .await;
+    }
+
+    /// Moving a whiteboard, database or Smart Link whose scopes the login
+    /// lacks, with no `--allow-cross-space` (rust-works/jiraiya#873): v1 reads
+    /// answer `410 Gone` to such a login.
+    #[tokio::test]
+    async fn a_move_of_content_whose_scopes_the_login_lacks_says_so() {
+        let (site, api) = site().await;
+        get(
+            &site,
+            "/wiki/rest/api/content/123",
+            ResponseTemplate::new(410).set_body_string("Gone"),
+        )
+        .await;
+        refuse(&site, &DEFAULT_LOGIN).await;
+
+        let error = api
+            .move_page(
+                "123",
+                "9",
+                MovePosition::Append,
+                CrossSpaceMove::Refuse(None),
+            )
+            .await
+            .unwrap_err();
+
+        let text = format!("{error:#}");
+        assert!(text.contains("nothing was moved"), "{text}");
+        assert!(
+            text.contains("a whiteboard, a database or an embed"),
+            "{text}"
+        );
+        assert!(text.contains("a page, a folder, a whiteboard"), "{text}");
+        for scope in [
+            "read:whiteboard:confluence",
+            "read:database:confluence",
+            "read:embed:confluence",
+        ] {
+            assert!(text.contains(scope), "{text}");
+        }
+        assert!(text.contains("jiraiya login --scope"), "{text}");
+        assert!(!moved(&site).await);
+        // Asked in turn, once each, the v1 read last.
+        for collection in ["pages", "folders", "whiteboards", "databases", "embeds"] {
+            let path = format!("/wiki/api/v2/{collection}/123");
+            assert_eq!(requests(&site, &path).await, 1, "{path}");
+        }
+        assert_eq!(requests(&site, "/wiki/rest/api/content/123").await, 1);
+    }
+
+    /// A login with one of the three scopes reads that type's space, whichever
+    /// of the others it lacks, and the v1 read is not needed.
+    #[tokio::test]
+    async fn a_refused_type_does_not_stop_the_space_being_read_as_another() {
+        for refusal in [
+            refused(),
+            ResponseTemplate::new(403).set_body_string("Forbidden"),
+        ] {
+            let (site, api) = site().await;
+            get(&site, "/wiki/api/v2/whiteboards/123", refusal).await;
+            get(&site, "/wiki/api/v2/databases/123", v2_state("Data")).await;
+            space_eng(&site).await;
+
+            let content = api.read_content_space("123").await.unwrap();
+
+            assert_eq!(content.content_type.as_deref(), Some("database"));
+            assert_eq!(content.title.as_deref(), Some("Data"));
+            assert_eq!(content.space_key().unwrap(), "ENG");
+            assert_eq!(requests(&site, "/wiki/rest/api/content/123").await, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_space_of_a_whiteboard_is_read_by_v2_when_the_login_has_its_scope() {
+        let (site, api) = site().await;
+        get(&site, "/wiki/api/v2/whiteboards/123", v2_state("Board")).await;
+        space_eng(&site).await;
+
+        let content = api.read_content_space("123").await.unwrap();
+
+        assert_eq!(content.content_type.as_deref(), Some("whiteboard"));
+        assert_eq!(content.space_key().unwrap(), "ENG");
+        assert_eq!(requests(&site, "/wiki/api/v2/databases/123").await, 0);
+        assert_eq!(requests(&site, "/wiki/rest/api/content/123").await, 0);
+    }
+
+    /// The v1 read stays the last resort for a type no v2 read serves.
+    #[tokio::test]
+    async fn content_whose_v2_reads_are_refused_is_still_read_by_v1_when_it_answers() {
+        let (site, api) = site().await;
+        refuse(&site, &DEFAULT_LOGIN).await;
+        get(
+            &site,
+            "/wiki/rest/api/content/123",
+            json(serde_json::json!({
+                "type": "whiteboard", "status": "current", "title": "Board",
+                "space": {"key": "ENG"},
+            })),
+        )
+        .await;
+
+        let content = api.read_content_space("123").await.unwrap();
+
+        assert_eq!(content.content_type.as_deref(), Some("whiteboard"));
+        assert_eq!(content.space_key().unwrap(), "ENG");
+    }
+
+    /// A login that has the scopes is not told to add them.
+    #[tokio::test]
+    async fn a_login_with_the_scopes_is_not_told_to_add_them() {
+        let (site, client) = OAuthSite::start_granted(
+            3600,
+            &[
+                "read:whiteboard:confluence",
+                "read:database:confluence",
+                "read:embed:confluence",
+            ],
+        )
+        .await;
+        let api = ConfluenceApi::new(client);
+        for collection in DEFAULT_LOGIN {
+            get(
+                &site,
+                &format!("/wiki/api/v2/{collection}/123"),
+                ResponseTemplate::new(403).set_body_string("Forbidden"),
+            )
+            .await;
+        }
+        get(
+            &site,
+            "/wiki/rest/api/content/123",
+            ResponseTemplate::new(410).set_body_string("Gone"),
+        )
+        .await;
+
+        let error = api.read_content_space("123").await.err().unwrap();
+
+        assert!(!is_scope_mismatch(&error), "{error:#}");
+        assert!(is_gone(&error), "{error:#}");
+        let text = format!("{error:#}");
+        assert!(
+            text.contains(
+                "Refused: a whiteboard (HTTP 403), a database (HTTP 403) and an embed (HTTP 403)."
+            ),
+            "{text}"
+        );
+    }
+
+    /// Moving a page or a folder asks no more than it did: the first read
+    /// answers.
+    #[tokio::test]
+    async fn the_space_of_a_page_or_folder_is_read_without_the_other_types() {
+        for (collection, content_type) in [("pages", "page"), ("folders", "folder")] {
+            let (site, api) = site().await;
+            if collection == "folders" {
+                get(&site, "/wiki/api/v2/pages/123", ResponseTemplate::new(404)).await;
+            }
+            get(
+                &site,
+                &format!("/wiki/api/v2/{collection}/123"),
+                v2_state("T"),
+            )
+            .await;
+            space_eng(&site).await;
+
+            let content = api.read_content_space("123").await.unwrap();
+
+            assert_eq!(content.content_type.as_deref(), Some(content_type));
+            for other in ["whiteboards", "databases", "embeds"] {
+                let path = format!("/wiki/api/v2/{other}/123");
+                assert_eq!(requests(&site, &path).await, 0, "{path}");
+            }
+            assert_eq!(requests(&site, "/wiki/rest/api/content/123").await, 0);
+        }
+    }
+
+    /// A site an API token is used on, answering each of `answers` and 404
+    /// to any other `GET`.
+    async fn token_site(
+        answers: &[(&str, ResponseTemplate)],
+    ) -> (wiremock::MockServer, ConfluenceApi) {
+        let server = wiremock::MockServer::start().await;
+        for (wiki_path, answer) in answers {
+            Mock::given(method("GET"))
+                .and(path(*wiki_path))
+                .respond_with(answer.clone())
+                .mount(&server)
+                .await;
+        }
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        (server, ConfluenceApi::new(client))
+    }
+
+    async fn paths(server: &wiremock::MockServer) -> Vec<String> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|request| request.url.path().to_string())
+            .collect()
+    }
+
+    /// An API token reads content by the v2 read of its type, and v1 is not
+    /// asked (rust-works/jiraiya#873).
+    #[tokio::test]
+    async fn an_api_token_reads_content_by_the_v2_read_of_its_type() {
+        let all = ["pages", "folders", "whiteboards", "databases", "embeds"];
+        for (at, collection) in all.iter().enumerate() {
+            let item = format!("/wiki/api/v2/{collection}/123");
+            let (server, api) = token_site(&[
+                (item.as_str(), v2_state("T")),
+                (
+                    "/wiki/api/v2/spaces/98",
+                    json(serde_json::json!({"id": "98", "key": "ENG"})),
+                ),
+            ])
+            .await;
+
+            let content = api.read_content_space("123").await.unwrap();
+
+            assert_eq!(content.space_key().unwrap(), "ENG");
+            let mut expected: Vec<String> = all[..=at]
+                .iter()
+                .map(|collection| format!("/wiki/api/v2/{collection}/123"))
+                .collect();
+            expected.push("/wiki/api/v2/spaces/98".to_string());
+            assert_eq!(paths(&server).await, expected);
+        }
+    }
+
+    /// What no v2 read has, as a slide, is left to v1 after each.
+    #[tokio::test]
+    async fn an_api_token_reads_what_no_v2_read_has_by_v1() {
+        let (server, api) = token_site(&[(
+            "/wiki/rest/api/content/456",
+            json(serde_json::json!({
+                "type": "slide", "status": "current", "space": {"key": "ENG"},
+            })),
+        )])
+        .await;
+
+        let content = api.read_content_space("456").await.unwrap();
+
+        assert_eq!(content.content_type.as_deref(), Some("slide"));
+        assert_eq!(
+            paths(&server).await,
+            [
+                "/wiki/api/v2/pages/456",
+                "/wiki/api/v2/folders/456",
+                "/wiki/api/v2/whiteboards/456",
+                "/wiki/api/v2/databases/456",
+                "/wiki/api/v2/embeds/456",
+                "/wiki/rest/api/content/456",
+            ]
+        );
+    }
+
+    /// An API token has no scopes to add, whatever is refused it.
+    #[tokio::test]
+    async fn an_api_token_refused_a_read_is_given_no_scope_advice() {
+        for status in [401, 403, 404, 410] {
+            let (_server, api) = token_site(&[
+                ("/wiki/api/v2/whiteboards/123", ResponseTemplate::new(403)),
+                ("/wiki/rest/api/content/123", ResponseTemplate::new(status)),
+            ])
+            .await;
+
+            let error = api.read_content_space("123").await.err().unwrap();
+
+            assert!(!is_scope_mismatch(&error), "{error:#}");
+            let text = format!("{error:#}");
+            assert!(!text.contains("scope"), "{text}");
+            assert!(text.contains("a whiteboard (HTTP 403)"), "{text}");
+        }
+    }
+
+    /// Whatever v1 refuses with, the refused reads are said. (A 401 that does
+    /// not name the scope is the transport's, which refreshes the token.)
+    #[tokio::test]
+    async fn every_refusal_of_v1_says_which_reads_were_refused() {
+        let refusals = [
+            ("scope does not match", refused()),
+            ("HTTP 403", ResponseTemplate::new(403)),
+            ("HTTP 404", ResponseTemplate::new(404)),
+            ("HTTP 410", ResponseTemplate::new(410)),
+        ];
+        for (said, refusal) in refusals {
+            let (site, api) = site().await;
+            refuse(&site, &DEFAULT_LOGIN).await;
+            get(&site, "/wiki/rest/api/content/123", refusal).await;
+
+            let error = api.read_content_space("123").await.err().unwrap();
+
+            assert!(is_scope_mismatch(&error), "{said}: {error:#}");
+            let text = format!("{error:#}");
+            assert!(text.contains("such as a slide"), "{said}: {text}");
+            assert!(text.contains("the v1 read said: "), "{said}: {text}");
+        }
+    }
+
+    /// Only the scopes the login lacks are named, and only their types.
+    #[tokio::test]
+    async fn a_read_refused_despite_its_scope_is_not_named_among_the_lacking() {
+        let (site, client) = OAuthSite::start_granted(3600, &["read:whiteboard:confluence"]).await;
+        let api = ConfluenceApi::new(client);
+        get(
+            &site,
+            "/wiki/api/v2/whiteboards/123",
+            ResponseTemplate::new(403),
+        )
+        .await;
+        refuse(&site, &["databases", "embeds"]).await;
+        get(
+            &site,
+            "/wiki/rest/api/content/123",
+            ResponseTemplate::new(410),
+        )
+        .await;
+
+        let error = api.read_content_space("123").await.err().unwrap();
+
+        let text = format!("{error:#}");
+        assert!(
+            text.contains(
+                "the reads of a database and an embed, which need `read:database:confluence` \
+                 and `read:embed:confluence`"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("read:whiteboard:confluence"), "{text}");
+        assert!(
+            text.contains("Also refused: a whiteboard (HTTP 403)."),
+            "{text}"
+        );
+    }
+
+    /// A type read after a refused one is known, so a failure to read its
+    /// space is not blamed on the refusal.
+    #[tokio::test]
+    async fn a_failed_space_lookup_is_not_blamed_on_an_earlier_refusal() {
+        let (site, api) = site().await;
+        refuse(&site, &["whiteboards"]).await;
+        get(&site, "/wiki/api/v2/databases/123", v2_state("Data")).await;
+        get(
+            &site,
+            "/wiki/rest/api/content/123",
+            ResponseTemplate::new(410),
+        )
+        .await;
+
+        let error = api.read_content_space("123").await.err().unwrap();
+
+        assert!(is_gone(&error), "{error:#}");
+        assert!(!format!("{error:#}").contains("scope"), "{error:#}");
+    }
+
+    /// A move of a board under the default login, refused, says how to move it
+    /// without the scopes.
+    #[tokio::test]
+    async fn a_refused_move_says_how_to_move_without_the_scopes() {
+        let (site, api) = site().await;
+        refuse(&site, &DEFAULT_LOGIN).await;
+        get(
+            &site,
+            "/wiki/rest/api/content/123",
+            ResponseTemplate::new(410),
+        )
+        .await;
+
+        let error = api
+            .move_page(
+                "123",
+                "9",
+                MovePosition::Append,
+                CrossSpaceMove::Refuse(Some("pass --allow-cross-space")),
+            )
+            .await
+            .unwrap_err();
+
+        assert!(is_scope_mismatch(&error), "{error:#}");
+        let text = format!("{error:#}");
+        assert!(
+            text.starts_with("Failed to read the space of content 123; nothing was moved: "),
+            "{text}"
+        );
+        assert!(!text.contains("page or folder 123"), "{text}");
+        assert!(
+            text.ends_with(
+                "To move it without those scopes, pass --allow-cross-space: that also drops \
+                 the check that keeps a move within one space."
+            ),
+            "{text}"
+        );
+        assert!(!moved(&site).await);
+    }
+
+    /// Allowed into another space, a board moves under the default login, and
+    /// the warning says once, briefly, what could not be read.
+    #[tokio::test]
+    async fn an_allowed_move_of_a_board_warns_of_the_scopes_once() {
+        let (site, api) = site().await;
+        refuse(&site, &DEFAULT_LOGIN).await;
+        get(
+            &site,
+            "/wiki/rest/api/content/123",
+            ResponseTemplate::new(410),
+        )
+        .await;
+        mount(
+            &site,
+            "PUT",
+            "/wiki/rest/api/content/123/move/append/9",
+            json(serde_json::json!({"pageId": "123"})),
+        )
+        .await;
+
+        let result = api
+            .move_page("123", "9", MovePosition::Append, CrossSpaceMove::Allow)
+            .await
+            .unwrap();
+
+        assert!(moved(&site).await);
+        assert_eq!(
+            result.warning.as_deref(),
+            Some(
+                "Content 123 was moved, but the space it left and where it is now could not be \
+                 read: this OAuth login lacks `read:whiteboard:confluence`, \
+                 `read:database:confluence` and `read:embed:confluence` (see docs/oauth.md)."
+            )
+        );
+    }
+
+    /// The read back asks for the type learned before the move, and no other.
+    #[tokio::test]
+    async fn a_moved_board_is_read_back_as_the_type_it_was_read_as() {
+        let (site, api) = site().await;
+        get(&site, "/wiki/api/v2/whiteboards/123", v2_state("Board")).await;
+        get(&site, "/wiki/api/v2/pages/9", v2_state("Target")).await;
+        space_eng(&site).await;
+        mount(
+            &site,
+            "PUT",
+            "/wiki/rest/api/content/123/move/append/9",
+            json(serde_json::json!({"pageId": "123"})),
+        )
+        .await;
+        get(
+            &site,
+            "/wiki/api/v2/whiteboards/123/ancestors",
+            json(serde_json::json!({"results": [{"id": "9", "type": "page"}]})),
+        )
+        .await;
+
+        let result = api
+            .move_page(
+                "123",
+                "9",
+                MovePosition::Append,
+                CrossSpaceMove::Refuse(None),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(result.warning, None);
+        // Before the move only, on the way to the read of its type.
+        for collection in ["pages", "folders"] {
+            let path = format!("/wiki/api/v2/{collection}/123");
+            assert_eq!(requests(&site, &path).await, 1, "{path}");
+        }
+        // Before the move, after it, and for the title and parent.
+        assert_eq!(requests(&site, "/wiki/api/v2/whiteboards/123").await, 3);
+        assert_eq!(requests(&site, "/wiki/rest/api/content/123").await, 0);
     }
 
     /// The paths built in loops over the collections have rows, whether or not

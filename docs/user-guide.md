@@ -4659,9 +4659,15 @@ descriptions do not list, so they can change or go without notice:
   scopes (`read:whiteboard:confluence`, `read:database:confluence` and
   `read:embed:confluence`) are not in the default set of an
   [OAuth login](oauth.md). They are asked where the type's own read is wanted:
-  by `confluence download`, to find a root that is not a page, and by a move, to
-  read back a moved whiteboard, database or Smart Link. Both [cope with a login
-  that lacks the scopes](oauth.md#scopes-the-default-set-leaves-out).
+  by `confluence download`, to find a root that is not a page, and by a move,
+  after the page and folder reads, to read the space of what moves or of its
+  target; what moved is then read back by the read of its type alone. A read
+  refused for its scope (or with a 403) does not stop the next being asked. A
+  download [copes with a login that lacks the
+  scopes](oauth.md#scopes-the-default-set-leaves-out). A move does not: when no
+  read finds the content, it is refused, naming the scopes the login lacks.
+  `--allow-cross-space` (MCP `allow_cross_space`) moves it without them, but
+  also drops the check that keeps a move within one space.
 - **`PUT /wiki/rest/api/content/{id}`**, for `confluence folder restore` and
   `confluence attachment restore`. v2 publishes folder create, read and delete
   and attachment read and delete, but no update or restore.
