@@ -1773,3 +1773,48 @@ fn confluence_push_offline_dry_run_validates_tree_without_credentials() {
         "{stdout}"
     );
 }
+
+// ── What `cargo install` installs ───────────────────────────────
+
+/// `cargo install` installs every binary whose required features are on, so a
+/// maintainer tool that does not require `dev-tools` lands on the user's `PATH`
+/// (rust-works/jiraiya#856). That includes a new file in `src/bin/`, which
+/// cargo picks up without a `[[bin]]` entry.
+#[test]
+fn only_the_cli_and_the_mcp_server_install_without_dev_tools() -> Result<()> {
+    let output = std::process::Command::new(env!("CARGO"))
+        .args(["metadata", "--no-deps", "--format-version", "1"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let metadata: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+
+    let mut installable: Vec<(String, Vec<String>)> = metadata["packages"][0]["targets"]
+        .as_array()
+        .expect("the package has targets")
+        .iter()
+        .filter(|target| target["kind"] == serde_json::json!(["bin"]))
+        .map(|target| {
+            let name = target["name"].as_str().expect("a target has a name");
+            let required = target["required-features"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|feature| feature.as_str().map(str::to_owned))
+                .collect::<Vec<_>>();
+            (name.to_owned(), required)
+        })
+        .filter(|(_, required)| !required.iter().any(|feature| feature == "dev-tools"))
+        .collect();
+    installable.sort();
+
+    assert_eq!(
+        installable,
+        [
+            ("jiraiya".to_owned(), vec![]),
+            ("jiraiya-mcp".to_owned(), vec!["mcp".to_owned()]),
+        ]
+    );
+    Ok(())
+}

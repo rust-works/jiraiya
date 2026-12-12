@@ -331,7 +331,8 @@ pub const MAX_MARKDOWN_CHARS: usize = 60_000;
 
 /// Appended to a report [`cap_markdown`] shortened.
 const TRUNCATION_NOTE: &str = "\n---\n_Report truncated to fit a GitHub issue body. Run \
-     `cargo run --bin jiraiya-adf-schema-drift -- --format both` for the full report; \
+     `cargo run --features dev-tools --bin jiraiya-adf-schema-drift -- --format both` \
+     for the full report; \
      `drift-report.json` is never truncated._\n";
 
 /// Cut `md` at a line boundary so that, with [`TRUNCATION_NOTE`] appended,

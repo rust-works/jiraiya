@@ -23,7 +23,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build jiraiya-adf-schema-drift
-        run: cargo build --release --bin jiraiya-adf-schema-drift
+        run: cargo build --release --features dev-tools --bin jiraiya-adf-schema-drift
 
       - name: Run drift check
         id: drift

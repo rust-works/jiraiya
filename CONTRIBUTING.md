@@ -19,8 +19,10 @@ Thank you for your interest in contributing to jiraiya.
    cd jiraiya
    ```
 
-3. **Build and test.** Pass `--all-features` so the `mcp` feature, and with it
-   the `jiraiya-mcp` binary and its tests, is included:
+3. **Build and test.** Pass `--all-features` so that the `mcp` feature, and with
+   it the `jiraiya-mcp` binary and its tests, is included, and so is the
+   `dev-tools` feature, which builds the ADF schema maintainer tools
+   ([assets/adf-schema/README.md](assets/adf-schema/README.md)) and their tests:
 
    ```bash
    cargo build --all-features

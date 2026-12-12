@@ -2475,8 +2475,8 @@ mod tests {
     ///
     /// - Upstream `@atlaskit/adf-schema` shipped a content-model change.
     ///   Refresh `assets/adf-schema/full.json`, re-run
-    ///   `cargo run --bin jiraiya-adf-schema-codegen`, update [`CONTENT_ENTRIES`] to
-    ///   match, and bump [`SCHEMA_VERSION`] / [`UPSTREAM_TARBALL_SHA256`].
+    ///   `cargo run --features dev-tools --bin jiraiya-adf-schema-codegen`, update
+    ///   [`CONTENT_ENTRIES`] to match, and bump [`SCHEMA_VERSION`] / [`UPSTREAM_TARBALL_SHA256`].
     /// - You edited [`CONTENT_ENTRIES`] in a way that desynchronises it from
     ///   the upstream atoms. Fix the entry, or document a new entry in
     ///   `LENIENCY_ALLOWLIST` if the deviation is intentional.
