@@ -3426,9 +3426,14 @@ is sent as
 - Nothing is uploaded for a write that is refused for a reason known without
   the upload: a body that does not parse or validate, a document for another
   issue or page, a stale `version`, an anchor that is not on the page, a comment
-  that is not there or has changed. What Jira or Confluence refuses only when it
-  is sent, or a change made while the upload runs, still leaves the upload
-  behind.
+  that is not there or has changed. On a Confluence page, which keeps one
+  attachment of a name without regard to case, so are an image to upload whose
+  name an attachment or another of the images has, and a name Confluence cannot
+  store; Jira keeps several attachments of a name. What Jira or Confluence
+  refuses only when it is sent, or a change made while the upload runs, still
+  leaves the upload behind.
+- Confluence takes one file a request. When one fails after others, the error
+  names those already uploaded, which stay on the page.
 - A successful upload is reported as a note, not a warning: a `note: …` line on
   stderr in the CLI, and a `notes` list in an MCP result (see
   [Notes](../mcp.md#notes)).

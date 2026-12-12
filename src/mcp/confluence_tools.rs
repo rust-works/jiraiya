@@ -22502,6 +22502,37 @@ mod tests {
 
     const UPLOADING_DOCUMENT: &str = "---\ntype: confluence\ninstance: INSTANCE\npage_id: '12345'\ntitle: My Page\nspace_key: ENG\nversion: 3\n---\n\n![s](shot.png)\n";
 
+    /// The tool error of an upload that fails part way names the files it
+    /// left on the page.
+    #[tokio::test]
+    #[allow(clippy::future_not_send)]
+    async fn a_failed_upload_names_the_files_it_left_on_the_page() {
+        use crate::test_support::image_upload;
+
+        let server = image_upload::confluence().await;
+        image_upload::refuse_upload_of(&server, "b.png").await;
+        let content = UPLOADING_DOCUMENT.replace("INSTANCE", &server.uri());
+        let (dir, file) = image_upload::body_file(&format!("{content}\n![b](b.png)\n"));
+        std::fs::write(dir.path().join("b.png"), b"png").unwrap();
+        let _env = crate::test_support::atlassian_env::AtlassianEnvGuard::new(
+            &server.uri(),
+            "u@t.com",
+            "tok",
+        );
+        let params = serde_json::json!({
+            "id": "12345", "content_path": file, "upload_images": true
+        });
+
+        let error = JiraiyaServer::new()
+            .confluence_write(Parameters(serde_json::from_value(params).unwrap()))
+            .await
+            .unwrap_err();
+
+        assert!(error.message.contains("shot.png (id att1)"), "{error:?}");
+        assert!(error.message.contains("refused by the site"), "{error:?}");
+        assert_eq!(image_upload::writes(&server).await.len(), 2);
+    }
+
     #[tokio::test]
     async fn refused_writes_with_images_upload_nothing() {
         use crate::test_support::image_upload::INVALID_BODY;

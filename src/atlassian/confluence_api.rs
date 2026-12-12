@@ -7165,7 +7165,7 @@ impl ConfluenceApi {
                         AtlassianClient::ensure_created(response, &create).await
                     }
                     Err(unread) if !is_not_found(&unread) => Err(refused.context(format!(
-                        "Nothing was uploaded, and the file was not sent as one for a draft, \
+                        "The file was not uploaded, nor sent as one for a draft, \
                          as reading whether {page_id} is a draft failed: {unread:#}"
                     ))),
                     _ => Err(refused),
@@ -7368,7 +7368,7 @@ impl ConfluenceApi {
             anyhow::bail!(
                 "Attachment {} on page {content_id} is already named {:?}. Confluence matches \
                  names without regard to case and does not keep both: update attachment {} to \
-                 give it a new version, or choose another filename. Nothing was uploaded.",
+                 give it a new version, or choose another filename. The file was not uploaded.",
                 other.id,
                 other.title,
                 other.id
@@ -8854,7 +8854,7 @@ fn local_file_name(path: &Path) -> Result<String> {
 ///
 /// Confluence trims surrounding spaces, treats `/` and `\` as path separators
 /// and keeps only what follows the last one, and fails on control characters.
-fn storable_attachment_name(requested: &str) -> Result<String> {
+pub(crate) fn storable_attachment_name(requested: &str) -> Result<String> {
     let name = requested.trim_matches(|c: char| c <= ' ');
     if name.is_empty() {
         anyhow::bail!("Invalid attachment filename {requested:?}: it must not be empty");
@@ -19397,7 +19397,7 @@ mod tests {
                 err.contains(&format!("update attachment {existing}")),
                 "{err}"
             );
-            assert!(err.ends_with("Nothing was uploaded."), "{err}");
+            assert!(err.ends_with("The file was not uploaded."), "{err}");
         }
         assert!(uploads(&server).await.is_empty());
     }

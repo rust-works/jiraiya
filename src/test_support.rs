@@ -2795,7 +2795,7 @@ pub(crate) mod image_upload {
     //! `12345`, neither of which has an attachment yet, and the writes that
     //! would embed it (issues #889 and #891).
 
-    use wiremock::matchers::{method, path, query_param};
+    use wiremock::matchers::{body_string_contains, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     /// The media ID of the uploaded `shot.png`.
@@ -2901,6 +2901,18 @@ pub(crate) mod image_upload {
         mount(&server, "GET", comment, ok(&five)).await;
         mount(&server, "PUT", comment, ok(&five)).await;
         server
+    }
+
+    /// Makes the upload of a file called `name` to page `12345` fail, while
+    /// other uploads still succeed.
+    pub(crate) async fn refuse_upload_of(server: &MockServer, name: &str) {
+        Mock::given(method("POST"))
+            .and(path("/wiki/rest/api/content/12345/child/attachment"))
+            .and(body_string_contains(format!("filename=\"{name}\"")))
+            .respond_with(ResponseTemplate::new(400).set_body_string("refused by the site"))
+            .with_priority(1)
+            .mount(server)
+            .await;
     }
 
     /// The requests `server` received that change the site, as `METHOD path`.

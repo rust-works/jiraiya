@@ -1296,8 +1296,9 @@ path, relative to the `body_path`/`content_path` file. Only an image file
 inside that file's directory is uploaded: an absolute path, a symbolic link or
 a path leading out of it is refused, so an inline `body` or `content` embeds no
 local image. Nothing is uploaded for a write that is refused for a reason known
-without the upload, and what is uploaded is listed under [`notes`](#notes). See
-"Embedding attachments by name" in the JFM specification.
+without the upload, and what is uploaded is listed under [`notes`](#notes); when
+a Confluence upload fails part way, the error names the files already uploaded.
+See "Embedding attachments by name" in the JFM specification.
 
 Attachment uploads (`jira_attachment_upload`, `confluence_attachment_upload`,
 `confluence_attachment_update`) always read from disk. Their `file_paths` and
