@@ -326,6 +326,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_blog_post_is_refused_with_one_cause() {
+        let server = MockServer::start().await;
+        mount_state_page(&server, "blogposts", "1", "current").await;
+        let (_, result) = run(&server, &["1", "--force"], "", FAST).await;
+        let error = result.unwrap_err();
+        // The 404 of the page lookup is not a second cause (#876).
+        let causes: Vec<_> = error.chain().map(ToString::to_string).collect();
+        assert_eq!(
+            causes,
+            [
+                "Nothing was archived",
+                "1 is a blog post, not a page: only pages can be archived"
+            ]
+        );
+        assert_eq!(posts(&server).await, 0);
+    }
+
+    #[tokio::test]
     async fn a_wait_that_runs_out_names_the_task() {
         let server = site(1, json!({"id": "9", "finished": false})).await;
         let wait = WaitPolicy {

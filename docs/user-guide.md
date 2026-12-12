@@ -3423,15 +3423,16 @@ pass `--blog`:
 
 ```text
 Error: 23456789 is a blog post, not a page: pass `--blog` for a blog post
-  Caused by: Atlassian API request failed: HTTP 404: ...
 ```
 
-The extra request is made only after such a failure, never on a successful
-read. An ID that no blog post has either may be
+The error stops there: the page request's own 404 is not shown beneath it,
+since it would read as if the ID were not found at all. The extra request is
+made only after such a failure, never on a successful read. An ID that no blog
+post has either may be
 [something else](#ids-that-are-neither-a-page-nor-a-blog-post), such as a
 folder's; if not, Confluence's error is unchanged. If Confluence's answer to the
-extra request does not say (it refuses it, or fails),
-the error offers `--blog` as a possibility instead: "If 23456789 is a blog post,
+extra request does not say (it refuses it, or fails), the error offers `--blog`
+as a possibility instead: "If 23456789 is a blog post,
 pass `--blog` for a blog post".
 
 It works the other way round too. Given `--blog` and a page's ID, those
@@ -3460,7 +3461,6 @@ the ID is, and the error names it and what to use instead:
 
 ```text
 Error: 34567890 is a folder, not a page: use `confluence folder delete` for a folder, which only moves it to the trash
-  Caused by: Atlassian API request failed: HTTP 404: ...
 ```
 
 | The ID is                              | What the error points to                                                                                   |

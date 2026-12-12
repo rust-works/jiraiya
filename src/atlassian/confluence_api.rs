@@ -849,6 +849,28 @@ enum OtherTarget {
     Unnamed,
 }
 
+impl OtherTarget {
+    /// The error to return for a failed request, `error`, of content that
+    /// this says something about: `Ok` with it, or `Err` with `error`
+    /// unchanged when this says nothing.
+    ///
+    /// An ID that is another kind of content is reported alone: the 404 of the
+    /// request made for the wrong kind only repeats the problem, and reads as
+    /// if the content could not be found at all (rust-works/jiraiya#876). A
+    /// possibility leaves the failure beneath it, since it may be the real
+    /// one.
+    fn explain(self, error: anyhow::Error) -> std::result::Result<anyhow::Error, anyhow::Error> {
+        match self {
+            Self::Is(why) => {
+                debug!(error = %format!("{error:#}"), "A request for the wrong content type failed");
+                Ok(anyhow::anyhow!(why))
+            }
+            Self::MayBe(why) => Ok(error.context(why)),
+            Self::Unnamed => Err(error),
+        }
+    }
+}
+
 /// Content that is neither a page nor a blog post.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OtherContent {
@@ -1523,8 +1545,10 @@ impl ConfluenceApi {
     /// 400, one more request asks for the other type with the ID. If there is
     /// such content, the error says what it is and gives the advice in the
     /// caller's spelling ([`BLOG_FLAG_CLI`], [`BLOG_FLAG_MCP`], [`READ_CLI`]
-    /// and the like). If the answer does not say, the advice is given as a
-    /// possibility. If there is none, a last request asks what kind of content
+    /// and the like); the failed request's own error is dropped, as its 404
+    /// only repeats that, and is logged at debug level. If the answer does not
+    /// say (including a success that is not that content), the advice is given
+    /// as a possibility, with the failed request beneath it. If there is none, a last request asks what kind of content
     /// the ID is, and a folder, whiteboard or the like is named in the same
     /// way; otherwise the error is returned as it was. A success and any other
     /// failure are returned unchanged with no request.
@@ -1539,10 +1563,11 @@ impl ConfluenceApi {
             Err(error) if may_be_another_content_type(&error) => error,
             result => return result,
         };
-        Err(match self.other_target(content_type, id, hint).await {
-            OtherTarget::Is(why) | OtherTarget::MayBe(why) => error.context(why),
-            OtherTarget::Unnamed => error,
-        })
+        Err(self
+            .other_target(content_type, id, hint)
+            .await
+            .explain(error)
+            .unwrap_or_else(|unchanged| unchanged))
     }
 
     /// What to say, with `hint`'s advice, of an ID `id` that Confluence says
@@ -1605,7 +1630,8 @@ impl ConfluenceApi {
 
     /// `error`, saying what `id` is and giving `hint`'s advice when it is
     /// neither a page nor a blog post, and unchanged otherwise. `wanted` is
-    /// what the failed request was for.
+    /// what the failed request was for. What it says replaces `error`, whose
+    /// 404 only repeats it (rust-works/jiraiya#876).
     async fn name_other_content(
         &self,
         error: anyhow::Error,
@@ -1614,7 +1640,7 @@ impl ConfluenceApi {
         hint: ContentTypeHint,
     ) -> anyhow::Error {
         match self.other_content_named(id, wanted, hint).await {
-            Some(why) => error.context(why),
+            Some(why) => anyhow::anyhow!(why),
             None => error,
         }
     }
@@ -1652,7 +1678,8 @@ impl ConfluenceApi {
     }
 
     /// Whether `content_type` content has ID `id`, or `None` when Confluence's
-    /// answer does not say. A 400 says the ID is no content's at all, as for
+    /// answer does not say, as when a success is not content with that ID (a
+    /// proxy's or a login page's). A 400 says the ID is no content's at all, as for
     /// one that is not a number.
     ///
     /// Under a personal access token it asks nothing and answers `Some(false)`:
@@ -1671,7 +1698,15 @@ impl ConfluenceApi {
         let url = self.content_v2_url(content_type, id).ok()?;
         let response = self.client.get_json(&url).await.ok()?;
         match response.status().as_u16() {
-            200..=299 => Some(true),
+            // A 2xx that is not this content (a proxy's or a login page's) does
+            // not say, so the failed request stays beneath the advice.
+            200..=299 => response
+                .text()
+                .await
+                .ok()
+                .and_then(|body| serde_json::from_str::<serde_json::Value>(&body).ok())
+                .filter(|content| content["id"].as_str() == Some(id))
+                .map(|_| true),
             400 | 404 => Some(false),
             _ => None,
         }
@@ -6405,10 +6440,7 @@ impl ConfluenceApi {
         } else {
             self.other_target(asked, id, hint).await
         };
-        Err(match why {
-            OtherTarget::Is(why) | OtherTarget::MayBe(why) => error.context(why),
-            OtherTarget::Unnamed => missing(error),
-        })
+        Err(why.explain(error).unwrap_or_else(missing))
     }
 
     /// What content `id`, given to a label command as `asked` content, is on
@@ -25023,10 +25055,11 @@ mod tests {
                         error.to_string(),
                         format!("{expected}{}", hint.advice(found))
                     );
-                    // The request's own failure is kept beneath the hint.
-                    let full = format!("{error:#}");
-                    assert!(full.contains(&format!("HTTP {status}")), "{full}");
-                    assert!(error.downcast_ref::<AtlassianError>().is_some());
+                    // The failed request is not kept beneath it: its 404 reads
+                    // as if the content could not be found at all
+                    // (rust-works/jiraiya#876).
+                    assert_eq!(format!("{error:#}"), error.to_string());
+                    assert!(error.chain().nth(1).is_none(), "{error:#}");
                     assert_eq!(
                         requested(&server).await,
                         [format!("GET /wiki/api/v2/{}/777", found.collection())]
@@ -25515,10 +25548,11 @@ mod tests {
                         error.to_string(),
                         format!("777 is {described}, not a {}: {advice}", asked.noun())
                     );
-                    // The request's own failure is kept beneath the hint.
-                    let full = format!("{error:#}");
-                    assert!(full.contains(&format!("HTTP {status}")), "{full}");
-                    assert!(error.downcast_ref::<AtlassianError>().is_some());
+                    // The failed request is not kept beneath it: its 404 reads
+                    // as if the content could not be found at all
+                    // (rust-works/jiraiya#876).
+                    assert_eq!(format!("{error:#}"), error.to_string());
+                    assert!(error.chain().nth(1).is_none(), "{error:#}");
                     assert_eq!(
                         requested(&server).await,
                         [
@@ -25545,6 +25579,8 @@ mod tests {
             "777 is a folder, not a page or blog post: a folder holds no attachments \
              (`confluence_folder_get` shows it)"
         );
+        // One cause: the failed request is not beneath it (#876).
+        assert_eq!(format!("{error:#}"), error.to_string());
         // Neither type is asked for: the request took both.
         assert_eq!(requested(&server).await, [FOLDER_LOOKUP, TYPE_LOOKUP]);
     }
@@ -25678,6 +25714,111 @@ mod tests {
         }
     }
 
+    /// What `find_labels` and `find_page_or_blog_post` say of `id` 777 asked
+    /// for as a blog post, when the probe for a page answers `probe`.
+    async fn asked_as_a_blog_post_with_a_page_probe(
+        probe: wiremock::ResponseTemplate,
+        labels: bool,
+    ) -> anyhow::Error {
+        let (server, api) = mock_api().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/777"))
+            .respond_with(probe)
+            .mount(&server)
+            .await;
+        let blog = ConfluenceContentType::BlogPost;
+        if labels {
+            api.find_labels(blog, "777", LABELS_CLI, None)
+                .await
+                .unwrap_err()
+        } else {
+            api.find_page_or_blog_post(blog, "777", STATUS_CLI)
+                .await
+                .map(|_| ())
+                .unwrap_err()
+        }
+    }
+
+    #[tokio::test]
+    async fn labels_and_status_of_another_types_id_have_one_cause() {
+        for asked in [ConfluenceContentType::Page, ConfluenceContentType::BlogPost] {
+            for labels in [true, false] {
+                let (server, api) = mock_api().await;
+                crate::test_support::mount_content_type(&server, "777", Some("folder")).await;
+                let error = if labels {
+                    api.find_labels(asked, "777", LABELS_CLI, None)
+                        .await
+                        .unwrap_err()
+                } else {
+                    api.find_page_or_blog_post(asked, "777", STATUS_CLI)
+                        .await
+                        .map(|_| ())
+                        .unwrap_err()
+                };
+                assert!(error.to_string().starts_with("777 is a folder, not a "));
+                assert_eq!(format!("{error:#}"), error.to_string());
+            }
+        }
+        for labels in [true, false] {
+            let ok = wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"id": "777", "status": "current"}));
+            let error = asked_as_a_blog_post_with_a_page_probe(ok, labels).await;
+            assert!(error
+                .to_string()
+                .starts_with("777 is a page, not a blog post"));
+            assert_eq!(format!("{error:#}"), error.to_string());
+        }
+    }
+
+    #[tokio::test]
+    async fn labels_and_status_offer_the_advice_with_the_failed_request_beneath() {
+        for labels in [true, false] {
+            let error = asked_as_a_blog_post_with_a_page_probe(
+                wiremock::ResponseTemplate::new(403),
+                labels,
+            )
+            .await;
+            assert!(
+                error.to_string().starts_with("If 777 is a page, "),
+                "{error:#}"
+            );
+            assert!(format!("{error:#}").contains("HTTP 404"), "{error:#}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_success_that_is_not_the_content_does_not_say_what_the_id_is() {
+        let bogus = [
+            wiremock::ResponseTemplate::new(200)
+                .set_body_string("<html><body>Sign in</body></html>"),
+            wiremock::ResponseTemplate::new(204),
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({"x": 1})),
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": "888"})),
+        ];
+        for probe in bogus {
+            let (server, api) = mock_api().await;
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path("/wiki/api/v2/blogposts/777"))
+                .respond_with(probe)
+                .mount(&server)
+                .await;
+            let error = api
+                .hint_content_type(
+                    failure(404, NOT_FOUND_404),
+                    ConfluenceContentType::Page,
+                    "777",
+                    BLOG_FLAG_MCP,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "If 777 is a blog post, pass `blog: true` for a blog post"
+            );
+            assert!(format!("{error:#}").contains("HTTP 404"), "{error:#}");
+        }
+    }
+
     #[tokio::test]
     async fn an_unanswered_probe_offers_the_advice_as_a_possibility() {
         let (server, api) = mock_api().await;
@@ -25695,6 +25836,8 @@ mod tests {
             error.to_string(),
             "If 777 is a blog post, pass `blog: true` for a blog post"
         );
+        // A possibility keeps the failed request beneath it.
+        assert!(format!("{error:#}").contains("HTTP 404"), "{error:#}");
 
         let (server, api) = mock_api().await;
         mount_probe(&server, ConfluenceContentType::Page, 500).await;
@@ -25711,6 +25854,7 @@ mod tests {
             error.to_string(),
             "If 777 is a page, use `confluence_read` for a page"
         );
+        assert!(format!("{error:#}").contains("HTTP 404"), "{error:#}");
 
         // A probe that gets no answer at all says no more.
         let api = ConfluenceApi::new(
