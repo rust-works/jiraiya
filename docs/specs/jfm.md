@@ -2264,8 +2264,8 @@ code blocks with language `adf-unsupported`:
 ````
 
 On conversion back to ADF, these blocks are deserialized and restored to
-their original ADF structure, enabling lossless round-trips for unsupported
-content. A restored node whose type the ADF schema does not know is accepted
+their original ADF structure, so unsupported content survives a round trip.
+A restored node whose type the ADF schema does not know is accepted
 under any parent when the document is validated (see
 [Forward-compatibility notes](#forward-compatibility-notes)), so a page holding
 one can be written back unchanged.
