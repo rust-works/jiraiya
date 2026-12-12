@@ -1,1 +1,1 @@
-- **The round-trip claim says what is tested**: `docs/why-jfm.md` and ADR-0029 now state the guarantee as unchanged-write content equality for every schema node, and a new schema-driven test (`tests/jfm_schema_round_trip_test.rs`) enforces it.
+- **The round-trip claim says what is tested**: `docs/why-jfm.md` and ADR-0008 now state the guarantee as unchanged-write content equality for every schema node, and a new schema-driven test (`tests/jfm_schema_round_trip_test.rs`) enforces it.

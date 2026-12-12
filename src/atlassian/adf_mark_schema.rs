@@ -25,7 +25,7 @@
 //! [`crate::atlassian::adf_schema::SCHEMA_VERSION`]. Mark groups (e.g.
 //! `formatting`) are flattened into per-context allow-lists for direct
 //! lookup; the trade-off (a slightly larger table vs. a runtime group
-//! resolver) is the same one ADR-0023 made for content models.
+//! resolver) is the same one ADR-0003 made for content models.
 //!
 //! # Forward compatibility
 //!

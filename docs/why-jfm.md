@@ -8,8 +8,8 @@ directly — the format the Confluence REST API and the official Atlassian
 (Rovo) MCP server expose.
 
 For the syntax itself, see the [JFM specification](specs/jfm.md). For the
-design decisions, see [ADR-0020](adrs/adr-0020.md) (the dialect) and
-[ADR-0029](adrs/adr-0029.md) (the converter strategy).
+design decisions, see [ADR-0001](adrs/adr-0001.md) (the dialect) and
+[ADR-0008](adrs/adr-0008.md) (the converter strategy).
 
 ## The problem with editing raw ADF
 
@@ -43,7 +43,7 @@ converting it back gives the same content for every node in the vendored
 [Unchanged Writes](specs/jfm.md#unchanged-writes)): an empty `localId`, an empty `attrs` or
 `marks`, the order of marks and where text is split into text nodes are not
 content. A node the converter does not recognise is preserved verbatim through
-an unsupported-node escape hatch (see [ADR-0029](adrs/adr-0029.md)). The
+an unsupported-node escape hatch (see [ADR-0008](adrs/adr-0008.md)). The
 fidelity is a property of the code, not of how
 carefully the model reproduced JSON.
 
@@ -114,8 +114,8 @@ about than a wall of nested JSON.
 Before any write, jiraiya validates the resulting ADF against a
 data-driven content-model schema — node nesting and arity — and rejects an
 invalid document with an actionable error rather than letting the API fail
-opaquely (see [ADR-0023](adrs/adr-0023.md) and
-[ADR-0025](adrs/adr-0025.md)).
+opaquely (see [ADR-0003](adrs/adr-0003.md) and
+[ADR-0005](adrs/adr-0005.md)).
 
 ### 6. Offline conversion, no credentials
 
@@ -167,7 +167,7 @@ cheaper and clearer while it is at it.
 
 - [JFM specification](specs/jfm.md) — the syntax and the full ADF node
   coverage.
-- [ADR-0020](adrs/adr-0020.md) — JFM as a Markdown dialect for bidirectional
+- [ADR-0001](adrs/adr-0001.md) — JFM as a Markdown dialect for bidirectional
   ADF interchange.
-- [ADR-0029](adrs/adr-0029.md) — the JFM ↔ ADF converter strategy.
+- [ADR-0008](adrs/adr-0008.md) — the JFM ↔ ADF converter strategy.
 - [User guide](user-guide.md) — the commands that read and write JFM.

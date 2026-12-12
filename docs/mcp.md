@@ -439,7 +439,7 @@ a comma-separated list such as `scrum,kanban`; any other type is an error, as it
 is from Jira. `jira_project_list` takes `query` and lists the projects whose key
 or name contains it, in any case, as `jiraiya jira project list --query` does. A
 call with `project`, `name` or `query` goes to Jira each time; other calls are
-served from the cached board or project list ([ADR-0024](adrs/adr-0024.md)). A
+served from the cached board or project list ([ADR-0004](adrs/adr-0004.md)). A
 blank `name` or `query` filters nothing.
 
 `jira_board_config` gives each column's statuses as `{id, name, category}`,
@@ -1684,7 +1684,7 @@ operation.`` This guards against accidental destruction during exploratory
 calls. Jira refuses to delete an issue with sub-tasks unless `jira_delete` is
 also passed `delete_subtasks: true`, which deletes them with it. With that flag
 and credentials configured, the refusal reads the issue and names the sub-tasks
-that would go too. See [ADR-0027](adrs/adr-0027.md) for the CLI counterpart
+that would go too. See [ADR-0007](adrs/adr-0007.md) for the CLI counterpart
 (`--force` and `--dry-run`).
 
 ### Comments on a Service Management project

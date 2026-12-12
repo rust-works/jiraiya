@@ -699,8 +699,8 @@ fn is_secret_env_var(key: &str) -> bool {
 }
 
 /// Refuses to overwrite a registered secret that `env` fetches through its
-/// `<NAME>_COMMAND` companion (ADR-0090). Unlike a `_FILE` companion, which a
-/// login replaces (ADR-0089), the command names a store the user chose
+/// `<NAME>_COMMAND` companion (ADR-0010). Unlike a `_FILE` companion, which a
+/// login replaces (ADR-0009), the command names a store the user chose
 /// precisely to keep the secret out of settings.json; writing the new value
 /// there in plaintext would silently undo that. An empty value counts as
 /// unset, as everywhere else.
@@ -945,7 +945,7 @@ impl Settings {
 
     /// Resolves the four spellings of one secret (`NAME`, `NAME_FILE`,
     /// `NAME_COMMAND`, `NAME_ENV`) **together from one layer**, for the
-    /// secret resolver ([`crate::utils::secret_env`], ADR-0089, ADR-0090,
+    /// secret resolver ([`crate::utils::secret_env`], ADR-0009, ADR-0010,
     /// rust-works/jiraiya#421): the raw environment's if it sets any member
     /// (even to an empty value, which neutralises the lower layers exactly as
     /// [`Settings::resolve_with`] does); otherwise the active profile's `env`
@@ -1203,7 +1203,7 @@ impl Settings {
             );
             // A registered secret's `_FILE` or `_ENV` companion in the same
             // map would make every later read a same-layer conflict
-            // (ADR-0089, rust-works/jiraiya#421), so the value just written
+            // (ADR-0009, rust-works/jiraiya#421), so the value just written
             // replaces it.
             if is_secret_env_var(key) {
                 env.remove(&secret_env::file_var_name(key));
@@ -1220,7 +1220,7 @@ impl Settings {
     /// in the process environment `raw`, which outranks whatever a login would
     /// write there and would silently shadow it. Exposed so an interactive
     /// login can refuse *before* it spends a browser flow on a token it would
-    /// then be unable to use (ADR-0090). A missing file or map passes.
+    /// then be unable to use (ADR-0010). A missing file or map passes.
     pub fn ensure_secrets_replaceable(
         path: &Path,
         profile: Option<&str>,
@@ -1289,7 +1289,7 @@ impl Settings {
                 }
                 // Logging out must not leave a registered secret still
                 // resolvable through its `_FILE`, `_COMMAND` or `_ENV`
-                // companion (ADR-0089, ADR-0090, rust-works/jiraiya#421).
+                // companion (ADR-0009, ADR-0010, rust-works/jiraiya#421).
                 if is_secret_env_var(key) {
                     for companion in [
                         secret_env::file_var_name(key),

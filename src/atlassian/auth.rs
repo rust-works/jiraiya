@@ -810,7 +810,7 @@ fn missing_credentials(scope: &AtlassianScopeStatus, has_instance: bool) -> Vec<
         _ if scope.has_oauth => {}
         (true, ..) | (false, true, true) => {}
         // Named, not built with the resolver's helpers: only the resolver
-        // may spell out a `_COMMAND` companion in code (ADR-0090).
+        // may spell out a `_COMMAND` companion in code (ADR-0010).
         (false, true, false) => missing.push(format!(
             "{ATLASSIAN_API_TOKEN} (or {ATLASSIAN_API_TOKEN}_FILE, {ATLASSIAN_API_TOKEN}_COMMAND \
              or {ATLASSIAN_API_TOKEN}_ENV)"

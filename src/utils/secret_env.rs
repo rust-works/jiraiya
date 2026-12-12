@@ -1,8 +1,8 @@
 //! The one resolver for secret environment variables and their companions.
 //!
 //! Covers `_FILE` and `_COMMAND` (issues #2006 and #2011,
-//! [ADR-0089](../../docs/adrs/adr-0089.md),
-//! [ADR-0090](../../docs/adrs/adr-0090.md),
+//! [ADR-0009](../../docs/adrs/adr-0009.md),
+//! [ADR-0010](../../docs/adrs/adr-0010.md),
 //! [STYLE-0030](../../docs/STYLE_GUIDE.md)), and `_ENV`
 //! (rust-works/jiraiya#421).
 //!
@@ -65,7 +65,7 @@ pub use command::{TIMEOUT_VAR as COMMAND_TIMEOUT_VAR, TTL_VAR as COMMAND_TTL_VAR
 pub const FILE_SUFFIX: &str = "_FILE";
 
 /// Suffix of the companion variable naming a helper command whose output is
-/// the secret (ADR-0090).
+/// the secret (ADR-0010).
 pub const COMMAND_SUFFIX: &str = "_COMMAND";
 
 /// Suffix of the companion variable naming another environment variable that
@@ -1074,7 +1074,7 @@ pub(crate) mod tests {
         assert!(!secret_var_is_set(&MapEnv::new(), NAME));
     }
 
-    // ── `_COMMAND` (#2011, ADR-0090) ──
+    // ── `_COMMAND` (#2011, ADR-0010) ──
 
     const COMMAND_VAR: &str = "ATLASSIAN_PAT_COMMAND";
 
@@ -1789,14 +1789,14 @@ pub(crate) mod tests {
         assert!(
             collisions.is_empty(),
             "a registered secret's _FILE or _COMMAND companion is already a variable with \
-             another meaning; rename it or exempt the secret (ADR-0089, ADR-0090): \
+             another meaning; rename it or exempt the secret (ADR-0009, ADR-0010): \
              {collisions:#?}"
         );
     }
 
     /// (d) Only the resolver and the settings writers know how a `_COMMAND` companion is spelled: everything else reaches a
     /// helper through [`secret_var`], so no call site can run one itself or
-    /// skip the timeout, the cap, or the cache (ADR-0090).
+    /// skip the timeout, the cap, or the cache (ADR-0010).
     #[test]
     fn only_the_resolver_writers_and_scrub_name_command_companions() {
         const ALLOWED: [&str; 3] = [
@@ -1815,7 +1815,7 @@ pub(crate) mod tests {
         assert!(
             strays.is_empty(),
             "read secrets through secret_var, not by naming their _COMMAND companion \
-             (ADR-0090): {strays:?}"
+             (ADR-0010): {strays:?}"
         );
     }
 

@@ -709,7 +709,7 @@ If `unsafe` is ever required (e.g., FFI), it must be:
 
 The one exception so far is the Windows console-mode calls behind the `auth login` secret
 prompt, in `src/cli/atlassian/auth/hidden_input/console.rs`
-([ADR-0091](adrs/adr-0091.md)). `Cargo.toml` turns `undocumented_unsafe_blocks` on.
+([ADR-0011](adrs/adr-0011.md)). `Cargo.toml` turns `undocumented_unsafe_blocks` on.
 
 ### Motivation
 
@@ -1445,7 +1445,7 @@ Adding or substantially editing a file in `docs/plan/` (jiraiya has no plan docu
 2. **ADR cross-links.** When one or more ADRs describe the same decisions, add an `**ADRs:**` line immediately after the Status line, listing each ADR as a relative link separated by ` · ` (middle dot, surrounded by spaces). Example:
 
    ```markdown
-   **ADRs:** [ADR-0020](../adrs/adr-0020.md) · [ADR-0029](../adrs/adr-0029.md)
+   **ADRs:** [ADR-0001](../adrs/adr-0001.md) · [ADR-0008](../adrs/adr-0008.md)
    ```
 
 3. **When to retire.** Once a plan's decisions are captured in one or more ADRs, change its status to `Built` (with ADR cross-links) or `Historical` rather than deleting it — preserving the doc keeps prior reasoning discoverable.
@@ -1628,8 +1628,8 @@ let api_token = env.var(ATLASSIAN_API_TOKEN).ok_or(AtlassianError::CredentialsNo
 The resolver gives every secret a `<NAME>_FILE` companion with one set of rules
 (absolute path, yours and owner-only or root's and read-only to others, one trailing newline
 trimmed, two-set is an error per layer) — see
-[ADR-0089](adrs/adr-0089.md) — and a `<NAME>_COMMAND` companion that runs a
-helper program and reads its output ([ADR-0090](adrs/adr-0090.md),
+[ADR-0009](adrs/adr-0009.md) — and a `<NAME>_COMMAND` companion that runs a
+helper program and reads its output ([ADR-0010](adrs/adr-0010.md),
 [secret-commands.md](secret-commands.md)), and a `<NAME>_ENV` companion naming
 another environment variable that holds it, read from the process environment
 (rust-works/jiraiya#421). Only the resolver, the settings
