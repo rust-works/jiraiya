@@ -53,10 +53,12 @@ pub enum TemplateSubcommands {
     /// Updates a Confluence content template (mirrors the `confluence_template_update` MCP tool).
     ///
     /// Reads the template first so any field you omit keeps its current value.
-    /// When `--file` is omitted the existing storage body is preserved
-    /// verbatim; pass `--description ""` to clear the description, `--label`
-    /// to replace all labels, or `--clear-labels` to remove them. Blueprint
-    /// templates cannot be updated.
+    /// When `--file` is omitted the existing storage body is kept, and gains a
+    /// declaration for each template variable that it uses but does not
+    /// declare (Confluence drops such a variable from the ADF). Pass
+    /// `--description ""` to clear the description, `--label` to replace all
+    /// labels, or `--clear-labels` to remove them. Blueprint templates cannot
+    /// be updated.
     ///
     /// Confluence Cloud only.
     Update(UpdateCommand),
@@ -669,7 +671,7 @@ mod tests {
         ]});
         Mock::given(method("GET"))
             .and(path("/wiki/rest/api/template/77"))
-            .and(query_param("expand", "body.atlas_doc_format"))
+            .and(query_param("expand", "body.atlas_doc_format,body.storage"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "templateId": "77",
                 "body": {"atlas_doc_format": {"value": adf.to_string()}}
