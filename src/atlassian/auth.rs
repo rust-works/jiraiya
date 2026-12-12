@@ -1377,7 +1377,8 @@ pub(crate) mod test_util {
     /// serialises against every other module's (the settings, CLI and MCP
     /// tests, …) — see that static's doc comment for why an independent mutex
     /// here provides no real exclusion.
-    pub(crate) static AUTH_ENV_MUTEX: &std::sync::Mutex<()> = &crate::test_support::HOME_ENV_MUTEX;
+    pub(crate) static AUTH_ENV_MUTEX: &crate::test_support::EnvMutex =
+        &crate::test_support::HOME_ENV_MUTEX;
 
     /// RAII guard: snapshots `HOME`, `JIRAIYA_PROFILE`, and every Atlassian
     /// credential env var on construction and restores them on drop.
@@ -1385,7 +1386,7 @@ pub(crate) mod test_util {
     /// of inlining them in each test keeps coverage high — every test
     /// exercises the same guard drop path.
     pub(crate) struct EnvGuard {
-        _lock: std::sync::MutexGuard<'static, ()>,
+        _lock: crate::test_support::EnvLock,
         snapshot: Vec<(&'static str, Option<String>)>,
     }
 

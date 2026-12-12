@@ -7660,7 +7660,7 @@ mod tests {
     /// environment variables, so concurrent tests would race without a lock.
     /// Routes through the crate-wide `AUTH_ENV_MUTEX` so we don't race
     /// against env-mutating tests in other Atlassian-touching modules.
-    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+    fn env_lock() -> crate::test_support::EnvLock {
         crate::atlassian::auth::test_util::AUTH_ENV_MUTEX
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

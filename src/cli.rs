@@ -566,7 +566,7 @@ mod tests {
     /// Locks the shared mutex and snapshots/restores every env var
     /// `propagate_profile_flag` may touch.
     struct ProfileEnvGuard {
-        _lock: std::sync::MutexGuard<'static, ()>,
+        _lock: crate::test_support::EnvLock,
         saved: [(&'static str, Option<String>); 1],
     }
 

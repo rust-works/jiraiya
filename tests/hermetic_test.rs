@@ -5,7 +5,8 @@
 //! `cfg(test)`, so only what a test sets up keeps them away from that file.
 //! `tests/common` sets it up; this guard fails a test that goes around it.
 //! Library unit tests need none of this: their builds look for settings only
-//! in a home a test could have made.
+//! in a home a test could have made, and `test_support` keeps the developer's
+//! variables from them (rust-works/jiraiya#879).
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 

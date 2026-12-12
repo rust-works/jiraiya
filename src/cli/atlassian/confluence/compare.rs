@@ -1544,7 +1544,7 @@ mod tests {
     /// canonical env mutex (issue #950) because env vars are process-global —
     /// an independent lock would not exclude the other Atlassian credential
     /// tests.
-    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+    fn env_lock() -> crate::test_support::EnvLock {
         crate::atlassian::auth::test_util::AUTH_ENV_MUTEX
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

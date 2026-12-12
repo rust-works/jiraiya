@@ -450,7 +450,7 @@ mod tests {
 
     // ── execute() with env-backed credentials ─────────────────────
 
-    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+    fn env_lock() -> crate::test_support::EnvLock {
         crate::atlassian::auth::test_util::AUTH_ENV_MUTEX
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

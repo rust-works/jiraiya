@@ -64,7 +64,7 @@ mod tests {
     /// tests that read this variable also hold, and restores
     /// `JIRAIYA_INSTANCE`.
     struct InstanceEnvGuard {
-        _lock: std::sync::MutexGuard<'static, ()>,
+        _lock: crate::test_support::EnvLock,
         saved: Option<String>,
     }
 

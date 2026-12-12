@@ -2004,6 +2004,37 @@ pub(crate) async fn mount_project_priorities(
         .await;
 }
 
+/// Fails a test that reads an `ATLASSIAN_*` variable from the process
+/// environment without holding [`HOME_ENV_MUTEX`]. It would read the
+/// developer's own credentials, and reach their site with them, or whatever a
+/// test running alongside has set (rust-works/jiraiya#879).
+///
+/// [`SystemEnv`](crate::utils::env::SystemEnv) calls it on every read, so a
+/// test fails on any machine, whether or not anything is exported.
+///
+/// A Tokio worker thread never holds the lock, though the test that started it
+/// may: there the lock need only be held by someone.
+///
+/// # Panics
+///
+/// On such a read.
+pub(crate) fn check_env_read(key: &str) {
+    remove_developer_vars();
+    if !key.starts_with("ATLASSIAN_") || holds_env_lock() {
+        return;
+    }
+    let on_worker = std::thread::current()
+        .name()
+        .is_some_and(|name| name.starts_with("tokio-"));
+    assert!(
+        on_worker && HOME_ENV_MUTEX.is_locked(),
+        "a test read {key} from the process environment without holding the env lock, \
+         so it can use the developer's credentials or another test's: inject the client \
+         or the environment (a `run_*` seam, `dispatch`, `MapEnv`; STYLE-0028), or, \
+         where neither can be, hold `AUTH_ENV_MUTEX` (`EnvGuard::take`)"
+    );
+}
+
 /// `home` when it is one a test could have made, in the temporary directory or
 /// in the crate's own `tmp`; else a directory that holds nothing.
 ///
@@ -2033,7 +2064,82 @@ pub(crate) fn sandboxed_home(home: std::path::PathBuf) -> std::path::PathBuf {
 /// pattern caused the flaky race fixed for Atlassian in issue #950, and
 /// resurfaced as a cross-domain race (two domains' tests both mutating `HOME`
 /// under their own independent mutex) in issue #1465.
-pub(crate) static HOME_ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+///
+/// A test that reads an `ATLASSIAN_*` variable from the process environment,
+/// as one that loads credentials does, holds it too ([`check_env_read`]).
+pub(crate) static HOME_ENV_MUTEX: EnvMutex = EnvMutex(std::sync::Mutex::new(()));
+
+thread_local! {
+    /// Whether this thread holds [`HOME_ENV_MUTEX`].
+    static HOLDS_ENV_LOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the calling thread holds [`HOME_ENV_MUTEX`]. Another thread
+/// holding it says nothing about what this one may read.
+pub(crate) fn holds_env_lock() -> bool {
+    HOLDS_ENV_LOCK.get()
+}
+
+/// A mutex that knows which thread holds it ([`holds_env_lock`]), locked as a
+/// [`std::sync::Mutex`] is.
+pub(crate) struct EnvMutex(std::sync::Mutex<()>);
+
+/// [`EnvMutex`], held.
+pub(crate) struct EnvLock {
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
+
+impl EnvLock {
+    fn new(guard: std::sync::MutexGuard<'static, ()>) -> Self {
+        remove_developer_vars();
+        HOLDS_ENV_LOCK.set(true);
+        Self { _guard: guard }
+    }
+}
+
+impl Drop for EnvLock {
+    fn drop(&mut self) {
+        HOLDS_ENV_LOCK.set(false);
+    }
+}
+
+/// Removes the developer's own `ATLASSIAN_*` and `JIRAIYA_*` variables from
+/// the test process, once, before the lock is first taken or the environment
+/// first read through [`SystemEnv`](crate::utils::env::SystemEnv), and so
+/// before any test sets one of its own. A test would otherwise be merged with
+/// whatever is exported: `ATLASSIAN_PAT` conflicts with its token, and
+/// `JIRAIYA_INSTANCE` sends it to a real site.
+fn remove_developer_vars() {
+    static REMOVE: std::sync::Once = std::sync::Once::new();
+    REMOVE.call_once(|| {
+        for (name, _) in std::env::vars_os() {
+            if is_developer_var(&name.to_string_lossy()) {
+                std::env::remove_var(name);
+            }
+        }
+    });
+}
+
+/// Whether `name` is a variable that chooses credentials, a site or how
+/// jiraiya behaves. `JIRAIYA_TEST_*` are for the tests themselves.
+pub(crate) fn is_developer_var(name: &str) -> bool {
+    (name.starts_with("ATLASSIAN_") || name.starts_with("JIRAIYA_"))
+        && !name.starts_with("JIRAIYA_TEST_")
+}
+
+impl EnvMutex {
+    pub(crate) fn lock(&'static self) -> std::sync::LockResult<EnvLock> {
+        self.0
+            .lock()
+            .map(EnvLock::new)
+            .map_err(|poisoned| std::sync::PoisonError::new(EnvLock::new(poisoned.into_inner())))
+    }
+
+    /// Whether any thread holds the mutex.
+    pub(crate) fn is_locked(&self) -> bool {
+        matches!(self.0.try_lock(), Err(std::sync::TryLockError::WouldBlock))
+    }
+}
 
 /// The `HOME` that [`redirect_home`] replaced, and the empty directory now
 /// standing in for it.
@@ -2058,7 +2164,7 @@ static HOME_REDIRECT: std::sync::Mutex<Option<(Option<std::ffi::OsString>, tempf
 #[allow(clippy::unwrap_used)]
 pub(crate) fn redirect_home() {
     assert!(
-        HOME_ENV_MUTEX.try_lock().is_err(),
+        HOME_ENV_MUTEX.is_locked(),
         "redirect_home needs HOME_ENV_MUTEX (AUTH_ENV_MUTEX) held"
     );
     let mut redirect = HOME_REDIRECT
@@ -2098,7 +2204,7 @@ pub(crate) fn note_isolated_home(home: Option<&std::path::Path>) {
 /// was not redirected.
 pub(crate) fn restore_home() {
     assert!(
-        HOME_ENV_MUTEX.try_lock().is_err(),
+        HOME_ENV_MUTEX.is_locked(),
         "restore_home needs HOME_ENV_MUTEX (AUTH_ENV_MUTEX) held"
     );
     let mut redirect = HOME_REDIRECT
@@ -2118,7 +2224,7 @@ pub(crate) fn restore_home() {
 /// For tests of a path parameter that expands `~`. On Windows a test build
 /// reads the home directory from `HOME` too (`utils::path::home_dir`).
 pub(crate) struct HomeGuard {
-    _lock: std::sync::MutexGuard<'static, ()>,
+    _lock: EnvLock,
     previous: Option<std::ffi::OsString>,
     /// Held so the directory lives as long as the guard; only [`Self::path`]
     /// (MCP tests) reads it.
@@ -2366,10 +2472,8 @@ pub(crate) mod atlassian_env {
     //! the guard itself — can be removed.
     //!
     //! [`create_client_from`]: crate::cli::atlassian::helpers::create_client_from
-    use std::sync::MutexGuard;
-
     pub(crate) struct AtlassianEnvGuard {
-        _guard: MutexGuard<'static, ()>,
+        _guard: super::EnvLock,
         prev_home: Option<String>,
         prev_xdg: Option<String>,
         prev_url: Option<String>,

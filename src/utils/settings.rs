@@ -1528,7 +1528,7 @@ mod tests {
     /// crate-wide [`crate::test_support::HOME_ENV_MUTEX`], and restores `HOME`
     /// and `JIRAIYA_PROFILE` when dropped.
     struct HomeGuard {
-        _lock: std::sync::MutexGuard<'static, ()>,
+        _lock: crate::test_support::EnvLock,
         home: Option<String>,
         profile: Option<String>,
         dir: TempDir,
@@ -1911,6 +1911,11 @@ mod tests {
         use crate::utils::secret_env::{secret_var, SecretEnvError};
         // `PATH` is set in every test process, so nothing is mutated; a
         // variable only the profile's map sets is not found (#421).
+        // The owned form reads `ATLASSIAN_PAT` from the process environment
+        // before the profile's map.
+        let _lock = crate::test_support::HOME_ENV_MUTEX
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let process_path = std::env::var("PATH").unwrap();
         let settings: Settings = serde_json::from_str(
             r#"{"profiles": {

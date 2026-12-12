@@ -1634,9 +1634,15 @@ mod tests {
     /// arguments on successful calls (omitting body content by default) and on
     /// refused calls (unknown arguments, missing `confirm`, invalid target,
     /// hidden tool, and pasted URLs before resolution/extraction).
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn call_tool_records_scrubbed_mcp_arguments_on_normal_and_refused_calls() {
         use crate::request_log::{test_sink, RecordKind};
+
+        // `atlassian_auth_status` and the `profile` call read the
+        // environment and the settings file: the test's own, holding nothing.
+        let env = crate::atlassian::auth::test_util::EnvGuard::take();
+        let _home = env.clear_credentials();
 
         let (client, _server) = Box::pin(connect_server(JiraiyaServer::new())).await;
 
