@@ -2241,6 +2241,11 @@ under any parent when the document is validated (see
 [Forward-compatibility notes](#forward-compatibility-notes)), so a page holding
 one can be written back unchanged.
 
+A `taskList` that JFM cannot spell is preserved the same way, whole, so the
+fence holds the list and all its items: one that holds a `blockTaskItem` (an
+item of blocks rather than of one line of text), and one whose first child is
+another `taskList` (a nested list is written under the item before it).
+
 A `codeBlock` that a fence cannot hold exactly is preserved the same way:
 one whose code contains a carriage return, or whose language has surrounding
 whitespace or a line break, or is literally `""` or `adf-unsupported`.
@@ -2718,6 +2723,12 @@ A task item is a bullet with any of the three markers followed by `[ ] `
 (`TODO`), or `[x] ` or `[X] ` (`DONE`). ADF to JFM conversion writes every
 bullet as `- `, every task as `- [ ] ` or `- [x] `, and an ordered list from
 the number it starts at.
+
+A `taskList` nested in another is written indented under the item before it,
+and ends in an attributes line when it has a `localId`. After an item with no
+text it always ends in one (`{list=separate}` when it has no `localId`), because
+an indented list under such an item without one is read as that item's own
+sub-items, the form some Confluence pages have.
 
 ### Conversion warnings
 
