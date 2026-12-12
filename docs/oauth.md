@@ -395,9 +395,16 @@ set need not have them:
 - `read:whiteboard:confluence`, `read:database:confluence` and
   `read:embed:confluence`, used to read one whiteboard, database or Smart Link
   (embed) by its ID (`confluence whiteboard|database|smart-link get` and
-  `delete`; MCP: `confluence_{whiteboard,database,smart_link}_{get,delete}`).
-  Without them `confluence download` (MCP: `confluence_download`) also cannot
-  take one as its root. Because the v1 content fallback
+  `delete`; MCP: `confluence_{whiteboard,database,smart_link}_{get,delete}`),
+  and by `confluence move` (MCP: `confluence_move`) to read the space of a
+  whiteboard, database or Smart Link that moves, or is moved under (`confluence
+  bulk move`, MCP `confluence_bulk_move`, reads that of such a target).
+  Without them `confluence move` of one, or under one, is refused unless
+  `--allow-cross-space` (MCP: `allow_cross_space`) is passed. That moves it
+  with no more scopes, but also drops the check that keeps a move within one
+  space, and warns that what moved could not be read. A bulk move under such a
+  target is refused either way. Without them `confluence download` (MCP:
+  `confluence_download`) also cannot take one as its root. Because the v1 content fallback
   (`GET /wiki/rest/api/content/{id}`) answers `410 Gone` under OAuth, jiraiya
   cannot tell from it whether a non-page, non-folder, non-blog-post ID is a
   whiteboard, database, Smart Link or nothing, and names all three scopes
@@ -405,9 +412,8 @@ set need not have them:
   `read:embed:confluence`). A folder is still found.
   `confluence children` of a whiteboard, database or Smart Link works with the
   default scopes (`read:hierarchical-content:confluence`), and a download of a
-  page, folder or space that holds one and moving one are not meant to need
-  these scopes: a move that is refused this read takes the title and parent from
-  its other reads, and warns if it cannot. The two `read:` scopes of whiteboards
+  page, folder or space that holds one is not meant to need these scopes. The
+  two `read:` scopes of whiteboards
   and databases are also what `confluence access` needs to read theirs, and all
   three are what `confluence permissions` needs to check permitted operations on
   them.
@@ -590,6 +596,7 @@ With an app registered as above and a test site:
 | `the token was not granted ...` at login                              | The app lacks those scopes under **Permissions**; add them and log in again.                                                    |
 | `401 ... the token's scopes do not match`                             | Same, for the operation named: add the scopes, then log in again.                                                               |
 | `... is a whiteboard, which this OAuth login could not read`          | The [default set leaves the scope out](#scopes-the-default-set-leaves-out): add it, and name it with `--scope`.                 |
+| `No read as a page, ... found content` from `confluence move`        | If it is a whiteboard, database or Smart Link, [add its scope](#scopes-the-default-set-leaves-out), or pass `--allow-cross-space` (MCP `allow_cross_space`), which also drops the cross-space check. A slide, or an ID that does not exist, is not helped by a scope. |
 | `` `jira dev` ... is not supported with an OAuth login ``              | Use an API token for it ([what OAuth cannot do](#what-oauth-cannot-do)).                                                        |
 | Page says `Request too large`                                         | Delete the browser's cookies for `localhost` and reload.                                                                        |
 | `the OAuth login in settings.json changed`                            | `jiraiya login` chose another site while this client ran. Run the command again.                                                |
