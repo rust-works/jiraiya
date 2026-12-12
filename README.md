@@ -19,8 +19,9 @@
 jiraiya is a command-line tool and an MCP server for Jira and Confluence. It
 reads and writes issues, pages and comments as **JFM** (JIRA-Flavored
 Markdown), a Markdown dialect that converts to and from Atlassian Document
-Format (ADF) without losing structure such as panels, layouts, status
-lozenges or inline-comment anchors.
+Format (ADF) and has syntax for structure such as panels, layouts, status
+lozenges and inline-comment anchors.
+[What that does and does not guarantee](docs/why-jfm.md#what-is-guaranteed-and-what-is-not).
 
 It ships two binaries:
 
