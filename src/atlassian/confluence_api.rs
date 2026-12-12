@@ -741,6 +741,10 @@ fn is_not_found(error: &anyhow::Error) -> bool {
     )
 }
 
+/// What an error says of a v1 content read answered `410 Gone`, in place of the
+/// JSON body, which names only the Java exception.
+const V1_GONE: &str = "Gone (the v1 endpoint was removed)";
+
 /// Whether `error` is `410 Gone`, which third parties report the unpublished v1
 /// content read to answer an OAuth login (rust-works/jiraiya#759).
 fn is_gone(error: &anyhow::Error) -> bool {
@@ -3470,8 +3474,13 @@ impl ConfluenceApi {
         // It has moved, so a failure to read it back is not a failure of the
         // move. Its type says which endpoint serves it, and the type learned
         // before the move says which read to ask.
+        let mut refused = Vec::new();
         let after = self
-            .read_content_space_as(page_id, move_reads_of(content_type.as_deref()))
+            .read_content_space_as(
+                page_id,
+                move_reads_of(content_type.as_deref()),
+                &mut refused,
+            )
             .await;
         let content_type = after
             .as_ref()
@@ -3515,7 +3524,7 @@ impl ConfluenceApi {
             Some(format!(
                 "{moved} {page_id} was moved, but {left} could not be read: {} (see \
                  docs/oauth.md).",
-                self.lacked_move_scopes()
+                self.lacked_move_scopes(&refused)
             ))
         } else {
             let unread: Vec<String> = [
@@ -3693,10 +3702,12 @@ impl ConfluenceApi {
             .await
     }
 
-    /// [`Self::read_v2_content`], going on to the next of `reads` when one that
-    /// needs a scope outside the default OAuth login's is refused (a 401 for
-    /// the scope, or a 403), and noting it in `refused`. Any other refusal
-    /// still ends the reads.
+    /// [`Self::read_v2_content`], noting in `refused` the reads an OAuth login
+    /// was refused. A read that needs a scope outside the default login's (a
+    /// 401 for the scope, or a 403) goes on to the next of `reads`. A page or
+    /// folder read refused for its scope is noted and ends the reads, as any
+    /// other failure does: going on could find the space of content, and so
+    /// send a move, that is refused without it.
     async fn read_v2_content_noting(
         &self,
         content_id: &str,
@@ -3712,14 +3723,16 @@ impl ConfluenceApi {
                 Ok(response) => response,
                 Err(error) => {
                     debug!(%error, collection, "The v2 read of the content failed");
-                    if needs_opt_in_scope(content_type) && is_scope_mismatch(&error) {
+                    if is_scope_mismatch(&error) {
                         refused.push(RefusedRead {
                             content_type,
                             collection,
                             cause: "HTTP 401, scope does not match".to_string(),
                             scope_mismatch: true,
                         });
-                        continue;
+                        if needs_opt_in_scope(content_type) {
+                            continue;
+                        }
                     }
                     return None;
                 }
@@ -3783,18 +3796,21 @@ impl ConfluenceApi {
     /// types and the scopes, and otherwise the failure of the v1 read with the
     /// refusals said.
     async fn read_content_space(&self, content_id: &str) -> Result<ConfluenceContentSpaceResponse> {
-        self.read_content_space_as(content_id, MOVE_READS).await
+        self.read_content_space_as(content_id, MOVE_READS, &mut Vec::new())
+            .await
     }
 
-    /// [`Self::read_content_space`], asking only the v2 `reads`.
+    /// [`Self::read_content_space`], asking only the v2 `reads`, and noting in
+    /// `refused` those of them that were refused.
     async fn read_content_space_as(
         &self,
         content_id: &str,
         reads: V2Reads,
+        refused: &mut Vec<RefusedRead>,
     ) -> Result<ConfluenceContentSpaceResponse> {
-        let mut refused = Vec::new();
+        let mut type_known = false;
         if let Some((content_type, state)) = self
-            .read_v2_content_noting(content_id, reads, &mut refused)
+            .read_v2_content_noting(content_id, reads, refused)
             .await
         {
             match self.resolve_space_key(&state.space_id).await {
@@ -3809,34 +3825,48 @@ impl ConfluenceApi {
                 Err(error) => {
                     debug!(%error, "The space of the v2 content could not be read");
                     // What it is is known, so no refused read is to blame.
-                    refused.clear();
+                    type_known = true;
                 }
             }
         }
         match self.read_v1_content(content_id).await {
             // Not found, gone or refused, as the v1 read is for what it is
             // not asked: it does not say what the content is.
-            Err(error) if !refused.is_empty() && (is_gone(&error) || is_refusal(&error)) => {
-                Err(self.unread_content_error(content_id, reads, &refused, error))
+            Err(error)
+                if !type_known
+                    && !refused.is_empty()
+                    && (is_gone(&error) || is_refusal(&error)) =>
+            {
+                Err(self.unread_content_error(content_id, reads, refused, error))
             }
             content => content,
         }
     }
 
-    /// The scopes this OAuth login lacks to read the content a move can name
-    /// besides pages and folders, as said after a move.
-    fn lacked_move_scopes(&self) -> String {
-        let mut scopes = Vec::new();
-        for (content_type, collection) in MOVE_READS {
-            if needs_opt_in_scope(content_type) {
-                scopes.extend(self.lacked_read_scopes(collection));
-            }
-        }
+    /// The scopes this OAuth login lacks for the reads in `refused`, as said
+    /// after a move.
+    fn lacked_move_scopes(&self, refused: &[RefusedRead]) -> String {
+        let scoped = refused.iter().filter(|read| read.scope_mismatch);
+        let scopes: Vec<String> = scoped
+            .clone()
+            .flat_map(|read| self.lacked_read_scopes(read.collection))
+            .collect();
         if scopes.is_empty() {
-            "Atlassian refused this OAuth login the read for its scopes".to_string()
-        } else {
-            format!("this OAuth login lacks {}", sentence_list(&scopes, "and"))
+            return "Atlassian refused this OAuth login the read for its scopes".to_string();
         }
+        // A scope of the default set is had by logging in again.
+        let login = if scoped
+            .clone()
+            .all(|read| needs_opt_in_scope(read.content_type))
+        {
+            ""
+        } else {
+            "; run `jiraiya login` again"
+        };
+        format!(
+            "this OAuth login lacks {}{login}",
+            sentence_list(&scopes, "and")
+        )
     }
 
     /// The scopes to read content of v2 `collection` that the login was not
@@ -3862,7 +3892,33 @@ impl ConfluenceApi {
         let described = |content_type: &str| {
             OtherContent::from_type(content_type).map_or("a page", OtherContent::described)
         };
-        let tried: Vec<String> = reads
+        // A refused page or folder read ends the reads.
+        let ended = refused
+            .iter()
+            .find(|read| !needs_opt_in_scope(read.content_type));
+        if let Some(read) = ended {
+            let scopes = self.lacked_read_scopes(read.collection);
+            if !scopes.is_empty() {
+                return AtlassianError::OAuthScopeMismatch(format!(
+                    "Could not read content {content_id}: Atlassian refused this OAuth login the \
+                     read of {}, which needs {}, and the v1 read said: {v1_error:#}. A login made \
+                     with an older default scope set, or narrowed with `--scope`, lacks it: run \
+                     `jiraiya login` again, after adding it to the app under Permissions in the \
+                     Atlassian developer console if the app does not have it (see docs/oauth.md).",
+                    described(read.content_type),
+                    sentence_list(&scopes, "and"),
+                ))
+                .into();
+            }
+        }
+        let asked = ended
+            .and_then(|ended| {
+                reads
+                    .iter()
+                    .position(|(_, collection)| *collection == ended.collection)
+            })
+            .map_or(reads, |at| &reads[..=at]);
+        let tried: Vec<String> = asked
             .iter()
             .map(|(content_type, _)| described(content_type).to_string())
             .collect();
@@ -3926,6 +3982,15 @@ impl ConfluenceApi {
             .get_json(&url)
             .await
             .context("Failed to fetch Confluence content")?;
+        if response.status().as_u16() == 410 {
+            let body = response.text().await.unwrap_or_default();
+            debug!(%body, "The v1 content read is gone");
+            return Err(AtlassianError::ApiRequestFailed {
+                status: 410,
+                body: V1_GONE.to_string(),
+            }
+            .into());
+        }
         AtlassianClient::parse_json(
             AtlassianClient::ensure_success(response).await?,
             "Failed to parse Confluence content response",
@@ -27162,6 +27227,155 @@ mod oauth_container_tests {
                  `read:database:confluence` and `read:embed:confluence` (see docs/oauth.md)."
             )
         );
+    }
+
+    /// The body Confluence answers the v1 content read with under OAuth.
+    fn gone() -> ResponseTemplate {
+        ResponseTemplate::new(410).set_body_json(serde_json::json!({
+            "statusCode": 410,
+            "data": {"authorized": true, "valid": true, "errors": [], "successful": true},
+            "message": "com.atlassian.confluence.api.service.exceptions.pagesmodes.\
+                        GoneException: This deprecated endpoint has been removed.",
+        }))
+    }
+
+    /// A move of a page under a login without `read:page:confluence`
+    /// (rust-works/jiraiya#887).
+    #[tokio::test]
+    async fn a_move_without_the_page_read_scope_names_it_and_says_to_log_in() {
+        let (site, api) = site().await;
+        refuse(&site, &["pages"]).await;
+        get(&site, "/wiki/rest/api/content/123", gone()).await;
+
+        let error = api
+            .move_page(
+                "123",
+                "9",
+                MovePosition::Append,
+                CrossSpaceMove::Refuse(Some("pass --allow-cross-space")),
+            )
+            .await
+            .unwrap_err();
+
+        assert!(is_scope_mismatch(&error), "{error:#}");
+        let text = format!("{error:#}");
+        assert!(
+            text.starts_with(
+                "Failed to read the space of content 123; nothing was moved: Could not read \
+                 content 123: Atlassian refused this OAuth login the read of a page, which needs \
+                 `read:page:confluence`, and the v1 read said: Atlassian API request failed: \
+                 HTTP 410: Gone (the v1 endpoint was removed). "
+            ),
+            "{text}"
+        );
+        assert!(text.contains("run `jiraiya login` again"), "{text}");
+        assert!(!text.contains("GoneException"), "{text}");
+        assert!(!text.contains("statusCode"), "{text}");
+        assert!(!moved(&site).await);
+    }
+
+    /// The folder read is not asked after a refused page read: a login without
+    /// `read:page:confluence` is refused a folder's move, as before, and no
+    /// `PUT` is sent on the strength of the folder read.
+    #[tokio::test]
+    async fn a_refused_page_read_ends_the_reads_before_a_move() {
+        let (site, api) = site().await;
+        refuse(&site, &["pages"]).await;
+        get(&site, "/wiki/api/v2/folders/123", v2_state("Plans")).await;
+        get(&site, "/wiki/api/v2/folders/9", v2_state("Target")).await;
+        space_eng(&site).await;
+        get(&site, "/wiki/rest/api/content/123", gone()).await;
+
+        let error = api
+            .move_page(
+                "123",
+                "9",
+                MovePosition::Append,
+                CrossSpaceMove::Refuse(None),
+            )
+            .await
+            .unwrap_err();
+
+        assert!(is_scope_mismatch(&error), "{error:#}");
+        assert!(!moved(&site).await);
+        assert_eq!(requests(&site, "/wiki/api/v2/folders/123").await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_move_without_the_folder_read_scope_names_it() {
+        let (site, api) = site().await;
+        refuse(&site, &["folders"]).await;
+        get(&site, "/wiki/rest/api/content/123", gone()).await;
+
+        let error = api
+            .move_page(
+                "123",
+                "9",
+                MovePosition::Append,
+                CrossSpaceMove::Refuse(None),
+            )
+            .await
+            .unwrap_err();
+
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("the read of a folder, which needs `read:folder:confluence`"),
+            "{text}"
+        );
+        assert!(!moved(&site).await);
+    }
+
+    /// Allowed into another space, the move goes ahead and the warning names
+    /// the scope, with none of the v1 read's answer.
+    #[tokio::test]
+    async fn an_allowed_move_without_the_page_read_scope_warns_without_json() {
+        let (site, api) = site().await;
+        refuse(&site, &["pages"]).await;
+        get(&site, "/wiki/rest/api/content/123", gone()).await;
+        mount(
+            &site,
+            "PUT",
+            "/wiki/rest/api/content/123/move/append/9",
+            json(serde_json::json!({"pageId": "123"})),
+        )
+        .await;
+
+        let result = api
+            .move_page("123", "9", MovePosition::Append, CrossSpaceMove::Allow)
+            .await
+            .unwrap();
+
+        assert!(moved(&site).await);
+        assert_eq!(
+            result.warning.as_deref(),
+            Some(
+                "Content 123 was moved, but the space it left and where it is now could not be \
+                 read: this OAuth login lacks `read:page:confluence`; run `jiraiya login` again \
+                 (see docs/oauth.md)."
+            )
+        );
+    }
+
+    /// A login that records the page scope, and is refused all the same, is not
+    /// told it lacks it.
+    #[tokio::test]
+    async fn a_page_read_refused_despite_its_scope_is_not_said_to_be_lacked() {
+        let (site, client) = OAuthSite::start_granted(3600, &["read:page:confluence"]).await;
+        let api = ConfluenceApi::new(client);
+        refuse(&site, &["pages"]).await;
+        get(&site, "/wiki/rest/api/content/123", gone()).await;
+
+        let error = api.read_content_space("123").await.err().unwrap();
+
+        let text = format!("{error:#}");
+        assert!(
+            text.starts_with(
+                "No read as a page found content 123. Refused: a page (HTTP 401, scope does \
+                 not match)."
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("jiraiya login"), "{text}");
     }
 
     /// The read back asks for the type learned before the move, and no other.
