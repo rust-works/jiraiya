@@ -1745,6 +1745,7 @@ fn block_marks(attrs: &Attrs) -> Vec<AdfMark> {
             "fontSize" => AdfMark {
                 mark_type: "fontSize".to_string(),
                 attrs: Some(serde_json::json!({"fontSize": value})),
+                extra: serde_json::Map::new(),
             },
             _ => continue,
         };
@@ -1804,6 +1805,7 @@ fn table_attrs_and_marks(attrs: &Attrs) -> (serde_json::Value, Vec<AdfMark>) {
             AdfMark {
                 mark_type: "fragment".to_string(),
                 attrs: Some(mark_attrs),
+                extra: serde_json::Map::new(),
             }
         })
         .into_iter()
@@ -2918,7 +2920,10 @@ fn starts_escaped_url(rest: &str) -> bool {
     })
 }
 
-/// Merges consecutive unmarked text nodes in-place.
+/// Merges consecutive unmarked text nodes in-place.  A node with anything
+/// besides its text, as one restored from `:adf-unsupported[]` may have, stays
+/// apart, so that what it has neither is lost nor spreads to its neighbour
+/// (rust-works/jiraiya#871).
 fn merge_adjacent_text(nodes: &mut Vec<AdfNode>) {
     let mut i = 0;
     while i + 1 < nodes.len() {
@@ -2926,6 +2931,8 @@ fn merge_adjacent_text(nodes: &mut Vec<AdfNode>) {
             && nodes[i + 1].node_type == "text"
             && nodes[i].marks.is_none()
             && nodes[i + 1].marks.is_none()
+            && is_plain_text(&nodes[i])
+            && is_plain_text(&nodes[i + 1])
         {
             let next_text = nodes[i + 1].text.clone().unwrap_or_default();
             if let Some(ref mut t) = nodes[i].text {
@@ -4011,6 +4018,7 @@ fn build_emoji_node(attrs: &Attrs, short_name: &str) -> AdfNode {
         marks: None,
         local_id: None,
         parameters: None,
+        extra: serde_json::Map::new(),
     }
 }
 
@@ -5042,12 +5050,14 @@ fn is_attrs_line_mark(mark: &AdfMark) -> bool {
         "fontSize" => &["fontSize"],
         _ => return false,
     };
-    mark.attrs
-        .as_ref()
-        .and_then(serde_json::Value::as_object)
-        .is_some_and(|attrs| {
-            attrs.contains_key(keys[0]) && attrs.keys().all(|k| keys.contains(&k.as_str()))
-        })
+    mark.extra.is_empty()
+        && mark
+            .attrs
+            .as_ref()
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(|attrs| {
+                attrs.contains_key(keys[0]) && attrs.keys().all(|k| keys.contains(&k.as_str()))
+            })
 }
 
 /// Whether JFM can hold the marks of a block node, and the attributes of those
@@ -5072,14 +5082,56 @@ fn is_writable_block(node: &AdfNode) -> bool {
                 "localId",
             ],
         ),
-        "layoutSection" => node.content.iter().flatten().all(|column| {
-            column.node_type == "layoutColumn"
-                && column.marks.is_none()
-                && has_only_attrs(column, &["width", "valign", "localId"])
-        }),
-        "taskList" => is_writable_task_list(node),
-        _ => true,
+        "layoutSection" => {
+            has_only_attrs(node, &["localId"])
+                && node.content.iter().flatten().all(|column| {
+                    column.node_type == "layoutColumn"
+                        && column.marks.is_none()
+                        && has_only_attrs(column, &["width", "valign", "localId"])
+                })
+        }
+        "taskList" => {
+            is_writable_task_list(node)
+                && has_only_attrs(node, &["localId"])
+                && node.content.iter().flatten().all(is_writable_item)
+        }
+        other => {
+            plain_attrs(other).is_none_or(|names| has_only_attrs(node, names))
+                && node.content.iter().flatten().all(is_writable_item)
+        }
     }
+}
+
+/// The attributes the JFM form of a node reads, for the node types that are
+/// written by code that does not check for others: those it has beside them
+/// are not written, so a node that has one is preserved as JSON instead.
+/// `None` for a type that checks its own, or that is always preserved.
+///
+/// An attribute here that the writer does not read, or the parser does not
+/// give back, is lost; `jfm_unknown_attrs_test` holds each to the round trip.
+fn plain_attrs(node_type: &str) -> Option<&'static [&'static str]> {
+    Some(match node_type {
+        "paragraph" | "blockquote" | "bulletList" | "listItem" | "rule" | "taskList"
+        | "decisionList" => &["localId"],
+        "heading" => &["level", "localId"],
+        "orderedList" => &["order", "localId"],
+        "expand" | "nestedExpand" => &["title", "localId"],
+        "taskItem" | "decisionItem" => &["state", "localId"],
+        "extension" | "bodiedExtension" => &[
+            "extensionType",
+            "extensionKey",
+            "layout",
+            "parameters",
+            "text",
+            "localId",
+        ],
+        "emoji" => &["shortName", "id", "text", "localId"],
+        "status" => &["text", "color", "style", "localId"],
+        "date" => &["timestamp", "localId"],
+        "mention" => &["id", "text", "userType", "accessLevel", "localId"],
+        "placeholder" => &["text", "localId"],
+        _ => return None,
+    })
 }
 
 /// Whether JFM can write a `taskList` so that it reads back the same.
@@ -5096,16 +5148,55 @@ fn is_writable_task_list(node: &AdfNode) -> bool {
         && items.iter().all(|item| item.node_type != "blockTaskItem")
 }
 
+/// Whether a list item, which is written as part of its list, is one JFM can
+/// hold all of. Anything else the list holds is written, and checked, on its
+/// own.
+///
+/// A task or decision item holds one line of text, so whatever else one holds
+/// has to be writable too: a block of JSON after its marker would be read as
+/// text, and a decision item's paragraphs are written without their own
+/// attributes.
+fn is_writable_item(item: &AdfNode) -> bool {
+    let holds_text = match item.node_type.as_str() {
+        "listItem" => false,
+        "taskItem" | "decisionItem" => true,
+        _ => return true,
+    };
+    item.marks.iter().flatten().next().is_none()
+        && plain_attrs(&item.node_type).is_none_or(|names| has_only_attrs(item, names))
+        && (!holds_text
+            || item.content.iter().flatten().all(|child| {
+                if is_inline_node_type(&child.node_type) {
+                    true
+                } else if child.node_type == "taskItem" {
+                    is_writable_item(child)
+                } else {
+                    is_writable_block(child)
+                }
+            }))
+}
+
 /// Whether `node` has no attribute besides those named, and those Atlassian's
-/// editors add for their own use, whose names start `__`.
+/// editors add for their own use, whose names start `__`, and no field that
+/// JFM has nowhere to write (see [`has_only_fields`]).
 fn has_only_attrs(node: &AdfNode, names: &[&str]) -> bool {
-    node.attrs.as_ref().is_none_or(|attrs| {
-        attrs.as_object().is_some_and(|attrs| {
-            attrs
-                .keys()
-                .all(|key| is_editor_attr(key) || names.contains(&key.as_str()))
+    has_only_fields(node)
+        && node.attrs.as_ref().is_none_or(|attrs| {
+            attrs.as_object().is_some_and(|attrs| {
+                attrs
+                    .keys()
+                    .all(|key| is_editor_attr(key) || names.contains(&key.as_str()))
+            })
         })
-    })
+}
+
+/// Whether `node` has no field besides its `type`, `attrs`, `content`, `text`
+/// and `marks`, other than a `localId` and `parameters` that an expand has.
+/// A field that the crate does not model, which Atlassian may add, and one
+/// that only an expand has, are not written.
+fn has_only_fields(node: &AdfNode) -> bool {
+    let expand = matches!(node.node_type.as_str(), "expand" | "nestedExpand");
+    node.extra.is_empty() && (expand || node.local_id.is_none() && node.parameters.is_none())
 }
 
 /// Renders a `codeBlock` as a fenced code block.
@@ -5132,6 +5223,9 @@ fn render_code_block(node: &AdfNode, output: &mut String) -> bool {
         let Some(ref text) = child.text else {
             return false;
         };
+        if !is_plain_text(child) || child.marks.iter().flatten().next().is_some() {
+            return false;
+        }
         code.push_str(text);
     }
 
@@ -5196,9 +5290,9 @@ fn render_list_item_content(item: &AdfNode, output: &mut String, opts: &RenderOp
     }
     let first = &content[0];
     let rest_start;
-    // A paragraph with a mark no attributes line can hold is rendered as a
-    // block, which preserves it.
-    if first.node_type == "paragraph" && first.marks.iter().flatten().all(is_attrs_line_mark) {
+    // A paragraph with a mark no attributes line can hold, or something else
+    // it has no syntax for, is rendered as a block, which preserves it.
+    if first.node_type == "paragraph" && is_writable_block(first) {
         let mut buf = String::new();
         render_inline_content(first, &mut buf, opts);
         // Indent continuation lines produced by hardBreaks so they stay
@@ -5497,6 +5591,11 @@ fn table_qualifies_for_pipe_syntax(rows: &[AdfNode], opts: &RenderOptions) -> bo
             let only_alignment = marks.len() == usize::from(alignment.is_some())
                 && matches!(alignment, None | Some("center" | "end"));
             if !only_alignment || alignment != columns.get(column).copied().flatten() {
+                return false;
+            }
+            // Anything the paragraph has that a line of cell text cannot say
+            // is preserved by the directive form.
+            if !is_writable_block(&content[0]) {
                 return false;
             }
             // Paragraph-level localId would be lost in pipe form (the paragraph
@@ -5802,8 +5901,10 @@ fn is_writable_table(node: &AdfNode) -> bool {
                             matches!(key.as_str(), "localId" | "name") && value.is_string()
                         })
                 })
+            && mark.extra.is_empty()
     };
-    let border = |mark: &AdfMark| mark.mark_type == "border";
+    let border =
+        |mark: &AdfMark| mark.mark_type == "border" && mark_has_only(mark, &["color", "size"]);
     let marks = node.marks.as_deref().unwrap_or_default();
     marks.len() <= 1
         && marks.iter().all(fragment)
@@ -6041,9 +6142,12 @@ fn render_emphasis_level(
             // run of text to Atlassian, so such code is written as one span.
             let mut joined = node.clone();
             i += 1;
-            if is_inline_code(node) {
+            if is_inline_code(node) && is_plain_text(node) {
                 while let Some(next) = nodes.get(i).filter(|next| {
-                    !next.preserved && is_inline_code(&next.node) && next.node.marks == node.marks
+                    !next.preserved
+                        && is_inline_code(&next.node)
+                        && is_plain_text(&next.node)
+                        && next.node.marks == node.marks
                 }) {
                     joined
                         .text
@@ -6204,12 +6308,15 @@ fn render_inline_node(node: &AdfNode, output: &mut InlineBuf, opts: &RenderOptio
             // syntax for no other mark that holds information, such as a link, so
             // a node with one is preserved whole.
             let mut body = String::new();
-            let only_comments = node
-                .marks
-                .iter()
-                .flatten()
-                .all(|m| m.mark_type == "annotation" || !holds_information(m));
-            if only_comments && other != "hardBreak" {
+            let only_comments = node.marks.iter().flatten().all(|m| {
+                if m.mark_type == "annotation" {
+                    mark_has_only(m, &["id", "annotationType"])
+                } else {
+                    !holds_information(m)
+                }
+            });
+            let writable = plain_attrs(other).is_none_or(|names| has_only_attrs(node, names));
+            if only_comments && writable && other != "hardBreak" {
                 render_non_text_inline_body(other, node, &mut body, opts);
             } else {
                 render_unsupported_inline(node, &mut body);
@@ -6274,6 +6381,7 @@ fn render_text(node: &AdfNode, marks: &[AdfMark], output: &mut InlineBuf) {
     // for.
     let unwritable_mark = !marks.iter().all(is_writable_text_mark);
     if text.ends_with('\r')
+        || !is_plain_text(node)
         || (has_code && text.contains('\n'))
         || multiline_link
         || unwritable_mark
@@ -6327,12 +6435,32 @@ fn writes_as_text(node: &AdfNode) -> bool {
     let text = node.text.as_deref().unwrap_or("");
     let marks = node.marks.as_deref().unwrap_or(&[]);
     node.node_type == "text"
+        && is_plain_text(node)
         && !marks.iter().any(|m| m.mark_type == "code")
         && !text.ends_with('\r')
         && !marks
             .iter()
             .any(|m| m.mark_type == "link" && link_href(m).contains(['\n', '\r']))
         && marks.iter().all(is_writable_text_mark)
+}
+
+/// Whether a text node has nothing but its text and marks, and the editors'
+/// own attributes.
+fn is_plain_text(node: &AdfNode) -> bool {
+    has_only_attrs(node, &[]) && node.content.is_none()
+}
+
+/// Whether `mark` has no attribute besides `names` and the editors' own, and
+/// no field that JFM has nowhere to write.
+fn mark_has_only(mark: &AdfMark, names: &[&str]) -> bool {
+    mark.extra.is_empty()
+        && mark.attrs.as_ref().is_none_or(|attrs| {
+            attrs.as_object().is_some_and(|attrs| {
+                attrs
+                    .keys()
+                    .all(|key| is_editor_attr(key) || names.contains(&key.as_str()))
+            })
+        })
 }
 
 /// Whether JFM has syntax for all of a mark on text.  A link has only its
@@ -6348,19 +6476,24 @@ fn is_writable_text_mark(mark: &AdfMark) -> bool {
             .and_then(serde_json::Value::as_str)
     };
     match mark.mark_type.as_str() {
-        "strong" | "em" | "code" | "strike" | "underline" => true,
-        "textColor" | "backgroundColor" => attr("color").is_some(),
-        "subsup" => matches!(attr("type"), Some("sub" | "sup")),
-        "annotation" => attr("id").is_some(),
-        "link" => mark
-            .attrs
-            .as_ref()
-            .and_then(serde_json::Value::as_object)
-            .is_none_or(|attrs| {
-                attrs
-                    .iter()
-                    .all(|(key, value)| key == "href" || is_editor_attr(key) || value.is_null())
-            }),
+        "strong" | "em" | "code" | "strike" | "underline" => mark_has_only(mark, &[]),
+        "textColor" | "backgroundColor" => {
+            attr("color").is_some() && mark_has_only(mark, &["color"])
+        }
+        "subsup" => matches!(attr("type"), Some("sub" | "sup")) && mark_has_only(mark, &["type"]),
+        "annotation" => attr("id").is_some() && mark_has_only(mark, &["id", "annotationType"]),
+        "link" => {
+            mark.extra.is_empty()
+                && mark
+                    .attrs
+                    .as_ref()
+                    .and_then(serde_json::Value::as_object)
+                    .is_none_or(|attrs| {
+                        attrs.iter().all(|(key, value)| {
+                            key == "href" || is_editor_attr(key) || value.is_null()
+                        })
+                    })
+        }
         _ => false,
     }
 }
@@ -6368,6 +6501,9 @@ fn is_writable_text_mark(mark: &AdfMark) -> bool {
 /// Whether a `\` at the end of a line says all there is to say of a
 /// `hardBreak`.  Its `text` attribute can only be the line break itself.
 fn is_writable_hard_break(node: &AdfNode, opts: &RenderOptions) -> bool {
+    if !has_only_fields(node) {
+        return false;
+    }
     let Some(attrs) = node.attrs.as_ref() else {
         return true;
     };
@@ -6958,6 +7094,7 @@ mod tests {
                     marks: None,
                     local_id: None,
                     parameters: None,
+                    extra: serde_json::Map::new(),
                 },
                 AdfNode {
                     node_type: "paragraph".to_string(),
@@ -6967,6 +7104,7 @@ mod tests {
                     marks: None,
                     local_id: None,
                     parameters: None,
+                    extra: serde_json::Map::new(),
                 },
             ],
         };
@@ -12210,6 +12348,7 @@ x
                 marks: None,
                 local_id: None,
                 parameters: None,
+                extra: serde_json::Map::new(),
             }],
         };
         let md = adf_to_markdown(&doc).unwrap();
@@ -12230,6 +12369,7 @@ x
                 marks: None,
                 local_id: None,
                 parameters: None,
+                extra: serde_json::Map::new(),
             }],
         };
         let md = adf_to_markdown(&original).unwrap();
@@ -13280,6 +13420,7 @@ x
                 marks: None,
                 local_id: None,
                 parameters: None,
+                extra: serde_json::Map::new(),
             }])],
         };
         let md = adf_to_markdown(&doc).unwrap();
@@ -13306,6 +13447,7 @@ x
                     marks: None,
                     local_id: None,
                     parameters: None,
+                    extra: serde_json::Map::new(),
                 },
                 AdfNode::text(" after"),
             ])],
@@ -13515,6 +13657,7 @@ x
                 marks: None,
                 local_id: None,
                 parameters: None,
+                extra: serde_json::Map::new(),
             }])],
         };
         let md = adf_to_markdown(&doc).unwrap();
@@ -13546,6 +13689,7 @@ x
                 marks: None,
                 local_id: None,
                 parameters: None,
+                extra: serde_json::Map::new(),
             }])],
         };
         let md = adf_to_markdown(&doc).unwrap();
@@ -14569,6 +14713,7 @@ x
                 marks: None,
                 local_id: None,
                 parameters: None,
+                extra: serde_json::Map::new(),
             }])],
         };
         let md = adf_to_markdown(&doc).unwrap();
@@ -14667,6 +14812,7 @@ x
                 marks: None,
                 local_id: None,
                 parameters: None,
+                extra: serde_json::Map::new(),
             }])],
         };
         let md = adf_to_markdown(&doc).unwrap();
@@ -17636,6 +17782,7 @@ x
         AdfMark {
             mark_type: mark_type.to_string(),
             attrs: None,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -17671,6 +17818,7 @@ x
         let mark = AdfMark {
             mark_type: "annotation".to_string(),
             attrs: Some(serde_json::json!({})),
+            extra: serde_json::Map::new(),
         };
         let mut attrs = Vec::new();
         collect_bracketed_attr(&mark, &mut attrs);
@@ -23809,6 +23957,7 @@ x
                 marks: None,
                 local_id: None,
                 parameters: None,
+                extra: serde_json::Map::new(),
             }],
         };
 
@@ -23848,6 +23997,7 @@ x
                 marks: None,
                 local_id: None,
                 parameters: None,
+                extra: serde_json::Map::new(),
             }],
         };
 
@@ -23873,6 +24023,7 @@ x
                 marks: None,
                 local_id: None,
                 parameters: None,
+                extra: serde_json::Map::new(),
             },
             AdfNode {
                 node_type: "nestedExpand".to_string(),
@@ -23882,6 +24033,7 @@ x
                 marks: None,
                 local_id: None,
                 parameters: None,
+                extra: serde_json::Map::new(),
             },
         ];
         let adf = AdfDocument {
@@ -23968,6 +24120,7 @@ x
                         marks: None,
                         local_id: None,
                         parameters: None,
+                        extra: serde_json::Map::new(),
                     },
                 ]),
             ])])],
@@ -24003,6 +24156,7 @@ x
             marks: None,
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         };
         let adf = AdfDocument {
             version: 1,
@@ -26411,6 +26565,7 @@ C
             marks: None,
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         };
         let mut output = String::new();
         let opts = RenderOptions::default();
@@ -27110,6 +27265,7 @@ C
                 marks: None,
                 local_id: None,
                 parameters: None,
+                extra: serde_json::Map::new(),
             }])],
         };
         let md = adf_to_markdown(&doc).unwrap();
@@ -28500,6 +28656,7 @@ C
                     AdfMark {
                         mark_type: "code".to_string(),
                         attrs: None,
+                        extra: serde_json::Map::new(),
                     },
                 ],
             )])],
@@ -28523,6 +28680,7 @@ C
                     AdfMark {
                         mark_type: "code".to_string(),
                         attrs: None,
+                        extra: serde_json::Map::new(),
                     },
                 ],
             )])],

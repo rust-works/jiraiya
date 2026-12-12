@@ -1972,6 +1972,7 @@ mod tests {
             marks: None,
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         };
         let from = vec![make_row("r1", "alpha"), make_row("r2", "beta")];
         let to = vec![make_row("r2", "beta"), make_row("r1", "ALPHA")];
@@ -2020,6 +2021,7 @@ mod tests {
             marks: None,
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         };
         let to_panel = AdfNode {
             node_type: "panel".to_string(),
@@ -2029,6 +2031,7 @@ mod tests {
             marks: None,
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         };
         let from = doc(vec![h(2, "P"), from_panel]);
         let to = doc(vec![h(2, "P"), to_panel]);
@@ -2140,6 +2143,7 @@ mod tests {
             marks: None,
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         };
         let from = vec![make_keyed_table("t1"), AdfNode::code_block(None, "code")];
         let to = vec![
@@ -2209,6 +2213,7 @@ mod tests {
             marks: None,
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         };
         assert!(diff_opaque(&panel, &panel, &DiffOptions::default()).is_none());
     }
@@ -2733,6 +2738,7 @@ mod tests {
             marks: None,
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         };
         assert!(code_language(&n).is_none());
     }
@@ -2747,6 +2753,7 @@ mod tests {
             marks: None,
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         };
         assert!(code_language(&n).is_none());
     }
@@ -2763,6 +2770,7 @@ mod tests {
             marks: None,
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         };
         assert_eq!(natural_key(&n).as_deref(), Some("media-uuid-1"));
     }
@@ -2777,6 +2785,7 @@ mod tests {
             marks: None,
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         };
         assert_eq!(natural_key(&n).as_deref(), Some("https://example.com/x"));
     }
@@ -2791,6 +2800,7 @@ mod tests {
             marks: None,
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         };
         assert!(natural_key(&n).is_none());
     }
@@ -2805,6 +2815,7 @@ mod tests {
             marks: None,
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         };
         assert!(natural_key(&n).is_none());
     }
@@ -2870,6 +2881,7 @@ mod tests {
             marks: None,
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         };
         let result = diff_table(&empty_table, &empty_table, &DiffOptions::default());
         assert!(result.is_none());
@@ -2908,6 +2920,7 @@ mod tests {
             marks: None,
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         }]);
         let to = from.clone();
         // Identical empty rows produce no cells, hence no delta.
@@ -2924,6 +2937,7 @@ mod tests {
             marks: None,
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         };
         assert!(heading_level(&n).is_none());
     }

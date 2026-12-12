@@ -930,6 +930,7 @@ mod tests {
             ]),
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         };
         let d = doc(vec![AdfNode::paragraph(vec![text])]);
         let err = ValidatedAdfDocument::try_new(d).unwrap_err();
@@ -1053,6 +1054,7 @@ mod tests {
             ]),
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         };
         let d = doc(vec![AdfNode::paragraph(vec![text])]);
         let err = ValidatedAdfDocument::try_new(d).unwrap_err();

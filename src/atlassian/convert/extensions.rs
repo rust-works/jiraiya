@@ -102,6 +102,7 @@ pub(super) fn render_inline_extension(
         || node.content.is_some()
         || node.local_id.is_some()
         || node.parameters.is_some()
+        || !node.extra.is_empty()
     {
         return false;
     }

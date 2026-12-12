@@ -806,6 +806,7 @@ mod tests {
             marks: Some(marks),
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -822,6 +823,7 @@ mod tests {
             marks: Some(marks),
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -829,6 +831,7 @@ mod tests {
         AdfMark {
             mark_type: mark_type.to_string(),
             attrs,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -1109,6 +1112,7 @@ mod tests {
             )]),
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         };
         assert!(run_block(cell).is_empty());
     }
@@ -1244,6 +1248,7 @@ mod tests {
             )]),
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         };
         let v = run_block(cell);
         let invalid: Vec<_> = v

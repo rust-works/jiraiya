@@ -125,6 +125,14 @@ pub struct AdfNode {
     /// Top-level parameters (used by expand nodes with macroMetadata, etc.).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parameters: Option<serde_json::Value>,
+
+    /// Any other field of the node, which this crate does not model.
+    ///
+    /// Kept so that a field Atlassian adds later is not dropped on the way
+    /// through. JFM has no syntax for one, so a node that holds one is
+    /// written as `adf-unsupported` JSON.
+    #[serde(flatten, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl AdfNode {
@@ -139,6 +147,7 @@ impl AdfNode {
             marks: None,
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -153,6 +162,7 @@ impl AdfNode {
             marks: if marks.is_empty() { None } else { Some(marks) },
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -171,6 +181,7 @@ impl AdfNode {
             marks: None,
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -189,6 +200,7 @@ impl AdfNode {
             marks: None,
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -203,6 +215,7 @@ impl AdfNode {
             marks: None,
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -217,6 +230,7 @@ impl AdfNode {
             marks: None,
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -231,6 +245,7 @@ impl AdfNode {
             marks: None,
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -245,6 +260,7 @@ impl AdfNode {
             marks: None,
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -259,6 +275,7 @@ impl AdfNode {
             marks: None,
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -273,6 +290,7 @@ impl AdfNode {
             marks: None,
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -287,6 +305,7 @@ impl AdfNode {
             marks: None,
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -301,6 +320,7 @@ impl AdfNode {
             marks: None,
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -315,6 +335,7 @@ impl AdfNode {
             marks: None,
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -329,6 +350,7 @@ impl AdfNode {
             marks: None,
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -343,6 +365,7 @@ impl AdfNode {
             marks: None,
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -357,6 +380,7 @@ impl AdfNode {
             marks: None,
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -371,6 +395,7 @@ impl AdfNode {
             marks: None,
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -385,6 +410,7 @@ impl AdfNode {
             marks: None,
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -403,6 +429,7 @@ impl AdfNode {
             marks: if marks.is_empty() { None } else { Some(marks) },
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -421,6 +448,7 @@ impl AdfNode {
             marks: if marks.is_empty() { None } else { Some(marks) },
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -435,6 +463,7 @@ impl AdfNode {
             marks: None,
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -449,6 +478,7 @@ impl AdfNode {
             marks: None,
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -463,6 +493,7 @@ impl AdfNode {
             marks: None,
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -487,11 +518,13 @@ impl AdfNode {
                 marks: None,
                 local_id: None,
                 parameters: None,
+                extra: serde_json::Map::new(),
             }]),
             text: None,
             marks: None,
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -508,6 +541,7 @@ impl AdfNode {
             marks: None,
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -529,6 +563,7 @@ impl AdfNode {
             marks: None,
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -545,6 +580,7 @@ impl AdfNode {
             marks: None,
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -562,6 +598,7 @@ impl AdfNode {
             marks: None,
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -576,6 +613,7 @@ impl AdfNode {
             marks: None,
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -590,6 +628,7 @@ impl AdfNode {
             marks: None,
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -607,6 +646,7 @@ impl AdfNode {
             marks: None,
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -623,6 +663,7 @@ impl AdfNode {
             marks: None,
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -652,6 +693,7 @@ impl AdfNode {
             marks: None,
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -668,6 +710,7 @@ impl AdfNode {
             marks: None,
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -683,6 +726,7 @@ impl AdfNode {
             marks: None,
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -698,6 +742,7 @@ impl AdfNode {
             marks: None,
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -714,6 +759,7 @@ impl AdfNode {
             marks: None,
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -732,6 +778,7 @@ impl AdfNode {
             marks: None,
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -748,6 +795,7 @@ impl AdfNode {
             marks: None,
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -765,6 +813,7 @@ impl AdfNode {
             marks: None,
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -792,6 +841,7 @@ impl AdfNode {
             marks: None,
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -809,6 +859,7 @@ impl AdfNode {
             marks: None,
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -835,6 +886,7 @@ impl AdfNode {
             marks: None,
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         }
     }
 }
@@ -872,6 +924,11 @@ pub struct AdfMark {
     /// Mark-specific attributes (e.g., href for links).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attrs: Option<serde_json::Value>,
+
+    /// Any other field of the mark, which this crate does not model. See
+    /// [`AdfNode::extra`].
+    #[serde(flatten, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl AdfMark {
@@ -881,6 +938,7 @@ impl AdfMark {
         Self {
             mark_type: "strong".to_string(),
             attrs: None,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -890,6 +948,7 @@ impl AdfMark {
         Self {
             mark_type: "em".to_string(),
             attrs: None,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -899,6 +958,7 @@ impl AdfMark {
         Self {
             mark_type: "code".to_string(),
             attrs: None,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -908,6 +968,7 @@ impl AdfMark {
         Self {
             mark_type: "strike".to_string(),
             attrs: None,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -917,6 +978,7 @@ impl AdfMark {
         Self {
             mark_type: "link".to_string(),
             attrs: Some(serde_json::json!({"href": href})),
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -926,6 +988,7 @@ impl AdfMark {
         Self {
             mark_type: "underline".to_string(),
             attrs: None,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -935,6 +998,7 @@ impl AdfMark {
         Self {
             mark_type: "annotation".to_string(),
             attrs: Some(serde_json::json!({"id": id, "annotationType": annotation_type})),
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -944,6 +1008,7 @@ impl AdfMark {
         Self {
             mark_type: "textColor".to_string(),
             attrs: Some(serde_json::json!({"color": color})),
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -953,6 +1018,7 @@ impl AdfMark {
         Self {
             mark_type: "backgroundColor".to_string(),
             attrs: Some(serde_json::json!({"color": color})),
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -962,6 +1028,7 @@ impl AdfMark {
         Self {
             mark_type: "subsup".to_string(),
             attrs: Some(serde_json::json!({"type": kind})),
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -971,6 +1038,7 @@ impl AdfMark {
         Self {
             mark_type: "alignment".to_string(),
             attrs: Some(serde_json::json!({"align": align})),
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -980,6 +1048,7 @@ impl AdfMark {
         Self {
             mark_type: "indentation".to_string(),
             attrs: Some(serde_json::json!({"level": level})),
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -993,6 +1062,7 @@ impl AdfMark {
         Self {
             mark_type: "breakout".to_string(),
             attrs: Some(attrs),
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -1002,6 +1072,7 @@ impl AdfMark {
         Self {
             mark_type: "border".to_string(),
             attrs: Some(serde_json::json!({"color": color, "size": size})),
+            extra: serde_json::Map::new(),
         }
     }
 }
