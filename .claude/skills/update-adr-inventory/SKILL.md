@@ -14,11 +14,10 @@ This skill updates the inventory table in `docs/adrs/README.md` to reflect the c
    - **ADR number** from the filename (e.g., `adr-0001.md` -> `ADR-0001`)
    - **Title** from the `# ADR-NNNN: <Title>` heading on line 1
    - **Status** from the `## Status` section (line after the heading, e.g., `✅ Accepted`). If the line ends with a trailing parenthesized date (e.g., `🔄 Superseded by [ADR-0008](adr-0008.md) (2026-05-06)`), strip that trailing ` (YYYY-MM-DD)` — the supersession date already appears in the Date column. Preserve the rest verbatim, including any successor link.
-3. **Date**: Use the git log to find the commit date when the file was first added:
+3. **Date**: Keep the date of a row already in the table; several predate the file's first commit here. For a new ADR, use the git log to find the commit date when the file was first added:
    ```bash
-   git log --follow --diff-filter=A --format=%as -- docs/adrs/adr-NNNN.md
+   git log --diff-filter=A --format=%as -- docs/adrs/adr-NNNN.md
    ```
-   `--follow` keeps the original date when a file has been renamed.
    If the file is untracked (not yet committed), use today's date.
 4. **Rebuild** the inventory table in `docs/adrs/README.md`, sorted by ADR number ascending
 5. **Format** the table using the format-table skill for consistent column widths
@@ -41,13 +40,13 @@ The inventory table uses this structure:
 |--------|---------------------------------------------|-----------------------------------------------------------|
 | ADR    | Filename, linked: `[ADR-NNNN](...)`         | `[ADR-0000](adr-0000.md)`                                 |
 | Status | Status section, trailing ` (date)` stripped | `✅ Accepted` / `🔄 Superseded by [ADR-NNNN](adr-NNNN.md)`  |
-| Date   | Git first-commit date or today              | `2026-02-10`                                              |
+| Date   | Existing row, else first commit or today    | `2026-02-10`                                              |
 | Title  | H1 heading after `ADR-NNNN: `               | `Use Architecture Decision Records`                       |
 
 ## Instructions
 
 1. Read all `adr-*.md` files in `docs/adrs/`
 2. For each file, extract the title from line 1 and status from the Status section
-3. Look up the git creation date for each file
+3. Keep existing dates; look up the git creation date for a new file only
 4. Replace the inventory table section in `docs/adrs/README.md` with the updated table
 5. Ensure the table is formatted with consistent column widths
