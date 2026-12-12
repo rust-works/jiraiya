@@ -1292,8 +1292,10 @@ The write tools that take one JFM body (`jira_comment` add, `jira_comment_edit`,
 `confluence_comment_add_inline`, and `confluence_comment_edit` given `page_id`)
 embed `![alt](attachment:<id or filename>)` as an attachment of the issue or
 page, and with `upload_images: true` upload and embed images given by a local
-path, relative to the `body_path`/`content_path` file. See "Embedding
-attachments by name" in the JFM specification.
+path, relative to the `body_path`/`content_path` file. Only an image file
+inside that file's directory is uploaded: an absolute path, a symbolic link or
+a path leading out of it is refused, so an inline `body` or `content` embeds no
+local image. See "Embedding attachments by name" in the JFM specification.
 
 Attachment uploads (`jira_attachment_upload`, `confluence_attachment_upload`,
 `confluence_attachment_update`) always read from disk. Their `file_paths` and

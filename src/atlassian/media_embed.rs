@@ -25,7 +25,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Serialize;
@@ -47,6 +47,16 @@ const MAX_LISTED_FILENAMES: usize = 20;
 
 /// The longest Media Services file ID accepted from a redirect.
 const MAX_MEDIA_ID_LEN: usize = 64;
+
+/// The extensions a local image may have to be uploaded, compared ignoring
+/// case: a body names other local files only by mistake, or to have them
+/// leave the machine.
+const IMAGE_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "tif", "tiff", "ico", "avif", "heic",
+];
+
+/// The largest local image uploaded, in bytes.
+const MAX_LOCAL_IMAGE_BYTES: u64 = 25 * 1024 * 1024;
 
 /// The Media Services reference behind an attachment: what an ADF `media`
 /// node names it by.
@@ -649,18 +659,38 @@ pub fn confluence_jfm(attachment: &ConfluenceAttachment, page_id: &str) -> Optio
 
 // ── Rewriting a JFM body ────────────────────────────────────────────
 
+/// Asked before local images are uploaded, with the container they go to
+/// (`PROJ-1`, `page 12345`) and the files; `false` stops the call before
+/// anything is uploaded or written.
+pub type ApproveUploads<'a> = &'a (dyn Fn(&str, &[PathBuf]) -> Result<bool> + Sync);
+
 /// Options for [`embed_images`].
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Clone, Copy, Default)]
 pub struct EmbedOptions<'a> {
     /// Upload the images a local path names, and embed them. Off by default:
     /// an upload writes to the issue or page.
     pub upload_images: bool,
     /// The directory a relative image path resolves against: that of the
-    /// body file. `None` accepts only absolute paths.
+    /// body file. A local image must stay inside it; `None`
+    /// (an inline body or stdin) accepts no local image.
     pub base_dir: Option<&'a Path>,
     /// Resolve the references without uploading anything: local images stay
     /// as they are, and a warning lists them.
     pub dry_run: bool,
+    /// Asked before the first upload, when set: a command that confirms its
+    /// write asks here too, because the upload happens before that question.
+    pub approve_uploads: Option<ApproveUploads<'a>>,
+}
+
+impl std::fmt::Debug for EmbedOptions<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EmbedOptions")
+            .field("upload_images", &self.upload_images)
+            .field("base_dir", &self.base_dir)
+            .field("dry_run", &self.dry_run)
+            .field("approve_uploads", &self.approve_uploads.is_some())
+            .finish()
+    }
 }
 
 /// The result of [`embed_images`].
@@ -779,9 +809,10 @@ pub async fn embed_images<S: AttachmentStore>(
 /// what it uploaded and any warning through [`warnings::report`].
 ///
 /// `body_path` is the file the body was read from, against whose directory a
-/// relative image path resolves; `None` or `-` for an inline body or stdin.
-/// The body comes back unchanged, without any request, when there is nothing
-/// to embed.
+/// relative image path resolves; `None` or `-` for an inline body or stdin,
+/// which can embed no local image. `approve_uploads`, when set, is asked
+/// before anything is uploaded ([`EmbedOptions::approve_uploads`]). The body
+/// comes back unchanged, without any request, when there is nothing to embed.
 ///
 /// # Errors
 ///
@@ -792,6 +823,7 @@ pub async fn embed_body<S: AttachmentStore>(
     body_path: Option<&Path>,
     upload_images: bool,
     dry_run: bool,
+    approve_uploads: Option<ApproveUploads<'_>>,
 ) -> Result<String> {
     if !has_embeddable_images(&body, upload_images) {
         return Ok(body);
@@ -804,6 +836,7 @@ pub async fn embed_body<S: AttachmentStore>(
             upload_images,
             base_dir: base_dir.as_deref(),
             dry_run,
+            approve_uploads,
         },
     )
     .await?;
@@ -890,6 +923,15 @@ async fn upload_local_images<S: AttachmentStore>(
         return Ok(resolved);
     }
 
+    if let Some(approve) = options.approve_uploads {
+        if !approve(container, &files)? {
+            bail!(
+                "Declined uploading {} local image(s) to {container}: nothing was uploaded or \
+                 written",
+                files.len()
+            );
+        }
+    }
     let created = store.upload(&files).await?;
     if created.len() != files.len() {
         bail!(
@@ -911,33 +953,88 @@ async fn upload_local_images<S: AttachmentStore>(
 }
 
 /// Resolves a local image path against `base_dir` and reads its metadata.
+///
+/// The path comes from the body, which may be text someone else wrote (an
+/// issue read back, a pasted template), so only an image inside the body
+/// file's directory is uploaded, as `confluence push` does with the images of
+/// a folder: a relative path with an image extension
+/// ([`IMAGE_EXTENSIONS`]), naming a regular file (not a symbolic link) that,
+/// resolved, stays inside `base_dir`, of at most [`MAX_LOCAL_IMAGE_BYTES`].
+/// The extension is checked before the file system is looked at.
 fn local_image(raw: &str, base_dir: Option<&Path>) -> Result<LocalImage> {
     let raw_path = Path::new(raw);
-    let path = if raw_path.is_absolute() {
-        raw_path.to_path_buf()
-    } else if let Some(base) = base_dir {
-        base.join(raw_path)
-    } else {
+    if raw_path
+        .components()
+        .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
+    {
+        bail!(
+            "Refusing the absolute image path `{raw}`: a local image must be given relative \
+             to the body file's directory, and stay inside it"
+        );
+    }
+    let Some(base) = base_dir else {
         bail!(
             "Cannot resolve the relative image path `{raw}`: give the body as a file \
              (`body_path`/`content_path`, or a file argument) so it resolves against the \
-             file's directory, or use an absolute path"
+             file's directory"
         );
     };
-    let metadata = std::fs::metadata(&path)
+    if !has_image_extension(raw_path) {
+        bail!(
+            "Refusing to upload `{raw}`: a local image must have one of the extensions {}",
+            IMAGE_EXTENSIONS.join(", ")
+        );
+    }
+    let path = base.join(raw_path);
+    let metadata = std::fs::symlink_metadata(&path)
         .with_context(|| format!("Failed to read image file {}", path.display()))?;
+    if metadata.file_type().is_symlink() {
+        bail!(
+            "Refusing the symbolic link {} as a local image",
+            path.display()
+        );
+    }
     if !metadata.is_file() {
         bail!("Image path {} is not a file", path.display());
     }
-    let filename = path
+    let root = std::fs::canonicalize(base)
+        .with_context(|| format!("Failed to resolve directory {}", base.display()))?;
+    let canonical = std::fs::canonicalize(&path)
+        .with_context(|| format!("Failed to resolve image file {}", path.display()))?;
+    if !canonical.starts_with(&root) {
+        bail!(
+            "Refusing the local image `{raw}`: it resolves outside the body file's directory {}",
+            root.display()
+        );
+    }
+    if metadata.len() > MAX_LOCAL_IMAGE_BYTES {
+        bail!(
+            "Refusing to upload {}: {} bytes is more than the {} MiB a local image may have",
+            path.display(),
+            metadata.len(),
+            MAX_LOCAL_IMAGE_BYTES / (1024 * 1024)
+        );
+    }
+    let filename = canonical
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .ok_or_else(|| anyhow!("Image path {} has no filename", path.display()))?;
     Ok(LocalImage {
-        path,
+        path: canonical,
         filename,
         size: metadata.len(),
     })
+}
+
+/// Whether `path` ends in one of [`IMAGE_EXTENSIONS`], case ignored.
+fn has_image_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            IMAGE_EXTENSIONS
+                .iter()
+                .any(|image| ext.eq_ignore_ascii_case(image))
+        })
 }
 
 /// The directory relative image paths of a body file resolve against: the
@@ -999,6 +1096,7 @@ mod tests {
             upload_images: true,
             base_dir: Some(dir),
             dry_run,
+            approve_uploads: None,
         }
     }
 
@@ -1540,6 +1638,7 @@ mod tests {
                 upload_images: true,
                 base_dir: None,
                 dry_run: false,
+                approve_uploads: None,
             },
         )
         .await
@@ -1565,12 +1664,278 @@ mod tests {
         assert!(err.to_string().contains("Failed to read image file"));
     }
 
+    /// The error `embed_images` gives for `body` with local images uploaded
+    /// from `base`, checking that nothing was uploaded.
+    async fn refused_upload(base: &Path, body: &str) -> String {
+        let server = MockServer::start().await;
+        mount_attachments(&server, serde_json::json!([])).await;
+        refuse_uploads(&server).await;
+        let client = client(&server);
+        let err = embed_images(
+            &JiraAttachmentStore::new(&client, "PROJ-1"),
+            body,
+            with_upload(base, false),
+        )
+        .await
+        .unwrap_err();
+        format!("{err:#}")
+    }
+
+    #[tokio::test]
+    async fn embed_images_refuses_an_absolute_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("x.png");
+        std::fs::write(&image, b"png").unwrap();
+        let body = format!("![x]({})\n", image.display());
+        let err = refused_upload(dir.path(), &body).await;
+        assert!(err.contains("Refusing the absolute image path"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn embed_images_refuses_an_absolute_path_without_a_body_file() {
+        let server = MockServer::start().await;
+        mount_attachments(&server, serde_json::json!([])).await;
+        refuse_uploads(&server).await;
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("x.png");
+        std::fs::write(&image, b"png").unwrap();
+        let client = client(&server);
+        let err = embed_images(
+            &JiraAttachmentStore::new(&client, "PROJ-1"),
+            &format!("![x]({})\n", image.display()),
+            EmbedOptions {
+                upload_images: true,
+                ..EmbedOptions::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("Refusing the absolute image path"),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn embed_images_refuses_a_path_leading_out_of_the_body_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let body_dir = dir.path().join("body");
+        std::fs::create_dir(&body_dir).unwrap();
+        std::fs::write(dir.path().join("outside.png"), b"png").unwrap();
+        let err = refused_upload(&body_dir, "![x](../outside.png)\n").await;
+        assert!(
+            err.contains("resolves outside the body file's directory"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn embed_images_accepts_dot_dot_that_stays_inside() {
+        let server = MockServer::start().await;
+        mount_attachments(&server, serde_json::json!([])).await;
+        mount_upload_of_x(&server).await;
+        mount_media_redirect(&server, "300", MEDIA_ID).await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("img")).unwrap();
+        std::fs::write(dir.path().join("x.png"), b"png").unwrap();
+        let client = client(&server);
+        let outcome = embed_images(
+            &JiraAttachmentStore::new(&client, "PROJ-1"),
+            "![x](img/../x.png)\n",
+            with_upload(dir.path(), false),
+        )
+        .await
+        .unwrap();
+        assert!(outcome.markdown.contains(MEDIA_ID));
+    }
+
+    #[tokio::test]
+    async fn embed_images_refuses_a_file_that_is_not_an_image_before_reading_it() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("credentials"), b"secret").unwrap();
+        let err = refused_upload(dir.path(), "![x](credentials)\n").await;
+        assert!(err.contains("must have one of the extensions"), "{err}");
+        // A missing file is refused for its name, not looked up.
+        let err = refused_upload(dir.path(), "![x](nope.txt)\n").await;
+        assert!(err.contains("must have one of the extensions"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn embed_images_takes_an_image_extension_in_any_case() {
+        let server = MockServer::start().await;
+        mount_attachments(&server, serde_json::json!([])).await;
+        refuse_uploads(&server).await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("X.PNG"), b"png").unwrap();
+        let client = client(&server);
+        let outcome = embed_images(
+            &JiraAttachmentStore::new(&client, "PROJ-1"),
+            "![x](X.PNG)\n",
+            with_upload(dir.path(), true),
+        )
+        .await
+        .unwrap();
+        assert!(
+            outcome.warnings[0].contains("X.PNG"),
+            "{:?}",
+            outcome.warnings
+        );
+    }
+
+    #[tokio::test]
+    async fn embed_images_refuses_a_file_over_the_size_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = std::fs::File::create(dir.path().join("big.png")).unwrap();
+        file.set_len(MAX_LOCAL_IMAGE_BYTES + 1).unwrap();
+        let err = refused_upload(dir.path(), "![x](big.png)\n").await;
+        assert!(err.contains("MiB a local image may have"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn embed_images_refuses_a_symbolic_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let body_dir = dir.path().join("body");
+        std::fs::create_dir(&body_dir).unwrap();
+        std::fs::write(dir.path().join("secret"), b"secret").unwrap();
+        std::os::unix::fs::symlink(dir.path().join("secret"), body_dir.join("x.png")).unwrap();
+        let err = refused_upload(&body_dir, "![x](x.png)\n").await;
+        assert!(err.contains("Refusing the symbolic link"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn embed_images_refuses_a_directory_link_leading_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let body_dir = dir.path().join("body");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&body_dir).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("x.png"), b"png").unwrap();
+        std::os::unix::fs::symlink(&outside, body_dir.join("img")).unwrap();
+        let err = refused_upload(&body_dir, "![x](img/x.png)\n").await;
+        assert!(
+            err.contains("resolves outside the body file's directory"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn embed_images_dry_run_still_refuses_a_path_leading_out() {
+        let server = MockServer::start().await;
+        mount_attachments(&server, serde_json::json!([])).await;
+        let dir = tempfile::tempdir().unwrap();
+        let body_dir = dir.path().join("body");
+        std::fs::create_dir(&body_dir).unwrap();
+        std::fs::write(dir.path().join("outside.png"), b"png").unwrap();
+        let client = client(&server);
+        let err = embed_images(
+            &JiraAttachmentStore::new(&client, "PROJ-1"),
+            "![x](../outside.png)\n",
+            with_upload(&body_dir, true),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("resolves outside"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn embed_images_asks_before_uploading_and_stops_on_no() {
+        let server = MockServer::start().await;
+        mount_attachments(&server, serde_json::json!([])).await;
+        refuse_uploads(&server).await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("x.png"), b"png").unwrap();
+        let asked = std::sync::Mutex::new(Vec::new());
+        let approve = |container: &str, files: &[PathBuf]| {
+            asked
+                .lock()
+                .unwrap()
+                .push((container.to_string(), files.to_vec()));
+            Ok(false)
+        };
+        let client = client(&server);
+        let err = embed_images(
+            &JiraAttachmentStore::new(&client, "PROJ-1"),
+            "![x](x.png)\n",
+            EmbedOptions {
+                approve_uploads: Some(&approve),
+                ..with_upload(dir.path(), false)
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("nothing was uploaded or written"),
+            "{err:#}"
+        );
+        let asked = asked.into_inner().unwrap();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].0, "PROJ-1");
+        assert_eq!(
+            asked[0].1,
+            vec![std::fs::canonicalize(dir.path().join("x.png")).unwrap()]
+        );
+    }
+
+    #[tokio::test]
+    async fn embed_images_uploads_after_a_yes() {
+        let server = MockServer::start().await;
+        mount_attachments(&server, serde_json::json!([])).await;
+        mount_upload_of_x(&server).await;
+        mount_media_redirect(&server, "300", MEDIA_ID).await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("x.png"), b"png").unwrap();
+        let approve = |_: &str, _: &[PathBuf]| Ok(true);
+        let client = client(&server);
+        let outcome = embed_images(
+            &JiraAttachmentStore::new(&client, "PROJ-1"),
+            "![x](x.png)\n",
+            EmbedOptions {
+                approve_uploads: Some(&approve),
+                ..with_upload(dir.path(), false)
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.uploaded.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn embed_images_asks_nothing_when_every_image_is_reused() {
+        let server = MockServer::start().await;
+        mount_attachments(
+            &server,
+            serde_json::json!([
+                {"id": "7", "filename": "x.png", "mimeType": "image/png", "size": 3, "content": "https://x/7"}
+            ]),
+        )
+        .await;
+        refuse_uploads(&server).await;
+        mount_media_redirect(&server, "7", MEDIA_ID).await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("x.png"), b"png").unwrap();
+        let approve = |_: &str, _: &[PathBuf]| -> Result<bool> { panic!("asked") };
+        let client = client(&server);
+        let outcome = embed_images(
+            &JiraAttachmentStore::new(&client, "PROJ-1"),
+            "![x](x.png)\n",
+            EmbedOptions {
+                approve_uploads: Some(&approve),
+                ..with_upload(dir.path(), false)
+            },
+        )
+        .await
+        .unwrap();
+        assert!(outcome.markdown.contains(MEDIA_ID));
+    }
+
     #[tokio::test]
     async fn embed_body_skips_bodies_without_images() {
         let server = MockServer::start().await;
         let client = client(&server);
         let store = JiraAttachmentStore::new(&client, "PROJ-1");
-        let body = embed_body(&store, "plain".to_string(), None, true, false)
+        let body = embed_body(&store, "plain".to_string(), None, true, false, None)
             .await
             .unwrap();
         assert_eq!(body, "plain");
@@ -1595,6 +1960,7 @@ mod tests {
             Some(&body_path),
             true,
             false,
+            None,
         ))
         .await;
         assert!(body.unwrap().contains(MEDIA_ID));

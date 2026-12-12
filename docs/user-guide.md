@@ -2310,7 +2310,10 @@ embeds it in a comment or description (`![name](){type=file id=… collection=}`
 To embed an attachment without copying that line, write
 `![alt](attachment:<id or filename>)` in the body of `jira comment add`,
 `jira comment edit` or `jira write`; with `--upload-images`, an image given by
-a local path, relative to the input file, is uploaded and embedded too:
+a local path, relative to the input file, is uploaded and embedded too. Only
+an image file inside the input file's directory is uploaded (an absolute path,
+a symbolic link or a path leading out of it is refused), and `jira write` lists
+the files and asks before uploading them unless `--force`:
 
 ```bash
 jiraiya jira comment add PROJ-123 notes.md                    # ![Step 1](attachment:shot.png)
