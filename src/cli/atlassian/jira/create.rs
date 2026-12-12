@@ -1006,9 +1006,6 @@ mod tests {
 
     #[test]
     fn dry_run_jfm_does_not_call_api() {
-        // Never the developer's own settings.json, whose sites and logins the
-        // command would read.
-        let _home = crate::test_support::HomeGuard::new();
         let temp_dir = tempfile::tempdir().unwrap();
         let file_path = temp_dir.path().join("issue.md");
         let content = "---\ntype: jira\ninstance: https://org.atlassian.net\nproject: PROJ\nsummary: Test\n---\n\nBody\n";
@@ -1024,9 +1021,11 @@ mod tests {
             dry_run: true,
         };
 
+        // Not `execute`, which signs in with whatever the environment holds
+        // and reads that site.
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let result = rt.block_on(cmd.execute());
-        assert!(result.is_ok());
+        rt.block_on(cmd.dispatch(|| anyhow::bail!("no credentials configured")))
+            .unwrap();
     }
 
     #[test]
@@ -1046,9 +1045,11 @@ mod tests {
             dry_run: true,
         };
 
+        // Not `execute`, which signs in with whatever the environment holds
+        // and reads that site.
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let result = rt.block_on(cmd.execute());
-        assert!(result.is_ok());
+        rt.block_on(cmd.dispatch(|| anyhow::bail!("no credentials configured")))
+            .unwrap();
     }
 
     #[test]

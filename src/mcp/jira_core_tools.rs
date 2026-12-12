@@ -3213,7 +3213,7 @@ mod tests {
 
     /// Serialize env-backed tests — `create_client()` reads process-wide env
     /// vars, so concurrent tests would race without the crate-wide lock.
-    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+    fn env_lock() -> crate::test_support::EnvLock {
         crate::atlassian::auth::test_util::AUTH_ENV_MUTEX
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

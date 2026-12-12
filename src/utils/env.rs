@@ -122,6 +122,8 @@ pub struct SystemEnv;
 
 impl EnvSource for SystemEnv {
     fn var(&self, key: &str) -> Option<String> {
+        #[cfg(test)]
+        crate::test_support::check_env_read(key);
         std::env::var(key).ok()
     }
 }
@@ -184,6 +186,42 @@ pub(crate) fn truthy_var(env: &impl EnvSource, key: &str) -> bool {
 mod tests {
     use super::*;
     use crate::test_support::env::MapEnv;
+    use crate::test_support::{is_developer_var, HOME_ENV_MUTEX};
+
+    /// The guard of rust-works/jiraiya#879. It fails a test that reads a
+    /// credential without the env lock whether or not one is exported, so CI,
+    /// which exports none, catches it too.
+    #[test]
+    #[should_panic(expected = "without holding the env lock")]
+    fn a_test_cannot_read_a_credential_without_the_env_lock() {
+        let _ = SystemEnv.var("ATLASSIAN_API_TOKEN");
+    }
+
+    #[test]
+    fn a_test_reads_the_process_environment_under_the_env_lock() {
+        let _lock = HOME_ENV_MUTEX
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(SystemEnv.var("ATLASSIAN_NEVER_SET"), None);
+
+        // As may a Tokio worker the test started.
+        let read = std::thread::Builder::new()
+            .name("tokio-rt-worker".to_string())
+            .spawn(|| SystemEnv.var("ATLASSIAN_NEVER_SET"))
+            .unwrap()
+            .join();
+        assert_eq!(read.unwrap(), None);
+    }
+
+    #[test]
+    fn the_variables_removed_from_a_test_process_are_the_developers() {
+        for name in ["ATLASSIAN_PAT", "JIRAIYA_INSTANCE", "JIRAIYA_PROFILE"] {
+            assert!(is_developer_var(name), "{name}");
+        }
+        for name in ["HOME", "PATH", "JIRAIYA_TEST_TIMEOUT_SCALE"] {
+            assert!(!is_developer_var(name), "{name}");
+        }
+    }
 
     #[test]
     fn map_env_returns_inserted_values_and_none_otherwise() {

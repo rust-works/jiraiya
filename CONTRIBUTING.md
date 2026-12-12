@@ -80,6 +80,13 @@ Thank you for your interest in contributing to jiraiya.
    `cargo test --release` leaves out the tests that plant settings, and fails
    the others rather than run them while you have a settings file.
 
+   Nor may a test read your `ATLASSIAN_*` or `JIRAIYA_*` variables: the unit
+   tests remove them from their own process, all but `JIRAIYA_TEST_*`. A unit
+   test injects its client or environment (a `run_*` seam, `MapEnv`; see
+   STYLE-0028 in `docs/STYLE_GUIDE.md`). Where it cannot, it holds
+   `AUTH_ENV_MUTEX`, and one that reads an `ATLASSIAN_*` variable without it
+   fails.
+
 4. If you changed the CLI surface (a subcommand, flag or help text), review
    the golden snapshot of `jiraiya help-all` in
    `tests/snapshots/integration_test__help_all_output.snap`. A test fails when
