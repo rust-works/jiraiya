@@ -5205,8 +5205,9 @@ mod tests {
             .mount(&server)
             .await;
 
-        // `attr.md` has stored ADF with an extra custom attr on `paragraph` so `same_body`
-        // is `false` while JFM renders identical `"Hello.\n"` -> empty `jfm_diff` fallback!
+        // `attr.md` has stored ADF with an attr on `paragraph` that JFM does not carry (an
+        // id that is a number) so `same_body` is `false` while JFM renders identical
+        // `"Hello.\n"` -> empty `jfm_diff` fallback!
         mount_existing_page(
             &server,
             "815",
@@ -5220,7 +5221,7 @@ mod tests {
                 "type": "doc",
                 "content": [{
                     "type": "paragraph",
-                    "attrs": { "extraAttr": 1 },
+                    "attrs": { "localId": 1 },
                     "content": [{ "type": "text", "text": "Hello." }]
                 }]
             }),

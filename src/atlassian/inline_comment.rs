@@ -1324,6 +1324,7 @@ mod tests {
         AdfMark {
             mark_type: "strong".to_string(),
             attrs: None,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -2531,6 +2532,7 @@ mod tests {
             marks: None,
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -2706,6 +2708,7 @@ mod tests {
             vec![AdfMark {
                 mark_type: "annotation".to_string(),
                 attrs: Some(serde_json::json!({"annotationType": "inlineComment"})),
+                extra: serde_json::Map::new(),
             }],
         );
         assert!(annotation_ids(&doc(vec![vec![unnamed]])).is_empty());

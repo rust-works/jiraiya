@@ -2202,7 +2202,30 @@ other marks (such as `dataConsumer` and `fragment`), tables, panels, code blocks
 and layouts with attributes JFM does not know, media of type `link`, a link mark
 with more than an `href` on text or an image, an inline node that is not text
 with a link, border or data mark, and a line break with a comment on it or a
-`localId`. Attributes whose names start `__`, which Atlassian's editors add for
+`localId`.
+
+So is a node, mark or text that has an attribute, or a field beside its
+attributes, that jiraiya does not model, on any node or mark type: a paragraph
+with `{"attrs": {"futureAttr": "x"}}` or with a `futureKey` of its own, a status
+with an extra attribute, bold with attributes. That is what a field Atlassian
+adds to ADF later looks like to the converter. A top-level `localId` or
+`parameters` on a node other than an expand is such a field too. A node that has
+only the attributes Atlassian's schema lists is not written this way.
+
+The JSON is of the node that has the field, and the content around it is written
+as JFM as before, except where the node is written as part of something else:
+
+- A list item, a task item or a decision item is part of its list, so the whole
+  list is JSON. So it is for a block inside a task or decision item that has
+  such a field (valid ADF puts no block there).
+- A nested task list can make the list around it JSON, as
+  [described below](#unsupported-node-handling).
+
+A paragraph that would be written unwrapped, as a table cell of a pipe table or
+as the first paragraph of a list item, is written as a block of its own instead,
+and that is the JSON.
+
+Attributes whose names start `__`, which Atlassian's editors add for
 their own use, are not carried. Confluence adds some of them, such as
 `__confluenceMetadata` on a link and `__fileName` on an image, to the body it
 returns for an older version, so `confluence compare` follows the same rule and
@@ -2210,6 +2233,12 @@ does not count them as changes.
 
 So is formatted text for which no [bold, italic or strikethrough
 delimiters](#bold-italic-and-strikethrough) can be found that read back.
+
+What is still not kept is not valid ADF: a string where a known attribute takes
+a number (a heading `level: "2"` is read back as level 1), a `localId` that is a
+number, unknown fields on the document root, formatting marks on a `status` or
+an `emoji`, `text` or `content` on a node that has none, such as a `rule`, and
+an integer above the range of an unsigned 64-bit one, which becomes a float.
 
 A block node not listed under [Supported Block Nodes](#supported-block-nodes)
 is always written this way, whatever it holds. The one readers meet most is
@@ -2245,6 +2274,10 @@ A `taskList` that JFM cannot spell is preserved the same way, whole, so the
 fence holds the list and all its items: one that holds a `blockTaskItem` (an
 item of blocks rather than of one line of text), and one whose first child is
 another `taskList` (a nested list is written under the item before it).
+
+A nested `taskList` that is JSON, for one of these reasons or because it or one
+of its items has something JFM does not write, is a block under the item before
+it, and the list around it stays JFM.
 
 A `codeBlock` that a fence cannot hold exactly is preserved the same way:
 one whose code contains a carriage return, or whose language has surrounding

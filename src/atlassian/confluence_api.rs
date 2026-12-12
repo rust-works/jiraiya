@@ -10729,11 +10729,13 @@ mod tests {
                     marks: None,
                     local_id: None,
                     parameters: None,
+                    extra: serde_json::Map::new(),
                 }]),
                 text: None,
                 marks: None,
                 local_id: None,
                 parameters: None,
+                extra: serde_json::Map::new(),
             }],
         }
     }

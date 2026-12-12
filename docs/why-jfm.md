@@ -55,6 +55,14 @@ JFM spelling and are written as `adf-unsupported` JSON, which reads back
 unchanged but is not readable Markdown: a list holding a `blockTaskItem`, and a
 list that starts with a nested `taskList`. The schema allows both.
 
+A second test adds to one node or mark of each type at a time what the schema
+does not list: an attribute, a field beside the attributes, and a `localId`
+where the node has none. Each must come back, as `adf-unsupported` JSON where
+JFM has no syntax for it ([#871](https://github.com/rust-works/jiraiya/issues/871)).
+What it does not cover is what the schema does not allow, such as a string
+where an attribute takes a number, which is not kept (see
+[Nodes JFM Cannot Hold](specs/jfm.md#nodes-jfm-cannot-hold)).
+
 The test builds only documents Atlassian could produce, so it sets aside
 attributes Atlassian's schema requires and jiraiya's own relaxes (a
 `placeholder` with no text, for one). It goes from ADF to JFM and back, not

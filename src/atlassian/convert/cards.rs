@@ -119,6 +119,7 @@ pub(super) fn parse_card(node_type: &str, d: &ParsedDirective) -> Result<AdfNode
         marks: None,
         local_id: None,
         parameters: None,
+        extra: serde_json::Map::new(),
     })
 }
 
@@ -142,7 +143,8 @@ fn writable_attrs(node: &AdfNode) -> Option<&Map<String, Value>> {
     let bare = node.content.is_none()
         && node.text.is_none()
         && node.local_id.is_none()
-        && node.parameters.is_none();
+        && node.parameters.is_none()
+        && node.extra.is_empty();
     (writable && bare).then_some(attrs)
 }
 

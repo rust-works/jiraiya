@@ -2418,10 +2418,10 @@ mod tests {
     }
 
     /// [`notes_body`] with an attribute that conversion to JFM and back does
-    /// not carry.
+    /// not carry: an id that is a number, where JFM reads only a string.
     fn notes_jfm_does_not_carry() -> serde_json::Value {
         let mut body = notes_body();
-        body["content"][0]["attrs"] = serde_json::json!({"futureAttr": true});
+        body["content"][0]["attrs"] = serde_json::json!({"localId": 7});
         body
     }
 

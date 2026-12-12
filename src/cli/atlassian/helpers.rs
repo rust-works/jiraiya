@@ -2629,10 +2629,13 @@ mod tests {
     }
 
     /// A body holding an attribute that conversion to JFM and back does not
-    /// carry, so converting its markdown does not give it back.
+    /// carry, so converting its markdown does not give it back: an id that is
+    /// a number, where JFM reads only one that is a string.  (An attribute
+    /// that JFM has no syntax for is written as JSON, which gives it back,
+    /// rust-works/jiraiya#871.)
     fn body_jfm_does_not_carry() -> serde_json::Value {
         serde_json::json!({"version": 1, "type": "doc", "content": [
-            {"type": "paragraph", "attrs": {"futureAttr": true},
+            {"type": "paragraph", "attrs": {"localId": 7},
                 "content": [{"type": "text", "text": "Body"}]}]})
     }
 
@@ -2743,7 +2746,7 @@ mod tests {
     async fn confluence_edit_of_only_the_title_sends_the_body_as_read() {
         // An attribute that conversion to JFM and back does not carry.
         let body = serde_json::json!({"version": 1, "type": "doc", "content": [
-            {"type": "paragraph", "attrs": {"futureAttr": true},
+            {"type": "paragraph", "attrs": {"localId": 7},
                 "content": [{"type": "text", "text": "body"}]}]});
         let api = MockApi::confluence_page(Some(body.clone()));
         let (result, _) =

@@ -287,11 +287,13 @@ pub(super) fn parse_media_single_from_line(line: &str) -> Option<(AdfNode, Image
             marks: (!media_marks.is_empty()).then_some(media_marks),
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         }]),
         text: None,
         marks: attrs.get(OUTER_LINK).map(|href| vec![AdfMark::link(href)]),
         local_id: None,
         parameters: None,
+        extra: serde_json::Map::new(),
     };
     // A file is found by its `id`, not an address.
     let address = (is_file && !url.is_empty())
@@ -363,6 +365,9 @@ type Fits = fn(&Value) -> bool;
 /// Whether `node` has nothing but the attributes `allowed` names, each of the
 /// type it says.
 fn has_only_attrs(node: &AdfNode, allowed: &[(&str, Fits)]) -> bool {
+    if !node.extra.is_empty() {
+        return false;
+    }
     let Some(attrs) = node.attrs.as_ref() else {
         return true;
     };
@@ -378,34 +383,39 @@ fn has_only_attrs(node: &AdfNode, allowed: &[(&str, Fits)]) -> bool {
 
 /// Whether `mark` has the string attributes `names` and no others.
 fn has_string_attrs(mark: &AdfMark, names: &[&str]) -> bool {
-    mark.attrs
-        .as_ref()
-        .and_then(Value::as_object)
-        .is_some_and(|attrs| {
-            names
-                .iter()
-                .all(|name| attrs.get(*name).is_some_and(Value::is_string))
-                && attrs
-                    .keys()
-                    .all(|key| is_editor_attr(key) || names.contains(&key.as_str()))
-        })
+    mark.extra.is_empty()
+        && mark
+            .attrs
+            .as_ref()
+            .and_then(Value::as_object)
+            .is_some_and(|attrs| {
+                names
+                    .iter()
+                    .all(|name| attrs.get(*name).is_some_and(Value::is_string))
+                    && attrs
+                        .keys()
+                        .all(|key| is_editor_attr(key) || names.contains(&key.as_str()))
+            })
 }
 
 fn is_writable_media_mark(mark: &AdfMark) -> bool {
     match mark.mark_type.as_str() {
         "link" => has_string_attrs(mark, &["href"]),
         "annotation" => has_string_attrs(mark, &["id", "annotationType"]),
-        "border" => mark
-            .attrs
-            .as_ref()
-            .and_then(Value::as_object)
-            .is_some_and(|attrs| {
-                attrs.iter().all(|(key, value)| match key.as_str() {
-                    "color" => value.is_string(),
-                    "size" => value.is_number(),
-                    _ => false,
-                }) && !attrs.is_empty()
-            }),
+        "border" => {
+            mark.extra.is_empty()
+                && mark
+                    .attrs
+                    .as_ref()
+                    .and_then(Value::as_object)
+                    .is_some_and(|attrs| {
+                        attrs.iter().all(|(key, value)| match key.as_str() {
+                            "color" => value.is_string(),
+                            "size" => value.is_number(),
+                            _ => false,
+                        }) && !attrs.is_empty()
+                    })
+        }
         _ => false,
     }
 }
@@ -415,7 +425,10 @@ fn count(marks: &[AdfMark], mark_type: &str) -> usize {
 }
 
 fn is_bare(node: &AdfNode) -> bool {
-    node.text.is_none() && node.local_id.is_none() && node.parameters.is_none()
+    node.text.is_none()
+        && node.local_id.is_none()
+        && node.parameters.is_none()
+        && node.extra.is_empty()
 }
 
 fn is_writable_media(media: &AdfNode) -> bool {

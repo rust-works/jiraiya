@@ -334,6 +334,7 @@ fn random_mark(mark_type: &str, rng: &mut Rng) -> AdfMark {
     AdfMark {
         mark_type: mark_type.to_string(),
         attrs: mark_attr_schema(mark_type).and_then(|s| attrs_from(s, rng)),
+        extra: serde_json::Map::new(),
     }
 }
 
@@ -421,6 +422,7 @@ impl Generator {
             marks: None,
             local_id: None,
             parameters: None,
+            extra: serde_json::Map::new(),
         };
         if let Some(allowed) =
             allowed_block_marks(node_type).or_else(|| allowed_inline_node_marks(node_type))
@@ -717,9 +719,119 @@ const PER_TYPE: usize = 400;
 const PER_PAIR: usize = 12;
 const FREE_DOCS: usize = 6000;
 
+// ── Fields the crate does not model ─────────────────────────────────
+
+/// How many documents with one thing added to a node or mark of each type
+/// are checked: enough to meet the node in several parents. Documents that are
+/// JFM throughout are counted apart from those that hold JSON already, where
+/// the addition may lie inside the JSON and so test nothing.
+const INJECTED_PER_KIND: usize = 30;
+
+/// Something Atlassian might add to ADF later, which JFM has no syntax for.
+#[derive(Clone, Copy, Debug)]
+enum Injection {
+    /// An attribute the schema does not list.
+    Attr,
+    /// A field of the node beside its `attrs`.
+    Key,
+    /// A top-level `localId` on a node that does not take one there.
+    LocalId,
+    /// An attribute of a mark.
+    MarkAttr,
+    /// A field of a mark beside its `attrs`.
+    MarkKey,
+}
+
+const INJECTIONS: [Injection; 5] = [
+    Injection::Attr,
+    Injection::Key,
+    Injection::LocalId,
+    Injection::MarkAttr,
+    Injection::MarkKey,
+];
+
+/// Where in a document something can be added: a node by the indexes of its
+/// ancestors, and for a mark, its index in the node's marks.
+fn slots(nodes: &[AdfNode], path: &mut Vec<usize>, out: &mut Vec<(Vec<usize>, Option<usize>)>) {
+    for (i, node) in nodes.iter().enumerate() {
+        path.push(i);
+        out.push((path.clone(), None));
+        for m in 0..node.marks.as_ref().map_or(0, Vec::len) {
+            out.push((path.clone(), Some(m)));
+        }
+        slots(node.content.as_deref().unwrap_or(&[]), path, out);
+        path.pop();
+    }
+}
+
+fn node_at<'a>(doc: &'a mut AdfDocument, path: &[usize]) -> &'a mut AdfNode {
+    let mut node = &mut doc.content[path[0]];
+    for i in &path[1..] {
+        node = &mut node.content.as_mut().unwrap()[*i];
+    }
+    node
+}
+
+/// `doc` with `what` added at one place, and the type of the node or mark it
+/// is added to, or `None` where it cannot be added there.
+fn inject(
+    doc: &AdfDocument,
+    what: Injection,
+    slot: &(Vec<usize>, Option<usize>),
+) -> Option<(AdfDocument, String)> {
+    let mut doc = doc.clone();
+    let node = node_at(&mut doc, &slot.0);
+    // An expand's own top-level `localId` is read back among its attributes,
+    // where the API takes it (`render_block_node_separated`).
+    if matches!(what, Injection::LocalId) && node.node_type.ends_with("xpand") {
+        return None;
+    }
+    let name = match (what, slot.1) {
+        (Injection::Attr | Injection::Key | Injection::LocalId, None) => node.node_type.clone(),
+        (Injection::MarkAttr | Injection::MarkKey, Some(m)) => {
+            node.marks.as_ref().unwrap()[m].mark_type.clone()
+        }
+        _ => return None,
+    };
+    match (what, slot.1) {
+        (Injection::Attr, _) => {
+            let attrs = node.attrs.get_or_insert_with(|| json!({}));
+            attrs
+                .as_object_mut()?
+                .insert("futureAttr".into(), json!("keep"));
+        }
+        (Injection::Key, _) => {
+            node.extra.insert("futureKey".into(), json!("keep"));
+        }
+        (Injection::LocalId, _) => {
+            // Nowhere to write it, on a node of any type but an expand.
+            node.local_id = Some("future-id".into());
+        }
+        (Injection::MarkAttr, Some(m)) => {
+            let mark = &mut node.marks.as_mut().unwrap()[m];
+            let attrs = mark.attrs.get_or_insert_with(|| json!({}));
+            attrs
+                .as_object_mut()?
+                .insert("futureAttr".into(), json!("keep"));
+        }
+        (Injection::MarkKey, Some(m)) => {
+            node.marks.as_mut().unwrap()[m]
+                .extra
+                .insert("futureKey".into(), json!("keep"));
+        }
+        (Injection::MarkAttr | Injection::MarkKey, None) => return None,
+    }
+    Some((doc, format!("{what:?} {name}")))
+}
+
 struct Run {
     by_type: BTreeMap<String, Outcome>,
     records: Vec<Record>,
+    /// How many documents of each kind of injection were checked, by whether
+    /// the document was JFM throughout before it.
+    injected: BTreeMap<(String, bool), usize>,
+    /// Those that came back with the addition lost or changed.
+    lost: Vec<Record>,
     coverage: Coverage,
     unreachable: Vec<&'static str>,
 }
@@ -733,6 +845,8 @@ fn run() -> Run {
     };
     let mut by_type: BTreeMap<String, Outcome> = BTreeMap::new();
     let mut records = Vec::new();
+    let mut injected: BTreeMap<(String, bool), usize> = BTreeMap::new();
+    let mut lost: Vec<Record> = Vec::new();
     let mut coverage = Coverage::default();
     let mut unreachable = Vec::new();
 
@@ -744,7 +858,34 @@ fn run() -> Run {
         outcome.generated += 1;
         cov.record_doc(&doc);
         match round_trip_difference(&doc) {
-            None => outcome.identical += 1,
+            None => {
+                outcome.identical += 1;
+                // The same document with one thing added somewhere.
+                let all_jfm = !adf_to_markdown(&doc).unwrap().contains("adf-unsupported");
+                let mut all = Vec::new();
+                slots(&doc.content, &mut Vec::new(), &mut all);
+                for slot in &all {
+                    for what in INJECTIONS {
+                        let Some((changed, name)) = inject(&doc, what, slot) else {
+                            continue;
+                        };
+                        let count = injected.entry((name.clone(), all_jfm)).or_default();
+                        if *count >= INJECTED_PER_KIND {
+                            continue;
+                        }
+                        *count += 1;
+                        if let Some((detail, signatures, true)) = round_trip_difference(&changed) {
+                            lost.push(Record {
+                                root: name,
+                                doc: changed,
+                                detail,
+                                signatures,
+                                changed: true,
+                            });
+                        }
+                    }
+                }
+            }
             Some((detail, signatures, changed)) => records.push(Record {
                 root: root.to_string(),
                 doc: doc.clone(),
@@ -800,6 +941,8 @@ fn run() -> Run {
     Run {
         by_type,
         records,
+        injected,
+        lost,
         coverage,
         unreachable,
     }
@@ -963,4 +1106,84 @@ fn every_schema_node_round_trips() {
              KNOWN_LOSSES: {what}"
         );
     }
+}
+
+/// A node or mark that holds something the crate does not model, which
+/// Atlassian may add to ADF later, comes back holding it: JFM has nowhere to
+/// write it, so the node is preserved as JSON, and ordinary content is not.
+/// Every node type the schema names is checked with an attribute the schema
+/// does not list, a field beside its attributes and a top-level `localId`,
+/// and every mark with an attribute and a field.
+///
+/// Only documents that come back identical are used, so what fails here is the
+/// one addition.
+#[test]
+fn unknown_attributes_and_fields_survive_on_every_node_and_mark() {
+    let run = run();
+    let types = node_types();
+    let injected = |name: &str, all_jfm| run.injected.contains_key(&(name.to_string(), all_jfm));
+    // What JFM writes of itself is added to where it is written as JFM.
+    for t in [
+        "paragraph",
+        "heading",
+        "blockquote",
+        "bulletList",
+        "orderedList",
+        "listItem",
+        "taskList",
+        "taskItem",
+        "decisionList",
+        "decisionItem",
+        "expand",
+        "status",
+        "text",
+    ] {
+        assert!(
+            injected(&format!("Attr {t}"), true),
+            "never added to a {t} written as JFM"
+        );
+    }
+    let missing: Vec<String> = types
+        .iter()
+        .filter(|t| **t != "doc")
+        .flat_map(|t| {
+            [Injection::Attr, Injection::Key, Injection::LocalId]
+                .into_iter()
+                .filter(move |what| !(matches!(what, Injection::LocalId) && t.ends_with("xpand")))
+                .map(move |what| format!("{what:?} {t}"))
+        })
+        .filter(|name| !injected(name, false) && !injected(name, true))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "never added to a document that round trips: {missing:?}"
+    );
+    let marks: BTreeSet<&str> = run
+        .coverage
+        .marks
+        .iter()
+        .map(|(_, mark)| mark.as_str())
+        .collect();
+    for mark in marks {
+        for what in [Injection::MarkAttr, Injection::MarkKey] {
+            let name = format!("{what:?} {mark}");
+            assert!(
+                injected(&name, false) || injected(&name, true),
+                "never added: {name}"
+            );
+        }
+    }
+    let shown: Vec<String> = run
+        .lost
+        .iter()
+        .take(3)
+        .map(|r| format!("[{}]\n{}", r.root, r.detail))
+        .collect();
+    let kinds: BTreeSet<&str> = run.lost.iter().map(|r| r.root.as_str()).collect();
+    assert!(
+        run.lost.is_empty(),
+        "{} documents lost what was added to them, for {kinds:?}:\n\n{}",
+        run.lost.len(),
+        shown.join("\n\n")
+    );
 }
