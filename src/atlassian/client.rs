@@ -84,6 +84,7 @@ use crate::request_log;
 use crate::utils::http::{
     connect_timeout, read_timeout, send_with_retry_rebuilt, Attempt, Capture, RetryError, SentBody,
 };
+use crate::utils::path::display_path;
 
 /// Service used for an authentication probe.
 #[derive(Debug, Clone, Copy, clap::ValueEnum, Default)]
@@ -573,7 +574,7 @@ async fn attachments_form(files: &[(PathBuf, Option<String>)]) -> Result<reqwest
     for (file, name) in files {
         let metadata = tokio::fs::metadata(file)
             .await
-            .with_context(|| format!("Failed to read file metadata for {}", file.display()))?;
+            .with_context(|| format!("Failed to read file metadata for {}", display_path(file)))?;
         let size = metadata.len();
         // Both checks come before the open: Windows refuses to open a
         // directory, which would hide the reason behind "Failed to open".
@@ -581,21 +582,24 @@ async fn attachments_form(files: &[(PathBuf, Option<String>)]) -> Result<reqwest
             .clone()
             .or_else(|| file.file_name().map(|s| s.to_string_lossy().into_owned()))
             .ok_or_else(|| {
-                anyhow::anyhow!("File path has no filename component: {}", file.display())
+                anyhow::anyhow!(
+                    "File path has no filename component: {}",
+                    display_path(file)
+                )
             })?;
         if metadata.is_dir() {
-            anyhow::bail!("Cannot upload {}: it is a directory", file.display());
+            anyhow::bail!("Cannot upload {}: it is a directory", display_path(file));
         }
         let handle = tokio::fs::File::open(file)
             .await
-            .with_context(|| format!("Failed to open {}", file.display()))?;
+            .with_context(|| format!("Failed to open {}", display_path(file)))?;
 
         let mime = mime_guess::from_path(&filename).first_or_octet_stream();
         let body = reqwest::Body::wrap_stream(ReaderStream::new(handle));
         let part = reqwest::multipart::Part::stream_with_length(body, size)
             .file_name(filename)
             .mime_str(mime.essence_str())
-            .with_context(|| format!("Invalid MIME type for {}", file.display()))?;
+            .with_context(|| format!("Invalid MIME type for {}", display_path(file)))?;
         form = form.part("file", part);
     }
     Ok(form)
@@ -12589,6 +12593,20 @@ mod tests {
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let err = client.upload_attachments("PROJ-1", &[f]).await.unwrap_err();
         assert!(err.to_string().contains("403"));
+    }
+
+    #[tokio::test]
+    async fn upload_attachments_shows_a_windows_canonical_path_without_its_prefix() {
+        let client =
+            AtlassianClient::new("https://org.atlassian.net", "user@test.com", "token").unwrap();
+        let err = client
+            .upload_attachments("PROJ-1", &[PathBuf::from(r"\\?\C:\no-such-dir\a.png")])
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            r"Failed to read file metadata for C:\no-such-dir\a.png"
+        );
     }
 
     #[tokio::test]

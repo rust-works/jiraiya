@@ -37,6 +37,7 @@ use crate::atlassian::confluence_types::ConfluenceAttachment;
 use crate::atlassian::fence::{classify_lines, FenceLine};
 use crate::atlassian::jira_types::JiraAttachment;
 use crate::atlassian::warnings;
+use crate::utils::path::display_path;
 
 /// The prefix of an image target that names an attachment of the issue or
 /// page being written.
@@ -914,7 +915,7 @@ async fn upload_local_images<S: AttachmentStore>(
         return Ok(resolved);
     }
     if options.dry_run {
-        let names: Vec<String> = files.iter().map(|p| p.display().to_string()).collect();
+        let names: Vec<String> = files.iter().map(|p| display_path(p)).collect();
         warnings.push(format!(
             "Dry run: would upload {} local image(s) to {container}: {}",
             names.len(),
@@ -1004,7 +1005,7 @@ fn local_image(raw: &str, base_dir: Option<&Path>) -> Result<LocalImage> {
     if !canonical.starts_with(&root) {
         bail!(
             "Refusing the local image `{raw}`: it resolves outside the body file's directory {}",
-            root.display()
+            display_path(&root)
         );
     }
     if metadata.len() > MAX_LOCAL_IMAGE_BYTES {
@@ -1624,6 +1625,12 @@ mod tests {
         .unwrap();
         assert_eq!(outcome.markdown, "![x](x.png)\n");
         assert!(outcome.warnings[0].contains("Dry run: would upload 1 local image(s)"));
+        let shown = display_path(&std::fs::canonicalize(dir.path().join("x.png")).unwrap());
+        assert!(
+            outcome.warnings[0].ends_with(&shown) && !outcome.warnings[0].contains(r"\\?\"),
+            "{:?}",
+            outcome.warnings
+        );
     }
 
     #[tokio::test]
@@ -1727,6 +1734,8 @@ mod tests {
             err.contains("resolves outside the body file's directory"),
             "{err}"
         );
+        let root = display_path(&std::fs::canonicalize(&body_dir).unwrap());
+        assert!(err.ends_with(&root) && !err.contains(r"\\?\"), "{err}");
     }
 
     #[tokio::test]
@@ -1818,6 +1827,31 @@ mod tests {
             err.contains("resolves outside the body file's directory"),
             "{err}"
         );
+    }
+
+    /// A junction needs no privilege to make, unlike a symbolic link.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn embed_images_refuses_a_junction_leading_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let body_dir = dir.path().join("body");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&body_dir).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("x.png"), b"png").unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(body_dir.join("img"))
+            .arg(&outside)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let err = refused_upload(&body_dir, "![x](img/x.png)\n").await;
+        assert!(
+            err.contains("resolves outside the body file's directory"),
+            "{err}"
+        );
+        assert!(!err.contains(r"\\?\"), "{err}");
     }
 
     #[tokio::test]
