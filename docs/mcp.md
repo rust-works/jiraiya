@@ -1288,10 +1288,11 @@ description; when the media ID cannot be read they are null, with a warning,
 and the upload still succeeded.
 
 The write tools that take one JFM body (`jira_comment` add, `jira_comment_edit`,
-`jira_write`, `confluence_write`, `confluence_comment_add`,
-`confluence_comment_add_inline`, and `confluence_comment_edit` given `page_id`)
-embed `![alt](attachment:<id or filename>)` as an attachment of the issue or
-page, and with `upload_images: true` upload and embed images given by a local
+`jira_write`, `confluence_write`, `confluence_blog_write`,
+`confluence_comment_add`, `confluence_comment_add_inline`, and
+`confluence_comment_reply` and `confluence_comment_edit` given `page_id`)
+embed `![alt](attachment:<id or filename>)` as an attachment of the issue,
+page or blog post, and with `upload_images: true` upload and embed images given by a local
 path, relative to the `body_path`/`content_path` file. Only an image file
 inside that file's directory is uploaded: an absolute path, a symbolic link or
 a path leading out of it is refused, so an inline `body` or `content` embeds no

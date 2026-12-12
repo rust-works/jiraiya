@@ -3396,6 +3396,7 @@ jiraiya confluence blog read 23456789 --rendered           # with macros expande
 jiraiya confluence blog edit 23456789                     # in your editor
 jiraiya confluence blog write 23456789 post.md --dry-run
 jiraiya confluence blog write 23456789 post.md            # asks first
+jiraiya confluence blog write 23456789 post.md --upload-images   # ![Chart](img/chart.png)
 jiraiya confluence blog create post.md --space ENG --title "Release notes"
 jiraiya confluence blog delete 23456789                   # to the trash; asks first
 jiraiya confluence blog delete 23456789 --draft           # discard a draft; asks first
@@ -3899,6 +3900,7 @@ echo "Looks good" | jiraiya confluence comment add 12345678
 jiraiya confluence comment add-inline 12345678 note.md --anchor-text "rollout plan"
 jiraiya confluence comment replies 555 --kind inline
 jiraiya confluence comment reply 555 answer.md --kind inline
+jiraiya confluence comment reply 555 answer.md --kind footer --page-id 12345678 --upload-images
 jiraiya confluence comment edit 555 revised.md --kind footer
 jiraiya confluence comment delete 555 --kind footer
 jiraiya confluence comment delete 555 --kind footer --orphan-replies   # it has replies
@@ -4556,11 +4558,12 @@ jiraiya confluence attachment restore att98765                 # from the trash;
   ![Diagram](){type=file id=UUID collection=contentId-12345678}
   ```
 
-  It also prints that image as a `jfm:` line, and `confluence write` and the
-  `comment add`, `add-inline` and `edit` commands (`edit` with `--page-id`)
-  embed `![alt](attachment:<id or filename>)` as an attachment of the page,
-  and with `--upload-images` upload and embed images given by a local path,
-  relative to the input file. See "Embedding attachments by name" in the
+  It also prints that image as a `jfm:` line, and `confluence write`,
+  `confluence blog write` and the `comment add`, `add-inline`, `reply` and
+  `edit` commands (`reply` and `edit` with `--page-id`, the page or blog post
+  the comment is on) embed `![alt](attachment:<id or filename>)` as an
+  attachment of the page or blog post, and with `--upload-images` upload and
+  embed images given by a local path, relative to the input file. See "Embedding attachments by name" in the
   [JFM specification](specs/jfm.md).
 
   For a non-image file, embed it inline with

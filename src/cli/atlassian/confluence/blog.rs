@@ -16,7 +16,7 @@ use crate::atlassian::confluence_write::check_version_message;
 use crate::cli::atlassian::format::{
     print_listing, Cell, ContentFormat, Listing, OutputFormat, Table,
 };
-use crate::cli::atlassian::helpers::{create_client, run_edit};
+use crate::cli::atlassian::helpers::{create_client, run_edit, UPLOAD_IMAGES_HELP};
 
 use super::create::CreateCommand;
 use super::delete::DeleteCommand;
@@ -467,9 +467,13 @@ pub struct WriteBlogCommand {
     pub force: bool,
 
     /// Shows what would change without writing. Reads the blog post to
-    /// compare it with the document.
+    /// compare it with the document. With `--upload-images` nothing is
+    /// uploaded.
     #[arg(long)]
     pub dry_run: bool,
+
+    #[arg(long, help = UPLOAD_IMAGES_HELP)]
+    pub upload_images: bool,
 }
 
 impl From<WriteBlogCommand> for WriteCommand {
@@ -487,7 +491,7 @@ impl From<WriteBlogCommand> for WriteCommand {
             message: cmd.message,
             force: cmd.force,
             dry_run: cmd.dry_run,
-            upload_images: false,
+            upload_images: cmd.upload_images,
         }
     }
 }
@@ -1195,8 +1199,10 @@ mod tests {
             overwrite_editor_draft: true,
             force: true,
             dry_run: true,
+            upload_images: true,
         });
         assert_eq!(write.id, "777");
+        assert!(write.upload_images);
         assert!(write.allow_mismatch && write.ignore_version && write.force && write.dry_run);
         assert!(write.detach_comments && write.unlink_media && write.allow_unchanged);
         assert!(write.overwrite_editor_draft);
@@ -1338,6 +1344,7 @@ mod tests {
                 overwrite_editor_draft: false,
                 force: true,
                 dry_run: false,
+                upload_images: false,
             }),
             BlogSubcommands::Create(CreateBlogCommand {
                 file: body,
@@ -1454,5 +1461,87 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(PatchCommand::from(patch).message.as_deref(), Some("Why"));
+    }
+
+    // ── attachment: references and --upload-images (issue #890) ─────
+
+    use crate::test_support::image_upload::{self, MEDIA_ID, OLD_MEDIA_ID};
+
+    /// The document of blog post `777` at `version`, embedding the attachment
+    /// `old.png` and the local image `shot.png`.
+    fn document_with_images(instance: &str, version: u32) -> String {
+        format!(
+            "---\ntype: confluence\ncontent_type: blogpost\ninstance: {instance}\n\
+             page_id: '777'\ntitle: My Post\nspace_key: ENG\nversion: {version}\n---\n\n\
+             ![o](attachment:old.png)\n\n![s](shot.png)\n"
+        )
+    }
+
+    /// Runs `confluence blog write 777 --upload-images` with `flags` of the
+    /// [`document_with_images`] at `version`; returns its result, its warnings
+    /// and notes, and the site it went to.
+    #[allow(clippy::future_not_send)]
+    async fn write_blog_post_with_images(
+        version: u32,
+        flags: &[&str],
+    ) -> (Result<()>, Vec<String>, wiremock::MockServer) {
+        let server = image_upload::confluence().await;
+        image_upload::add_blog_post(&server).await;
+        image_upload::attach_old_png(&server, "blogposts", "777").await;
+        let (_dir, file) = image_upload::body_file(&document_with_images(&server.uri(), version));
+        let _env = crate::test_support::atlassian_env::AtlassianEnvGuard::new(
+            &server.uri(),
+            "u@t.com",
+            "tok",
+        );
+        let args = ["blog", "write", "777", file.as_str(), "--upload-images"]
+            .into_iter()
+            .chain(flags.iter().copied());
+        let command = BlogCommand::try_parse_from(args).unwrap();
+        let (result, warnings, notes) = Box::pin(crate::atlassian::warnings::collect_with_notes(
+            command.execute(),
+        ))
+        .await;
+        (result, [warnings, notes].concat(), server)
+    }
+
+    #[tokio::test]
+    async fn a_blog_write_embeds_an_attachment_and_uploads_a_local_image() {
+        let (result, said, server) = write_blog_post_with_images(3, &["--force"]).await;
+        result.unwrap();
+        assert_eq!(
+            image_upload::writes(&server).await,
+            [
+                "POST /wiki/rest/api/content/777/child/attachment",
+                "PUT /wiki/api/v2/blogposts/777",
+            ]
+        );
+        let adf = image_upload::sent_adf(&server, "PUT /wiki/api/v2/blogposts/777").await;
+        for expected in [OLD_MEDIA_ID, MEDIA_ID, "contentId-777"] {
+            assert!(adf.contains(expected), "{expected}: {adf}");
+        }
+        assert_eq!(
+            said,
+            ["Uploaded 1 image(s) to blog post 777: shot.png (id att1)"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_or_dry_run_blog_write_uploads_nothing() {
+        let (result, said, server) = write_blog_post_with_images(2, &["--force"]).await;
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains("--ignore-version"), "{error}");
+        assert!(said.is_empty(), "{said:?}");
+        assert!(image_upload::writes(&server).await.is_empty());
+
+        let (result, said, server) = write_blog_post_with_images(3, &["--dry-run"]).await;
+        result.unwrap();
+        assert!(
+            said.iter()
+                .any(|line| line
+                    .starts_with("Dry run: would upload 1 local image(s) to blog post 777")),
+            "{said:?}"
+        );
+        assert!(image_upload::writes(&server).await.is_empty());
     }
 }

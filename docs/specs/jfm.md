@@ -3383,8 +3383,8 @@ product shows as the attachment's ID:
 
 The write tools and commands that take one JFM body resolve it for you. An
 image whose target is `attachment:` followed by an attachment ID or an exact
-filename names an attachment of the issue or page being written, and is
-rewritten into the file image before the body is converted:
+filename names an attachment of the issue, page or blog post being written, and
+is rewritten into the file image before the body is converted:
 
 ```text
 ![Step 1](attachment:dcs33220_01.png){width=400}
@@ -3418,8 +3418,8 @@ is sent as
   `jpg`, `jpeg`, `gif`, `webp`, `svg`, `bmp`, `tif`, `tiff`, `ico`, `avif`,
   `heic`) of at most 25 MiB is uploaded. A file of the same name and size as an
   attachment already there reuses it, and a file named twice is uploaded once.
-  A dry run uploads nothing and lists what it would upload. `jira write` and
-  `confluence write`, which ask before writing, first list the files and ask
+  A dry run uploads nothing and lists what it would upload. `jira write`,
+  `confluence write` and `confluence blog write`, which ask before writing, first list the files and ask
   before uploading them, unless `--force`; their question before the write then
   says how many images were uploaded and will stay if the answer is no.
   Without the flag, local paths are sent as they are.
@@ -3443,7 +3443,8 @@ is sent as
 | Jira comment                 | `jira_comment` (`add`), `jira_comment_edit`                         | `jira comment add`, `jira comment edit`                 |
 | Jira description             | `jira_write`                                                        | `jira write`                                            |
 | Confluence page              | `confluence_write`                                                  | `confluence write`                                      |
-| Confluence comment           | `confluence_comment_add`, `confluence_comment_add_inline`, `confluence_comment_edit` (with `page_id`) | `confluence comment add`, `add-inline`, `edit` (with `--page-id`) |
+| Confluence blog post         | `confluence_blog_write`                                             | `confluence blog write`                                 |
+| Confluence comment           | `confluence_comment_add`, `confluence_comment_add_inline`, `confluence_comment_reply` and `confluence_comment_edit` (with `page_id`) | `confluence comment add`, `add-inline`, `reply` and `edit` (with `--page-id`) |
 
 An upload returns the ready-made image too: `jira_attachment_upload` adds
 `media_id`, `collection` (empty) and `jfm` to each attachment, and

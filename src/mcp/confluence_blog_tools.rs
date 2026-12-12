@@ -20,7 +20,7 @@ use crate::data::yaml::to_yaml;
 use super::cancel::tool_error_or_cancelled;
 use super::confluence_tools::{
     change_result, check_restore_params, create_content, delete_or_discard, parse_format,
-    publish_text, read_as_of, read_content, read_result, restore_text, write_content,
+    publish_text, read_as_of, read_content, read_result, restore_text, write_content_with_images,
     ConfluenceCreateParams, ConfluenceRestoreParams, DeleteOptions, WriteOptions,
 };
 use super::content_input::require_content_input;
@@ -240,6 +240,17 @@ pub struct ConfluenceBlogWriteParams {
     /// `false`.
     #[serde(default)]
     pub dry_run: bool,
+    /// Uploads the images a local path names in the JFM body (e.g.
+    /// `![shot](img/shot.png)`, relative to the `content_path` file's directory)
+    /// as attachments of the blog post and embeds them, reusing an attachment
+    /// of the same name and size. Only an image file (by extension) inside that
+    /// directory is uploaded: an absolute path, a symbolic link or a path
+    /// leading out of it is refused. Without it, local image paths are sent as
+    /// they are; `![alt](attachment:<id or filename>)` is embedded either way.
+    /// Defaults to `false`. A dry run
+    /// uploads nothing.
+    #[serde(default)]
+    pub upload_images: bool,
 }
 
 /// Parameters for the `confluence_blog_delete` tool.
@@ -557,7 +568,11 @@ impl JiraiyaServer {
                        write to a published blog post whose draft differs from it, and may hold \
                        unpublished changes, is refused, dry run included, unless \
                        `overwrite_editor_draft: true` (ask the user first). Provide the body as \
-                       `content` OR `content_path`, not both. JFM content that opens with a `---` \
+                       `content` OR `content_path`, not both. In JFM content, \
+                       `![alt](attachment:<id or filename>)` embeds an attachment of the blog \
+                       post as an image, and `upload_images: true` uploads and embeds images \
+                       given by a local path (relative to `content_path`'s directory; not in a \
+                       dry run), as for `confluence_comment_add`. JFM content that opens with a `---` \
                        line is a document whose frontmatter is checked against the blog post: a \
                        page's document (one with a `page_id` and no `content_type: blogpost`), or \
                        one for another blog post or site, is refused unless `allow_mismatch: true`; \
@@ -591,10 +606,12 @@ impl JiraiyaServer {
             "content",
         )
         .map_err(tool_error)?;
-        let text = write_content(
+        let text = write_content_with_images(
             ConfluenceContentType::BlogPost,
             &params.id,
-            &content,
+            content,
+            params.content_path.as_deref(),
+            params.upload_images,
             format,
             WriteOptions {
                 allow_mismatch: params.allow_mismatch,
@@ -901,6 +918,7 @@ mod tests {
             allow_unchanged: false,
             overwrite_editor_draft: false,
             dry_run: false,
+            upload_images: false,
         }
     }
 

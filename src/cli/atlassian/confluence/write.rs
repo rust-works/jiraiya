@@ -132,7 +132,7 @@ impl WriteCommand {
             let (client, instance_url) = make_client()?;
             let api = ConfluenceApi::new(client);
             let embedded = {
-                let store = ConfluenceAttachmentStore::new(&api, &self.id);
+                let store = ConfluenceAttachmentStore::new(&api, &self.id).of_type(content_type);
                 let (command, api, instance_url) = (self, &api, instance_url.as_str());
                 embed_input_images(
                     &store,
@@ -403,7 +403,7 @@ impl WriteCommand {
             .with_version_message(self.message.clone());
 
         // `None` with `--force`, which asks nothing.
-        let prompt = apply_prompt(uploaded, &format!("page {}", self.id));
+        let prompt = apply_prompt(uploaded, &format!("{content_type} {}", self.id));
         let confirm = (!self.force).then_some(move || confirm(&prompt));
         run_write(
             content_type,

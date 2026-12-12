@@ -125,6 +125,10 @@ pub fn kind_of(tool: &str, param: &str) -> Option<RefKind> {
         "blog_post_id" => Some(RefKind::BlogPost),
         "content_id" => Some(RefKind::Content),
         "ids" if tool == "confluence_views" => Some(RefKind::Content),
+        // The page or blog post a comment is on.
+        "page_id" if matches!(tool, "confluence_comment_edit" | "confluence_comment_reply") => {
+            Some(RefKind::Content)
+        }
         "id" if NOT_CONTENT_ID_TOOLS.contains(&tool) => None,
         "id" if tool.starts_with("confluence_blog_") => Some(RefKind::BlogPost),
         "id" if CONTENT_ID_TOOLS.contains(&tool) => Some(RefKind::Content),
@@ -344,6 +348,12 @@ mod tests {
                 Some(RefKind::Content),
             ),
             ("confluence_comment_edit", "comment_id", None),
+            ("confluence_comment_edit", "page_id", Some(RefKind::Content)),
+            (
+                "confluence_comment_reply",
+                "page_id",
+                Some(RefKind::Content),
+            ),
             ("atlassian_search", "project", Some(RefKind::Project)),
             ("atlassian_search", "space", Some(RefKind::Space)),
             ("atlassian_search", "query", None),

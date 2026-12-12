@@ -33,7 +33,7 @@ use serde::Serialize;
 use crate::atlassian::attrs::{format_kv, parse_attrs, Attrs};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_api::{storable_attachment_name, ConfluenceApi};
-use crate::atlassian::confluence_types::ConfluenceAttachment;
+use crate::atlassian::confluence_types::{ConfluenceAttachment, ConfluenceContentType};
 use crate::atlassian::fence::{classify_lines, FenceLine};
 use crate::atlassian::jira_types::JiraAttachment;
 use crate::atlassian::warnings;
@@ -437,20 +437,32 @@ impl AttachmentStore for JiraAttachmentStore<'_> {
     }
 }
 
-/// The attachments of a Confluence page (or blog post).
+/// The attachments of a Confluence page or blog post.
 ///
 /// Confluence gives the media ID as the attachment's `fileId`; the collection
 /// is `contentId-<page id>`.
 pub struct ConfluenceAttachmentStore<'a> {
     api: &'a ConfluenceApi,
     page_id: &'a str,
+    content_type: ConfluenceContentType,
 }
 
 impl<'a> ConfluenceAttachmentStore<'a> {
     /// A store for the attachments of page `page_id`.
     #[must_use]
     pub fn new(api: &'a ConfluenceApi, page_id: &'a str) -> Self {
-        Self { api, page_id }
+        Self {
+            api,
+            page_id,
+            content_type: ConfluenceContentType::Page,
+        }
+    }
+
+    /// The store, naming its content in messages as a `content_type`.
+    #[must_use]
+    pub fn of_type(mut self, content_type: ConfluenceContentType) -> Self {
+        self.content_type = content_type;
+        self
     }
 }
 
@@ -475,7 +487,7 @@ fn confluence_embed_attachment(attachment: ConfluenceAttachment, page_id: &str) 
 
 impl AttachmentStore for ConfluenceAttachmentStore<'_> {
     fn container(&self) -> String {
-        format!("page {}", self.page_id)
+        format!("{} {}", self.content_type, self.page_id)
     }
 
     fn collection(&self) -> String {
