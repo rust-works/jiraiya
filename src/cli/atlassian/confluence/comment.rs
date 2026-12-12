@@ -397,19 +397,37 @@ pub struct ReplyCommand {
     /// refused.
     #[arg(long)]
     pub unlink_media: bool,
+
+    /// ID of the page (or blog post) the comment is on. Needed only to embed
+    /// images (`attachment:` references or `--upload-images`), which resolve
+    /// against that page's attachments.
+    #[arg(long, value_parser = pasted_url::content_id)]
+    pub page_id: Option<String>,
+
+    #[arg(long, help = UPLOAD_IMAGES_HELP)]
+    pub upload_images: bool,
 }
 
 impl ReplyCommand {
-    /// Reads input, converts to ADF, and posts the reply.
+    /// Reads input, embeds its images, converts it to ADF, and posts the
+    /// reply.
     pub async fn execute(self) -> Result<()> {
-        let adf = parse_comment_input(
-            self.file.as_deref(),
-            self.format,
-            CommentWrite::Reply(self.kind.into(), &self.comment_id),
-            self.unlink_media,
-        )?;
-        let (client, _instance_url) = create_client()?;
-        let api = ConfluenceApi::new(client);
+        let (adf, api) = read_comment_with_images(
+            CommentInput {
+                file: self.file.as_deref(),
+                format: self.format,
+                write: CommentWrite::Reply(self.kind.into(), &self.comment_id),
+                unlink_media: self.unlink_media,
+            },
+            self.page_id.as_deref(),
+            self.upload_images,
+            CommentTarget::Reply {
+                comment_id: &self.comment_id,
+                kind: self.kind.into(),
+            },
+        )
+        .await?;
+        let api = api_or_new(api)?;
         run_reply_comment(
             &api,
             &self.comment_id,
@@ -935,31 +953,6 @@ fn render_drifts(drifts: &[CommentDrift]) -> String {
     blocks.join("\n")
 }
 
-/// Parses a comment input file (or stdin) into a validated ADF document.
-///
-/// Shared by `comment add`, `add-inline`, `reply` and `edit`, so they accept
-/// the same input formats — JFM with frontmatter, raw markdown, or pre-built
-/// ADF JSON. A blank body is refused (see [`check_comment_body`]). A body
-/// holding media Confluence cannot find is refused for `write`, or warned of
-/// with `unlink_media` (see [`check_comment_unknown_media`]).
-fn parse_comment_input(
-    file: Option<&str>,
-    format: ContentFormat,
-    write: CommentWrite<'_>,
-    unlink_media: bool,
-) -> Result<ValidatedAdfDocument> {
-    let input = read_input(file)?;
-    parse_comment_text(
-        &input,
-        CommentInput {
-            file,
-            format,
-            write,
-            unlink_media,
-        },
-    )
-}
-
 /// Where a comment body comes from and how it is checked.
 #[derive(Clone)]
 struct CommentInput<'a> {
@@ -985,6 +978,11 @@ enum CommentTarget<'a> {
         anchor_text: &'a str,
         match_index: Option<usize>,
     },
+    /// A new reply to a comment.
+    Reply {
+        comment_id: &'a str,
+        kind: CommentKind,
+    },
     /// A new body for a comment.
     Existing {
         comment_id: &'a str,
@@ -996,7 +994,7 @@ enum CommentTarget<'a> {
 impl CommentTarget<'_> {
     /// Reads the target as the write does: that the content is there and is of
     /// the type named, that the anchor picks one occurrence, or that the
-    /// comment can be edited.
+    /// comment can be replied to or edited.
     async fn check(&self, api: &ConfluenceApi) -> Result<()> {
         match *self {
             Self::Footer(content_type, id) => {
@@ -1017,6 +1015,9 @@ impl CommentTarget<'_> {
                 api.hint_content_type(anchor, content_type, id, BLOG_FLAG_CLI)
                     .await
                     .map(drop)
+            }
+            Self::Reply { comment_id, kind } => {
+                api.check_comment_reply(comment_id, kind).await.map(drop)
             }
             Self::Existing {
                 comment_id,
@@ -1040,7 +1041,7 @@ fn api_or_new(made: Option<ConfluenceApi>) -> Result<ConfluenceApi> {
 
 /// Reads a comment body, embeds its images in page `page_id`
 /// (`attachment:` references and, with `upload_images`, local paths) and
-/// parses it as [`parse_comment_input`] does.
+/// parses it ([`parse_comment_text`]).
 ///
 /// A body with nothing to embed is parsed before any client is made, and
 /// `None` comes back for the API; otherwise the API the embedding used comes
@@ -1085,8 +1086,13 @@ async fn read_comment_with_images(
     Ok((adf, Some(api)))
 }
 
-/// Parses comment `text` read from `input.file`, as [`parse_comment_input`]
-/// does.
+/// Parses comment `text` read from `input.file` into a validated ADF document.
+///
+/// Shared by `comment add`, `add-inline`, `reply` and `edit`, so they accept
+/// the same input formats: JFM with frontmatter, raw markdown, or pre-built
+/// ADF JSON. A blank body is refused (see [`check_comment_body`]). A body
+/// holding media Confluence cannot find is refused for `input.write`, or
+/// warned of with `input.unlink_media` (see [`check_comment_unknown_media`]).
 fn parse_comment_text(text: &str, input: CommentInput<'_>) -> Result<ValidatedAdfDocument> {
     let CommentInput {
         file,
@@ -1702,13 +1708,18 @@ mod tests {
         assert_eq!(format_timestamp(""), "");
     }
 
-    // ── parse_comment_input ────────────────────────────────────────
+    // ── parse_comment_text ─────────────────────────────────────────
 
-    /// [`parse_comment_input`] for a new comment on a page, without the
-    /// override.
+    /// [`parse_comment_text`] of a file, for a new comment on a page, without
+    /// the override.
     fn parse_as_add(file: Option<&str>, format: ContentFormat) -> Result<ValidatedAdfDocument> {
-        let write = CommentWrite::Add(ConfluenceContentType::Page, "12345");
-        parse_comment_input(file, format, write, false)
+        let input = CommentInput {
+            file,
+            format,
+            write: CommentWrite::Add(ConfluenceContentType::Page, "12345"),
+            unlink_media: false,
+        };
+        parse_comment_text(&read_input(file)?, input)
     }
 
     #[test]
@@ -4640,6 +4651,8 @@ mod tests {
                     kind: CommentKindArg::Footer,
                     format: format.clone(),
                     unlink_media,
+                    page_id: None,
+                    upload_images: false,
                 }),
                 "Refusing to reply to footer comment 555: the reply's body holds 2 media",
             ),
@@ -4831,7 +4844,7 @@ mod tests {
     async fn a_comment_that_is_refused_uploads_nothing() {
         let invalid = format!("![s](shot.png)\n\n{}\n", image_upload::INVALID_BODY);
         let good = "![s](shot.png)\n";
-        let cases: [(&[&str], &str); 7] = [
+        let cases: [(&[&str], &str); 10] = [
             // A body that fails validation.
             (&["add", "12345"], &invalid),
             (
@@ -4871,6 +4884,20 @@ mod tests {
                 &["edit", "999", "--kind", "footer", "--page-id", "12345"],
                 good,
             ),
+            // A reply that fails validation, one to a comment that is not
+            // there, and one to a comment of the other kind.
+            (
+                &["reply", "555", "--kind", "footer", "--page-id", "12345"],
+                &invalid,
+            ),
+            (
+                &["reply", "999", "--kind", "footer", "--page-id", "12345"],
+                good,
+            ),
+            (
+                &["reply", "555", "--kind", "inline", "--page-id", "12345"],
+                good,
+            ),
         ];
         for (args, content) in cases {
             let (result, writes) = comment_uploading(args, content).await;
@@ -4879,10 +4906,68 @@ mod tests {
         }
     }
 
+    /// Issue rust-works/jiraiya#890: a reply embeds an `attachment:` reference
+    /// and a local image.
+    #[tokio::test]
+    async fn a_reply_embeds_an_attachment_and_a_local_image() {
+        use image_upload::{MEDIA_ID, OLD_MEDIA_ID};
+        let server = image_upload::confluence().await;
+        image_upload::attach_old_png(&server, "pages", "12345").await;
+        let (_dir, file) = image_upload::body_file("![o](attachment:old.png)\n\n![s](shot.png)\n");
+        let _env = crate::test_support::atlassian_env::AtlassianEnvGuard::new(
+            &server.uri(),
+            "u@t.com",
+            "tok",
+        );
+        let args = [
+            "comment",
+            "reply",
+            "555",
+            "--kind",
+            "footer",
+            "--page-id",
+            "12345",
+            file.as_str(),
+            "--upload-images",
+        ];
+        CommentCommand::try_parse_from(args)
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+
+        assert_eq!(
+            image_upload::writes(&server).await,
+            [
+                "POST /wiki/rest/api/content/12345/child/attachment",
+                "POST /wiki/api/v2/footer-comments",
+            ]
+        );
+        let adf = image_upload::sent_adf(&server, "POST /wiki/api/v2/footer-comments").await;
+        for expected in [OLD_MEDIA_ID, MEDIA_ID, "contentId-12345"] {
+            assert!(adf.contains(expected), "{expected}: {adf}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reply_with_images_and_no_page_id_sends_nothing() {
+        for content in ["![o](attachment:old.png)\n", "![s](shot.png)\n"] {
+            let (result, writes) =
+                comment_uploading(&["reply", "555", "--kind", "footer"], content).await;
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("needs `--page-id`"), "{error}");
+            assert!(writes.is_empty(), "{writes:?}");
+        }
+    }
+
     #[tokio::test]
     async fn a_comment_that_is_accepted_uploads_then_writes() {
-        let cases: [(&[&str], &str); 3] = [
+        let cases: [(&[&str], &str); 4] = [
             (&["add", "12345"], "POST /wiki/api/v2/footer-comments"),
+            (
+                &["reply", "555", "--kind", "footer", "--page-id", "12345"],
+                "POST /wiki/api/v2/footer-comments",
+            ),
             (
                 &["add-inline", "12345", "--anchor-text", "anchor"],
                 "POST /wiki/api/v2/inline-comments",

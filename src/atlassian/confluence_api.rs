@@ -6185,15 +6185,7 @@ impl ConfluenceApi {
         kind: CommentKind,
         body_adf: &ValidatedAdfDocument,
     ) -> Result<CommentReply> {
-        self.require_cloud("Replying to a Confluence comment", Gap::RichText)?;
-        let parent = match self.get_comment_detail(parent_id, kind).await {
-            Err(err) if is_not_found(&err) => {
-                return Err(self
-                    .comment_not_of_kind(err, parent_id, kind, "posted")
-                    .await)
-            }
-            read => read?,
-        };
+        let parent = self.check_comment_reply(parent_id, kind).await?;
         // Only the comment that starts an inline thread carries its
         // resolution status, and an inline reply to a reply joins that thread.
         // A footer comment cannot be resolved, so any status it carries is
@@ -6271,6 +6263,23 @@ impl ConfluenceApi {
             thread_resolution_status,
             thread_status_unknown,
         })
+    }
+
+    /// Reads the comment a reply goes to and returns it, or the refusal
+    /// [`Self::add_comment_reply`] makes before it posts anything: no comment
+    /// of `kind` has the ID.
+    pub(crate) async fn check_comment_reply(
+        &self,
+        parent_id: &str,
+        kind: CommentKind,
+    ) -> Result<ConfluenceCommentDetail> {
+        self.require_cloud("Replying to a Confluence comment", Gap::RichText)?;
+        match self.get_comment_detail(parent_id, kind).await {
+            Err(err) if is_not_found(&err) => Err(self
+                .comment_not_of_kind(err, parent_id, kind, "posted")
+                .await),
+            read => read,
+        }
     }
 
     /// Reads a comment on `kind`'s endpoint.

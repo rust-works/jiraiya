@@ -2903,6 +2903,71 @@ pub(crate) mod image_upload {
         server
     }
 
+    /// The media ID of the attachment `old.png` that [`attach_old_png`] lists.
+    pub(crate) const OLD_MEDIA_ID: &str = "7d3b9c4e-aaaa-bbbb-cccc-ddddeeeeffff";
+
+    /// Adds to `server` blog post `777`, "My Post" at version 3, which has no
+    /// attachment yet and takes an upload of `shot.png`.
+    pub(crate) async fn add_blog_post(server: &MockServer) {
+        let body = serde_json::json!({"version": 1, "type": "doc", "content": [
+            {"type": "paragraph", "content": [{"type": "text", "text": "old"}]}
+        ]});
+        let post = "/wiki/api/v2/blogposts/777";
+        let read = serde_json::json!({
+            "id": "777",
+            "title": "My Post",
+            "status": "current",
+            "spaceId": "98765",
+            "version": {"number": 3},
+            "body": {"atlas_doc_format": {"value": body.to_string()}}
+        });
+        mount(server, "GET", post, ok(&read)).await;
+        mount(server, "PUT", post, ok(&serde_json::json!({}))).await;
+        let none = serde_json::json!({"results": []});
+        let listing = "/wiki/api/v2/blogposts/777/attachments";
+        mount(server, "GET", listing, ok(&none)).await;
+        let uploaded = serde_json::json!({"results": [{
+            "id": "att1",
+            "title": "shot.png",
+            "extensions": {"mediaType": "image/png", "fileSize": 3, "fileId": MEDIA_ID},
+            "container": {"id": "777"}
+        }]});
+        let upload = "/wiki/rest/api/content/777/child/attachment";
+        mount(server, "POST", upload, ok(&uploaded)).await;
+    }
+
+    /// Lists an attachment `old.png` on content `id` of the v2 `collection`
+    /// (`pages` or `blogposts`).
+    pub(crate) async fn attach_old_png(server: &MockServer, collection: &str, id: &str) {
+        let listed = serde_json::json!({"results": [
+            {"id": "att2", "title": "old.png", "fileSize": 9, "fileId": OLD_MEDIA_ID}
+        ]});
+        Mock::given(method("GET"))
+            .and(path(format!("/wiki/api/v2/{collection}/{id}/attachments")))
+            .respond_with(ok(&listed))
+            .with_priority(1)
+            .mount(server)
+            .await;
+    }
+
+    /// The ADF of the body the only `request` (`METHOD path`) to `server` sent.
+    pub(crate) async fn sent_adf(server: &MockServer, request: &str) -> String {
+        let sent: Vec<String> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| format!("{} {}", r.method, r.url.path()) == request)
+            .map(|r| {
+                let body: serde_json::Value = r.body_json().unwrap();
+                let value = &body["body"]["value"];
+                value.as_str().unwrap().to_string()
+            })
+            .collect();
+        assert_eq!(sent.len(), 1, "{request}: {sent:?}");
+        sent.into_iter().next().unwrap()
+    }
+
     /// Makes the upload of a file called `name` to page `12345` fail, while
     /// other uploads still succeed.
     pub(crate) async fn refuse_upload_of(server: &MockServer, name: &str) {
