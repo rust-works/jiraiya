@@ -1,8 +1,17 @@
 # Secret sources: `_FILE`, `_COMMAND` and `_ENV`
 
-jiraiya reads two secrets, `ATLASSIAN_API_TOKEN` (Cloud) and `ATLASSIAN_PAT`
-(Server/Data Center). Each can come from the process environment or from the
-`env` map in `~/.jiraiya/settings.json`, in one of four spellings:
+jiraiya reads five secrets:
+
+| Secret                          | What it is                               |
+|---------------------------------|------------------------------------------|
+| `ATLASSIAN_API_TOKEN`           | An API token (Cloud).                    |
+| `ATLASSIAN_PAT`                 | A personal access token (Server/DC).     |
+| `ATLASSIAN_OAUTH_ACCESS_TOKEN`  | The access token of an OAuth login.      |
+| `ATLASSIAN_OAUTH_REFRESH_TOKEN` | The refresh token of an OAuth login.     |
+| `JIRAIYA_OAUTH_CLIENT_SECRET`   | The client secret of your own OAuth app. |
+
+Each can come from the process environment or from the `env` map in
+`~/.jiraiya/settings.json`, in one of four spellings:
 
 | Variable       | Meaning                                                      |
 |----------------|--------------------------------------------------------------|
@@ -11,10 +20,13 @@ jiraiya reads two secrets, `ATLASSIAN_API_TOKEN` (Cloud) and `ATLASSIAN_PAT`
 | `NAME_COMMAND` | A command whose standard output is the secret.               |
 | `NAME_ENV`     | The name of another environment variable holding the secret. |
 
-So the full set is `ATLASSIAN_API_TOKEN`, `ATLASSIAN_API_TOKEN_FILE`,
-`ATLASSIAN_API_TOKEN_COMMAND`, `ATLASSIAN_API_TOKEN_ENV`, `ATLASSIAN_PAT`,
-`ATLASSIAN_PAT_FILE`, `ATLASSIAN_PAT_COMMAND` and `ATLASSIAN_PAT_ENV`.
-Configure only one authentication mode (API token or PAT).
+So an API token may be set as `ATLASSIAN_API_TOKEN`,
+`ATLASSIAN_API_TOKEN_FILE`, `ATLASSIAN_API_TOKEN_COMMAND` or
+`ATLASSIAN_API_TOKEN_ENV`, and the other four take the same suffixes. Configure
+only one authentication mode (API token, PAT or OAuth login). `jiraiya login`
+writes the two OAuth tokens itself, and a token given in any other way than as
+`NAME` in settings.json is not refreshed; see
+[Where the login lives](oauth.md#where-the-login-lives).
 
 ## Precedence
 
@@ -216,6 +228,5 @@ entries.
 ## Not covered
 
 Reading the OS keychain directly, without a command, is not built. The design
-is recorded in [ADR-0009](adrs/adr-0009.md) (`_FILE`) and
-[ADR-0010](adrs/adr-0010.md) (`_COMMAND`); `_ENV` follows the same rules
-(rust-works/jiraiya#421).
+is recorded in [ADR-0009](adrs/adr-0009.md) (`_FILE`, with an amendment for
+`_ENV`) and [ADR-0010](adrs/adr-0010.md) (`_COMMAND`).

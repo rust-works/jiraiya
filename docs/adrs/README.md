@@ -39,7 +39,7 @@ by Michael Nygard.
 | [ADR-0004](adr-0004.md)                                 | ✅ Accepted                              | 2026-05-10 | TTL-Bounded In-Memory Cache for Near-Static JIRA Catalogues                                 |
 | [ADR-0005](adr-0005.md)                                 | ✅ Accepted                              | 2026-05-10 | Wire ADF Schema Validator into the API Send Path via `ValidatedAdfDocument`                 |
 | [ADR-0006](adr-0006.md)                                 | ✅ Accepted                              | 2026-05-10 | Extending the ADF Validator with Quantifiers, Attributes, and Marks                         |
-| [ADR-0007](adr-0007.md)                                 | ✅ Accepted                              | 2026-05-10 | Destructive CLI Commands Confirm by Default with `--force` and `--dry-run` Escape Hatches   |
+| [ADR-0007](adr-0007.md)                                 | ✅ Accepted                              | 2026-05-11 | Destructive CLI Commands Confirm by Default with `--force` and `--dry-run` Escape Hatches   |
 | [ADR-0008](adr-0008.md)                                 | ✅ Accepted                              | 2026-05-12 | JFM ↔ ADF Converter Strategy                                                                |
 | [ADR-0009](adr-0009.md)                                 | ✅ Accepted                              | 2026-09-27 | `<NAME>_FILE` for Every Secret Environment Variable                                         |
 | [ADR-0010](adr-0010.md)                                 | ✅ Accepted                              | 2026-09-30 | Fetch Secrets On Demand with `<NAME>_COMMAND`                                               |
