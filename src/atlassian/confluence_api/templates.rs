@@ -23,8 +23,9 @@ use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_links::{check_body, LinkWrite};
 use crate::atlassian::confluence_template::{
-    fill_variables, render_template, ConfluenceTemplate, ConfluenceTemplatePage, TemplateBody,
-    TemplateBodyInput, TemplateEntry, TemplateFormat, TemplateKind,
+    declare_hint, fill_variables, render_template, undeclared_variables, undeclared_warning,
+    ConfluenceTemplate, ConfluenceTemplatePage, TemplateBody, TemplateBodyEntry, TemplateBodyInput,
+    TemplateEntry, TemplateFormat, TemplateKind,
 };
 use crate::atlassian::confluence_types::{
     ConfluenceContentType, ConfluenceListing, NewContentOptions, PageStatus,
@@ -62,8 +63,11 @@ impl NewTemplate {
     ///
     /// # Errors
     ///
-    /// Fails when `name` is empty, `space_key` is blank, or any label cannot be
-    /// added to Confluence.
+    /// Fails when `name` is empty, `space_key` is blank, any label cannot be
+    /// added to Confluence, or `body` cannot be
+    /// [prepared](TemplateBodyInput::prepared), which is done here so that
+    /// a body built by hand is sent as one from [`TemplateBodyInput::parse`]
+    /// is.
     pub fn new(
         name: &str,
         space_key: Option<&str>,
@@ -86,6 +90,7 @@ impl NewTemplate {
             None => None,
         };
         let labels = validate_template_labels(labels)?;
+        let body = body.prepared()?;
         Ok(Self {
             name: name.to_string(),
             description: description.map(str::to_string),
@@ -417,22 +422,7 @@ impl ConfluenceApi {
             TemplateBody::Storage => Gap::ResponseShape,
         };
         self.require_cloud("Reading a Confluence template", gap)?;
-        let url = self.client.confluence_rest_url(&format!(
-            "template/{}?expand=body.{}",
-            path_segment("template ID", id)?,
-            representation.as_str()
-        ));
-        let response = self
-            .client
-            .get_json(&url)
-            .await
-            .context("Failed to fetch the Confluence template")?;
-        let response = AtlassianClient::ensure_success(response)
-            .await
-            .with_context(|| format!("Failed to read Confluence template {id}"))?;
-        let mut entry: TemplateEntry =
-            AtlassianClient::parse_json(response, "Failed to parse the Confluence template")
-                .await?;
+        let mut entry = self.fetch_template(id, representation.as_str()).await?;
         let body = entry
             .body
             .take()
@@ -446,10 +436,78 @@ impl ConfluenceApi {
         Ok((entry.into(), body))
     }
 
+    /// Reads template `id` with its ADF body, and the names of the variables
+    /// its storage body uses without declaring (see [`undeclared_variables`]),
+    /// which Confluence leaves out of the ADF.
+    ///
+    /// `GET /wiki/rest/api/template/{id}?expand=body.atlas_doc_format,body.storage`.
+    pub async fn get_template_adf(
+        &self,
+        id: &str,
+    ) -> Result<(ConfluenceTemplate, String, Vec<String>)> {
+        self.require_cloud("Reading a Confluence template", Gap::RichText)?;
+        let expand = format!(
+            "{},{}",
+            TemplateBody::Adf.as_str(),
+            TemplateBody::Storage.as_str()
+        );
+        let mut entry = self.fetch_template(id, &expand).await?;
+        let (adf, storage) = entry
+            .body
+            .take()
+            .map(TemplateBodyEntry::adf_and_storage)
+            .unwrap_or_default();
+        let adf = adf.with_context(|| {
+            format!(
+                "Confluence returned template {id} without its body in {}",
+                TemplateBody::Adf.as_str()
+            )
+        })?;
+        let undeclared = storage
+            .as_deref()
+            .map(undeclared_variables)
+            .unwrap_or_default();
+        Ok((entry.into(), adf, undeclared))
+    }
+
+    /// `GET /wiki/rest/api/template/{id}` expanding `body.{bodies}`, a
+    /// comma-separated list of representations.
+    async fn fetch_template(&self, id: &str, bodies: &str) -> Result<TemplateEntry> {
+        let expand = bodies
+            .split(',')
+            .map(|body| format!("body.{body}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let url = self.client.confluence_rest_url(&format!(
+            "template/{}?expand={expand}",
+            path_segment("template ID", id)?,
+        ));
+        let response = self
+            .client
+            .get_json(&url)
+            .await
+            .context("Failed to fetch the Confluence template")?;
+        let response = AtlassianClient::ensure_success(response)
+            .await
+            .with_context(|| format!("Failed to read Confluence template {id}"))?;
+        AtlassianClient::parse_json(response, "Failed to parse the Confluence template").await
+    }
+
     /// Reads template `id` and renders its body in `format` (see
-    /// [`render_template`]).
+    /// [`render_template`]). A variable the template's storage body uses
+    /// without declaring, which Confluence leaves out of the ADF, is reported
+    /// through [`warnings::report`] when `format` is JFM or ADF.
     pub async fn read_template(&self, id: &str, format: TemplateFormat) -> Result<String> {
-        let (_, body) = self.get_template(id, format.representation()).await?;
+        let body = match format.representation() {
+            TemplateBody::Adf => {
+                let (template, body, undeclared) = self.get_template_adf(id).await?;
+                if !undeclared.is_empty() {
+                    warnings::report(undeclared_warning(id, &template.name, &undeclared));
+                }
+                body
+            }
+            TemplateBody::Storage => self.get_template(id, TemplateBody::Storage).await?.1,
+        };
         render_template(format, &body)
     }
 
@@ -508,8 +566,10 @@ impl ConfluenceApi {
     /// [`Self::send_template_update`].
     ///
     /// When `input.body` is `None`, the current template's body is read in
-    /// `storage` format so macros and template variables are preserved
-    /// verbatim.
+    /// `storage` format so macros and template variables are kept, with the
+    /// declarations of the variables it uses without declaring added (see
+    /// [`declare_variables`](crate::atlassian::confluence_template::declare_variables)).
+    /// A given body is [prepared](TemplateBodyInput::prepared) too.
     ///
     /// # Errors
     ///
@@ -528,10 +588,13 @@ impl ConfluenceApi {
         self.require_cloud("Updating a Confluence template", gap)?;
         input.validate()?;
         let (current, body) = if let Some(new_body) = &input.body {
-            (self.get_template_metadata(id).await?, new_body.clone())
+            (
+                self.get_template_metadata(id).await?,
+                new_body.clone().prepared()?,
+            )
         } else {
             let (template, storage) = self.get_template(id, TemplateBody::Storage).await?;
-            (template, TemplateBodyInput::storage(storage))
+            (template, TemplateBodyInput::storage(storage).prepared()?)
         };
         refuse_blueprint(&current, "update")?;
         let name = input
@@ -655,9 +718,17 @@ impl ConfluenceApi {
         values: &BTreeMap<String, String>,
     ) -> Result<TemplatePage> {
         self.require_cloud("Creating a page from a Confluence template", Gap::RichText)?;
-        let (template, body) = self.get_template(id, TemplateBody::Adf).await?;
+        let (template, body, undeclared) = self.get_template_adf(id).await?;
         let doc = AdfDocument::from_json_str(&body)
             .with_context(|| format!("Failed to parse the body of template {id}"))?;
+        if let Some(name) = values.keys().find(|name| undeclared.contains(name)) {
+            anyhow::bail!(
+                "Template variable \"{name}\" cannot be filled: template {id}'s storage body uses \
+                 it without declaring it, so Confluence leaves it out of the template's ADF. \
+                 {}; then try again",
+                declare_hint(id, &template.name)
+            );
+        }
         let filled = fill_variables(doc, values)?;
         let adf = ValidatedAdfDocument::try_new(filled.doc)
             .with_context(|| format!("The body of template {id} is not valid ADF"))?;
@@ -672,6 +743,9 @@ impl ConfluenceApi {
             .with_context(|| format!("The labels of template {id} cannot be given to a page"))?;
         for label in &other {
             warnings::report(personal_label_warning(label));
+        }
+        if !undeclared.is_empty() {
+            warnings::report(undeclared_warning(id, &template.name, &undeclared));
         }
         for name in &filled.unfilled {
             warnings::report(unfilled_warning(name));
@@ -760,7 +834,9 @@ mod tests {
     use super::*;
     use crate::atlassian::auth::AtlassianAuth;
     use crate::atlassian::confluence_deployment::ConfluenceServerDcUnsupported;
-    use crate::atlassian::confluence_template::{TEMPLATE_EXTENSION_TYPE, VARIABLE_EXTENSION_KEY};
+    use crate::atlassian::confluence_template::{
+        declared_warning, TEMPLATE_EXTENSION_TYPE, VARIABLE_EXTENSION_KEY,
+    };
     use crate::atlassian::interrupt::test_support::cancelled;
 
     fn cloud(server: &MockServer) -> ConfluenceApi {
@@ -810,7 +886,7 @@ mod tests {
     async fn mount_template(server: &MockServer, id: &str, body: Value) {
         Mock::given(method("GET"))
             .and(path(format!("/wiki/rest/api/template/{id}")))
-            .and(query_param("expand", "body.atlas_doc_format"))
+            .and(query_param("expand", "body.atlas_doc_format,body.storage"))
             .respond_with(ResponseTemplate::new(200).set_body_json(body))
             .mount(server)
             .await;
@@ -1074,7 +1150,12 @@ mod tests {
     #[tokio::test]
     async fn get_template_fails_without_the_body_or_the_template() {
         let server = MockServer::start().await;
-        mount_template(&server, "77", entry("77", None)).await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/rest/api/template/77"))
+            .and(query_param("expand", "body.atlas_doc_format"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(entry("77", None)))
+            .mount(&server)
+            .await;
         Mock::given(method("GET"))
             .and(path("/wiki/rest/api/template/404"))
             .respond_with(ResponseTemplate::new(404).set_body_string("{}"))
@@ -1156,6 +1237,223 @@ mod tests {
                 {"type": "text", "text": "Ann"},
                 {"type": "text", "text": "{when}"}
             ])
+        );
+    }
+
+    /// A template as Confluence serves a REST-created one: its storage body
+    /// uses `<at:var>` with no declaration, and its ADF has no variable.
+    fn undeclared_template() -> Value {
+        let content =
+            json!([{"type": "paragraph", "content": [{"type": "text", "text": "Date: "}]}]);
+        let mut template = template_with(&content, json!([]));
+        template["body"]["storage"] = json!({
+            "value": "<p>Date: <at:var at:name=\"date\" /></p>", "representation": "storage"
+        });
+        template
+    }
+
+    #[tokio::test]
+    async fn template_page_refuses_a_value_for_an_undeclared_variable() {
+        let server = MockServer::start().await;
+        mount_template(&server, "77", undeclared_template()).await;
+        let values = BTreeMap::from([("date".to_string(), "1".to_string())]);
+        let err = cloud(&server)
+            .template_page("77", &values)
+            .await
+            .unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.starts_with("Template variable \"date\" cannot be filled: template 77's"),
+            "{message}"
+        );
+        assert!(message.contains("without declaring it"), "{message}");
+        assert!(
+            message.contains("`confluence template update 77 --name 'Template 77'`"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn template_page_warns_that_an_undeclared_variable_is_blank() {
+        let server = MockServer::start().await;
+        mount_template(&server, "77", undeclared_template()).await;
+        let (page, reported) =
+            warnings::collect(cloud(&server).template_page("77", &BTreeMap::new())).await;
+        assert!(page.unwrap().unfilled.is_empty());
+        assert_eq!(
+            reported,
+            [undeclared_warning(
+                "77",
+                "Template 77",
+                &["date".to_string()]
+            )]
+        );
+        assert!(reported[0].starts_with(
+            "template variable date is used but not declared in template 77's storage body"
+        ));
+    }
+
+    #[tokio::test]
+    async fn read_template_warns_that_an_undeclared_variable_is_missing() {
+        let server = MockServer::start().await;
+        mount_template(&server, "77", undeclared_template()).await;
+        let api = cloud(&server);
+        for format in [TemplateFormat::Jfm, TemplateFormat::Adf] {
+            let (rendered, reported) = warnings::collect(api.read_template("77", format)).await;
+            assert!(rendered.unwrap().contains("Date: "));
+            assert_eq!(
+                reported,
+                [undeclared_warning(
+                    "77",
+                    "Template 77",
+                    &["date".to_string()]
+                )]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn read_template_keeps_a_declared_variable_without_a_warning() {
+        let server = MockServer::start().await;
+        let content = json!([{"type": "paragraph", "content": [
+            {"type": "text", "text": "Date: "}, variable("date")
+        ]}]);
+        let mut template = template_with(&content, json!([]));
+        template["body"]["storage"] = json!({
+            "value": "<at:declarations><at:string at:name=\"date\" /></at:declarations>\
+                      <p>Date: <at:var at:name=\"date\" /></p>",
+            "representation": "storage"
+        });
+        mount_template(&server, "77", template).await;
+        let (rendered, reported) =
+            warnings::collect(cloud(&server).read_template("77", TemplateFormat::Jfm)).await;
+        assert!(rendered.unwrap().contains("key=variable"));
+        assert!(reported.is_empty(), "{reported:?}");
+        let values = BTreeMap::from([("date".to_string(), "1".to_string())]);
+        let page = cloud(&server).template_page("77", &values).await.unwrap();
+        assert!(page.unfilled.is_empty());
+    }
+
+    #[tokio::test]
+    async fn get_template_adf_needs_the_adf_body_but_not_the_storage_body() {
+        let server = MockServer::start().await;
+        mount_template(&server, "77", entry("77", None)).await;
+        let err = cloud(&server).get_template_adf("77").await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Confluence returned template 77 without its body in atlas_doc_format"
+        );
+        let server = MockServer::start().await;
+        let content = json!([{"type": "paragraph"}]);
+        mount_template(&server, "77", template_with(&content, json!([]))).await;
+        let (_, _, undeclared) = cloud(&server).get_template_adf("77").await.unwrap();
+        assert!(undeclared.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_metadata_only_update_declares_the_variables_of_the_stored_body() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/rest/api/template/77"))
+            .and(query_param("expand", "body.storage"))
+            .respond_with(ResponseTemplate::new(200).set_body_json({
+                let mut template = entry("77", Some("ENG"));
+                template["body"] = json!({"storage": {
+                    "value": "<p><at:var at:name=\"date\" /></p>", "representation": "storage"
+                }});
+                template
+            }))
+            .mount(&server)
+            .await;
+        let input = TemplateUpdateInput {
+            description: Some("new".to_string()),
+            ..TemplateUpdateInput::default()
+        };
+        let (plan, reported) =
+            warnings::collect(cloud(&server).plan_template_update("77", &input)).await;
+        assert_eq!(
+            plan.unwrap().body.value,
+            "<at:declarations><at:string at:name=\"date\" /></at:declarations>\
+             <p><at:var at:name=\"date\" /></p>"
+        );
+        assert_eq!(reported, [declared_warning(&["date".to_string()])]);
+    }
+
+    #[test]
+    fn a_template_built_by_hand_is_prepared_like_a_parsed_one() {
+        let by_hand = |representation, value: &str| TemplateBodyInput {
+            representation,
+            value: value.to_string(),
+        };
+        let storage = by_hand(TemplateBody::Storage, "<p><at:var at:name=\"a\" /></p>");
+        let new = NewTemplate::new("T", None, None, &[], storage).unwrap();
+        assert_eq!(
+            new.body.value,
+            "<at:declarations><at:string at:name=\"a\" /></at:declarations>\
+             <p><at:var at:name=\"a\" /></p>"
+        );
+        assert_eq!(
+            new.body()["body"]["storage"]["value"],
+            Value::String(new.body.value)
+        );
+        let mut untyped = variable("who");
+        untyped["attrs"]["parameters"] = json!({"name": "who"});
+        let adf = by_hand(
+            TemplateBody::Adf,
+            &adf_body(&json!([{"type": "paragraph", "content": [untyped]}])),
+        );
+        let new = NewTemplate::new("T", None, None, &[], adf).unwrap();
+        assert!(
+            new.body.value.contains("\"type\":\"text\""),
+            "{}",
+            new.body.value
+        );
+        let nameless = json!([{"type": "paragraph", "content": [{"type": "inlineExtension", "attrs": {
+            "extensionType": TEMPLATE_EXTENSION_TYPE,
+            "extensionKey": VARIABLE_EXTENSION_KEY
+        }}]}]);
+        let err = NewTemplate::new(
+            "T",
+            None,
+            None,
+            &[],
+            by_hand(TemplateBody::Adf, &adf_body(&nameless)),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("with no `parameters.name`"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_update_prepares_the_body_it_is_given() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/rest/api/template/77"))
+            .and(query_param_is_missing("expand"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(entry("77", None)))
+            .mount(&server)
+            .await;
+        let input = TemplateUpdateInput {
+            body: Some(TemplateBodyInput {
+                representation: TemplateBody::Storage,
+                value: "<p><at:var at:name=\"d\" /></p>".to_string(),
+            }),
+            ..TemplateUpdateInput::default()
+        };
+        let plan = cloud(&server)
+            .plan_template_update("77", &input)
+            .await
+            .unwrap();
+        assert!(
+            plan.body.value.starts_with("<at:declarations>"),
+            "{}",
+            plan.body.value
+        );
+        assert_eq!(
+            plan.body()["body"]["storage"]["value"],
+            Value::String(plan.body.value)
         );
     }
 

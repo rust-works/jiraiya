@@ -3053,6 +3053,24 @@ placeholder text (shown in the editor until you type over it) as
 `:placeholder[...]`. `--format adf` prints ADF JSON, and `--format storage` the
 storage format Confluence keeps the template in.
 
+Confluence keeps a template variable only when the storage body declares it, in
+an `<at:declarations>` element ahead of the body (`<at:declarations><at:string
+at:name="date" /></at:declarations><p>Date: <at:var at:name="date" /></p>`),
+which the web editor writes. A template written without one, as the REST API
+takes it, has its `<at:var>` dropped from the ADF, so `template read` (JFM or
+ADF) shows nothing there, and a page made from it has nothing there either.
+`template create` and `template update` declare each variable a `--format
+storage` body uses without declaring, as text, with a warning. `template read`
+and `create --template` warn when a template has such variables, and `create
+--template` refuses a `--var` for one, naming the repair: `template update ID
+--name NAME`, with the template's own name and no `--file`, declares the
+variables of the stored body (it needs the right to edit the template). A
+variable in an ADF or JFM body is sent with `parameters.type` `text`, with a
+warning, when it has none: Confluence answers a template create or update whose
+variable lacks one with an HTTP 400 or 500 (a `NullPointerException`). One with
+no `parameters.name` fails the same way, so it is refused before anything is
+sent.
+
 `create --template ID` creates a published page from the template's body,
 under `--parent` if given, and then adds the template's global labels to it. A
 label that is not global is left off the page, with a warning, and one that
@@ -3077,8 +3095,9 @@ frontmatter), `adf` or `storage` format; omit `--space` for a global template
 (requires Confluence Administrator permission) or pass `--space KEY` for a space
 template (requires space Admin permission). `template update` reads the template
 first so omitted fields keep their current values (and the existing storage body
-is preserved verbatim when `--file` is omitted), accepts `--description ""` to
-clear the description and `--clear-labels` to remove all labels, and refuses
+is kept when `--file` is omitted, with a declaration added for each variable it
+uses but does not declare), accepts `--description ""` to clear the description
+and `--clear-labels` to remove all labels, and refuses
 blueprint templates. `template delete` permanently deletes a content template
 (templates do not go to the trash and cannot be restored), prompting for
 confirmation and rechecking the template unless `--force` is given; `--dry-run`

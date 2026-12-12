@@ -632,7 +632,8 @@ impl JiraiyaServer {
         description = "Update a Confluence content template (`PUT /wiki/rest/api/template`). \
                        Reads the template first so any field omitted (`name`, `description`, \
                        `labels`, `content`/`content_path`) keeps its current value; when no body \
-                       is supplied, the existing storage body is preserved verbatim. Pass \
+                       is supplied, the existing storage body is kept, and gains a declaration \
+                       for each template variable that it uses but does not declare. Pass \
                        `description: \"\"` to clear the description, `labels` to replace all \
                        labels, or `clear_labels: true` to remove them. Refuses blueprint \
                        templates before sending. Set `dry_run: true` to return the merged \
@@ -784,7 +785,7 @@ mod tests {
         ]});
         Mock::given(method("GET"))
             .and(path("/wiki/rest/api/template/77"))
-            .and(query_param("expand", "body.atlas_doc_format"))
+            .and(query_param("expand", "body.atlas_doc_format,body.storage"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "templateId": "77", "body": {"atlas_doc_format": {"value": adf.to_string()}}
             })))
