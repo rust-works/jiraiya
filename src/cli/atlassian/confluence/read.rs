@@ -722,7 +722,8 @@ mod tests {
                         asked.noun()
                     )
                 );
-                assert!(format!("{err:#}").contains("HTTP 404"), "{err:#}");
+                // The 404 of the request for the wrong type is not a second cause.
+                assert_eq!(format!("{err:#}"), err.to_string());
                 assert_looked_up_as_folder(&server, "777", 1).await;
             }
         }

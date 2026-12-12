@@ -458,10 +458,12 @@ mod tests {
     async fn a_blog_post_is_named_as_one_and_an_unlisted_page_stops_the_plan() {
         let server = MockServer::start().await;
         mount_state_page(&server, "blogposts", "1", "current").await;
+        // One cause: the 404 of the page lookup is not beneath it, which would
+        // read as if the ID were not found (rust-works/jiraiya#876).
         let error = format!("{:#}", plan(&server, &["1"]).await.unwrap_err());
-        assert!(
-            error.starts_with("Nothing was archived: 1 is a blog post, not a page"),
-            "{error}"
+        assert_eq!(
+            error,
+            "Nothing was archived: 1 is a blog post, not a page: only pages can be archived"
         );
 
         let server = MockServer::start().await;

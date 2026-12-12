@@ -873,6 +873,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn archiving_a_blog_post_fails_with_one_cause() {
+        let server = MockServer::start().await;
+        mount_state_page(&server, "blogposts", "1", "current").await;
+        let error = archive(&server, None, &CancellationToken::new())
+            .await
+            .unwrap_err();
+        // The 404 of the page lookup is not a second cause (#876).
+        assert_eq!(
+            format!("{error:#}"),
+            "Nothing was archived: 1 is a blog post, not a page: only pages can be archived"
+        );
+    }
+
+    #[tokio::test]
     async fn a_wait_that_fails_keeps_the_task_id() {
         let server = archive_site(json!({"id": "9", "finished": false})).await;
         let yaml = archive(&server, FAST, &CancellationToken::new())

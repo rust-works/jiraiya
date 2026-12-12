@@ -460,10 +460,7 @@ impl ConfluenceApi {
         } else {
             self.other_target(asked, id, hint).await
         };
-        Err(match why {
-            OtherTarget::Is(why) | OtherTarget::MayBe(why) => error.context(why),
-            OtherTarget::Unnamed => error,
-        })
+        Err(why.explain(error).unwrap_or_else(|unchanged| unchanged))
     }
 
     /// Reads the status of page or blog post `id`, of its draft when it has

@@ -1218,15 +1218,16 @@ mod tests {
             .await
             .expect_err("a folder is not a page");
         let mcp = read_error("confluence://page/777", err);
-        // The hint goes over the 404, which still says the page is missing.
+        // The code still says the page is missing, but the 404 is not a
+        // second cause beneath the hint (rust-works/jiraiya#876).
         assert_eq!(mcp.code, ErrorCode::RESOURCE_NOT_FOUND);
         for part in [
             "Failed to fetch Confluence page 777",
             "777 is a folder, not a page: use `confluence_folder_get` for a folder",
-            "HTTP 404",
         ] {
             assert!(mcp.message.contains(part), "{part}: {}", mcp.message);
         }
+        assert!(!mcp.message.contains("HTTP 404"), "{}", mcp.message);
         crate::test_support::assert_looked_up_as_folder(&server, "777", 1).await;
     }
 
