@@ -21,7 +21,8 @@
 //! `confluence push` publishes the local images of a whole folder of pages
 //! ([`crate::atlassian::confluence_push`]); this module serves the tools that
 //! write one body: a Jira description or comment, a Confluence page or
-//! comment.
+//! comment. Both decide which local files a document may name with
+//! `resolve_image_file`.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -1119,42 +1120,118 @@ async fn upload_local_images<S: AttachmentStore>(
     Ok(resolved)
 }
 
-/// Resolves a local image path against `base_dir` and reads its metadata.
-///
-/// The path comes from the body, which may be text someone else wrote (an
-/// issue read back, a pasted template), so only an image inside the body
-/// file's directory is uploaded, as `confluence push` does with the images of
-/// a folder: a relative path with an image extension
-/// ([`IMAGE_EXTENSIONS`]), naming a regular file (not a symbolic link) that,
-/// resolved, stays inside `base_dir`, of at most [`MAX_LOCAL_IMAGE_BYTES`].
-/// The extension is checked before the file system is looked at.
+/// Resolves a local image path against `base_dir` and reads its metadata
+/// ([`resolve_image_file`], with `base_dir` as the directory to stay inside).
 fn local_image(raw: &str, base_dir: Option<&Path>) -> Result<LocalImage> {
-    let raw_path = Path::new(raw);
-    if raw_path
-        .components()
-        .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
-    {
-        bail!(
-            "Refusing the absolute image path `{raw}`: a local image must be given relative \
-             to the body file's directory, and stay inside it"
-        );
-    }
+    const BODY_DIR: &str = "the body file's directory";
     let Some(base) = base_dir else {
+        check_relative_image_path(raw, BODY_DIR, BODY_DIR)?;
         bail!(
             "Cannot resolve the relative image path `{raw}`: give the body as a file \
              (`body_path`/`content_path`, or a file argument) so it resolves against the \
              file's directory"
         );
     };
-    if !has_image_extension(raw_path) {
+    let file = resolve_image_file(
+        raw,
+        &ImageDir {
+            base,
+            root: base,
+            base_name: BODY_DIR,
+            root_name: BODY_DIR,
+        },
+    )?;
+    let filename = file
+        .path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .ok_or_else(|| anyhow!("Image path {} has no filename", file.written.display()))?;
+    Ok(LocalImage {
+        path: file.path,
+        filename,
+        size: file.size,
+    })
+}
+
+/// Where the local images a document names may come from, and what messages
+/// call those directories.
+pub(crate) struct ImageDir<'a> {
+    /// The directory a relative path resolves against: the document's own.
+    pub base: &'a Path,
+    /// The directory the resolved file must stay inside.
+    pub root: &'a Path,
+    /// What messages call `base`.
+    pub base_name: &'static str,
+    /// What messages call `root`.
+    pub root_name: &'static str,
+}
+
+/// A file [`resolve_image_file`] allows to be uploaded.
+pub(crate) struct ImageFile {
+    /// The path as joined to the base directory.
+    pub written: PathBuf,
+    /// The path resolved, to open and upload.
+    pub path: PathBuf,
+    /// The size in bytes.
+    pub size: u64,
+}
+
+/// Whether `path` starts at a root or, on Windows, at a drive or share.
+/// Joining it to a directory replaces the directory, and looking a share up
+/// reaches another machine.
+pub(crate) fn is_rooted(path: &Path) -> bool {
+    path.components()
+        .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
+}
+
+fn check_relative_image_path(raw: &str, base_name: &str, root_name: &str) -> Result<()> {
+    if is_rooted(Path::new(raw)) {
         bail!(
-            "Refusing to upload `{raw}`: a local image must have one of the extensions {}",
-            IMAGE_EXTENSIONS.join(", ")
+            "Refusing the absolute image path `{raw}`: a local image must be given relative \
+             to {base_name}, and stay inside {root_name}"
         );
     }
-    let path = base.join(raw_path);
-    let metadata = std::fs::symlink_metadata(&path)
-        .with_context(|| format!("Failed to read image file {}", path.display()))?;
+    Ok(())
+}
+
+/// The file the image path `raw` names, if it may be uploaded.
+///
+/// The path comes from a document, which may be text someone else wrote (an
+/// issue read back, a pasted template, a downloaded page), so only an image
+/// inside `dir` is uploaded: a relative path with an image extension
+/// ([`IMAGE_EXTENSIONS`]), naming a regular file (not a symbolic link) that,
+/// resolved, stays inside `dir.root`, of at most [`MAX_LOCAL_IMAGE_BYTES`].
+/// The path and its extension are checked before the file system is looked at.
+/// The extension is a check of the name, not of the content.
+///
+/// Every command that uploads a file because a document names it must take the
+/// path through here.
+///
+/// # Errors
+///
+/// For a path that breaks one of the rules, or names no readable file.
+pub(crate) fn resolve_image_file(raw: &str, dir: &ImageDir<'_>) -> Result<ImageFile> {
+    let raw_path = Path::new(raw);
+    check_relative_image_path(raw, dir.base_name, dir.root_name)?;
+    let not_an_image = || {
+        anyhow!(
+            "Refusing to upload `{raw}`: a local image must have one of the extensions {}",
+            IMAGE_EXTENSIONS.join(", ")
+        )
+    };
+    if !has_image_extension(raw_path) {
+        return Err(not_an_image());
+    }
+    let path = dir.base.join(raw_path);
+    let metadata = std::fs::symlink_metadata(&path).map_err(|error| {
+        let missing = error.kind() == std::io::ErrorKind::NotFound;
+        let message = format!("Failed to read image file {}", path.display());
+        if missing {
+            anyhow!("{message}: it does not exist")
+        } else {
+            anyhow::Error::new(error).context(message)
+        }
+    })?;
     if metadata.file_type().is_symlink() {
         bail!(
             "Refusing the symbolic link {} as a local image",
@@ -1162,17 +1239,23 @@ fn local_image(raw: &str, base_dir: Option<&Path>) -> Result<LocalImage> {
         );
     }
     if !metadata.is_file() {
-        bail!("Image path {} is not a file", path.display());
+        bail!("Image path {} is not a regular file", path.display());
     }
-    let root = std::fs::canonicalize(base)
-        .with_context(|| format!("Failed to resolve directory {}", base.display()))?;
+    let root = std::fs::canonicalize(dir.root)
+        .with_context(|| format!("Failed to resolve directory {}", dir.root.display()))?;
     let canonical = std::fs::canonicalize(&path)
         .with_context(|| format!("Failed to resolve image file {}", path.display()))?;
     if !canonical.starts_with(&root) {
         bail!(
-            "Refusing the local image `{raw}`: it resolves outside the body file's directory {}",
+            "Refusing the local image `{raw}`: it resolves outside {} {}",
+            dir.root_name,
             display_path(&root)
         );
+    }
+    // A Windows short name such as `KEYS~1.PNG` can end differently from the
+    // name of the file it opens.
+    if !has_image_extension(&canonical) {
+        return Err(not_an_image());
     }
     if metadata.len() > MAX_LOCAL_IMAGE_BYTES {
         bail!(
@@ -1182,13 +1265,9 @@ fn local_image(raw: &str, base_dir: Option<&Path>) -> Result<LocalImage> {
             MAX_LOCAL_IMAGE_BYTES / (1024 * 1024)
         );
     }
-    let filename = canonical
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .ok_or_else(|| anyhow!("Image path {} has no filename", path.display()))?;
-    Ok(LocalImage {
+    Ok(ImageFile {
+        written: path,
         path: canonical,
-        filename,
         size: metadata.len(),
     })
 }
