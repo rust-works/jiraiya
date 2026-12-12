@@ -20,9 +20,10 @@ Source artefacts for the code-generated ADF schema table (issue #732).
 2. Extract `package/dist/json-schema/v1/full.json` into this directory.
 3. Update `provenance.json` with the new version, tarball SHA, and the new
    `full.json` SHA (`shasum -a 256 assets/adf-schema/full.json`).
-4. Run the generator:
+4. Run the generator (like the drift check, a maintainer tool built only with
+   the `dev-tools` feature):
    ```
-   cargo run --bin jiraiya-adf-schema-codegen
+   cargo run --features dev-tools --bin jiraiya-adf-schema-codegen
    ```
    This rewrites `src/atlassian/adf_schema/generated.rs`.
 5. Update `SCHEMA_VERSION` (`<npm-version>-<refresh-date>`) and
@@ -50,12 +51,14 @@ Source artefacts for the code-generated ADF schema table (issue #732).
 7. Commit `full.json`, `provenance.json`, `generated.rs`, and the runtime
    provenance constants together.
 
-`cargo test` checks the result: the test
+`cargo test --features dev-tools` (or `--all-features`, as CI runs) checks the
+result: the test
 `committed_generated_rs_matches_committed_schema_and_provenance` in
 `src/bin/adf_schema_codegen.rs` renders `generated.rs` from the committed
 `full.json` and `provenance.json` and fails, naming
-`cargo run --bin jiraiya-adf-schema-codegen`, if the committed file differs. The same
-check runs standalone with `cargo run --bin jiraiya-adf-schema-codegen -- --check`,
+`cargo run --features dev-tools --bin jiraiya-adf-schema-codegen`, if the committed
+file differs. The same check runs standalone with
+`cargo run --features dev-tools --bin jiraiya-adf-schema-codegen -- --check`,
 which exits non-zero when `generated.rs` is out of date. The comparison is
 byte for byte, so `full.json` (`assets/adf-schema/.gitattributes`) and
 `generated.rs` (`src/atlassian/adf_schema/.gitattributes`) never have their

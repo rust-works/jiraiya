@@ -2,7 +2,8 @@
 //! diff it against the locally-encoded snapshot in
 //! `src/atlassian/adf_schema.rs`.
 //!
-//! Used by `.github/workflows/jiraiya-adf-schema-drift.yml` on a weekly schedule.
+//! This is a maintainer tool, built only with the `dev-tools` feature. Used by
+//! `.github/workflows/jiraiya-adf-schema-drift.yml` on a weekly schedule.
 //! Writes `drift-report.md` and/or `drift-report.json` to `--output-dir` and
 //! emits `drift=<bool>`, `version_changed=<bool>` and `schema_changed=<bool>`
 //! to stdout (and to `$GITHUB_OUTPUT` if set), so the workflow can decide

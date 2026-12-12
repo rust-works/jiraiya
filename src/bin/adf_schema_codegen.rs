@@ -12,23 +12,26 @@
 //!
 //! # Usage
 //!
+//! This is a maintainer tool, built only with the `dev-tools` feature.
+//!
 //! Regenerate the file (writes `src/atlassian/adf_schema/generated.rs`):
 //!
 //! ```text
-//! cargo run --bin jiraiya-adf-schema-codegen
+//! cargo run --features dev-tools --bin jiraiya-adf-schema-codegen
 //! ```
 //!
 //! CI check — exit non-zero if the committed file is out of date with
 //! respect to the vendored JSON:
 //!
 //! ```text
-//! cargo run --bin jiraiya-adf-schema-codegen -- --check
+//! cargo run --features dev-tools --bin jiraiya-adf-schema-codegen -- --check
 //! ```
 //!
-//! `cargo test` runs the same check on the committed files
+//! `cargo test --features dev-tools` (and so `--all-features`, as CI runs)
+//! runs the same check on the committed files
 //! (`committed_generated_rs_matches_committed_schema_and_provenance`), so a
-//! stale `generated.rs` fails every `cargo test` run (which, like the
-//! generator, needs `rustfmt` on `PATH`).
+//! stale `generated.rs` fails every such run (which, like the generator, needs
+//! `rustfmt` on `PATH`). A plain `cargo test` does not build this binary.
 //!
 //! [#732]: https://github.com/rust-works/omni-dev/issues/732
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -59,7 +62,7 @@ struct Provenance {
 
 /// The command that regenerates `generated.rs`, named in every message that
 /// reports it stale.
-const REGENERATE_COMMAND: &str = "cargo run --bin jiraiya-adf-schema-codegen";
+const REGENERATE_COMMAND: &str = "cargo run --features dev-tools --bin jiraiya-adf-schema-codegen";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -287,7 +290,7 @@ const GENERATED_HEADER: &str = "\
 //!    `dist/json-schema/v1/full.json`.
 //! 2. Update `assets/adf-schema/provenance.json` with the new version and
 //!    tarball/JSON SHA-256s.
-//! 3. Run `cargo run --bin jiraiya-adf-schema-codegen`.
+//! 3. Run `cargo run --features dev-tools --bin jiraiya-adf-schema-codegen`.
 //! 4. Update the runtime provenance constants in `src/atlassian/adf_schema.rs`
 //!    and review content, attribute, and mark rules against the new schema.
 //! 5. Commit `full.json`, `provenance.json`, this file, and runtime changes together.

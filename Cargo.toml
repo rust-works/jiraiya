@@ -80,6 +80,10 @@ mcp = ["dep:rmcp"]
 # Builds the Confluence link tables and the live probe that replays them
 # against a real site (`tests/live_link_probe.rs`). Never needed to use jiraiya.
 live-probe = []
+# Builds the ADF schema maintainer tools, `jiraiya-adf-schema-codegen` and
+# `jiraiya-adf-schema-drift`, and runs their tests. Never needed to use jiraiya;
+# without it `cargo install` leaves them out (rust-works/jiraiya#856).
+dev-tools = []
 
 [dev-dependencies]
 anyhow = "1.0"
@@ -109,12 +113,18 @@ required-features = ["mcp"]
 [[bin]]
 name = "jiraiya-adf-schema-drift"
 path = "src/bin/adf_schema_drift.rs"
-required-features = []
+required-features = ["dev-tools"]
 
 [[bin]]
 name = "jiraiya-adf-schema-codegen"
 path = "src/bin/adf_schema_codegen.rs"
-required-features = []
+required-features = ["dev-tools"]
+
+# Runs the drift binary, which is built only with `dev-tools`.
+[[test]]
+name = "adf_schema_drift_bin_test"
+path = "tests/adf_schema_drift_bin_test.rs"
+required-features = ["dev-tools"]
 
 # Replays the Confluence link tables against a real site; see the test file.
 [[test]]
