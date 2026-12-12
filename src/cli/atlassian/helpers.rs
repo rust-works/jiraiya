@@ -46,6 +46,7 @@ use crate::cli::confirm::ask;
 
 use super::edit_session::{edit_and_apply, Applied, OpenEditor, ReadLine};
 use super::format::ContentFormat;
+use crate::utils::path::display_path;
 use crate::utils::terminal::{
     self, safe_eprintln, safe_print, safe_println, safe_writeln, Document,
 };
@@ -1176,7 +1177,7 @@ fn confirm_uploads_with(
         files.len()
     )?;
     for file in files {
-        safe_writeln!(writer, "  {}", terminal::line(&file.display().to_string()))?;
+        safe_writeln!(writer, "  {}", terminal::line(&display_path(file)))?;
     }
     ask("Upload them? [y/N] ", reader, writer)
 }
@@ -1262,6 +1263,15 @@ mod tests {
 
         let mut out = Vec::new();
         assert!(!confirm_uploads_with("PROJ-1", &files, &mut &b"\n"[..], &mut out).unwrap());
+    }
+
+    #[test]
+    fn confirm_uploads_shows_a_windows_canonical_path_without_its_prefix() {
+        let files = vec![PathBuf::from(r"\\?\C:\work\img\a.png")];
+        let mut out = Vec::new();
+        confirm_uploads_with("PROJ-1", &files, &mut &b"n\n"[..], &mut out).unwrap();
+        let shown = String::from_utf8(out).unwrap();
+        assert!(shown.contains("\n  C:\\work\\img\\a.png\n"), "{shown}");
     }
 
     // ── Mock AtlassianApi ──────────────────────────────────────────

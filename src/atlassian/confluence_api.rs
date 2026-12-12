@@ -144,6 +144,7 @@ use crate::atlassian::request_url::{
 };
 use crate::atlassian::unconfirmed_create::Create;
 use crate::atlassian::warnings;
+use crate::utils::path::display_path;
 
 mod access;
 mod analytics;
@@ -8862,20 +8863,26 @@ async fn attachment_form(
     comment: Option<&str>,
     minor_edit: bool,
 ) -> Result<reqwest::multipart::Form> {
-    let metadata = tokio::fs::metadata(file_path)
-        .await
-        .with_context(|| format!("Failed to read file metadata for {}", file_path.display()))?;
+    let metadata = tokio::fs::metadata(file_path).await.with_context(|| {
+        format!(
+            "Failed to read file metadata for {}",
+            display_path(file_path)
+        )
+    })?;
     if metadata.is_dir() {
-        anyhow::bail!("Cannot upload {}: it is a directory", file_path.display());
+        anyhow::bail!(
+            "Cannot upload {}: it is a directory",
+            display_path(file_path)
+        );
     }
     let file = tokio::fs::File::open(file_path)
         .await
-        .with_context(|| format!("Failed to open {}", file_path.display()))?;
+        .with_context(|| format!("Failed to open {}", display_path(file_path)))?;
     let mime = mime_guess::from_path(file_path).first_or_octet_stream();
     let body = reqwest::Body::wrap_stream(ReaderStream::new(file));
     let part = reqwest::multipart::Part::stream_with_length(body, metadata.len())
         .mime_str(mime.essence_str())
-        .with_context(|| format!("Invalid MIME type for {}", file_path.display()))?;
+        .with_context(|| format!("Invalid MIME type for {}", display_path(file_path)))?;
 
     // Confluence reads `filename="…"` literally, so the backslash that escapes
     // a quote there is taken as a path separator and cuts the name short. A
@@ -19292,6 +19299,21 @@ mod tests {
             format!("Cannot upload {}: it is a directory", dir.path().display())
         );
         assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn upload_attachment_shows_a_windows_canonical_path_without_its_prefix() {
+        let client =
+            AtlassianClient::new("https://org.atlassian.net", "user@test.com", "token").unwrap();
+        let path = Path::new(r"\\?\C:\no-such-dir\a.png");
+        let error = ConfluenceApi::new(client)
+            .upload_attachment("12345", path, Some("a.png"), None, false)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            r"Failed to read file metadata for C:\no-such-dir\a.png"
+        );
     }
 
     #[tokio::test]

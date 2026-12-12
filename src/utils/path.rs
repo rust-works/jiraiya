@@ -1,5 +1,5 @@
-//! Filesystem path helpers: the home directory, and sanitising names from
-//! the server.
+//! Filesystem path helpers: the home directory, sanitising names from the
+//! server, and showing paths in messages.
 //!
 //! The rules for a Windows file name are chosen by a parameter, so that they
 //! are tested on every platform.
@@ -23,6 +23,31 @@ pub(crate) fn home_dir() -> Option<PathBuf> {
         return Some(PathBuf::from(home));
     }
     dirs::home_dir()
+}
+
+/// `path` as a message shows it: without the `\\?\` prefix of the canonical
+/// paths Windows gives, so `\\?\C:\dir` reads `C:\dir` and
+/// `\\?\UNC\server\share` reads `\\server\share`. Any other path is shown as it
+/// is; on other platforms no canonical path starts with the prefix.
+///
+/// For messages only. The result names every component as it is, but Windows
+/// may read it as another file (it drops a dot or a space from the end of a
+/// name), so open and compare `path` itself.
+pub(crate) fn display_path(path: &Path) -> String {
+    let shown = path.display().to_string();
+    if let Some(share) = shown.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{share}");
+    }
+    match shown.strip_prefix(r"\\?\") {
+        // Only a drive: `\\?\Volume{…}\` means nothing without the prefix.
+        Some(rest) if starts_with_a_drive(rest) => rest.to_string(),
+        _ => shown,
+    }
+}
+
+/// Whether `path` starts at the root of a drive, as `C:\` does.
+fn starts_with_a_drive(path: &str) -> bool {
+    matches!(path.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic())
 }
 
 /// Returns a safe, single-component filename to save a download of an
@@ -209,6 +234,49 @@ pub(crate) fn filename_with_suffix(name: &str, suffix: &str) -> String {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_path_drops_the_verbatim_prefix_of_a_drive_or_a_share() {
+        for (path, shown) in [
+            (r"\\?\C:\Users\me\img\a.png", r"C:\Users\me\img\a.png"),
+            (r"\\?\z:\", r"z:\"),
+            (r"\\?\UNC\server\share\a.png", r"\\server\share\a.png"),
+            // Every component is kept as it is.
+            (r"\\?\C:\dir. \a.png", r"C:\dir. \a.png"),
+        ] {
+            assert_eq!(display_path(Path::new(path)), shown, "{path:?}");
+        }
+    }
+
+    #[test]
+    fn display_path_keeps_any_other_path() {
+        for path in [
+            "/tmp/a.png",
+            "img/a.png",
+            r"C:\img\a.png",
+            r"\\server\share\a.png",
+            r"\\?\Volume{6b0c2b2c-0000-0000-0000-100000000000}\a.png",
+            r"\\?\GLOBALROOT\Device\a.png",
+            r"\\?\C:",
+            r"a\\?\C:\a.png",
+        ] {
+            assert_eq!(display_path(Path::new(path)), path);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn display_path_of_a_canonical_path_names_the_same_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.png");
+        std::fs::write(&file, b"png").unwrap();
+
+        let canonical = std::fs::canonicalize(&file).unwrap();
+        assert!(canonical.display().to_string().starts_with(r"\\?\"));
+        let shown = display_path(&canonical);
+        assert!(!shown.contains(r"\\?\"), "{shown}");
+        assert_eq!(std::fs::canonicalize(&shown).unwrap(), canonical);
+    }
 
     #[test]
     fn attachment_filename_keeps_plain_name() {
