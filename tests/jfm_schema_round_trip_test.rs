@@ -840,12 +840,6 @@ fn residual(run: &Run) -> Vec<(String, usize, String)> {
     ranked
 }
 
-fn any_node(nodes: &[AdfNode], test: &dyn Fn(&AdfNode) -> bool) -> bool {
-    nodes
-        .iter()
-        .any(|n| test(n) || any_node(n.content.as_deref().unwrap_or(&[]), test))
-}
-
 /// Losses that are understood, not accepted: a document holding the shape
 /// does not come back as it went in. Each is a bug to fix, and fixing one
 /// means removing its entry, which the test below insists on.
@@ -854,42 +848,7 @@ fn any_node(nodes: &[AdfNode], test: &dyn Fn(&AdfNode) -> bool) -> bool {
 /// A description of a shape of document, and whether a document has it.
 type Shape = (&'static str, fn(&AdfDocument) -> bool);
 
-const KNOWN_LOSSES: &[Shape] = &[
-    (
-        "blockTaskItem has no JFM spelling: it is written as a taskItem, so its \
-         blocks and marks are lost (rust-works/jiraiya#865)",
-        |doc| any_node(&doc.content, &|n| n.node_type == "blockTaskItem"),
-    ),
-    (
-        "a taskList whose first child is a taskList has no JFM spelling: an \
-         indented item with nothing before it, so the nested list's own attributes \
-         become text (rust-works/jiraiya#866)",
-        |doc| {
-            any_node(&doc.content, &|n| {
-                n.node_type == "taskList"
-                    && n.content
-                        .as_ref()
-                        .and_then(|c| c.first())
-                        .is_some_and(|first| first.node_type == "taskList")
-            })
-        },
-    ),
-    (
-        "an empty taskItem followed by a nested taskList: the nested items are read \
-         as the empty item's content, which `jiraiya convert to-adf` refuses (a \
-         taskItem inside a taskItem) (rust-works/jiraiya#867)",
-        |doc| {
-            any_node(&doc.content, &|n| {
-                n.node_type == "taskList"
-                    && n.content.as_deref().unwrap_or(&[]).windows(2).any(|pair| {
-                        pair[0].node_type == "taskItem"
-                            && pair[0].content.as_ref().is_none_or(Vec::is_empty)
-                            && pair[1].node_type == "taskList"
-                    })
-            })
-        },
-    ),
-];
+const KNOWN_LOSSES: &[Shape] = &[];
 
 fn known_loss(doc: &AdfDocument) -> Option<usize> {
     KNOWN_LOSSES.iter().position(|(_, shape)| shape(doc))

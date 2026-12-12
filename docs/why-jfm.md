@@ -38,25 +38,22 @@ JFM ↔ ADF conversion is performed by a deterministic converter, not by the
 language model. jiraiya reads a page as JFM, you (or an agent) edit the
 Markdown, and the converter rebuilds the ADF. Reading ADF as JFM and
 converting it back gives the same content for every node in the vendored
-`@atlaskit/adf-schema` node set, in every place the schema lets it appear,
-with three exceptions listed below. "The same content" is what an unchanged
-write compares (see [Unchanged Writes](specs/jfm.md#unchanged-writes)): an
-empty `localId`, an empty `attrs` or `marks`, the order of marks and where
-text is split into text nodes are not content. A node the converter does not
-recognise is preserved verbatim through an unsupported-node escape hatch (see
-[ADR-0029](adrs/adr-0029.md)). The fidelity is a property of the code, not of
-how carefully the model reproduced JSON.
+`@atlaskit/adf-schema` node set, in every place the schema lets it appear.
+"The same content" is what an unchanged write compares (see
+[Unchanged Writes](specs/jfm.md#unchanged-writes)): an empty `localId`, an empty `attrs` or
+`marks`, the order of marks and where text is split into text nodes are not
+content. A node the converter does not recognise is preserved verbatim through
+an unsupported-node escape hatch (see [ADR-0029](adrs/adr-0029.md)). The
+fidelity is a property of the code, not of how
+carefully the model reproduced JSON.
 
 `tests/jfm_schema_round_trip_test.rs` checks this from the schema: it builds
 documents from every node's content model and attribute schema, and fails if
 a node type, a parent and child pair, or a content difference goes
-unaccounted for. The exceptions it knows of are bugs, not limits:
-
-- `blockTaskItem` has no JFM spelling ([#865](https://github.com/rust-works/jiraiya/issues/865)).
-- A `taskList` that starts with a nested `taskList` does not read back
-  ([#866](https://github.com/rust-works/jiraiya/issues/866)).
-- A nested `taskList` after an empty `taskItem` is misread
-  ([#867](https://github.com/rust-works/jiraiya/issues/867)).
+unaccounted for. It has no known exceptions. Two shapes of `taskList` have no
+JFM spelling and are written as `adf-unsupported` JSON, which reads back
+unchanged but is not readable Markdown: a list holding a `blockTaskItem`, and a
+list that starts with a nested `taskList`. The schema allows both.
 
 The test builds only documents Atlassian could produce, so it sets aside
 attributes Atlassian's schema requires and jiraiya's own relaxes (a

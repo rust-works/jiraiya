@@ -900,8 +900,26 @@ impl<'a> MarkdownParser<'a> {
                     // directly in the container, and drop the spurious
                     // `state` attr that was injected by the checkbox
                     // marker.
+                    //
+                    // A list that ends in an attributes line is not that: a
+                    // `taskList` that follows an empty item ends in one, so as
+                    // to be told from the item's own sub-items (rust-works/jiraiya#867).
                     let is_empty = task.content.as_ref().is_none_or(Vec::is_empty);
-                    if is_empty && nested.len() == 1 && nested[0].node_type == "taskList" {
+                    let own_attrs = sub_lines
+                        .iter()
+                        .rev()
+                        .find(|l| !l.trim().is_empty())
+                        .is_some_and(|l| !l.starts_with(' ') && is_attrs_block(l));
+                    if is_empty
+                        && !own_attrs
+                        && nested.len() == 1
+                        && nested[0].node_type == "taskList"
+                        && nested[0]
+                            .content
+                            .iter()
+                            .flatten()
+                            .all(|n| n.node_type == "taskItem")
+                    {
                         if let Some(task_items) = nested.remove(0).content {
                             task.content = Some(task_items);
                         }
@@ -4759,6 +4777,19 @@ fn render_block_node_separated(
                         let mut nested = String::new();
                         let separate = needs_list_separator(item, items.get(i + 1), Gap::Adjacent);
                         render_block_node_separated(item, &mut nested, opts, separate);
+                        // Under an empty item the list is told from the item's
+                        // own sub-items by an attributes line, so it has one
+                        // even when it has no `localId` (rust-works/jiraiya#867).
+                        let after_empty_item = i > 0 && is_empty_task_item(&items[i - 1]);
+                        if after_empty_item
+                            && !nested
+                                .lines()
+                                .last()
+                                .is_some_and(|line| !line.starts_with(' ') && is_attrs_block(line))
+                        {
+                            nested.clear();
+                            render_block_node_separated(item, &mut nested, opts, true);
+                        }
                         for line in nested.lines() {
                             output.push_str("  ");
                             output.push_str(line);
@@ -5098,8 +5129,28 @@ fn is_writable_block(node: &AdfNode) -> bool {
                 && column.marks.is_none()
                 && has_only_attrs(column, &["width", "valign", "localId"])
         }),
+        "taskList" => is_writable_task_list(node),
         _ => true,
     }
+}
+
+/// Whether `item` is a `taskItem` with no content.
+fn is_empty_task_item(item: &AdfNode) -> bool {
+    item.node_type == "taskItem" && item.content.as_ref().is_none_or(Vec::is_empty)
+}
+
+/// Whether JFM can write a `taskList` so that it reads back the same.
+///
+/// A `blockTaskItem` has no spelling (a `- [ ]` item holds one line of text,
+/// not blocks), and a nested `taskList` is written under the item before it, so
+/// a list that starts with one has no item to go under.  Such a list is kept as
+/// JSON.
+fn is_writable_task_list(node: &AdfNode) -> bool {
+    let items = node.content.as_deref().unwrap_or(&[]);
+    items
+        .first()
+        .is_none_or(|first| first.node_type != "taskList")
+        && items.iter().all(|item| item.node_type != "blockTaskItem")
 }
 
 /// Whether `node` has no attribute besides those named, and those Atlassian's
@@ -11056,6 +11107,159 @@ x
         let content = item.content.as_ref().unwrap();
         // Sub-content is a paragraph (not unwrapped since it's not a taskList)
         assert_eq!(content[0].node_type, "paragraph");
+    }
+
+    /// The ADF `content` read back from the JFM written for `content`.
+    fn round_trip_content(content: &serde_json::Value) -> (String, serde_json::Value) {
+        let doc: AdfDocument = serde_json::from_value(
+            serde_json::json!({"version": 1, "type": "doc", "content": content}),
+        )
+        .unwrap();
+        let md = adf_to_markdown(&doc).unwrap();
+        let back = serde_json::to_value(markdown_to_adf(&md).unwrap()).unwrap();
+        (md, back["content"].clone())
+    }
+
+    fn jfm_task(id: &str, state: &str, text: Option<&str>) -> serde_json::Value {
+        let mut item = serde_json::json!({
+            "type": "taskItem", "attrs": {"localId": id, "state": state}
+        });
+        if let Some(text) = text {
+            item["content"] = serde_json::json!([{"type": "text", "text": text}]);
+        }
+        item
+    }
+
+    fn jfm_task_list(id: Option<&str>, items: &[serde_json::Value]) -> serde_json::Value {
+        let mut list = serde_json::json!({"type": "taskList", "content": items});
+        if let Some(id) = id {
+            list["attrs"] = serde_json::json!({"localId": id});
+        }
+        list
+    }
+
+    /// rust-works/jiraiya#865: a `blockTaskItem` has no JFM spelling, so its list is kept
+    /// as `adf-unsupported` JSON and reads back whole.
+    #[test]
+    fn block_task_item_list_round_trips_as_unsupported_json() {
+        let block = serde_json::json!({
+            "type": "blockTaskItem",
+            "attrs": {"localId": "b1", "state": "TODO"},
+            "content": [
+                {"type": "paragraph", "content": [
+                    {"type": "text", "text": "one", "marks": [{"type": "strong"}]}]},
+                {"type": "paragraph", "content": [{"type": "text", "text": "two"}]}
+            ]
+        });
+        let content = serde_json::json!([jfm_task_list(
+            Some("l1"),
+            &[jfm_task("t0", "DONE", Some("plain")), block]
+        )]);
+        let (md, back) = round_trip_content(&content);
+        assert!(md.starts_with("```adf-unsupported\n"), "got: {md}");
+        assert_eq!(back, content);
+    }
+
+    /// rust-works/jiraiya#865: the same, for the list nested under a task item.
+    #[test]
+    fn block_task_item_list_nested_under_an_item_round_trips() {
+        let block = serde_json::json!({
+            "type": "blockTaskItem",
+            "attrs": {"localId": "b1", "state": "TODO"},
+            "content": [{"type": "paragraph", "content": [{"type": "text", "text": "x"}]}]
+        });
+        for parent in [Some("parent"), None] {
+            let content = serde_json::json!([jfm_task_list(
+                Some("outer"),
+                &[
+                    jfm_task("t1", "TODO", parent),
+                    jfm_task_list(Some("inner"), std::slice::from_ref(&block))
+                ]
+            )]);
+            let (md, back) = round_trip_content(&content);
+            assert!(md.contains("adf-unsupported"), "got: {md}");
+            assert_eq!(back, content, "parent {parent:?}: {md}");
+        }
+    }
+
+    /// rust-works/jiraiya#866: a `taskList` that starts with a `taskList` has no item to
+    /// write the nested list under, so it is kept as `adf-unsupported` JSON.
+    #[test]
+    fn task_list_starting_with_a_task_list_round_trips() {
+        let inner = jfm_task_list(Some("inner"), &[jfm_task("t1", "TODO", Some("x"))]);
+        for rest in [vec![], vec![jfm_task("t2", "DONE", Some("y"))]] {
+            let mut items = vec![inner.clone()];
+            items.extend(rest);
+            let content = serde_json::json!([jfm_task_list(Some("outer"), &items)]);
+            let (md, back) = round_trip_content(&content);
+            assert!(md.starts_with("```adf-unsupported\n"), "got: {md}");
+            assert_eq!(back, content);
+        }
+    }
+
+    /// rust-works/jiraiya#867: a nested `taskList` after an empty `taskItem` is a sibling
+    /// list, not the item's own sub-items (rust-works/omni-dev#489), with or without a
+    /// `localId` on the nested list.
+    #[test]
+    fn nested_task_list_after_an_empty_task_item_round_trips() {
+        let nested_items = [
+            jfm_task("t-2", "DONE", None),
+            jfm_task("t-3", "TODO", Some("z")),
+        ];
+        for nested_id in [Some("list-2"), Some(""), None] {
+            let content = serde_json::json!([jfm_task_list(
+                Some("list-1"),
+                &[
+                    jfm_task("t-1", "TODO", None),
+                    jfm_task_list(nested_id, &nested_items),
+                    jfm_task("t-4", "TODO", Some("after")),
+                ]
+            )]);
+            let (md, back) = round_trip_content(&content);
+            // An absent `localId` reads back as an empty one: not a change.
+            let doc = |content: &serde_json::Value| serde_json::json!({"version": 1, "type": "doc", "content": content});
+            assert!(
+                crate::atlassian::adf_compare::same_document(
+                    Some(&doc(&back)),
+                    Some(&doc(&content))
+                ),
+                "nested id {nested_id:?}: {md}\n{back}"
+            );
+        }
+    }
+
+    /// rust-works/jiraiya#867: a list that ends in an attributes line is a sibling even
+    /// when its items are bare `taskItem`s, as the sub-items of rust-works/omni-dev#489 are.
+    #[test]
+    fn nested_task_list_after_an_empty_item_needs_an_attrs_line_to_be_a_list() {
+        let list = |md: &str| markdown_to_adf(md).unwrap().content.remove(0);
+        let sibling = list("- [ ]\n  - [x] a\n  {list=separate}\n");
+        let items = sibling.content.unwrap();
+        assert_eq!(items.len(), 2, "{items:?}");
+        assert_eq!(items[1].node_type, "taskList");
+        // Without it the items belong to the empty one.
+        let container = list("- [ ]\n  - [x] a\n");
+        assert_eq!(container.content.unwrap().len(), 1);
+    }
+
+    /// rust-works/jiraiya#867: an unwritable list after an empty item is a list too, not
+    /// the empty item's sub-items.
+    #[test]
+    fn unwritable_task_list_after_an_empty_task_item_round_trips() {
+        let block = serde_json::json!({
+            "type": "blockTaskItem",
+            "attrs": {"localId": "b1", "state": "TODO"},
+            "content": [{"type": "paragraph", "content": [{"type": "text", "text": "x"}]}]
+        });
+        let content = serde_json::json!([jfm_task_list(
+            Some("outer"),
+            &[
+                jfm_task("t1", "TODO", None),
+                jfm_task_list(Some("inner"), &[block])
+            ]
+        )]);
+        let (md, back) = round_trip_content(&content);
+        assert_eq!(back, content, "{md}");
     }
 
     /// Issue #489: single nested taskItem (edge case — only one child).
