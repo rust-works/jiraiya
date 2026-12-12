@@ -386,7 +386,7 @@ pub struct BoardIssuesParams {
 ///
 /// A `project` filter goes to Jira as `projectKeyOrId`, which returns the
 /// boards *relevant* to the project (their filter references it), not only
-/// the boards located in it; the cached catalogue (ADR-0024) knows only each
+/// the boards located in it; the cached catalogue (ADR-0004) knows only each
 /// board's location, so it cannot answer that. A `name` goes to Jira too,
 /// which decides what matches it. Other calls filter the cached catalogue by
 /// type.
@@ -2939,7 +2939,7 @@ pub(crate) async fn resolution_list_yaml(client: &AtlassianClient) -> Result<Str
 ///
 /// A `query` goes to [`AtlassianClient::search_projects`], so that Jira Cloud
 /// decides what matches it; a call without one is served from the cached
-/// catalogue (ADR-0024).
+/// catalogue (ADR-0004).
 pub(crate) async fn project_list_yaml(
     client: &AtlassianClient,
     cache: &CatalogueCache,

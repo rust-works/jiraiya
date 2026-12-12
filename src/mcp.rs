@@ -1,7 +1,7 @@
 //! MCP (Model Context Protocol) server implementation.
 //!
 //! Exposes jiraiya's business logic to AI assistants via the MCP protocol.
-//! See [ADR-0021](../../docs/adrs/adr-0021.md) for the architectural decision
+//! See [ADR-0002](../docs/adrs/adr-0002.md) for the architectural decision
 //! behind the second-binary approach.
 
 pub mod atlassian_activity_tools;

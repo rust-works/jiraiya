@@ -11,13 +11,14 @@ This skill updates the inventory table in `docs/adrs/README.md` to reflect the c
 
 1. **Scan** `docs/adrs/` for all files matching `adr-*.md`
 2. **Extract** from each file:
-   - **ADR number** from the filename (e.g., `adr-0020.md` -> `ADR-0020`)
+   - **ADR number** from the filename (e.g., `adr-0001.md` -> `ADR-0001`)
    - **Title** from the `# ADR-NNNN: <Title>` heading on line 1
-   - **Status** from the `## Status` section (line after the heading, e.g., `✅ Accepted`). If the line ends with a trailing parenthesized date (e.g., `🔄 Superseded by [ADR-0029](adr-0029.md) (2026-05-06)`), strip that trailing ` (YYYY-MM-DD)` — the supersession date already appears in the Date column. Preserve the rest verbatim, including any successor link.
+   - **Status** from the `## Status` section (line after the heading, e.g., `✅ Accepted`). If the line ends with a trailing parenthesized date (e.g., `🔄 Superseded by [ADR-0008](adr-0008.md) (2026-05-06)`), strip that trailing ` (YYYY-MM-DD)` — the supersession date already appears in the Date column. Preserve the rest verbatim, including any successor link.
 3. **Date**: Use the git log to find the commit date when the file was first added:
    ```bash
-   git log --diff-filter=A --format=%as -- docs/adrs/adr-NNNN.md
+   git log --follow --diff-filter=A --format=%as -- docs/adrs/adr-NNNN.md
    ```
+   `--follow` keeps the original date when a file has been renamed.
    If the file is untracked (not yet committed), use today's date.
 4. **Rebuild** the inventory table in `docs/adrs/README.md`, sorted by ADR number ascending
 5. **Format** the table using the format-table skill for consistent column widths

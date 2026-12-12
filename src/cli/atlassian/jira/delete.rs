@@ -53,7 +53,7 @@ impl DeleteCommand {
     ) -> Result<()> {
         // What goes with the issue, for the closing line: its sub-tasks when
         // the issue was read, or "any sub-tasks" when `--force` skipped the
-        // read (ADR-0027) and they were asked for.
+        // read (ADR-0007) and they were asked for.
         let deleted_with = if !self.force || self.dry_run {
             let issue = client
                 .issue_delete_target(&self.key, self.delete_subtasks, "--delete-subtasks")

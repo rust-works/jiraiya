@@ -63,14 +63,14 @@ sha2 = "0.11"
 http = "1"
 
 # Splits a `<NAME>_COMMAND` secret-helper value into argv without a shell
-# (#2011, ADR-0090). Already in the tree via `cc`.
+# (#2011, ADR-0010). Already in the tree via `cc`.
 shlex = "2.0"
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.32", default-features = false, features = ["fs", "hostname", "resource", "signal", "term", "user"] }
 
 # Turns off console echo at the `auth login` secret prompt on Windows
-# (rust-works/jiraiya#240, ADR-0091). Already in the tree for Windows targets
+# (rust-works/jiraiya#240, ADR-0011). Already in the tree for Windows targets
 # via tokio; the console-mode calls are the crate's only `unsafe`.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_System_Console"] }

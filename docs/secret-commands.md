@@ -216,6 +216,6 @@ entries.
 ## Not covered
 
 Reading the OS keychain directly, without a command, is not built. The design
-is recorded in [ADR-0089](adrs/adr-0089.md) (`_FILE`) and
-[ADR-0090](adrs/adr-0090.md) (`_COMMAND`); `_ENV` follows the same rules
+is recorded in [ADR-0009](adrs/adr-0009.md) (`_FILE`) and
+[ADR-0010](adrs/adr-0010.md) (`_COMMAND`); `_ENV` follows the same rules
 (rust-works/jiraiya#421).

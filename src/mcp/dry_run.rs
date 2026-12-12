@@ -16,8 +16,8 @@
 //! Other tools expose dry-run previews without this HTTP-request helper. For
 //! example, `confluence_comment_reanchor` computes a comment move preview.
 //!
-//! The preview is rendered as YAML (the AI-friendly default per ADR-0020 /
-//! ADR-0021) rather than printed, since the MCP server speaks JSON-RPC over
+//! The preview is rendered as YAML (the AI-friendly default per ADR-0001 /
+//! ADR-0002) rather than printed, since the MCP server speaks JSON-RPC over
 //! stdout and must never write to it directly.
 
 use anyhow::{Context, Result};

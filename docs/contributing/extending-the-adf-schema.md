@@ -1,11 +1,11 @@
 # Extending the ADF schema
 
 jiraiya round-trips between Atlassian Document Format (ADF) and JIRA-
-Flavoured Markdown (JFM, see [ADR-0020](../adrs/adr-0020.md)). Three layers
+Flavoured Markdown (JFM, see [ADR-0001](../adrs/adr-0001.md)). Three layers
 have to agree for a new ADF node type to work end-to-end:
 
 1. **Vendored upstream schema** at [`assets/adf-schema/`](../../assets/adf-schema/) — the JSON snapshot from `@atlaskit/adf-schema` npm.
-2. **Hand-maintained quantifier table** at [`src/atlassian/adf_schema.rs`](../../src/atlassian/adf_schema.rs) — encodes arity (`+`, `*`, `?`) the upstream JSON loses ([ADR-0023](../adrs/adr-0023.md)).
+2. **Hand-maintained quantifier table** at [`src/atlassian/adf_schema.rs`](../../src/atlassian/adf_schema.rs) — encodes arity (`+`, `*`, `?`) the upstream JSON loses ([ADR-0003](../adrs/adr-0003.md)).
 3. **JFM converter and spec** at [`src/atlassian/convert.rs`](../../src/atlassian/convert.rs) and [`docs/specs/jfm.md`](../specs/jfm.md) — define how the node renders to/from markdown.
 
 This recipe walks you through adding a new node type (we'll use
@@ -145,7 +145,7 @@ fallible constructor is `ValidatedAdfDocument::try_new(...)` at
 [`src/atlassian/adf_validated.rs:240`](../../src/atlassian/adf_validated.rs#L240),
 which runs `adf_schema::validate_document` under the hood. This makes "I
 forgot to validate" a compile error — see
-[ADR-0025](../adrs/adr-0025.md).
+[ADR-0005](../adrs/adr-0005.md).
 
 Standalone conversion paths (the `convert to-adf` CLI, dry-run printers,
 some round-trip tests) intentionally bypass validation so they can echo
@@ -168,19 +168,19 @@ new node.
   the runtime model layers those entries over `CONTENT_ENTRIES`, and the
   drift detector does not see them.
 - **Legacy tests intentionally produce invalid ADF.** Inline tests like
-  `nested_expand_inside_panel` document the converter's pre-ADR-0023
+  `nested_expand_inside_panel` document the converter's pre-ADR-0003
   behaviour and assert on structurally invalid output. Don't copy that
   pattern for new node types — the goal is the opposite.
-- **Permissive on unknowns.** Per [ADR-0023](../adrs/adr-0023.md), node
+- **Permissive on unknowns.** Per [ADR-0003](../adrs/adr-0003.md), node
   types the validator doesn't know about are treated as opaque (accepted
   under any parent, their subtrees not walked), preserving the
-  `adf-unsupported` escape hatch from [ADR-0020](../adrs/adr-0020.md). A
+  `adf-unsupported` escape hatch from [ADR-0001](../adrs/adr-0001.md). A
   brand-new upstream node will round-trip silently until you encode it
   here — so a missing recipe step manifests as "my new node works in JSON
   but the converter ignores it", not a hard error.
 
 ## ADRs
 
-- [ADR-0020](../adrs/adr-0020.md) — JFM: A Markdown Dialect for Bidirectional ADF Interchange.
-- [ADR-0023](../adrs/adr-0023.md) — Data-Driven ADF Content-Model Schema and Validator.
-- [ADR-0025](../adrs/adr-0025.md) — Wire ADF Schema Validator into the API Send Path via `ValidatedAdfDocument`.
+- [ADR-0001](../adrs/adr-0001.md) — JFM: A Markdown Dialect for Bidirectional ADF Interchange.
+- [ADR-0003](../adrs/adr-0003.md) — Data-Driven ADF Content-Model Schema and Validator.
+- [ADR-0005](../adrs/adr-0005.md) — Wire ADF Schema Validator into the API Send Path via `ValidatedAdfDocument`.

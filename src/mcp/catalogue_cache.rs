@@ -2,7 +2,7 @@
 //!
 //! Wraps [`AtlassianClient::get_link_types`], [`get_fields`], [`get_projects`],
 //! and [`get_boards`] so that repeated MCP calls within a single server process
-//! do not re-fetch catalogue data that admins change rarely. See ADR-0024.
+//! do not re-fetch catalogue data that admins change rarely. See ADR-0004.
 //!
 //! Single-flight is achieved without an extra mutex: a stale-or-empty read
 //! upgrades to a write lock and double-checks before fetching, so concurrent

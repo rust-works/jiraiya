@@ -1,7 +1,7 @@
 //! Binary entry point for the jiraiya MCP server.
 //!
 //! Speaks the Model Context Protocol over stdio so AI assistants can
-//! invoke jiraiya's business logic as MCP tools. See [ADR-0021].
+//! invoke jiraiya's business logic as MCP tools. See [ADR-0002].
 //!
 //! All non-trivial logic lives in `jiraiya::mcp::runtime` so it can be
 //! exercised by library tests; this binary is intentionally a thin shim.

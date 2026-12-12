@@ -2339,7 +2339,7 @@ refuse it.
 The full content model for every container node is encoded in
 [`src/atlassian/adf_schema.rs`](../../src/atlassian/adf_schema.rs),
 transcribed faithfully from the upstream `@atlaskit/adf-schema` npm package
-per [ADR-0023](../adrs/adr-0023.md). The pinned upstream version is recorded
+per [ADR-0003](../adrs/adr-0003.md). The pinned upstream version is recorded
 in the `SCHEMA_VERSION` and `UPSTREAM_TARBALL_SHA256` constants in that
 module. Treat the module as authoritative; the prose below is illustrative.
 
@@ -2438,7 +2438,7 @@ When the desired nesting is rejected, common rewrites are:
   wrappers behind the `adf-unsupported` fenced block) are accepted under any
   parent by the validator, regardless of the parent's allowed-children set,
   and count toward the parent's arity. This preserves the round-trip
-  guarantee from [ADR-0020](../adrs/adr-0020.md) for nodes the snapshot
+  guarantee from [ADR-0001](../adrs/adr-0001.md) for nodes the snapshot
   does not yet model.
 - Unknown node types are treated permissively: a node whose type the schema
   does not know is accepted under any parent and counts toward the parent's

@@ -13,7 +13,7 @@
 //!    and review content, attribute, and mark rules against the new schema.
 //! 5. Commit `full.json`, `provenance.json`, this file, and runtime changes together.
 //!
-//! See issue #732 (ADR-0023 follow-up) for the rationale.
+//! See issue #732 (ADR-0003 follow-up) for the rationale.
 
 /// Upstream npm package name.
 pub const UPSTREAM_PACKAGE: &str = "@atlaskit/adf-schema";
