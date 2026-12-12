@@ -2789,3 +2789,140 @@ mod delete_target_helper_tests {
         assert_eq!(super::writes_sent(&server).await, ["DELETE /r"]);
     }
 }
+
+pub(crate) mod image_upload {
+    //! A site that takes an upload of `shot.png` to issue `PROJ-1` or page
+    //! `12345`, neither of which has an attachment yet, and the writes that
+    //! would embed it (issues #889 and #891).
+
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// The media ID of the uploaded `shot.png`.
+    pub(crate) const MEDIA_ID: &str = "0f6c2a1e-1111-2222-3333-444455556666";
+
+    /// A JFM body that no write accepts.
+    pub(crate) const INVALID_BODY: &str =
+        ":::panel{type=info}\n:::expand{title=\"x\"}\nbody\n:::\n:::";
+
+    async fn mount(server: &MockServer, verb: &str, at: &str, response: ResponseTemplate) {
+        Mock::given(method(verb))
+            .and(path(at))
+            .respond_with(response)
+            .mount(server)
+            .await;
+    }
+
+    fn ok(body: &serde_json::Value) -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(body)
+    }
+
+    /// Issue `PROJ-1` of a software project, with comment `10`.
+    pub(crate) async fn jira() -> MockServer {
+        let server = MockServer::start().await;
+        let issue = "/rest/api/3/issue/PROJ-1";
+        Mock::given(method("GET"))
+            .and(path(issue))
+            .and(query_param("fields", "attachment"))
+            .respond_with(ok(&serde_json::json!({"fields": {"attachment": []}})))
+            .mount(&server)
+            .await;
+        let read = serde_json::json!({
+            "id": "1",
+            "key": "PROJ-1",
+            "fields": {
+                "summary": "T",
+                "project": {"key": "PROJ", "projectTypeKey": "software"}
+            }
+        });
+        mount(&server, "GET", issue, ok(&read)).await;
+        mount(&server, "PUT", issue, ResponseTemplate::new(204)).await;
+        let attachments = "/rest/api/3/issue/PROJ-1/attachments";
+        let uploaded = serde_json::json!([{
+            "id": "300", "filename": "shot.png", "mimeType": "image/png",
+            "size": 3, "content": "https://x/300"
+        }]);
+        mount(&server, "POST", attachments, ok(&uploaded)).await;
+        let location = format!("https://api.media.atlassian.com/file/{MEDIA_ID}/binary?token=t");
+        let redirect = ResponseTemplate::new(303).insert_header("Location", location.as_str());
+        mount(
+            &server,
+            "GET",
+            "/rest/api/3/attachment/content/300",
+            redirect,
+        )
+        .await;
+        let comments = "/rest/api/3/issue/PROJ-1/comment";
+        let added = ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": "10"}));
+        mount(&server, "POST", comments, added).await;
+        let comment = "/rest/api/3/issue/PROJ-1/comment/10";
+        let ten = serde_json::json!({"id": "10"});
+        mount(&server, "GET", comment, ok(&ten)).await;
+        mount(&server, "PUT", comment, ok(&ten)).await;
+        server
+    }
+
+    /// Page `12345`, "My Page" at version 3, holding the text "anchor here",
+    /// with footer comment `555` at version 2.
+    pub(crate) async fn confluence() -> MockServer {
+        let server = MockServer::start().await;
+        let body = serde_json::json!({"version": 1, "type": "doc", "content": [
+            {"type": "paragraph", "content": [{"type": "text", "text": "anchor here"}]}
+        ]});
+        let page = "/wiki/api/v2/pages/12345";
+        let read = serde_json::json!({
+            "id": "12345",
+            "title": "My Page",
+            "status": "current",
+            "spaceId": "98765",
+            "version": {"number": 3},
+            "body": {"atlas_doc_format": {"value": body.to_string()}}
+        });
+        mount(&server, "GET", page, ok(&read)).await;
+        mount(&server, "PUT", page, ok(&serde_json::json!({}))).await;
+        let space = serde_json::json!({"key": "ENG"});
+        mount(&server, "GET", "/wiki/api/v2/spaces/98765", ok(&space)).await;
+        let none = serde_json::json!({"results": []});
+        let listing = "/wiki/api/v2/pages/12345/attachments";
+        mount(&server, "GET", listing, ok(&none)).await;
+        let uploaded = serde_json::json!({"results": [{
+            "id": "att1",
+            "title": "shot.png",
+            "extensions": {"mediaType": "image/png", "fileSize": 3, "fileId": MEDIA_ID},
+            "container": {"id": "12345"}
+        }]});
+        let upload = "/wiki/rest/api/content/12345/child/attachment";
+        mount(&server, "POST", upload, ok(&uploaded)).await;
+        let added = serde_json::json!({"id": "c9"});
+        mount(&server, "POST", "/wiki/api/v2/footer-comments", ok(&added)).await;
+        mount(&server, "POST", "/wiki/api/v2/inline-comments", ok(&added)).await;
+        let comment = "/wiki/api/v2/footer-comments/555";
+        let five = serde_json::json!({"id": "555", "version": {"number": 2}});
+        mount(&server, "GET", comment, ok(&five)).await;
+        mount(&server, "PUT", comment, ok(&five)).await;
+        server
+    }
+
+    /// The requests `server` received that change the site, as `METHOD path`.
+    pub(crate) async fn writes(server: &MockServer) -> Vec<String> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method != wiremock::http::Method::GET)
+            .map(|r| format!("{} {}", r.method, r.url.path()))
+            .collect()
+    }
+
+    /// A body file holding `content`, beside an image `shot.png`, in a new
+    /// directory that lasts as long as the first value.
+    pub(crate) fn body_file(content: &str) -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("shot.png"), b"png").unwrap();
+        let body = dir.path().join("body.md");
+        std::fs::write(&body, content).unwrap();
+        let body = body.to_str().unwrap().to_string();
+        (dir, body)
+    }
+}

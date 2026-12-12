@@ -20,13 +20,16 @@ use crate::atlassian::confluence_write::{
 };
 use crate::atlassian::editor_draft::{check_write_draft, OnEditorDraft};
 use crate::atlassian::inline_comment::{check_write_anchors, OnDetach};
-use crate::atlassian::media_embed::{has_embeddable_images, ConfluenceAttachmentStore};
+use crate::atlassian::media_embed::{
+    has_embeddable_images, ApproveUploads, ConfluenceAttachmentStore,
+};
 use crate::atlassian::pasted_url::offline_reason;
 use crate::atlassian::recheck::recheck_write_with_media;
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::{
-    confirm_apply, create_client, embed_input_images, print_dry_run, print_new_warnings,
-    print_version_message, print_write_warnings, read_input, UPLOAD_IMAGES_HELP,
+    apply_prompt, ask_on_terminal, confirm_uploads, create_client, embed_input_images,
+    print_dry_run, print_new_warnings, print_version_message, print_write_warnings, read_input,
+    UPLOAD_IMAGES_HELP,
 };
 use crate::cli::atlassian::pasted_url;
 use crate::utils::terminal::{self, safe_eprintln, safe_println};
@@ -103,43 +106,177 @@ pub struct WriteCommand {
 impl WriteCommand {
     /// Embeds the images of JFM `input` in page `self.id` (`attachment:`
     /// references and, with `--upload-images`, local paths), and returns it
-    /// with what gives the client: the one the embedding made, or
-    /// `make_client` when nothing needed embedding.
+    /// with how many images were uploaded and what gives the client: the one
+    /// the embedding made, or `make_client` when nothing needed embedding.
+    ///
+    /// Images are uploaded only once [`Self::check_write`] has accepted the
+    /// write, and `approve` the upload unless `--force`.
     async fn embed_images<F>(
         &self,
         input: String,
+        content_type: ConfluenceContentType,
+        checks: WriteChecks,
         make_client: F,
-    ) -> Result<(String, impl FnOnce() -> Result<(AtlassianClient, String)>)>
+        approve: ApproveUploads<'_>,
+    ) -> Result<(
+        String,
+        usize,
+        impl FnOnce() -> Result<(AtlassianClient, String)>,
+    )>
     where
         F: FnOnce() -> Result<(AtlassianClient, String)>,
     {
         let embeds = matches!(self.format, ContentFormat::Jfm)
             && has_embeddable_images(&input, self.upload_images);
-        let (input, made, make_client) = if embeds {
+        let (input, uploaded, made, make_client) = if embeds {
             let (client, instance_url) = make_client()?;
             let api = ConfluenceApi::new(client);
-            let input = {
+            let embedded = {
                 let store = ConfluenceAttachmentStore::new(&api, &self.id);
+                let (command, api, instance_url) = (self, &api, instance_url.as_str());
                 embed_input_images(
                     &store,
                     input,
                     self.file.as_deref(),
                     self.upload_images,
                     self.dry_run,
-                    !self.force,
+                    (!self.force).then_some(approve),
+                    |preview| async move {
+                        command
+                            .check_write(&preview, content_type, checks, api, instance_url)
+                            .await
+                    },
                 )
                 .await?
             };
-            (input, Some((api.into_client(), instance_url)), None)
+            (
+                embedded.markdown,
+                embedded.uploaded,
+                Some((api.into_client(), instance_url)),
+                None,
+            )
         } else {
-            (input, None, Some(make_client))
+            (input, 0, None, Some(make_client))
         };
         let give = move || match (made, make_client) {
             (Some(made), _) => Ok(made),
             (None, Some(make_client)) => make_client(),
             (None, None) => anyhow::bail!("No Atlassian client was made"),
         };
-        Ok((input, give))
+        Ok((input, uploaded, give))
+    }
+
+    /// Reads `input` in the command's format.
+    fn page_content(&self, input: &str) -> Result<PageContent> {
+        match self.format {
+            ContentFormat::Jfm => PageContent::from_document(input),
+            ContentFormat::Adf => PageContent::from_adf_json(input),
+        }
+    }
+
+    /// Makes every check of the write of `input` that needs no upload, reading
+    /// the page as the write does and writing nothing.
+    async fn check_write(
+        &self,
+        input: &str,
+        content_type: ConfluenceContentType,
+        checks: WriteChecks,
+        confluence: &ConfluenceApi,
+        instance_url: &str,
+    ) -> Result<()> {
+        let content = self.page_content(input)?;
+        if let Err(refusal) =
+            check_target(&content, &self.id, content_type, None, checks.on_mismatch)
+        {
+            if describes_other_target(&content, &self.id, content_type) {
+                return Err(name_refused_target(
+                    refusal,
+                    &content,
+                    confluence,
+                    content_type,
+                    &self.id,
+                    WRITE_CLI,
+                )
+                .await);
+            }
+            return Err(refusal);
+        }
+        let validated = ValidatedAdfDocument::try_new_with_source(
+            content.adf.clone(),
+            content.source.as_deref(),
+        )?;
+        self.plan_write(
+            &content,
+            &validated,
+            content_type,
+            checks,
+            confluence,
+            instance_url,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Reads the page or blog post and plans the write of `content`, making
+    /// every check that comes before the question, or `None` when there is
+    /// nothing to write.
+    async fn plan_write(
+        &self,
+        content: &PageContent,
+        validated: &ValidatedAdfDocument,
+        content_type: ConfluenceContentType,
+        checks: WriteChecks,
+        confluence: &ConfluenceApi,
+        instance_url: &str,
+    ) -> Result<Option<(ContentItem, PageWritePlan, Option<RebuiltMedia>)>> {
+        let api = confluence
+            .content(content_type)
+            .with_version_message(self.message.clone());
+        let current = confluence
+            .hint_content_type(
+                api.get_content(&self.id).await,
+                content_type,
+                &self.id,
+                WRITE_CLI,
+            )
+            .await?;
+        let mut plan = plan_page_write(
+            content,
+            &self.id,
+            &current,
+            instance_url,
+            checks.on_mismatch,
+            checks.on_stale,
+        )?;
+        let (media_warnings, rebuilt) = resolve_write_media(
+            &api,
+            &current,
+            validated,
+            BodyWrite::Document,
+            content_type,
+            &self.id,
+            checks.on_unknown_media,
+        )
+        .await?;
+        if let Some(warning) = draft_message_warning(api.version_message(), &current) {
+            plan.push_warning(warning);
+        }
+        if self.skips_unchanged(&plan, content_type) {
+            return Ok(None);
+        }
+        // Shown with the write's other warnings, once there is a write to
+        // make: a skipped one unlinks nothing (rust-works/jiraiya#808).
+        plan.warnings.extend(media_warnings);
+        // The update checks the title again, but a taken one is better found
+        // before the question is asked.
+        api.check_title_change(&self.id, &current, plan.title.as_deref())
+            .await?;
+        plan.warnings.extend(
+            check_write_anchors(&api, &self.id, &current, validated, checks.on_detach).await?,
+        );
+        plan.warnings
+            .extend(check_write_draft(&api, &self.id, &current, checks.on_editor_draft).await?);
+        Ok(Some((current, plan, rebuilt)))
     }
 
     /// Reads input and pushes to the Confluence page.
@@ -159,28 +296,25 @@ impl WriteCommand {
     where
         F: FnOnce() -> Result<(AtlassianClient, String)>,
     {
-        self.dispatch_asking(content_type, make_client, confirm_apply)
+        self.dispatch_asking(content_type, make_client, &confirm_uploads, ask_on_terminal)
             .await
     }
 
-    /// [`Self::dispatch`], putting the question before the write to `confirm`.
+    /// [`Self::dispatch`], putting the question before an upload to `approve`
+    /// and the one before the write to `confirm`.
     async fn dispatch_asking<F, C>(
         self,
         content_type: ConfluenceContentType,
         make_client: F,
+        approve: ApproveUploads<'_>,
         confirm: C,
     ) -> Result<()>
     where
         F: FnOnce() -> Result<(AtlassianClient, String)>,
-        C: FnOnce() -> Result<bool>,
+        C: FnOnce(&str) -> Result<bool>,
     {
         check_version_message(self.message.as_deref())?;
         let input = read_input(self.file.as_deref())?;
-        let (input, make_client) = self.embed_images(input, make_client).await?;
-        let content = match self.format {
-            ContentFormat::Jfm => PageContent::from_document(&input)?,
-            ContentFormat::Adf => PageContent::from_adf_json(&input)?,
-        };
         let on_mismatch = if self.allow_mismatch {
             OnMismatch::Allow
         } else {
@@ -211,6 +345,10 @@ impl WriteCommand {
                 OnEditorDraft::Refuse(Some("pass --overwrite-editor-draft"))
             },
         };
+        let (input, uploaded, make_client) = self
+            .embed_images(input, content_type, checks, make_client, approve)
+            .await?;
+        let content = self.page_content(&input)?;
         let mismatches = match check_target(&content, &self.id, content_type, None, on_mismatch) {
             Ok(mismatches) => mismatches,
             Err(refusal) => {
@@ -247,56 +385,26 @@ impl WriteCommand {
         )?;
         let (client, instance_url) = make_client()?;
         let confluence = ConfluenceApi::new(client);
+        let Some((current, plan, rebuilt)) = self
+            .plan_write(
+                &content,
+                &validated,
+                content_type,
+                checks,
+                &confluence,
+                &instance_url,
+            )
+            .await?
+        else {
+            return Ok(());
+        };
         let api = confluence
             .content(content_type)
             .with_version_message(self.message.clone());
-        let current = confluence
-            .hint_content_type(
-                api.get_content(&self.id).await,
-                content_type,
-                &self.id,
-                WRITE_CLI,
-            )
-            .await?;
-        let mut plan = plan_page_write(
-            &content,
-            &self.id,
-            &current,
-            &instance_url,
-            on_mismatch,
-            on_stale,
-        )?;
-        let (media_warnings, rebuilt) = resolve_write_media(
-            &api,
-            &current,
-            &validated,
-            BodyWrite::Document,
-            content_type,
-            &self.id,
-            checks.on_unknown_media,
-        )
-        .await?;
-        if let Some(warning) = draft_message_warning(api.version_message(), &current) {
-            plan.push_warning(warning);
-        }
-        if self.skips_unchanged(&plan, content_type) {
-            return Ok(());
-        }
-        // Shown with the write's other warnings, once there is a write to
-        // make: a skipped one unlinks nothing (rust-works/jiraiya#808).
-        plan.warnings.extend(media_warnings);
-        // The update checks the title again, but a taken one is better found
-        // before the question is asked.
-        api.check_title_change(&self.id, &current, plan.title.as_deref())
-            .await?;
-        plan.warnings.extend(
-            check_write_anchors(&api, &self.id, &current, &validated, checks.on_detach).await?,
-        );
-        plan.warnings
-            .extend(check_write_draft(&api, &self.id, &current, checks.on_editor_draft).await?);
 
         // `None` with `--force`, which asks nothing.
-        let confirm = (!self.force).then_some(confirm);
+        let prompt = apply_prompt(uploaded, &format!("page {}", self.id));
+        let confirm = (!self.force).then_some(move || confirm(&prompt));
         run_write(
             content_type,
             &current,
@@ -848,7 +956,8 @@ mod tests {
                     let client = AtlassianClient::new(&server.uri(), "user@test.com", "token")?;
                     Ok((client, server.uri()))
                 },
-                || {
+                &|_, _| Ok(true),
+                |_: &str| {
                     asked.store(true, Ordering::SeqCst);
                     Ok(waiting.agreed)
                 },
@@ -1799,7 +1908,12 @@ mod tests {
         let mut confirmed = command(&edited_path);
         confirmed.force = false;
         confirmed
-            .dispatch_asking(ConfluenceContentType::Page, make, || Ok(true))
+            .dispatch_asking(
+                ConfluenceContentType::Page,
+                make,
+                &|_, _| Ok(true),
+                |_: &str| Ok(true),
+            )
             .await
             .unwrap();
         let puts: Vec<serde_json::Value> = server
@@ -2098,7 +2212,8 @@ mod tests {
                     let client = AtlassianClient::new(&server.uri(), "user@test.com", "token")?;
                     Ok((client, server.uri()))
                 },
-                || {
+                &|_, _| Ok(true),
+                |_: &str| {
                     asked.store(true, Ordering::SeqCst);
                     Ok(true)
                 },
@@ -2183,7 +2298,8 @@ mod tests {
                     let client = AtlassianClient::new(&server.uri(), "user@test.com", "token")?;
                     Ok((client, server.uri()))
                 },
-                || {
+                &|_, _| Ok(true),
+                |_: &str| {
                     asked.store(true, Ordering::SeqCst);
                     Ok(true)
                 },
@@ -2303,7 +2419,8 @@ mod tests {
                     let client = AtlassianClient::new(&server.uri(), "user@test.com", "token")?;
                     Ok((client, server.uri()))
                 },
-                || {
+                &|_, _| Ok(true),
+                |_: &str| {
                     asked.store(true, Ordering::SeqCst);
                     Ok(true)
                 },
@@ -2486,7 +2603,8 @@ mod tests {
                 let client = AtlassianClient::new(&server.uri(), "user@test.com", "token")?;
                 Ok((client, server.uri()))
             },
-            || Ok(true),
+            &|_, _| Ok(true),
+            |_: &str| Ok(true),
         )
         .await
         .unwrap();
@@ -2521,5 +2639,137 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    // ── --upload-images (issues #889 and #891) ──────────────────────
+
+    use crate::atlassian::warnings;
+    use crate::test_support::image_upload::{self, body_file, writes, INVALID_BODY};
+
+    /// The frontmatter of a document of page `12345`.
+    const FRONTMATTER: &str = "---\ntype: confluence\ninstance: INSTANCE\npage_id: '12345'\ntitle: My Page\nspace_key: ENG\n---\n\n";
+
+    /// What a `confluence write --upload-images` of a body did.
+    struct Uploading {
+        result: Result<()>,
+        writes: Vec<String>,
+        asked_to_upload: bool,
+        questions: Vec<String>,
+        warnings: Vec<String>,
+        notes: Vec<String>,
+    }
+
+    /// Writes `content` with `--upload-images`, saying yes to the upload and
+    /// `answer` to the write, or with `--force` when there is no `answer`.
+    async fn write_uploading(content: &str, answer: Option<bool>) -> Uploading {
+        let server = image_upload::confluence().await;
+        let (_dir, file) = body_file(&content.replace("INSTANCE", &server.uri()));
+        let mut cmd = command(std::path::Path::new(&file));
+        cmd.upload_images = true;
+        cmd.force = answer.is_none();
+
+        let asked = AtomicBool::new(false);
+        let approve = |_: &str, _: &[std::path::PathBuf]| {
+            asked.store(true, Ordering::SeqCst);
+            Ok(true)
+        };
+        let mut questions = Vec::new();
+        let (result, warnings, notes) =
+            Box::pin(warnings::collect_with_notes(cmd.dispatch_asking(
+                ConfluenceContentType::Page,
+                || {
+                    let client = AtlassianClient::new(&server.uri(), "user@test.com", "token")?;
+                    Ok((client, server.uri()))
+                },
+                &approve,
+                |question| {
+                    questions.push(question.to_string());
+                    Ok(answer.unwrap_or(false))
+                },
+            )))
+            .await;
+        Uploading {
+            result,
+            writes: writes(&server).await,
+            asked_to_upload: asked.load(Ordering::SeqCst),
+            questions,
+            warnings,
+            notes,
+        }
+    }
+
+    /// A refusal of `content` that says `why`, with nothing asked or uploaded.
+    async fn assert_refused_before_uploading(content: &str, why: &str) {
+        for answer in [None, Some(true)] {
+            let written = Box::pin(write_uploading(content, answer)).await;
+            let err = format!("{:#}", written.result.unwrap_err());
+            assert!(err.contains(why), "{err}");
+            assert!(written.writes.is_empty(), "{:?}", written.writes);
+            assert!(!written.asked_to_upload);
+            assert!(written.notes.is_empty(), "{:?}", written.notes);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_body_without_frontmatter_uploads_nothing() {
+        assert_refused_before_uploading("![s](shot.png)\n", "frontmatter").await;
+    }
+
+    #[tokio::test]
+    async fn a_body_that_fails_validation_uploads_nothing() {
+        let content = format!("{FRONTMATTER}![s](shot.png)\n\n{INVALID_BODY}\n");
+        assert_refused_before_uploading(&content, "expand").await;
+    }
+
+    #[tokio::test]
+    async fn a_document_for_another_page_uploads_nothing() {
+        let content = FRONTMATTER.replace("'12345'", "'999'") + "![s](shot.png)\n";
+        assert_refused_before_uploading(&content, "999").await;
+    }
+
+    #[tokio::test]
+    async fn a_stale_document_uploads_nothing() {
+        let content = FRONTMATTER.replace("space_key: ENG", "space_key: ENG\nversion: 2")
+            + "![s](shot.png)\n";
+        assert_refused_before_uploading(&content, "--ignore-version").await;
+    }
+
+    #[tokio::test]
+    async fn a_declined_write_was_told_of_the_upload_that_stays() {
+        let content = format!("{FRONTMATTER}![s](shot.png)\n");
+        let written = Box::pin(write_uploading(&content, Some(false))).await;
+        written.result.unwrap();
+        assert!(written.asked_to_upload);
+        assert_eq!(
+            written.writes,
+            ["POST /wiki/rest/api/content/12345/child/attachment"]
+        );
+        assert_eq!(written.questions.len(), 1, "{:?}", written.questions);
+        assert!(
+            written.questions[0].contains(
+                "1 image(s) were already uploaded to page 12345 and will stay there if you answer no"
+            ),
+            "{}",
+            written.questions[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_successful_upload_is_a_note_and_no_warning() {
+        let content = format!("{FRONTMATTER}![s](shot.png)\n");
+        let written = Box::pin(write_uploading(&content, None)).await;
+        written.result.unwrap();
+        assert_eq!(
+            written.writes,
+            [
+                "POST /wiki/rest/api/content/12345/child/attachment",
+                "PUT /wiki/api/v2/pages/12345",
+            ]
+        );
+        assert!(written.warnings.is_empty(), "{:?}", written.warnings);
+        assert_eq!(
+            written.notes,
+            ["Uploaded 1 image(s) to page 12345: shot.png (id att1)"]
+        );
     }
 }

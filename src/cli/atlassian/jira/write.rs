@@ -16,16 +16,17 @@ use crate::atlassian::jira_hierarchy::{
 };
 use crate::atlassian::jira_marks::check_marks;
 use crate::atlassian::jira_named_ids::{check_unlisted_ids, resolve_naming_held, WriteTarget};
-use crate::atlassian::jira_types::{EditMeta, FieldSelection};
+use crate::atlassian::jira_types::{EditMeta, FieldSelection, JiraIssue};
 use crate::atlassian::jira_write::{
-    compare_description_field, plan_document_fields, DescriptionEffect, JiraDocument,
+    compare_description_field, plan_document_fields, DescriptionEffect, FieldPlan, JiraDocument,
 };
-use crate::atlassian::media_embed::{has_embeddable_images, JiraAttachmentStore};
+use crate::atlassian::media_embed::{has_embeddable_images, ApproveUploads, JiraAttachmentStore};
 use crate::atlassian::pasted_url::{check_unread_pasted_urls, offline_reason};
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::{
-    create_client, embed_input_images, prepare_write, print_jira_document_dry_run,
-    print_jira_fields_dry_run, print_jira_offline_dry_run, read_input, run_write_jira_document,
+    apply_prompt, ask_on_terminal, confirm_uploads, create_client, embed_input_images,
+    prepare_write, print_jira_document_dry_run, print_jira_fields_dry_run,
+    print_jira_offline_dry_run, read_input, run_write_jira_document_asking,
     run_write_jira_with_resolved_fields, FieldPreview, UPLOAD_IMAGES_HELP,
 };
 use crate::cli::atlassian::pasted_url;
@@ -135,6 +136,22 @@ impl WriteCommand {
     where
         F: FnOnce() -> Result<AtlassianClient>,
     {
+        self.dispatch_asking(make_client, &confirm_uploads, ask_on_terminal)
+            .await
+    }
+
+    /// [`Self::dispatch`], putting the question before an upload to `approve`
+    /// and the one before the write to `confirm`.
+    async fn dispatch_asking<F, C>(
+        self,
+        make_client: F,
+        approve: ApproveUploads<'_>,
+        confirm: C,
+    ) -> Result<()>
+    where
+        F: FnOnce() -> Result<AtlassianClient>,
+        C: FnOnce(&str) -> Result<bool>,
+    {
         let scalars = parse_set_fields(&self.set_fields)?;
 
         // Checked here so that a dry run, which may build no fields, refuses
@@ -166,25 +183,37 @@ impl WriteCommand {
             let input = read_input(self.file.as_deref())?;
             if has_embeddable_images(&input, self.upload_images) {
                 let client = make_client()?;
-                let input = {
+                let embedded = {
                     let store = JiraAttachmentStore::new(&client, &self.key);
+                    let (command, client, scalars) = (&self, &client, &scalars);
                     embed_input_images(
                         &store,
                         input,
                         self.file.as_deref(),
                         self.upload_images,
                         self.dry_run,
-                        !self.force,
+                        (!self.force).then_some(approve),
+                        |preview| async move {
+                            command.check_document(&preview, scalars, client).await
+                        },
                     )
                     .await?
                 };
-                let document = JiraDocument::parse(&input)?;
+                let document = JiraDocument::parse(&embedded.markdown)?;
                 return self
-                    .write_document(&document, &scalars, || Ok(client))
+                    .write_document(
+                        &document,
+                        &scalars,
+                        || Ok(client),
+                        embedded.uploaded,
+                        confirm,
+                    )
                     .await;
             }
             let document = JiraDocument::parse(&input)?;
-            return self.write_document(&document, &scalars, make_client).await;
+            return self
+                .write_document(&document, &scalars, make_client, 0, confirm)
+                .await;
         }
 
         let body_adf = if skip_body {
@@ -334,16 +363,75 @@ impl WriteCommand {
         Ok(Some(fields))
     }
 
+    /// Makes every check of the write of the document `input` that needs no
+    /// upload, reading the issue as the write does and writing nothing.
+    async fn check_document(
+        &self,
+        input: &str,
+        scalars: &Scalars,
+        client: &AtlassianClient,
+    ) -> Result<()> {
+        let document = JiraDocument::parse(input)?;
+        let adf = markdown_to_adf(&document.body)?;
+        check_marks(&adf)?;
+        ValidatedAdfDocument::try_new_with_source(adf.clone(), Some(&document.body))?;
+        client.require_jira_cloud("Editing a Jira issue", ServerDcGap::RichText)?;
+        let (current, plan) = self.plan_document(client, &document, scalars, &adf).await?;
+        check_new_parent(client, &current.key, &plan.fields).await
+    }
+
+    /// Reads the issue and plans the write of `document`, its body converted
+    /// to `adf`.
+    async fn plan_document(
+        &self,
+        client: &AtlassianClient,
+        document: &JiraDocument,
+        scalars: &Scalars,
+        adf: &AdfDocument,
+    ) -> Result<(JiraIssue, FieldPlan)> {
+        let mut editmeta = None;
+        let explicit = self.explicit_fields(client, scalars, &mut editmeta).await?;
+        // Issue #187: one of the two would be silently lost.
+        if explicit.contains_key("description") {
+            anyhow::bail!(DESCRIPTION_TWICE);
+        }
+        // A `--set-field` value is compared with, and shown next to, the
+        // issue's current value, which only a read of every field includes.
+        let selection = if scalars.is_empty() {
+            document.field_selection()
+        } else {
+            FieldSelection::All
+        };
+        let current = client.get_issue_with_fields(&self.key, selection).await?;
+        let mut plan = plan_document_fields(
+            client,
+            &self.key,
+            document,
+            &current,
+            &explicit,
+            &mut editmeta,
+        )
+        .await?;
+        // Issue #486: an unchanged body is not sent, so the issue's history
+        // records no description change, and a `null` one stays `null`.
+        plan.set_description(DescriptionEffect::of(&current, adf)?, &current);
+        Ok((current, plan))
+    }
+
     /// Writes a JFM document: its body as the description, plus every writable
-    /// frontmatter field that differs from the issue.
-    async fn write_document<F>(
+    /// frontmatter field that differs from the issue. `uploaded` images were
+    /// uploaded for it, which the question before the write says.
+    async fn write_document<F, C>(
         &self,
         document: &JiraDocument,
         scalars: &Scalars,
         make_client: F,
+        uploaded: usize,
+        confirm: C,
     ) -> Result<()>
     where
         F: FnOnce() -> Result<AtlassianClient>,
+        C: FnOnce(&str) -> Result<bool>,
     {
         let adf = markdown_to_adf(&document.body)?;
         check_marks(&adf)?;
@@ -383,34 +471,7 @@ impl WriteCommand {
             make_client()?
         };
 
-        let mut editmeta = None;
-        let explicit = self
-            .explicit_fields(&client, scalars, &mut editmeta)
-            .await?;
-        // Issue #187: one of the two would be silently lost.
-        if explicit.contains_key("description") {
-            anyhow::bail!(DESCRIPTION_TWICE);
-        }
-        // A `--set-field` value is compared with, and shown next to, the
-        // issue's current value, which only a read of every field includes.
-        let selection = if scalars.is_empty() {
-            document.field_selection()
-        } else {
-            FieldSelection::All
-        };
-        let current = client.get_issue_with_fields(&self.key, selection).await?;
-        let mut plan = plan_document_fields(
-            &client,
-            &self.key,
-            document,
-            &current,
-            &explicit,
-            &mut editmeta,
-        )
-        .await?;
-        // Issue #486: an unchanged body is not sent, so the issue's history
-        // records no description change, and a `null` one stays `null`.
-        plan.set_description(DescriptionEffect::of(&current, &adf)?, &current);
+        let (current, plan) = self.plan_document(&client, document, scalars, &adf).await?;
 
         if self.dry_run {
             check_new_parent(&client, &current.key, &plan.fields).await?;
@@ -419,7 +480,11 @@ impl WriteCommand {
 
         let validated = ValidatedAdfDocument::try_new_with_source(adf, Some(&document.body))?;
         let description = plan.description.sends().then_some(&validated);
-        run_write_jira_document(&self.key, description, &plan, self.force, &client).await
+        let prompt = apply_prompt(uploaded, &self.key);
+        run_write_jira_document_asking(&self.key, description, &plan, self.force, &client, || {
+            confirm(&prompt)
+        })
+        .await
     }
 
     /// Resolves `--set-field`, `--assignee` and `--reporter` to API values.
@@ -2742,5 +2807,126 @@ mod tests {
                 .await
                 .unwrap();
         }
+    }
+
+    // ── --upload-images (issues #889 and #891) ──────────────────────
+
+    use crate::atlassian::warnings;
+    use crate::test_support::image_upload::{self, body_file, writes, INVALID_BODY};
+
+    const FRONTMATTER: &str = "---\ntype: jira\ninstance: ''\nkey: PROJ-1\nsummary: T\n---\n\n";
+
+    /// What a `jira write --upload-images` of a body did.
+    struct Uploading {
+        result: Result<()>,
+        writes: Vec<String>,
+        asked_to_upload: bool,
+        questions: Vec<String>,
+        warnings: Vec<String>,
+        notes: Vec<String>,
+    }
+
+    /// Writes `content` with `--upload-images`, saying yes to the upload and
+    /// `answer` to the write, or with `--force` when there is no `answer`.
+    async fn write_uploading(content: &str, answer: Option<bool>) -> Uploading {
+        let server = image_upload::jira().await;
+        let (_dir, file) = body_file(content);
+        let mut c = cmd("PROJ-1");
+        c.file = Some(file);
+        c.upload_images = true;
+        c.force = answer.is_none();
+
+        let asked = std::sync::atomic::AtomicBool::new(false);
+        let approve = |_: &str, _: &[std::path::PathBuf]| {
+            asked.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(true)
+        };
+        let mut questions = Vec::new();
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let (result, warnings, notes) = warnings::collect_with_notes(c.dispatch_asking(
+            || Ok(client),
+            &approve,
+            |question| {
+                questions.push(question.to_string());
+                Ok(answer.unwrap_or(false))
+            },
+        ))
+        .await;
+        Uploading {
+            result,
+            writes: writes(&server).await,
+            asked_to_upload: asked.load(std::sync::atomic::Ordering::SeqCst),
+            questions,
+            warnings,
+            notes,
+        }
+    }
+
+    /// A refusal of `content` that says `why`, with nothing asked or uploaded.
+    async fn assert_refused_before_uploading(content: &str, why: &str) {
+        for answer in [None, Some(true)] {
+            let written = Box::pin(write_uploading(content, answer)).await;
+            let err = format!("{:#}", written.result.unwrap_err());
+            assert!(err.contains(why), "{err}");
+            assert!(written.writes.is_empty(), "{:?}", written.writes);
+            assert!(!written.asked_to_upload);
+            assert!(written.notes.is_empty(), "{:?}", written.notes);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_body_without_frontmatter_uploads_nothing() {
+        assert_refused_before_uploading("![s](shot.png)\n", "frontmatter").await;
+    }
+
+    #[tokio::test]
+    async fn a_body_that_fails_validation_uploads_nothing() {
+        let content = format!("{FRONTMATTER}![s](shot.png)\n\n{INVALID_BODY}\n");
+        assert_refused_before_uploading(&content, "expand").await;
+    }
+
+    #[tokio::test]
+    async fn a_document_for_another_issue_uploads_nothing() {
+        let content = FRONTMATTER.replace("PROJ-1", "PROJ-2") + "![s](shot.png)\n";
+        assert_refused_before_uploading(&content, "PROJ-2").await;
+    }
+
+    #[tokio::test]
+    async fn a_declined_write_was_told_of_the_upload_that_stays() {
+        let content = format!("{FRONTMATTER}![s](shot.png)\n");
+        let written = Box::pin(write_uploading(&content, Some(false))).await;
+        written.result.unwrap();
+        assert!(written.asked_to_upload);
+        assert_eq!(
+            written.writes,
+            ["POST /rest/api/3/issue/PROJ-1/attachments"]
+        );
+        assert_eq!(written.questions.len(), 1, "{:?}", written.questions);
+        assert!(
+            written.questions[0].contains(
+                "1 image(s) were already uploaded to PROJ-1 and will stay there if you answer no"
+            ),
+            "{}",
+            written.questions[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_successful_upload_is_a_note_and_no_warning() {
+        let content = format!("{FRONTMATTER}![s](shot.png)\n");
+        let written = Box::pin(write_uploading(&content, None)).await;
+        written.result.unwrap();
+        assert_eq!(
+            written.writes,
+            [
+                "POST /rest/api/3/issue/PROJ-1/attachments",
+                "PUT /rest/api/3/issue/PROJ-1",
+            ]
+        );
+        assert!(written.warnings.is_empty(), "{:?}", written.warnings);
+        assert_eq!(
+            written.notes,
+            ["Uploaded 1 image(s) to PROJ-1: shot.png (id 300)"]
+        );
     }
 }

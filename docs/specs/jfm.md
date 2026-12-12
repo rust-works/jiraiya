@@ -3420,8 +3420,18 @@ is sent as
   attachment already there reuses it, and a file named twice is uploaded once.
   A dry run uploads nothing and lists what it would upload. `jira write` and
   `confluence write`, which ask before writing, first list the files and ask
-  before uploading them, unless `--force`. Without the flag, local paths are
-  sent as they are.
+  before uploading them, unless `--force`; their question before the write then
+  says how many images were uploaded and will stay if the answer is no.
+  Without the flag, local paths are sent as they are.
+- Nothing is uploaded for a write that is refused for a reason known without
+  the upload: a body that does not parse or validate, a document for another
+  issue or page, a stale `version`, an anchor that is not on the page, a comment
+  that is not there or has changed. What Jira or Confluence refuses only when it
+  is sent, or a change made while the upload runs, still leaves the upload
+  behind.
+- A successful upload is reported as a note, not a warning: a `note: …` line on
+  stderr in the CLI, and a `notes` list in an MCP result (see
+  [Notes](../mcp.md#notes)).
 
 | Body                         | MCP                                                                 | CLI                                                     |
 |------------------------------|---------------------------------------------------------------------|---------------------------------------------------------|

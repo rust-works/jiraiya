@@ -61,7 +61,7 @@ use crate::atlassian::request_url::path_segment;
 use crate::atlassian::section_view::{section_document, section_document_for, JiraSectionTarget};
 use crate::atlassian::transition_fields::resolve_transition_fields;
 use crate::cli::atlassian::helpers::{create_client, issue_fields_json};
-use crate::cli::atlassian::jira::comment::check_comment_edited;
+use crate::cli::atlassian::jira::comment::{check_comment_editable, check_comment_edited};
 use crate::cli::atlassian::jira::comment_audience::NewComment;
 use crate::cli::atlassian::jira::read::{dedupe_keys, issue_adf_value, render_jfm};
 use crate::cli::atlassian::jira::transition::TransitionComment;
@@ -770,15 +770,21 @@ pub struct JiraUserGetParams {
 /// images) of the JFM `body` bound for issue `key` ([`embed_body`]).
 ///
 /// `body_path` is the value of the `param` parameter the body was read from,
-/// if any: relative image paths resolve against its directory.
-async fn embed_issue_images(
+/// if any: relative image paths resolve against its directory. `check` makes
+/// the checks of the write before anything is uploaded ([`embed_body`]).
+async fn embed_issue_images<F, Fut>(
     client: &AtlassianClient,
     key: &str,
     body: Option<String>,
     (param, body_path): (&str, Option<&str>),
     upload_images: bool,
     dry_run: bool,
-) -> Result<Option<String>> {
+    check: F,
+) -> Result<Option<String>>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
     let Some(body) = body else {
         return Ok(None);
     };
@@ -796,9 +802,10 @@ async fn embed_issue_images(
         upload_images,
         dry_run,
         None,
+        check,
     )
     .await
-    .map(Some)
+    .map(|embedded| Some(embedded.markdown))
 }
 
 // ── format helpers ─────────────────────────────────────────────────────────
@@ -2528,16 +2535,35 @@ impl JiraiyaServer {
         .map_err(tool_error)?;
         let (client, _instance_url) = create_client().map_err(tool_error)?;
         let content = match format {
-            ReadFormat::Jfm => embed_issue_images(
-                &client,
-                &params.key,
-                content,
-                ("content_path", params.content_path.as_deref()),
-                params.upload_images,
-                params.dry_run,
-            )
-            .await
-            .map_err(tool_error)?,
+            ReadFormat::Jfm => {
+                let (client, cache, params_ref) = (&client, &self.catalogue_cache, &params);
+                embed_issue_images(
+                    client,
+                    &params.key,
+                    content,
+                    ("content_path", params.content_path.as_deref()),
+                    params.upload_images,
+                    params.dry_run,
+                    // The dry run of the write makes every check of it.
+                    |preview| async move {
+                        run_jira_write(
+                            client,
+                            cache,
+                            &params_ref.key,
+                            Some(&preview),
+                            ReadFormat::Jfm,
+                            params_ref.assignee.as_deref(),
+                            params_ref.reporter.as_deref(),
+                            params_ref.fields.as_ref(),
+                            true,
+                        )
+                        .await
+                        .map(drop)
+                    },
+                )
+                .await
+                .map_err(tool_error)?
+            }
             ReadFormat::Adf => content,
         };
         let text = run_jira_write(
@@ -2807,13 +2833,32 @@ impl JiraiyaServer {
         let (client, _instance_url) = create_client().map_err(tool_error)?;
         // An internal comment is plain text, so it embeds nothing.
         let body = if params.action == "add" && !params.internal {
+            let (client, params_ref) = (&client, &params);
             embed_issue_images(
-                &client,
+                client,
                 &params.key,
                 body,
                 ("body_path", params.body_path.as_deref()),
                 params.upload_images,
                 params.dry_run,
+                // The dry run of the comment makes every check of it.
+                |preview| async move {
+                    run_jira_comment(
+                        client,
+                        &params_ref.key,
+                        &params_ref.action,
+                        Some(&preview),
+                        limit,
+                        params_ref.visibility.as_ref(),
+                        CommentMode {
+                            internal: params_ref.internal,
+                            dry_run: true,
+                            format: params_ref.format.as_deref(),
+                        },
+                    )
+                    .await
+                    .map(drop)
+                },
             )
             .await
             .map_err(tool_error)?
@@ -2930,17 +2975,30 @@ impl JiraiyaServer {
             require_content_input(params.body.as_deref(), params.body_path.as_deref(), "body")
                 .map_err(tool_error)?;
         let (client, _instance_url) = create_client().map_err(tool_error)?;
-        let body = embed_issue_images(
-            &client,
-            &params.key,
-            Some(body),
-            ("body_path", params.body_path.as_deref()),
-            params.upload_images,
-            false,
-        )
-        .await
-        .map_err(tool_error)?
-        .unwrap_or_default();
+        let body = {
+            let (client, params_ref) = (&client, &params);
+            embed_issue_images(
+                client,
+                &params.key,
+                Some(body),
+                ("body_path", params.body_path.as_deref()),
+                params.upload_images,
+                false,
+                |preview| async move {
+                    visibility_change(
+                        "comment",
+                        params_ref.visibility.as_ref(),
+                        params_ref.clear_visibility,
+                    )?;
+                    let adf = body_to_validated_adf(&preview)?;
+                    check_marks(&adf)?;
+                    check_comment_editable(client, &params_ref.key, &params_ref.comment_id).await
+                },
+            )
+            .await
+            .map_err(tool_error)?
+            .unwrap_or_default()
+        };
         let text = run_jira_comment_edit(
             &client,
             &params.key,
@@ -12964,5 +13022,121 @@ mod tests {
                 .contains("not supported on Jira Server/Data Center"),
             "{pat_err}"
         );
+    }
+
+    // ── upload_images checks before uploading (issue #891) ──────────
+
+    /// Calls `tool` with `params` against the image upload fixture, `BODY` in
+    /// them replaced by the path of a body file holding `content`; returns
+    /// whether it failed and the writes it made.
+    #[allow(clippy::future_not_send)]
+    async fn call_uploading(
+        tool: &str,
+        mut params: serde_json::Value,
+        content: &str,
+    ) -> (bool, Vec<String>) {
+        use crate::test_support::image_upload;
+
+        let server = image_upload::jira().await;
+        let (_dir, file) = image_upload::body_file(content);
+        let _env = crate::test_support::atlassian_env::AtlassianEnvGuard::new(
+            &server.uri(),
+            "u@t.com",
+            "tok",
+        );
+        for value in params.as_object_mut().unwrap().values_mut() {
+            if value == "BODY" {
+                *value = file.clone().into();
+            }
+        }
+        params["upload_images"] = true.into();
+        let tools = JiraiyaServer::new();
+        let result = match tool {
+            "jira_write" => {
+                tools
+                    .jira_write(Parameters(serde_json::from_value(params).unwrap()))
+                    .await
+            }
+            "jira_comment" => {
+                tools
+                    .jira_comment(Parameters(serde_json::from_value(params).unwrap()))
+                    .await
+            }
+            _ => {
+                tools
+                    .jira_comment_edit(Parameters(serde_json::from_value(params).unwrap()))
+                    .await
+            }
+        };
+        (result.is_err(), image_upload::writes(&server).await)
+    }
+
+    #[tokio::test]
+    async fn refused_writes_with_images_upload_nothing() {
+        use crate::test_support::image_upload::INVALID_BODY;
+
+        let good = "![s](shot.png)\n";
+        let invalid = format!("![s](shot.png)\n\n{INVALID_BODY}\n");
+        let other =
+            "---\ntype: jira\ninstance: ''\nkey: PROJ-2\nsummary: T\n---\n\n![s](shot.png)\n";
+        let write = serde_json::json!({"key": "PROJ-1", "content_path": "BODY"});
+        let cases = [
+            ("jira_write", write.clone(), invalid.as_str()),
+            ("jira_write", write, other),
+            (
+                "jira_write",
+                serde_json::json!({
+                    "key": "PROJ-1",
+                    "content_path": "BODY",
+                    "fields": {"description": "x"}
+                }),
+                good,
+            ),
+            (
+                "jira_comment",
+                serde_json::json!({"key": "PROJ-1", "action": "add", "body_path": "BODY"}),
+                invalid.as_str(),
+            ),
+            (
+                "jira_comment_edit",
+                serde_json::json!({"key": "PROJ-1", "comment_id": "99", "body_path": "BODY"}),
+                good,
+            ),
+        ];
+        for (tool, params, content) in cases {
+            let (failed, writes) = call_uploading(tool, params.clone(), content).await;
+            assert!(failed, "{tool} {params}");
+            assert!(writes.is_empty(), "{tool} {params}: {writes:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn accepted_writes_with_images_upload_then_write() {
+        let cases = [
+            (
+                "jira_write",
+                serde_json::json!({"key": "PROJ-1", "content_path": "BODY"}),
+                "PUT /rest/api/3/issue/PROJ-1",
+            ),
+            (
+                "jira_comment",
+                serde_json::json!({"key": "PROJ-1", "action": "add", "body_path": "BODY"}),
+                "POST /rest/api/3/issue/PROJ-1/comment",
+            ),
+            (
+                "jira_comment_edit",
+                serde_json::json!({"key": "PROJ-1", "comment_id": "10", "body_path": "BODY"}),
+                "PUT /rest/api/3/issue/PROJ-1/comment/10",
+            ),
+        ];
+        for (tool, params, write) in cases {
+            let (failed, writes) = call_uploading(tool, params, "![s](shot.png)\n").await;
+            assert!(!failed, "{tool}");
+            assert_eq!(
+                writes,
+                ["POST /rest/api/3/issue/PROJ-1/attachments", write],
+                "{tool}"
+            );
+        }
     }
 }

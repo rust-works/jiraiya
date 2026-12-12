@@ -18,6 +18,10 @@
 //!   reports it too);
 //! - outside all of these, it is logged with [`tracing::warn!`].
 //!
+//! A [`note`] tells of something done that was asked for, such as an upload, and
+//! is no warning. It takes the same way as a warning, apart from it: a `note: …`
+//! line in the CLI, and [`collect_with_notes`] hands the notes back separately.
+//!
 //! The scope is task-local, like [`crate::request_log::CTX`], so concurrent
 //! MCP calls each keep their own warnings. It does not cross
 //! `tokio::spawn`: a conversion in a spawned task reports outside the scope.
@@ -30,8 +34,9 @@ use crate::utils::terminal::safe_eprintln;
 /// What a scope does with a reported warning.
 #[derive(Debug)]
 enum Sink {
-    /// Keeps each distinct warning, in the order first reported.
-    Collect(Vec<String>),
+    /// Keeps each distinct warning, and apart from them each note, in the
+    /// order first reported.
+    Collect(Vec<String>, Vec<String>),
     /// Prints each distinct warning on stderr as it is first reported, and
     /// keeps it so as not to print it again.
     Print(Vec<String>),
@@ -50,7 +55,7 @@ tokio::task_local! {
 pub fn report(message: impl Into<String>) {
     let message = message.into();
     let handled = SINK.try_with(|sink| match &mut *sink.borrow_mut() {
-        Sink::Collect(warnings) => {
+        Sink::Collect(warnings, _) => {
             tracing::warn!("{message}");
             if !warnings.contains(&message) {
                 warnings.push(message.clone());
@@ -74,19 +79,55 @@ pub fn report(message: impl Into<String>) {
     }
 }
 
+/// Reports something done that the caller should be told of, such as an
+/// upload, through the active scope. A probe or a discarding scope drops it.
+pub fn note(message: impl Into<String>) {
+    let message = message.into();
+    let handled = SINK.try_with(|sink| match &mut *sink.borrow_mut() {
+        Sink::Collect(_, notes) => {
+            tracing::info!("{message}");
+            notes.push(message.clone());
+        }
+        Sink::Print(_) => safe_eprintln!("note: {message}"),
+        Sink::Probe(_) | Sink::Discard => {}
+    });
+    if handled.is_err() {
+        tracing::info!("{message}");
+    }
+}
+
 /// Runs `future`, returning its output with the warnings it reported, each
 /// once, in the order first reported.
 pub async fn collect<F: Future>(future: F) -> (F::Output, Vec<String>) {
-    SINK.scope(RefCell::new(Sink::Collect(Vec::new())), async move {
-        let output = future.await;
-        (output, take_collected())
-    })
+    SINK.scope(
+        RefCell::new(Sink::Collect(Vec::new(), Vec::new())),
+        async move {
+            let output = future.await;
+            (output, take_collected())
+        },
+    )
+    .await
+}
+
+/// [`collect`], returning the notes as well, in the order reported.
+pub async fn collect_with_notes<F: Future>(future: F) -> (F::Output, Vec<String>, Vec<String>) {
+    SINK.scope(
+        RefCell::new(Sink::Collect(Vec::new(), Vec::new())),
+        async move {
+            let output = future.await;
+            let notes = SINK.with(|sink| match &mut *sink.borrow_mut() {
+                Sink::Collect(_, notes) => std::mem::take(notes),
+                Sink::Print(_) | Sink::Probe(_) | Sink::Discard => Vec::new(),
+            });
+            (output, take_collected(), notes)
+        },
+    )
     .await
 }
 
 /// Like [`collect`], for synchronous work.
 pub fn collect_sync<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
-    SINK.sync_scope(RefCell::new(Sink::Collect(Vec::new())), || {
+    SINK.sync_scope(RefCell::new(Sink::Collect(Vec::new(), Vec::new())), || {
         let output = f();
         (output, take_collected())
     })
@@ -135,7 +176,7 @@ pub async fn print_to_stderr<F: Future>(future: F) -> F::Output {
 /// Empties the collecting scope this runs in.
 fn take_collected() -> Vec<String> {
     SINK.with(|sink| match &mut *sink.borrow_mut() {
-        Sink::Collect(warnings) | Sink::Probe(warnings) => std::mem::take(warnings),
+        Sink::Collect(warnings, _) | Sink::Probe(warnings) => std::mem::take(warnings),
         Sink::Print(_) | Sink::Discard => Vec::new(),
     })
 }
@@ -252,6 +293,41 @@ mod tests {
             collect_sync(|| SINK.sync_scope(RefCell::new(Sink::Print(Vec::new())), take_collected));
         assert!(taken.is_empty());
         assert!(warnings.is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn notes_are_kept_apart_from_warnings() {
+        let ((), warnings, notes) = collect_with_notes(async {
+            note("uploaded");
+            report("lost");
+            discard(|| note("probed"));
+            let ((), probed) = probe(|| note("probed"));
+            assert!(probed.is_empty(), "{probed:?}");
+        })
+        .await;
+        assert_eq!(warnings, ["lost"]);
+        assert_eq!(notes, ["uploaded"]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_note_is_neither_a_warning_nor_collected_when_printed() {
+        let printed = print_to_stderr(async {
+            note("uploaded");
+            SINK.with(|sink| format!("{:?}", sink.borrow()))
+        })
+        .await;
+        assert_eq!(printed, "Print([])");
+        let ((), warnings) = collect_sync(|| note("uploaded"));
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn outside_a_scope_a_note_is_logged_as_information() {
+        let logs = crate::test_support::capture_at(tracing::Level::INFO, || {
+            note("logged only");
+        });
+        assert!(logs.contains("logged only"), "{logs}");
+        assert!(logs.contains("INFO"), "{logs}");
     }
 
     #[test]
