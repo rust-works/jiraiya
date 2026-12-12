@@ -993,7 +993,7 @@ async fn read_comment_with_images(
     let (client, _instance_url) = create_client()?;
     let api = ConfluenceApi::new(client);
     let store = ConfluenceAttachmentStore::new(&api, page_id);
-    let text = embed_input_images(&store, text, input.file, upload_images, false).await?;
+    let text = embed_input_images(&store, text, input.file, upload_images, false, false).await?;
     let adf = parse_comment_text(&text, input)?;
     Ok((adf, Some(api)))
 }

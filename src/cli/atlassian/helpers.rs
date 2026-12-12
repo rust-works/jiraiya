@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
 
@@ -39,14 +39,16 @@ use crate::atlassian::jira_types::{FieldSelection, JiraIssue};
 use crate::atlassian::jira_write::{
     compare_description_field, plan_document_fields, DescriptionEffect, FieldPlan, JiraDocument,
 };
-use crate::atlassian::media_embed::{embed_body, AttachmentStore};
+use crate::atlassian::media_embed::{embed_body, ApproveUploads, AttachmentStore};
 use crate::atlassian::recheck::{check_write_of, reread_for_write, Replaced};
 use crate::atlassian::warnings;
 use crate::cli::confirm::ask;
 
 use super::edit_session::{edit_and_apply, Applied, OpenEditor, ReadLine};
 use super::format::ContentFormat;
-use crate::utils::terminal::{self, safe_eprintln, safe_print, safe_println, Document};
+use crate::utils::terminal::{
+    self, safe_eprintln, safe_print, safe_println, safe_writeln, Document,
+};
 
 /// Fetches content and outputs it in the specified format.
 pub async fn run_read(
@@ -1120,22 +1122,63 @@ pub fn read_input(file: Option<&str>) -> Result<String> {
 /// The help of `--upload-images` on the commands that write a JFM body.
 pub(crate) const UPLOAD_IMAGES_HELP: &str = "Uploads the images a local path names in the JFM \
      body (e.g. `![shot](img/shot.png)`, relative to the input file's directory) as \
-     attachments and embeds them, reusing an attachment of the same name and size. Without \
-     it local image paths are sent as they are; `![alt](attachment:<id or filename>)` is \
-     embedded either way";
+     attachments and embeds them, reusing an attachment of the same name and size. Only an \
+     image file (by extension) inside the input file's directory is uploaded: an absolute \
+     path, a symbolic link or a path leading out of it is refused. Without it local image \
+     paths are sent as they are; `![alt](attachment:<id or filename>)` is embedded either way";
 
 /// Embeds the `attachment:` references (and, with `upload_images`, the local
 /// images) of the JFM `input` read from `file` (`None` or `-` for stdin),
 /// using the attachments of `store` ([`embed_body`]). What it uploads, and any
 /// warning, is printed on stderr.
+///
+/// With `ask_before_upload` the files to upload are listed and the user is
+/// asked first ([`confirm_uploads`]): a command that confirms its write
+/// passes it unless `--force`, as the upload comes before that question.
 pub(crate) async fn embed_input_images<S: AttachmentStore>(
     store: &S,
     input: String,
     file: Option<&str>,
     upload_images: bool,
     dry_run: bool,
+    ask_before_upload: bool,
 ) -> Result<String> {
-    embed_body(store, input, file.map(Path::new), upload_images, dry_run).await
+    let approve: ApproveUploads<'_> = &confirm_uploads;
+    embed_body(
+        store,
+        input,
+        file.map(Path::new),
+        upload_images,
+        dry_run,
+        ask_before_upload.then_some(approve),
+    )
+    .await
+}
+
+/// Lists the local images about to be uploaded to `container` and asks on
+/// the terminal whether to upload them.
+fn confirm_uploads(container: &str, files: &[PathBuf]) -> Result<bool> {
+    confirm_uploads_with(container, files, &mut io::stdin().lock(), &mut io::stdout())
+}
+
+/// [`confirm_uploads`], reading the answer from `reader` and writing to
+/// `writer`. A path comes from the body, so it is shown on one line without
+/// control characters.
+fn confirm_uploads_with(
+    container: &str,
+    files: &[PathBuf],
+    reader: &mut dyn io::BufRead,
+    writer: &mut dyn Write,
+) -> Result<bool> {
+    safe_writeln!(
+        writer,
+        "About to upload {} local image(s) to {container}:",
+        files.len()
+    )?;
+    for file in files {
+        safe_writeln!(writer, "  {}", terminal::line(&file.display().to_string()))?;
+    }
+    ask("Upload them? [y/N] ", reader, writer)
 }
 
 /// What a message calls the input [`read_input`] reads for `file`.
@@ -1198,6 +1241,28 @@ mod tests {
     use crate::atlassian::confluence_types::{CommentKind, ConfluenceComment};
     use crate::atlassian::editor_draft::EditorDraft;
     use crate::atlassian::error::AtlassianError;
+
+    // ── confirm_uploads ────────────────────────────────────────────
+
+    #[test]
+    fn confirm_uploads_lists_the_files_on_one_line_each_and_reads_the_answer() {
+        let files = vec![
+            PathBuf::from("/work/img/a.png"),
+            PathBuf::from("/work/b\u{1b}[2J\nc.png"),
+        ];
+        let mut out = Vec::new();
+        let yes = confirm_uploads_with("PROJ-1", &files, &mut &b"y\n"[..], &mut out).unwrap();
+        assert!(yes);
+        let shown = String::from_utf8(out).unwrap();
+        assert_eq!(
+            shown,
+            "About to upload 2 local image(s) to PROJ-1:\n  /work/img/a.png\n  \
+             /work/b[2J c.png\nUpload them? [y/N] "
+        );
+
+        let mut out = Vec::new();
+        assert!(!confirm_uploads_with("PROJ-1", &files, &mut &b"\n"[..], &mut out).unwrap());
+    }
 
     // ── Mock AtlassianApi ──────────────────────────────────────────
 

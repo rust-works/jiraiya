@@ -340,8 +340,10 @@ pub struct ConfluenceWriteParams {
     /// Uploads the images a local path names in the JFM body (e.g.
     /// `![shot](img/shot.png)`, relative to the `content_path` file's directory)
     /// as attachments of the page and embeds them, reusing an attachment of
-    /// the same name and size. Without it, local image paths are sent as they
-    /// are; `![alt](attachment:<id or filename>)` is embedded either way.
+    /// the same name and size. Only an image file (by extension) inside that
+    /// directory is uploaded: an absolute path, a symbolic link or a path
+    /// leading out of it is refused. Without it, local image paths are sent as
+    /// they are; `![alt](attachment:<id or filename>)` is embedded either way.
     /// Defaults to `false`. A dry run
     /// uploads nothing.
     #[serde(default)]
@@ -907,8 +909,10 @@ pub struct ConfluenceCommentAddParams {
     /// Uploads the images a local path names in the JFM body (e.g.
     /// `![shot](img/shot.png)`, relative to the `content_path` file's directory)
     /// as attachments of the page and embeds them, reusing an attachment of
-    /// the same name and size. Without it, local image paths are sent as they
-    /// are; `![alt](attachment:<id or filename>)` is embedded either way.
+    /// the same name and size. Only an image file (by extension) inside that
+    /// directory is uploaded: an absolute path, a symbolic link or a path
+    /// leading out of it is refused. Without it, local image paths are sent as
+    /// they are; `![alt](attachment:<id or filename>)` is embedded either way.
     /// Defaults to `false`.
     #[serde(default)]
     pub upload_images: bool,
@@ -951,8 +955,10 @@ pub struct ConfluenceCommentAddInlineParams {
     /// Uploads the images a local path names in the JFM body (e.g.
     /// `![shot](img/shot.png)`, relative to the `content_path` file's directory)
     /// as attachments of the page and embeds them, reusing an attachment of
-    /// the same name and size. Without it, local image paths are sent as they
-    /// are; `![alt](attachment:<id or filename>)` is embedded either way.
+    /// the same name and size. Only an image file (by extension) inside that
+    /// directory is uploaded: an absolute path, a symbolic link or a path
+    /// leading out of it is refused. Without it, local image paths are sent as
+    /// they are; `![alt](attachment:<id or filename>)` is embedded either way.
     /// Defaults to `false`.
     #[serde(default)]
     pub upload_images: bool,
@@ -1085,8 +1091,10 @@ pub struct ConfluenceCommentEditParams {
     /// Uploads the images a local path names in the JFM body (e.g.
     /// `![shot](img/shot.png)`, relative to the `content_path` file's directory)
     /// as attachments of the page and embeds them, reusing an attachment of
-    /// the same name and size. Without it, local image paths are sent as they
-    /// are; `![alt](attachment:<id or filename>)` is embedded either way.
+    /// the same name and size. Only an image file (by extension) inside that
+    /// directory is uploaded: an absolute path, a symbolic link or a path
+    /// leading out of it is refused. Without it, local image paths are sent as
+    /// they are; `![alt](attachment:<id or filename>)` is embedded either way.
     /// Defaults to `false`.
     #[serde(default)]
     pub upload_images: bool,
@@ -2916,6 +2924,7 @@ pub(super) async fn embed_page_images(
         content_path.as_deref(),
         upload_images,
         dry_run,
+        None,
     )
     .await
 }

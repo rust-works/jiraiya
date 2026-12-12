@@ -3377,12 +3377,18 @@ is sent as
 - Images in fenced code blocks and inline code are left alone.
 - With `upload_images` (MCP) or `--upload-images` (CLI), an image whose target
   is a local path, `![shot](img/shot.png)`, is uploaded as an attachment and
-  embedded the same way. A relative path resolves against the directory of the
-  body file (`body_path`, `content_path` or the input file); an inline or
-  stdin body takes only absolute paths. A file of the same name and size as an
+  embedded the same way. The path is relative to the directory of the body
+  file (`body_path`, `content_path` or the input file), and must stay inside
+  it: an absolute path, a symbolic link, or a path that leads out of the
+  directory (by `..` or through a linked directory) is refused, so an inline or
+  stdin body embeds no local image. Only a file with an image extension (`png`,
+  `jpg`, `jpeg`, `gif`, `webp`, `svg`, `bmp`, `tif`, `tiff`, `ico`, `avif`,
+  `heic`) of at most 25 MiB is uploaded. A file of the same name and size as an
   attachment already there reuses it, and a file named twice is uploaded once.
-  A dry run uploads nothing and lists what it would upload. Without the flag,
-  local paths are sent as they are.
+  A dry run uploads nothing and lists what it would upload. `jira write` and
+  `confluence write`, which ask before writing, first list the files and ask
+  before uploading them, unless `--force`. Without the flag, local paths are
+  sent as they are.
 
 | Body                         | MCP                                                                 | CLI                                                     |
 |------------------------------|---------------------------------------------------------------------|---------------------------------------------------------|

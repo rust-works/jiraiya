@@ -290,7 +290,8 @@ impl AddCommand {
         } else {
             let store = JiraAttachmentStore::new(&client, &self.key);
             let input =
-                embed_input_images(&store, input, file, self.upload_images, self.dry_run).await?;
+                embed_input_images(&store, input, file, self.upload_images, self.dry_run, false)
+                    .await?;
             parse_comment_text(&input, file, &self.format)?
         };
         let visibility = self.visibility.into_visibility("comment")?;
@@ -355,7 +356,8 @@ impl EditCommand {
             adf
         } else {
             let store = JiraAttachmentStore::new(&client, &self.key);
-            let input = embed_input_images(&store, input, file, self.upload_images, false).await?;
+            let input =
+                embed_input_images(&store, input, file, self.upload_images, false, false).await?;
             parse_comment_text(&input, file, &self.format)?
         };
         run_edit_comment(

@@ -126,6 +126,7 @@ impl WriteCommand {
                     self.file.as_deref(),
                     self.upload_images,
                     self.dry_run,
+                    !self.force,
                 )
                 .await?
             };

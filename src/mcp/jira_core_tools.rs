@@ -358,8 +358,10 @@ pub struct JiraWriteParams {
     /// Uploads the images a local path names in the JFM body (e.g.
     /// `![shot](img/shot.png)`, relative to the `content_path` file's directory)
     /// as attachments of the issue and embeds them, reusing an attachment of
-    /// the same name and size. Without it, local image paths are sent as they
-    /// are; `![alt](attachment:<id or filename>)` is embedded either way.
+    /// the same name and size. Only an image file (by extension) inside that
+    /// directory is uploaded: an absolute path, a symbolic link or a path
+    /// leading out of it is refused. Without it, local image paths are sent as
+    /// they are; `![alt](attachment:<id or filename>)` is embedded either way.
     /// Defaults to `false`. A dry run
     /// uploads nothing.
     #[serde(default)]
@@ -532,8 +534,10 @@ pub struct JiraCommentParams {
     /// Uploads the images a local path names in the JFM body (e.g.
     /// `![shot](img/shot.png)`, relative to the `body_path` file's directory)
     /// as attachments of the issue and embeds them, reusing an attachment of
-    /// the same name and size. Without it, local image paths are sent as they
-    /// are; `![alt](attachment:<id or filename>)` is embedded either way.
+    /// the same name and size. Only an image file (by extension) inside that
+    /// directory is uploaded: an absolute path, a symbolic link or a path
+    /// leading out of it is refused. Without it, local image paths are sent as
+    /// they are; `![alt](attachment:<id or filename>)` is embedded either way.
     /// Defaults to `false`. `action = "add"` only;
     /// a dry run uploads nothing.
     #[serde(default)]
@@ -680,8 +684,10 @@ pub struct JiraCommentEditParams {
     /// Uploads the images a local path names in the JFM body (e.g.
     /// `![shot](img/shot.png)`, relative to the `body_path` file's directory)
     /// as attachments of the issue and embeds them, reusing an attachment of
-    /// the same name and size. Without it, local image paths are sent as they
-    /// are; `![alt](attachment:<id or filename>)` is embedded either way.
+    /// the same name and size. Only an image file (by extension) inside that
+    /// directory is uploaded: an absolute path, a symbolic link or a path
+    /// leading out of it is refused. Without it, local image paths are sent as
+    /// they are; `![alt](attachment:<id or filename>)` is embedded either way.
     /// Defaults to `false`.
     #[serde(default)]
     pub upload_images: bool,
@@ -783,9 +789,16 @@ async fn embed_issue_images(
         .map(|path| resolve_local_path(path, param))
         .transpose()?;
     let store = JiraAttachmentStore::new(client, key);
-    embed_body(&store, body, body_path.as_deref(), upload_images, dry_run)
-        .await
-        .map(Some)
+    embed_body(
+        &store,
+        body,
+        body_path.as_deref(),
+        upload_images,
+        dry_run,
+        None,
+    )
+    .await
+    .map(Some)
 }
 
 // ── format helpers ─────────────────────────────────────────────────────────
