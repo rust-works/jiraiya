@@ -42,6 +42,7 @@ use crate::atlassian::document::{split_frontmatter, strip_bom, ConfluenceFrontma
 use crate::atlassian::editor_draft::{check_write_draft, OnEditorDraft};
 use crate::atlassian::inline_comment::{check_write_anchors, OnDetach};
 use crate::atlassian::interrupt::{self, Cancelled};
+use crate::atlassian::media_embed::{is_rooted, resolve_image_file, ImageDir};
 use crate::utils::download::replace_file;
 
 /// File name of the push/download manifest in the root directory.
@@ -907,6 +908,11 @@ fn sha256_file(path: &Path) -> Result<String> {
     Ok(format!("sha256:{}", hex_encode(&Sha256::digest(&bytes))))
 }
 
+/// The local image `raw_url`, named by the page `rel_md`, to be attached.
+///
+/// Which files a page may name is decided by [`resolve_image_file`], as for
+/// `--upload-images`: a path relative to the page's directory that stays
+/// inside the pushed one.
 fn resolve_local_image(
     rel_md: &str,
     md_dir: &Path,
@@ -917,54 +923,40 @@ fn resolve_local_image(
     if clean.trim().is_empty() {
         bail!("{rel_md}: image has an empty local path");
     }
-    let literal = md_dir.join(clean);
-    let candidate = if std::fs::symlink_metadata(&literal).is_ok() {
-        literal
-    } else if let Some(decoded) = percent_decode(clean) {
-        let decoded_path = md_dir.join(&decoded);
-        if std::fs::symlink_metadata(&decoded_path).is_ok() {
-            decoded_path
-        } else {
-            literal
+    // The path as written, unless only its percent-decoded form names a file.
+    // A rooted path is not looked up: on Windows that reaches another machine.
+    let exists = |path: &str| {
+        !is_rooted(Path::new(path)) && std::fs::symlink_metadata(md_dir.join(path)).is_ok()
+    };
+    let path = match percent_decode(clean) {
+        Some(decoded) if !exists(clean) && (is_rooted(Path::new(&decoded)) || exists(&decoded)) => {
+            decoded
         }
-    } else {
-        literal
+        _ => clean.to_string(),
     };
 
-    let meta = std::fs::symlink_metadata(&candidate).map_err(|_| {
-        anyhow::anyhow!(
-            "{rel_md}: local image {raw_url:?} does not exist (looked for {})",
-            candidate.display()
-        )
-    })?;
-    if meta.file_type().is_symlink() {
-        bail!(
-            "{rel_md}: refusing symbolic link for local image {raw_url:?} ({})",
-            candidate.display()
-        );
-    }
-    if !meta.is_file() {
-        bail!(
-            "{rel_md}: local image {raw_url:?} is not a regular file ({})",
-            candidate.display()
-        );
-    }
-    let canonical = std::fs::canonicalize(&candidate)
-        .with_context(|| format!("{rel_md}: failed to resolve image {}", candidate.display()))?;
-    if !canonical.starts_with(canonical_root) {
-        bail!("{rel_md}: local image {raw_url:?} resolves outside the pushed directory");
-    }
-    let filename = candidate
+    let file = resolve_image_file(
+        &path,
+        &ImageDir {
+            base: md_dir,
+            root: canonical_root,
+            base_name: "the Markdown file's directory",
+            root_name: "the pushed directory",
+        },
+    )
+    .map_err(|err| anyhow::anyhow!("{rel_md}: {err:#}"))?;
+    let filename = file
+        .written
         .file_name()
         .and_then(|s| s.to_str())
         .filter(|s| !s.trim().is_empty())
         .with_context(|| format!("{rel_md}: local image {raw_url:?} has no valid filename"))?
         .to_string();
-    let sha256 = sha256_file(&canonical)?;
+    let sha256 = sha256_file(&file.path)?;
     Ok(LocalImage {
         key_lower: filename.to_lowercase(),
         filename,
-        local_path: canonical,
+        local_path: file.path,
         sha256,
     })
 }
@@ -3492,6 +3484,162 @@ mod tests {
                 .contains("resolves outside the pushed directory"),
             "{err:#}"
         );
+    }
+
+    // ── Which files a page may name as an image ─────────────────────────────
+
+    /// The error `plan_push` gives for a root page whose body is `image`,
+    /// checking that the site was asked nothing.
+    async fn refused_image(dir: &Path, image: &str) -> String {
+        let server = MockServer::start().await;
+        write_file_in(dir, "index.md", format!("# Home\n\n{image}\n"));
+        let api = test_api(&server);
+        let err = plan_push(Some(&api), default_options(dir))
+            .await
+            .unwrap_err();
+        assert!(server.received_requests().await.unwrap().is_empty());
+        format!("{err:#}")
+    }
+
+    #[tokio::test]
+    async fn push_refuses_a_file_that_is_not_an_image() {
+        let dir = TempDir::new().unwrap();
+        for name in [".env", "credentials", "spec.pdf", "clip.mp4", ".png"] {
+            write_file_in(dir.path(), name, "secret");
+        }
+        for image in [
+            "![x](.env)",
+            "![x](credentials)",
+            "![x](spec.pdf)",
+            "![x](clip.mp4)",
+            "![x](.png)",
+            // The query is not part of the file's name.
+            "![x](.env?.png)",
+            "![x](.env#.png)",
+            "![x](%2Eenv)",
+            // A missing file is refused for its name, not looked up.
+            "![x](nope.txt)",
+        ] {
+            let err = refused_image(dir.path(), image).await;
+            assert!(
+                err.starts_with("index.md: Refusing to upload ")
+                    && err.contains("must have one of the extensions"),
+                "{image}: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn push_takes_an_image_extension_in_any_case() {
+        let dir = TempDir::new().unwrap();
+        write_file_in(dir.path(), "Shot.PNG", TINY_PNG);
+        write_file_in(dir.path(), "index.md", "# Home\n\n![x](Shot.PNG)\n");
+        let plan = plan_push(None, default_options(dir.path())).await.unwrap();
+        assert_eq!(plan.counts.attachments_uploaded, 1);
+    }
+
+    #[tokio::test]
+    async fn push_refuses_an_image_over_the_size_limit() {
+        let dir = TempDir::new().unwrap();
+        let file = fs::File::create(dir.path().join("big.png")).unwrap();
+        file.set_len(25 * 1024 * 1024 + 1).unwrap();
+        let err = refused_image(dir.path(), "![x](big.png)").await;
+        assert!(
+            err.starts_with("index.md: Refusing to upload ")
+                && err.contains("more than the 25 MiB"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn push_refuses_an_absolute_image_path_even_inside_the_directory() {
+        let dir = TempDir::new().unwrap();
+        write_file_in(dir.path(), "pic.png", TINY_PNG);
+        let absolute = dir
+            .path()
+            .join("pic.png")
+            .display()
+            .to_string()
+            .replace('\\', "/");
+        let encoded = absolute.replace('/', "%2F");
+        for image in [
+            format!("![x]({absolute})"),
+            format!("![x]({encoded})"),
+            "![x](/nowhere/pic.png)".to_string(),
+            "![x](%2Fnowhere%2Fpic.png)".to_string(),
+        ] {
+            let err = refused_image(dir.path(), &image).await;
+            assert!(
+                err.starts_with("index.md: Refusing the absolute image path"),
+                "{image}: {err}"
+            );
+            assert!(err.contains("the pushed directory"), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn push_refuses_a_percent_encoded_path_leading_out_of_the_directory() {
+        let parent = TempDir::new().unwrap();
+        write_file_in(parent.path(), "outside.png", TINY_PNG);
+        let docs = parent.path().join("docs");
+        fs::create_dir(&docs).unwrap();
+        for image in ["![x](%2E%2E/outside.png)", "![x](..%2Foutside.png)"] {
+            let err = refused_image(&docs, image).await;
+            assert!(
+                err.contains("resolves outside the pushed directory"),
+                "{image}: {err}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn push_refuses_an_image_behind_a_linked_directory_leading_outside() {
+        let outside = TempDir::new().unwrap();
+        write_file_in(outside.path(), "pic.png", TINY_PNG);
+        let dir = TempDir::new().unwrap();
+        // The walk over the pages skips hidden entries, links among them.
+        std::os::unix::fs::symlink(outside.path(), dir.path().join(".assets")).unwrap();
+        let err = refused_image(dir.path(), "![x](.assets/pic.png)").await;
+        assert!(
+            err.contains("resolves outside the pushed directory"),
+            "{err}"
+        );
+    }
+
+    /// Rooted paths that are not absolute, and shares, which must be refused
+    /// without being looked up.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn push_refuses_drive_relative_rooted_and_share_paths() {
+        let dir = TempDir::new().unwrap();
+        for image in [
+            "![x](C:pic.png)",
+            r"![x](\img\pic.png)",
+            r"![x](\\\\host.invalid\share\pic.png)",
+            "![x](%5C%5Chost.invalid%5Cshare%5Cpic.png)",
+        ] {
+            let err = refused_image(dir.path(), image).await;
+            assert!(
+                err.contains("Refusing the absolute image path"),
+                "{image}: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn push_leaves_links_to_other_files_alone() {
+        let dir = TempDir::new().unwrap();
+        write_file_in(dir.path(), ".env", "secret");
+        write_file_in(dir.path(), "spec.pdf", "pdf");
+        write_file_in(
+            dir.path(),
+            "index.md",
+            "# Home\n\n[PDF](spec.pdf), [env](.env) and [away](/etc/hosts).\n",
+        );
+        let plan = plan_push(None, default_options(dir.path())).await.unwrap();
+        assert_eq!(plan.counts.created, 1);
+        assert_eq!(plan.counts.attachments_uploaded, 0);
     }
 
     // ── Titles, frontmatter, space resolution & link/image validation ────────

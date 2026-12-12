@@ -195,7 +195,10 @@ impl JiraiyaServer {
                        are uploaded (or updated when their SHA-256 changes) as attachments on \
                        their page and rewritten to Confluence `file` media nodes; relative `.md` \
                        links between pages in `input_dir` are rewritten to their Confluence page \
-                       URLs. Re-pushing an unchanged folder skips unchanged attachments and pages \
+                       URLs. An image is uploaded only if given by a relative path with an \
+                       image extension, naming a regular file (not a symbolic link) inside \
+                       `input_dir` of at most 25 MiB; any other fails the call, dry runs \
+                       included, before anything is uploaded or written. Re-pushing an unchanged folder skips unchanged attachments and pages \
                        without creating new versions. \
                        Updates check version conflicts against `manifest.json`/frontmatter \
                        (`ignore_version: true` overrides), open inline-comment anchors \

@@ -319,6 +319,12 @@ pub enum ConfluenceSubcommands {
     /// Confluence page URLs. `--dry-run` shows planned creates, attachment
     /// actions and unified JFM diffs without writing.
     ///
+    /// An image is uploaded under the rules of `--upload-images`: a relative
+    /// path, an image extension, a regular file (not a symbolic link) that is
+    /// inside `DIR` once resolved, of at most 25 MiB. An image that breaks one
+    /// fails the push, dry runs included, before anything is uploaded or
+    /// written.
+    ///
     /// Confluence Cloud only.
     Push(push::PushCommand),
     /// Lists child pages of a Confluence page or top-level pages in a space (mirrors the `confluence_children` MCP tool).

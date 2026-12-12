@@ -3423,6 +3423,9 @@ is sent as
   before uploading them, unless `--force`; their question before the write then
   says how many images were uploaded and will stay if the answer is no.
   Without the flag, local paths are sent as they are.
+- `confluence push` uploads the local images of a folder under the same rules,
+  without a flag: an image resolves against the directory of its Markdown file
+  and must stay inside the pushed directory.
 - Nothing is uploaded for a write that is refused for a reason known without
   the upload: a body that does not parse or validate, a document for another
   issue or page, a stale `version`, an anchor that is not on the page, a comment

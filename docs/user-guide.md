@@ -4521,6 +4521,16 @@ Both hand-authored folders and `confluence download` directories work:
   Relative `.md` links between pages in `DIR` (preserving `#fragment` anchors)
   are rewritten to their Confluence page URLs, including forward links to pages
   created later in the same push.
+- A page may be text someone else wrote, so `push` uploads an image under the
+  rules of [`--upload-images`](specs/jfm.md#embedding-attachments-by-name): a
+  path relative to the Markdown file, with an image extension (`png`, `jpg`,
+  `jpeg`, `gif`, `webp`, `svg`, `bmp`, `tif`, `tiff`, `ico`, `avif`, `heic`, in
+  any case), naming a regular file (not a symbolic link) that is still inside
+  `DIR` once resolved, of at most 25 MiB. The extension is checked by name, not
+  by content. An image that breaks a rule fails the whole push, dry runs
+  included, before anything is uploaded or written. A link to a file,
+  `[spec](spec.pdf)`, uploads nothing and is sent as written. To put another
+  kind of file or a larger one on a page, use `confluence attachment upload`.
 - `manifest.json` in `DIR` records each page's ID, path (`/`-separated),
   `parent_id`, `space_key`, `version` and attachment SHA-256 digests, preserving
   any `root` entry written by `confluence download`. Re-pushing an unchanged
