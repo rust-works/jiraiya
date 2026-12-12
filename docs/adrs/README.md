@@ -51,6 +51,9 @@ The ADRs were renumbered once, in [#893](https://github.com/rust-works/jiraiya/i
 Issues, pull requests, commit messages and releases from before that use the old numbers.
 omni-dev's own ADRs keep theirs. ADR-0000 did not change.
 
+A later ADR may take one of the old numbers again. In a reference from before the renumbering,
+the number still means the ADR shown here.
+
 | Old number | Now                     |
 |------------|-------------------------|
 | 0020       | [ADR-0001](adr-0001.md) |

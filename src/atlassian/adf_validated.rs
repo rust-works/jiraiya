@@ -12,7 +12,7 @@
 //! error rather than the opaque HTTP 500 from Confluence that motivates
 //! issue #714.
 //!
-//! See ADR-0004 for the wiring rationale and the per-`(parent, child)` hint
+//! See ADR-0005 for the wiring rationale and the per-`(parent, child)` hint
 //! table surfaced through [`AdfValidationError`]'s `Display` impl.
 
 use std::ops::Deref;
