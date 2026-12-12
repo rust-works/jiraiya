@@ -593,13 +593,37 @@ fn move_reads_of(content_type: Option<&str>) -> V2Reads {
 }
 
 /// A v2 read that was refused, as an OAuth login is for lack of a scope.
+#[derive(Clone)]
 struct RefusedRead {
     content_type: &'static str,
     collection: &'static str,
     /// What refused it: the status, or that the token's scopes do not cover it.
     cause: String,
-    /// Whether it says the token's scopes do not cover the read.
-    scope_mismatch: bool,
+    /// When the token's scopes do not cover the read, the explanation given.
+    scope_hint: Option<String>,
+}
+
+/// What one move has read, so that it asks nothing twice that would answer the
+/// same.
+#[derive(Default)]
+struct MoveMemo {
+    /// The reads the login's scopes refused, which a token keeps.
+    refused: Vec<RefusedRead>,
+    /// The keys of the spaces looked up, by space ID.
+    space_keys: HashMap<String, String>,
+}
+
+/// Fails as a repeat of the read of `collection` would, when `refused` says the
+/// login's scopes do not cover it.
+fn refuse_again(refused: &[RefusedRead], collection: &str) -> Result<()> {
+    match refused
+        .iter()
+        .find(|read| read.collection == collection)
+        .and_then(|read| read.scope_hint.clone())
+    {
+        Some(hint) => Err(AtlassianError::OAuthScopeMismatch(hint).into()),
+        None => Ok(()),
+    }
 }
 
 /// The reads for telling whether content whose restrictions are not found is in
@@ -657,6 +681,9 @@ struct MoveSource {
     content_type: Option<String>,
     /// The key of the space it is in, or why that could not be read.
     space_key: Result<String>,
+    /// The reads of it the login's scopes refused, when they left neither its
+    /// type nor its space read.
+    scope_unread: Vec<RefusedRead>,
 }
 
 /// Which of the two items a move names.
@@ -3410,6 +3437,10 @@ impl ConfluenceApi {
     /// scope still gets the title and parent from the other reads. Once the
     /// move has succeeded this does not fail: what cannot be read is named in
     /// [`MovedPage::warning`].
+    ///
+    /// A read the login's scopes refused is not asked again, and each space is
+    /// looked up once. When the scopes left the type of what moves unread,
+    /// nothing is read back but, after a refused page read, its ancestors.
     pub async fn move_page(
         &self,
         page_id: &str,
@@ -3425,10 +3456,14 @@ impl ConfluenceApi {
             path_segment("target page ID", target_id)?
         );
 
+        let mut memo = MoveMemo::default();
         let MoveSource {
             content_type,
             space_key: from_space,
-        } = self.check_move(page_id, target_id, cross_space).await?;
+            scope_unread,
+        } = self
+            .check_move(page_id, target_id, cross_space, &mut memo)
+            .await?;
 
         let response = self
             .client
@@ -3474,13 +3509,11 @@ impl ConfluenceApi {
         // It has moved, so a failure to read it back is not a failure of the
         // move. Its type says which endpoint serves it, and the type learned
         // before the move says which read to ask.
-        let mut refused = Vec::new();
+        if !scope_unread.is_empty() {
+            return Ok(self.moved_unread(page_id, &scope_unread).await);
+        }
         let after = self
-            .read_content_space_as(
-                page_id,
-                move_reads_of(content_type.as_deref()),
-                &mut refused,
-            )
+            .read_content_space_as(page_id, move_reads_of(content_type.as_deref()), &mut memo)
             .await;
         let content_type = after
             .as_ref()
@@ -3494,7 +3527,9 @@ impl ConfluenceApi {
         let space_key = after.and_then(|content| content.space_key());
         let (item, ancestors) = match container_collection(content_type.as_deref()) {
             Some(collection) => {
-                let item = self.fetch_moved_container(collection, page_id).await;
+                let item = self
+                    .fetch_moved_container(collection, page_id, &memo.refused)
+                    .await;
                 let ancestors: Result<Vec<String>> = self
                     .get_container_ancestors(collection, page_id)
                     .await
@@ -3505,7 +3540,7 @@ impl ConfluenceApi {
                 )
             }
             None => (
-                self.fetch_moved_page(page_id)
+                self.fetch_moved_page(page_id, &memo.refused)
                     .await
                     .map(|page| (page.title, page.parent_id)),
                 self.get_ancestor_ids(page_id).await,
@@ -3524,7 +3559,7 @@ impl ConfluenceApi {
             Some(format!(
                 "{moved} {page_id} was moved, but {left} could not be read: {} (see \
                  docs/oauth.md).",
-                self.lacked_move_scopes(&refused)
+                self.lacked_move_scopes(&memo.refused)
             ))
         } else {
             let unread: Vec<String> = [
@@ -3571,6 +3606,32 @@ impl ConfluenceApi {
         })
     }
 
+    /// What is reported of a move of content whose type and space the login's
+    /// scopes left unread. A move changes neither the scopes nor the type, so
+    /// the reads that found nothing are not asked again. After a refused page
+    /// read it may still be a page, whose ancestors need another scope, so
+    /// those alone are asked.
+    async fn moved_unread(&self, id: &str, refused: &[RefusedRead]) -> MovedPage {
+        let ancestors = if refused.iter().any(|read| read.collection == "pages") {
+            self.get_ancestor_ids(id).await.ok()
+        } else {
+            None
+        };
+        MovedPage {
+            id: id.to_string(),
+            title: None,
+            space_key: None,
+            previous_space_key: None,
+            parent_id: None,
+            ancestors,
+            warning: Some(format!(
+                "Content {id} was moved, but the space it left and where it is now could not be \
+                 read: {} (see docs/oauth.md).",
+                self.lacked_move_scopes(refused)
+            )),
+        }
+    }
+
     /// Reads what a move names, before moving it, and refuses what must not be
     /// sent: see [`Self::move_page`].
     async fn check_move(
@@ -3578,15 +3639,16 @@ impl ConfluenceApi {
         page_id: &str,
         target_id: &str,
         cross_space: CrossSpaceMove,
+        memo: &mut MoveMemo,
     ) -> Result<MoveSource> {
         match cross_space {
             // Refused, the move needs both spaces, and fails without them.
             CrossSpaceMove::Refuse(hint) => {
                 let (content_type, from_space) = self
-                    .read_before_move(page_id, MoveRole::Source, hint)
+                    .read_before_move(page_id, MoveRole::Source, hint, memo)
                     .await?;
                 let (_, to_space) = self
-                    .read_before_move(target_id, MoveRole::Target, hint)
+                    .read_before_move(target_id, MoveRole::Target, hint, memo)
                     .await?;
                 if from_space != to_space {
                     let noun = move_noun(content_type.as_deref());
@@ -3603,19 +3665,28 @@ impl ConfluenceApi {
                 Ok(MoveSource {
                     content_type,
                     space_key: Ok(from_space),
+                    scope_unread: Vec::new(),
                 })
             }
             // Allowed, the move needs only the space it leaves, to report the
             // change, and goes ahead without it. The reads still refuse what
             // Confluence would.
             CrossSpaceMove::Allow => {
-                let source = self.read_content_space(page_id).await;
+                let source = self.read_content_space_as(page_id, MOVE_READS, memo).await;
+                // Taken before the target's reads add to it.
+                let scope_unread = match &source {
+                    Err(error) if is_scope_mismatch(error) => memo.refused.clone(),
+                    _ => Vec::new(),
+                };
                 if let Ok(source) = &source {
                     ensure_movable(source, MoveRole::Source, page_id)?;
                 }
                 // The target is read only for this check, so a failure to
                 // read it leaves the answer to the move itself.
-                match self.read_content_space(target_id).await {
+                match self
+                    .read_content_space_as(target_id, MOVE_READS, memo)
+                    .await
+                {
                     Ok(target) => ensure_movable(&target, MoveRole::Target, target_id)?,
                     Err(error) => debug!(%error, "The target of the move was not checked"),
                 }
@@ -3623,10 +3694,12 @@ impl ConfluenceApi {
                     Ok(source) => MoveSource {
                         space_key: source.space_key(),
                         content_type: source.content_type,
+                        scope_unread,
                     },
                     Err(error) => MoveSource {
                         content_type: None,
                         space_key: Err(error),
+                        scope_unread,
                     },
                 })
             }
@@ -3642,6 +3715,7 @@ impl ConfluenceApi {
         id: &str,
         role: MoveRole,
         hint: Option<&str>,
+        memo: &mut MoveMemo,
     ) -> Result<(Option<String>, String)> {
         let name = match role {
             MoveRole::Source => "page or folder",
@@ -3650,7 +3724,8 @@ impl ConfluenceApi {
         let failed =
             |what: &str| format!("Failed to read the space of {what} {id}; nothing was moved");
         let unread = || failed(name);
-        let content = self.read_content_space(id).await.map_err(|error| {
+        let content = self.read_content_space_as(id, MOVE_READS, memo).await;
+        let content = content.map_err(|error| {
             match error.downcast_ref::<AtlassianError>() {
                 Some(AtlassianError::OAuthScopeMismatch(why)) => {
                     let hint = hint.map_or_else(String::new, |hint| {
@@ -3698,7 +3773,7 @@ impl ConfluenceApi {
         content_id: &str,
         reads: V2Reads,
     ) -> Option<(&'static str, ConfluenceV2ContentState)> {
-        self.read_v2_content_noting(content_id, reads, &mut Vec::new())
+        self.read_v2_content_noting(content_id, reads, &[], &mut Vec::new())
             .await
     }
 
@@ -3708,16 +3783,27 @@ impl ConfluenceApi {
     /// folder read refused for its scope is noted and ends the reads, as any
     /// other failure does: going on could find the space of content, and so
     /// send a move, that is refused without it.
+    ///
+    /// A read `known` to be refused for its scope is not sent, and is noted
+    /// and treated as if it had been.
     async fn read_v2_content_noting(
         &self,
         content_id: &str,
         reads: V2Reads,
+        known: &[RefusedRead],
         refused: &mut Vec<RefusedRead>,
     ) -> Option<(&'static str, ConfluenceV2ContentState)> {
         if content_id.is_empty() || !content_id.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
         for &(content_type, collection) in reads {
+            if let Some(read) = known.iter().find(|read| read.collection == collection) {
+                refused.push(read.clone());
+                if needs_opt_in_scope(content_type) {
+                    continue;
+                }
+                return None;
+            }
             let url = self.container_url(collection, content_id).ok()?;
             let response = match self.client.get_json(&url).await {
                 Ok(response) => response,
@@ -3728,7 +3814,7 @@ impl ConfluenceApi {
                             content_type,
                             collection,
                             cause: "HTTP 401, scope does not match".to_string(),
-                            scope_mismatch: true,
+                            scope_hint: Some(error.to_string()),
                         });
                         if needs_opt_in_scope(content_type) {
                             continue;
@@ -3755,7 +3841,7 @@ impl ConfluenceApi {
                         content_type,
                         collection,
                         cause: format!("HTTP {status}"),
-                        scope_mismatch: false,
+                        scope_hint: None,
                     });
                 }
                 status => {
@@ -3796,24 +3882,33 @@ impl ConfluenceApi {
     /// types and the scopes, and otherwise the failure of the v1 read with the
     /// refusals said.
     async fn read_content_space(&self, content_id: &str) -> Result<ConfluenceContentSpaceResponse> {
-        self.read_content_space_as(content_id, MOVE_READS, &mut Vec::new())
+        self.read_content_space_as(content_id, MOVE_READS, &mut MoveMemo::default())
             .await
     }
 
-    /// [`Self::read_content_space`], asking only the v2 `reads`, and noting in
-    /// `refused` those of them that were refused.
+    /// [`Self::read_content_space`], asking only the v2 `reads`, as part of
+    /// the move `memo` is of.
     async fn read_content_space_as(
         &self,
         content_id: &str,
         reads: V2Reads,
-        refused: &mut Vec<RefusedRead>,
+        memo: &mut MoveMemo,
     ) -> Result<ConfluenceContentSpaceResponse> {
-        let mut type_known = false;
-        if let Some((content_type, state)) = self
-            .read_v2_content_noting(content_id, reads, refused)
-            .await
-        {
-            match self.resolve_space_key(&state.space_id).await {
+        let mut refused = Vec::new();
+        let found = self
+            .read_v2_content_noting(content_id, reads, &memo.refused, &mut refused)
+            .await;
+        for read in &refused {
+            let new = !memo
+                .refused
+                .iter()
+                .any(|known| known.collection == read.collection);
+            if new && read.scope_hint.is_some() {
+                memo.refused.push(read.clone());
+            }
+        }
+        if let Some((content_type, state)) = found {
+            match self.space_key_in_move(&state.space_id, memo).await {
                 Ok(key) => {
                     return Ok(ConfluenceContentSpaceResponse {
                         content_type: Some(content_type.to_string()),
@@ -3825,28 +3920,34 @@ impl ConfluenceApi {
                 Err(error) => {
                     debug!(%error, "The space of the v2 content could not be read");
                     // What it is is known, so no refused read is to blame.
-                    type_known = true;
+                    refused.clear();
                 }
             }
         }
         match self.read_v1_content(content_id).await {
             // Not found, gone or refused, as the v1 read is for what it is
             // not asked: it does not say what the content is.
-            Err(error)
-                if !type_known
-                    && !refused.is_empty()
-                    && (is_gone(&error) || is_refusal(&error)) =>
-            {
-                Err(self.unread_content_error(content_id, reads, refused, error))
+            Err(error) if !refused.is_empty() && (is_gone(&error) || is_refusal(&error)) => {
+                Err(self.unread_content_error(content_id, reads, &refused, error))
             }
             content => content,
         }
     }
 
+    /// The key of space `space_id`, looked up once in a move.
+    async fn space_key_in_move(&self, space_id: &str, memo: &mut MoveMemo) -> Result<String> {
+        if let Some(key) = memo.space_keys.get(space_id) {
+            return Ok(key.clone());
+        }
+        let key = self.resolve_space_key(space_id).await?;
+        memo.space_keys.insert(space_id.to_string(), key.clone());
+        Ok(key)
+    }
+
     /// The scopes this OAuth login lacks for the reads in `refused`, as said
     /// after a move.
     fn lacked_move_scopes(&self, refused: &[RefusedRead]) -> String {
-        let scoped = refused.iter().filter(|read| read.scope_mismatch);
+        let scoped = refused.iter().filter(|read| read.scope_hint.is_some());
         let scopes: Vec<String> = scoped
             .clone()
             .flat_map(|read| self.lacked_read_scopes(read.collection))
@@ -3931,7 +4032,7 @@ impl ConfluenceApi {
         for read in refused {
             let what = described(read.content_type);
             // Credentials other than an OAuth login's grant no scopes to lack.
-            let lacked = if read.scope_mismatch || !self.client.oauth_granted().is_empty() {
+            let lacked = if read.scope_hint.is_some() || !self.client.oauth_granted().is_empty() {
                 self.lacked_read_scopes(read.collection)
             } else {
                 Vec::new()
@@ -4562,7 +4663,12 @@ impl ConfluenceApi {
     }
 
     /// Fetches a page's metadata after a move.
-    async fn fetch_moved_page(&self, id: &str) -> Result<ConfluencePageResponse> {
+    async fn fetch_moved_page(
+        &self,
+        id: &str,
+        refused: &[RefusedRead],
+    ) -> Result<ConfluencePageResponse> {
+        refuse_again(refused, "pages").context("Failed to fetch the moved Confluence page")?;
         let response = self
             .client
             .get_json(&self.page_url(id)?)
@@ -4583,7 +4689,10 @@ impl ConfluenceApi {
         &self,
         collection: &str,
         content_id: &str,
+        refused: &[RefusedRead],
     ) -> Result<(String, Option<String>)> {
+        refuse_again(refused, collection)
+            .context("Failed to fetch the moved Confluence content")?;
         let response = self
             .client
             .get_json(&self.container_url(collection, content_id)?)
@@ -26647,7 +26756,7 @@ mod oauth_container_tests {
     }
 
     /// A move of whiteboard 123 under 9, whose v2 read is refused. The v1
-    /// read answers `content`.
+    /// read answers `content`. The refused read is asked once.
     async fn moved_whiteboard(content: serde_json::Value) -> MovedPage {
         let (site, api) = site().await;
         get(&site, "/wiki/rest/api/content/123", json(content)).await;
@@ -26668,9 +26777,12 @@ mod oauth_container_tests {
             ]})),
         )
         .await;
-        api.move_page("123", "9", MovePosition::Append, CrossSpaceMove::Allow)
+        let moved = api
+            .move_page("123", "9", MovePosition::Append, CrossSpaceMove::Allow)
             .await
-            .unwrap()
+            .unwrap();
+        assert_eq!(requests(&site, "/wiki/api/v2/whiteboards/123").await, 1);
+        moved
     }
 
     #[tokio::test]
@@ -26761,6 +26873,22 @@ mod oauth_container_tests {
             .filter(|request| request.method == wiremock::http::Method::GET)
             .filter(|request| request.url.path() == wanted)
             .count()
+    }
+
+    /// The method and path of each request the site was sent, in turn.
+    async fn sent(site: &OAuthSite) -> Vec<String> {
+        let gateway = gateway_path("confluence", "");
+        site.server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|request| {
+                let path = request.url.path();
+                let path = path.strip_prefix(&gateway).unwrap_or(path);
+                format!("{} {path}", request.method)
+            })
+            .collect()
     }
 
     /// Whether the site was sent a `PUT`, as a move is.
@@ -27330,13 +27458,19 @@ mod oauth_container_tests {
             json(serde_json::json!({"pageId": "123"})),
         )
         .await;
+        // The ancestors need another scope, which the login has.
+        get(
+            &site,
+            "/wiki/api/v2/pages/123/ancestors",
+            json(serde_json::json!({"results": [{"id": "9", "type": "page"}]})),
+        )
+        .await;
 
         let result = api
             .move_page("123", "9", MovePosition::Append, CrossSpaceMove::Allow)
             .await
             .unwrap();
 
-        assert!(moved(&site).await);
         assert_eq!(
             result.warning.as_deref(),
             Some(
@@ -27345,6 +27479,149 @@ mod oauth_container_tests {
                  (see docs/oauth.md)."
             )
         );
+        assert_eq!(result.ancestors, Some(vec!["9".to_string()]));
+        // The refused page read is sent once, for the target neither.
+        assert_eq!(
+            sent(&site).await,
+            [
+                "GET /wiki/api/v2/pages/123",
+                "GET /wiki/rest/api/content/123",
+                "GET /wiki/rest/api/content/9",
+                "PUT /wiki/rest/api/content/123/move/append/9",
+                "GET /wiki/api/v2/pages/123/ancestors",
+            ]
+        );
+    }
+
+    /// An allowed move whose space read was refused for scope sends nothing it
+    /// was refused again, and reads nothing back (rust-works/jiraiya#888).
+    #[tokio::test]
+    async fn an_allowed_move_refused_the_space_read_asks_nothing_twice() {
+        let (site, api) = site().await;
+        refuse(&site, &DEFAULT_LOGIN).await;
+        get(&site, "/wiki/rest/api/content/123", gone()).await;
+        mount(
+            &site,
+            "PUT",
+            "/wiki/rest/api/content/123/move/append/9",
+            json(serde_json::json!({"pageId": "123"})),
+        )
+        .await;
+
+        let result = api
+            .move_page("123", "9", MovePosition::Append, CrossSpaceMove::Allow)
+            .await
+            .unwrap();
+
+        assert_eq!(result.ancestors, None);
+        assert_eq!(
+            sent(&site).await,
+            [
+                "GET /wiki/api/v2/pages/123",
+                "GET /wiki/api/v2/folders/123",
+                "GET /wiki/api/v2/whiteboards/123",
+                "GET /wiki/api/v2/databases/123",
+                "GET /wiki/api/v2/embeds/123",
+                "GET /wiki/rest/api/content/123",
+                // The target, without the reads the login's scopes refused.
+                "GET /wiki/api/v2/pages/9",
+                "GET /wiki/api/v2/folders/9",
+                "GET /wiki/rest/api/content/9",
+                "PUT /wiki/rest/api/content/123/move/append/9",
+            ]
+        );
+    }
+
+    /// Were the v1 read to answer after a refused page read, the moved page
+    /// would not be asked for again, and the warning still says why.
+    #[tokio::test]
+    async fn a_refused_page_read_is_not_repeated_to_read_the_page_back() {
+        let (site, api) = site().await;
+        refuse(&site, &["pages"]).await;
+        get(
+            &site,
+            "/wiki/rest/api/content/123",
+            json(serde_json::json!({
+                "type": "page", "status": "current", "space": {"key": "ENG"},
+            })),
+        )
+        .await;
+        mount(
+            &site,
+            "PUT",
+            "/wiki/rest/api/content/123/move/append/9",
+            json(serde_json::json!({"pageId": "123"})),
+        )
+        .await;
+
+        let result = api
+            .move_page("123", "9", MovePosition::Append, CrossSpaceMove::Allow)
+            .await
+            .unwrap();
+
+        assert_eq!(requests(&site, "/wiki/api/v2/pages/123").await, 1);
+        assert_eq!(result.space_key.as_deref(), Some("ENG"));
+        let warning = result.warning.unwrap();
+        assert!(
+            warning.contains("Failed to fetch the moved Confluence page: Atlassian refused"),
+            "{warning}"
+        );
+        assert!(warning.contains("read:page:confluence"), "{warning}");
+    }
+
+    /// With an API token a space is looked up once in a move
+    /// (rust-works/jiraiya#888).
+    #[tokio::test]
+    async fn an_api_token_move_looks_up_each_space_once() {
+        let page = |space: &str| {
+            json(serde_json::json!({
+                "id": "123", "title": "Plans", "status": "current", "spaceId": space,
+                "parentId": "9",
+            }))
+        };
+        let space = |id: &str, key: &str| json(serde_json::json!({"id": id, "key": key}));
+        for (target_space, cross_space, spaces) in [
+            ("98", CrossSpaceMove::Refuse(None), &["98"][..]),
+            ("98", CrossSpaceMove::Allow, &["98"][..]),
+            ("99", CrossSpaceMove::Allow, &["98", "99"][..]),
+        ] {
+            let (server, api) = token_site(&[
+                ("/wiki/api/v2/pages/123", page("98")),
+                ("/wiki/api/v2/pages/9", page(target_space)),
+                ("/wiki/api/v2/spaces/98", space("98", "ENG")),
+                ("/wiki/api/v2/spaces/99", space("99", "OPS")),
+                (
+                    "/wiki/api/v2/pages/123/ancestors",
+                    json(serde_json::json!({"results": [{"id": "9", "type": "page"}]})),
+                ),
+            ])
+            .await;
+            Mock::given(method("PUT"))
+                .respond_with(json(serde_json::json!({"pageId": "123"})))
+                .mount(&server)
+                .await;
+
+            let moved = api
+                .move_page("123", "9", MovePosition::Append, cross_space)
+                .await
+                .unwrap();
+
+            assert_eq!(moved.space_key.as_deref(), Some("ENG"));
+            assert_eq!(moved.warning, None);
+            let mut expected = vec!["/wiki/api/v2/pages/123", "/wiki/api/v2/spaces/98"];
+            expected.push("/wiki/api/v2/pages/9");
+            if spaces.len() > 1 {
+                expected.push("/wiki/api/v2/spaces/99");
+            }
+            expected.extend([
+                "/wiki/rest/api/content/123/move/append/9",
+                // Its type and space, then its title and parent.
+                "/wiki/api/v2/pages/123",
+                "/wiki/api/v2/pages/123",
+                "/wiki/api/v2/pages/123/ancestors",
+            ]);
+            assert_eq!(paths(&server).await, expected, "{cross_space:?}");
+        }
     }
 
     /// A login that records the page scope, and is refused all the same, is not
