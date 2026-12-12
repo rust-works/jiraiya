@@ -32,7 +32,7 @@ use serde::Serialize;
 
 use crate::atlassian::attrs::{format_kv, parse_attrs, Attrs};
 use crate::atlassian::client::AtlassianClient;
-use crate::atlassian::confluence_api::ConfluenceApi;
+use crate::atlassian::confluence_api::{storable_attachment_name, ConfluenceApi};
 use crate::atlassian::confluence_types::ConfluenceAttachment;
 use crate::atlassian::fence::{classify_lines, FenceLine};
 use crate::atlassian::jira_types::JiraAttachment;
@@ -368,6 +368,21 @@ pub trait AttachmentStore: Sync {
     fn collection(&self) -> String {
         String::new()
     }
+    /// Fails if [`Self::upload`] would refuse one of `files` for its name,
+    /// given the `attachments` of the container. Each file is the image target
+    /// the body names it by, and its file name. Asked of all of them before
+    /// any is uploaded.
+    ///
+    /// # Errors
+    ///
+    /// For a name the container cannot take. The default takes every name.
+    fn check_upload_names(
+        &self,
+        _files: &[(&str, &str)],
+        _attachments: &[EmbedAttachment],
+    ) -> Result<()> {
+        Ok(())
+    }
     /// Lists every attachment of the container.
     fn list(&self) -> impl Future<Output = Result<Vec<EmbedAttachment>>> + Send;
     /// Uploads `files` as new attachments, returned in the order of `files`.
@@ -467,6 +482,45 @@ impl AttachmentStore for ConfluenceAttachmentStore<'_> {
         confluence_collection(self.page_id)
     }
 
+    /// As [`ConfluenceApi::upload_attachment`] does: a name Confluence would
+    /// store as given, which neither an attachment of the page nor another of
+    /// the files has in any case.
+    fn check_upload_names(
+        &self,
+        files: &[(&str, &str)],
+        attachments: &[EmbedAttachment],
+    ) -> Result<()> {
+        let page = self.container();
+        let mut targets: HashMap<String, &str> = HashMap::new();
+        for &(target, filename) in files {
+            let name = storable_attachment_name(filename).with_context(|| {
+                format!("Cannot upload the image `{target}` to {page}. Nothing was uploaded")
+            })?;
+            let wanted = name.to_lowercase();
+            if let Some(other) = attachments
+                .iter()
+                .find(|a| a.filename.to_lowercase() == wanted)
+            {
+                bail!(
+                    "Cannot upload the image `{target}` to {page}: attachment {id} is already \
+                     named {title:?}. Confluence matches names without regard to case and does \
+                     not keep both: embed that one as `{ATTACHMENT_SCHEME}{id}`, update it to \
+                     give it a new version, or rename the file. Nothing was uploaded.",
+                    id = other.id,
+                    title = other.filename
+                );
+            }
+            if let Some(first) = targets.insert(wanted, target) {
+                bail!(
+                    "Cannot upload both `{first}` and `{target}` to {page}: Confluence keeps one \
+                     attachment of a name, without regard to case. Rename one of the two files. \
+                     Nothing was uploaded."
+                );
+            }
+        }
+        Ok(())
+    }
+
     async fn list(&self) -> Result<Vec<EmbedAttachment>> {
         // A limit of 0 lists every attachment.
         let listed = self.api.list_attachments(self.page_id, None, 0).await?;
@@ -480,10 +534,27 @@ impl AttachmentStore for ConfluenceAttachmentStore<'_> {
     async fn upload(&self, files: &[PathBuf]) -> Result<Vec<EmbedAttachment>> {
         let mut created = Vec::with_capacity(files.len());
         for file in files {
-            let attachment = self
+            let attachment = match self
                 .api
                 .upload_attachment(self.page_id, file, None, None, true)
-                .await?;
+                .await
+            {
+                Ok(attachment) => attachment,
+                Err(error) if created.is_empty() => return Err(error),
+                // The files before this one are on the page, and the caller
+                // gets none of them back to report.
+                Err(error) => {
+                    return Err(error.context(format!(
+                        "Uploading {} failed. {} of {} image(s) had already been uploaded to {} \
+                         and stay there: {}",
+                        file.file_name().unwrap_or_default().to_string_lossy(),
+                        created.len(),
+                        files.len(),
+                        self.container(),
+                        names_and_ids(&created)
+                    )))
+                }
+            };
             created.push(confluence_embed_attachment(attachment, self.page_id));
         }
         Ok(created)
@@ -505,6 +576,15 @@ impl AttachmentStore for ConfluenceAttachmentStore<'_> {
                 )
             })
     }
+}
+
+/// `name (id …)` for each of `attachments`, to say which files were uploaded.
+fn names_and_ids(attachments: &[EmbedAttachment]) -> String {
+    let named: Vec<String> = attachments
+        .iter()
+        .map(|a| format!("{} (id {})", a.filename, a.id))
+        .collect();
+    named.join(", ")
 }
 
 // ── Resolving attachments ───────────────────────────────────────────
@@ -962,14 +1042,18 @@ async fn upload_local_images<S: AttachmentStore>(
 
     // Each file once; a later reference to it reuses the first upload.
     let mut files: Vec<PathBuf> = Vec::new();
-    for (_, local) in &pending {
+    let mut names: Vec<(&str, &str)> = Vec::new();
+    for (index, local) in &pending {
         if !files.contains(&local.path) {
             files.push(local.path.clone());
+            names.push((images[*index].target, &local.filename));
         }
     }
     if files.is_empty() {
         return Ok(resolved);
     }
+    // One file refused after others were uploaded would leave those behind.
+    store.check_upload_names(&names, attachments)?;
     if let Some(listed) = preflight {
         for (index, local) in pending {
             let number = files.iter().position(|path| *path == local.path);
@@ -1010,14 +1094,10 @@ async fn upload_local_images<S: AttachmentStore>(
     let created = store.upload(&files).await?;
     // Said at once: the files stay uploaded whatever fails from here on.
     if !created.is_empty() {
-        let names: Vec<String> = created
-            .iter()
-            .map(|a| format!("{} (id {})", a.filename, a.id))
-            .collect();
         warnings::note(format!(
             "Uploaded {} image(s) to {container}: {}",
-            names.len(),
-            names.join(", ")
+            created.len(),
+            names_and_ids(&created)
         ));
     }
     if created.len() != files.len() {
@@ -2298,5 +2378,169 @@ mod tests {
             ..attachment
         };
         assert_eq!(confluence_jfm(&without_file_id, "99"), None);
+    }
+
+    /// A page holding `attachments`, which takes any upload as `att2`,
+    /// `new.png`.
+    async fn confluence_page(attachments: serde_json::Value) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/12345/attachments"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": attachments})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/wiki/rest/api/content/12345/child/attachment"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": [{
+                    "id": "att2",
+                    "title": "new.png",
+                    "extensions": {"mediaType": "image/png", "fileSize": 3, "fileId": "f-2"},
+                    "container": {"id": "12345"}
+                }]
+            })))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// Embeds `body`, beside the 3-byte `files`, on the page `server` holds,
+    /// and returns the error, having checked that nothing was asked or sent.
+    async fn refused_for_a_name(server: &MockServer, files: &[&str], body: &str) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        for file in files {
+            let file = dir.path().join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, b"png").unwrap();
+        }
+        let body_path = dir.path().join("body.md");
+        let asked = std::sync::atomic::AtomicBool::new(false);
+        let approve = |_: &str, _: &[PathBuf]| {
+            asked.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(true)
+        };
+
+        let api = confluence_api(server);
+        let store = ConfluenceAttachmentStore::new(&api, "12345");
+        let err = embed_body(
+            &store,
+            body.to_string(),
+            Some(&body_path),
+            true,
+            false,
+            Some(&approve),
+            |_| async { Ok(()) },
+        )
+        .await
+        .unwrap_err();
+
+        assert!(!asked.load(std::sync::atomic::Ordering::SeqCst), "{err:#}");
+        let requests = server.received_requests().await.unwrap();
+        assert!(
+            requests
+                .iter()
+                .all(|r| r.method == wiremock::http::Method::GET),
+            "{err:#}"
+        );
+        format!("{err:#}")
+    }
+
+    /// Issue #891: an upload is refused for a name the page has, so it is
+    /// found before the other files are uploaded.
+    #[tokio::test]
+    async fn confluence_refuses_a_name_the_page_has_before_uploading() {
+        let server = confluence_page(serde_json::json!([
+            {"id": "att1", "title": "Shot.png", "fileSize": 9, "fileId": "f-1"}
+        ]))
+        .await;
+        let err = refused_for_a_name(
+            &server,
+            &["new.png", "shot.png"],
+            "![n](new.png)\n\n![s](shot.png)\n",
+        )
+        .await;
+        assert!(err.contains("`shot.png`"), "{err}");
+        assert!(err.contains("att1 is already named \"Shot.png\""), "{err}");
+        assert!(err.ends_with("Nothing was uploaded."), "{err}");
+    }
+
+    #[tokio::test]
+    async fn confluence_refuses_two_files_of_one_name_before_uploading() {
+        let server = confluence_page(serde_json::json!([])).await;
+        let err = refused_for_a_name(
+            &server,
+            &["a/shot.png", "b/Shot.png"],
+            "![a](a/shot.png)\n\n![b](b/Shot.png)\n",
+        )
+        .await;
+        assert!(err.contains("`a/shot.png` and `b/Shot.png`"), "{err}");
+        assert!(err.ends_with("Nothing was uploaded."), "{err}");
+    }
+
+    /// A backslash is part of a Unix file name, and Confluence takes it for
+    /// a path separator.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn confluence_refuses_a_name_it_cannot_store_before_uploading() {
+        let server = confluence_page(serde_json::json!([])).await;
+        let err = refused_for_a_name(
+            &server,
+            &["new.png", "c\\d.png"],
+            "![n](new.png)\n\n![s](c\\d.png)\n",
+        )
+        .await;
+        assert!(err.contains("Invalid attachment filename"), "{err}");
+        assert!(err.contains("Nothing was uploaded"), "{err}");
+    }
+
+    /// Jira keeps every attachment of a name, so none is refused for it.
+    #[tokio::test]
+    async fn jira_takes_a_name_the_issue_has() {
+        let server = MockServer::start().await;
+        mount_attachments(
+            &server,
+            serde_json::json!([{"id": "1", "filename": "x.png", "size": 9,
+                "mimeType": "image/png", "content": "https://x/1"}]),
+        )
+        .await;
+        mount_upload_of_x(&server).await;
+        mount_media_redirect(&server, "300", MEDIA_ID).await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("x.png"), b"png").unwrap();
+        let client = client(&server);
+        let store = JiraAttachmentStore::new(&client, "PROJ-1");
+        let outcome = embed_images(&store, "![x](x.png)\n", with_upload(dir.path(), false))
+            .await
+            .unwrap();
+        assert_eq!(outcome.uploaded.len(), 1);
+    }
+
+    /// A later file of a Confluence upload can fail after earlier ones are on
+    /// the page, so the error names those and does not say otherwise.
+    #[tokio::test]
+    async fn a_failed_confluence_upload_names_the_files_it_left() {
+        let server = confluence_page(serde_json::json!([
+            {"id": "att1", "title": "b.png", "fileSize": 9, "fileId": "f-1"}
+        ]))
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let files = [dir.path().join("new.png"), dir.path().join("b.png")];
+        for file in &files {
+            std::fs::write(file, b"png").unwrap();
+        }
+        let api = confluence_api(&server);
+        let store = ConfluenceAttachmentStore::new(&api, "12345");
+
+        let err = format!("{:#}", store.upload(&files).await.unwrap_err());
+        assert!(err.contains("new.png (id att2)"), "{err}");
+        assert!(err.contains("already named \"b.png\""), "{err}");
+        assert!(!err.contains("Nothing was uploaded"), "{err}");
+
+        // With nothing uploaded before it, there is nothing to name.
+        let err = format!("{:#}", store.upload(&files[1..]).await.unwrap_err());
+        assert!(!err.contains("new.png"), "{err}");
     }
 }

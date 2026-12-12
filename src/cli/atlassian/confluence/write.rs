@@ -2710,6 +2710,36 @@ mod tests {
         }
     }
 
+    /// The error of an upload that fails part way names the files it left on
+    /// the page.
+    #[tokio::test]
+    async fn a_failed_upload_names_the_files_it_left_on_the_page() {
+        let server = image_upload::confluence().await;
+        image_upload::refuse_upload_of(&server, "b.png").await;
+        let content = format!("{FRONTMATTER}![s](shot.png)\n\n![b](b.png)\n");
+        let (dir, file) = body_file(&content.replace("INSTANCE", &server.uri()));
+        std::fs::write(dir.path().join("b.png"), b"png").unwrap();
+        let mut cmd = command(std::path::Path::new(&file));
+        cmd.upload_images = true;
+        cmd.force = true;
+
+        let result = Box::pin(cmd.dispatch_asking(
+            ConfluenceContentType::Page,
+            || {
+                let client = AtlassianClient::new(&server.uri(), "user@test.com", "token")?;
+                Ok((client, server.uri()))
+            },
+            &|_, _| Ok(true),
+            |_| Ok(true),
+        ))
+        .await;
+
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(err.contains("shot.png (id att1)"), "{err}");
+        assert!(err.contains("refused by the site"), "{err}");
+        assert_eq!(writes(&server).await.len(), 2);
+    }
+
     #[tokio::test]
     async fn a_body_without_frontmatter_uploads_nothing() {
         assert_refused_before_uploading("![s](shot.png)\n", "frontmatter").await;
