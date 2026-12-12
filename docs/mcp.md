@@ -1295,7 +1295,9 @@ page, and with `upload_images: true` upload and embed images given by a local
 path, relative to the `body_path`/`content_path` file. Only an image file
 inside that file's directory is uploaded: an absolute path, a symbolic link or
 a path leading out of it is refused, so an inline `body` or `content` embeds no
-local image. See "Embedding attachments by name" in the JFM specification.
+local image. Nothing is uploaded for a write that is refused for a reason known
+without the upload, and what is uploaded is listed under [`notes`](#notes). See
+"Embedding attachments by name" in the JFM specification.
 
 Attachment uploads (`jira_attachment_upload`, `confluence_attachment_upload`,
 `confluence_attachment_update`) always read from disk. Their `file_paths` and
@@ -2095,6 +2097,21 @@ it for an issue with no description. A description given as a field is compared
 the same way, in `jira_write`'s `fields` and in `jira_edit`'s; `jira_edit`
 lists one it leaves out under `unchanged_fields`, and answers with an empty
 `updated_fields` when there was nothing else to send, on a dry run too.
+
+### Notes
+
+What a call did that you should know of, but that is no problem, comes back
+under `notes`, not [`warnings`](#warnings): the images a JFM body's
+`upload_images` uploaded to the issue or page. They are one more text content
+block, after any `warnings` block:
+
+```yaml
+notes:
+- "Uploaded 1 image(s) to PROJ-1: shot.png (id 10001)"
+```
+
+A call that fails after an upload carries the block too, after its error text,
+since the attachments stay.
 
 ### Response size cap
 

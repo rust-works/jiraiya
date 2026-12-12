@@ -1818,3 +1818,126 @@ fn only_the_cli_and_the_mcp_server_install_without_dev_tools() -> Result<()> {
     );
     Ok(())
 }
+
+/// Issues #889 and #891, on the binary: a successful upload prints a note and
+/// no warning, declining the write is warned that the upload stays, and a
+/// refused write uploads nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn jira_write_upload_images_reports_a_note_and_checks_before_uploading() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let issue = "/rest/api/3/issue/PROJ-1";
+    let ok = |body: serde_json::Value| ResponseTemplate::new(200).set_body_json(body);
+    Mock::given(method("GET"))
+        .and(path(issue))
+        .and(query_param("fields", "attachment"))
+        .respond_with(ok(serde_json::json!({"fields": {"attachment": []}})))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(issue))
+        .respond_with(ok(
+            serde_json::json!({"key": "PROJ-1", "fields": {"summary": "T"}}),
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rest/api/3/issue/PROJ-1/attachments"))
+        .respond_with(ok(serde_json::json!([{
+            "id": "300", "filename": "shot.png", "mimeType": "image/png",
+            "size": 3, "content": "https://x/300"
+        }])))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/rest/api/3/attachment/content/300"))
+        .respond_with(ResponseTemplate::new(303).insert_header(
+            "Location",
+            "https://api.media.atlassian.com/file/0f6c2a1e-1111-2222-3333-444455556666/binary",
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path(issue))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&server)
+        .await;
+
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("shot.png"), b"png").unwrap();
+    let body = dir.path().join("body.md");
+    let document =
+        "---\ntype: jira\ninstance: ''\nkey: PROJ-1\nsummary: T\n---\n\n![s](shot.png)\n";
+
+    // Runs the write of `content`, answering with `input`; returns whether it
+    // succeeded, stdout, stderr and the requests that changed the site.
+    let run = |content: &'static str, flags: &'static [&'static str], input: &'static str| {
+        fs::write(&body, content).unwrap();
+        let mut command = jiraiya_unlogged();
+        command
+            .env("ATLASSIAN_INSTANCE_URL", server.uri())
+            .env("ATLASSIAN_EMAIL", "user@test.com")
+            .env("ATLASSIAN_API_TOKEN", "token")
+            .args(["jira", "write", "PROJ-1"])
+            .arg(&body)
+            .arg("--upload-images")
+            .args(flags)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let server = &server;
+        async move {
+            let before = server.received_requests().await.unwrap().len();
+            let output = tokio::task::spawn_blocking(move || {
+                let mut child = command.spawn().expect("failed to run binary");
+                // A run that asks nothing may exit before this is written.
+                let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+                child.wait_with_output().expect("failed to run binary")
+            })
+            .await
+            .unwrap();
+            let writes: Vec<String> = server.received_requests().await.unwrap()[before..]
+                .iter()
+                .filter(|r| r.method != wiremock::http::Method::GET)
+                .map(|r| r.method.to_string())
+                .collect();
+            (
+                output.status.success(),
+                String::from_utf8_lossy(&output.stdout).into_owned(),
+                String::from_utf8_lossy(&output.stderr).into_owned(),
+                writes,
+            )
+        }
+    };
+
+    let (succeeded, _, stderr, writes) = run(document, &["--force"], "").await;
+    assert!(succeeded, "{stderr}");
+    assert_eq!(writes, ["POST", "PUT"], "{stderr}");
+    assert!(
+        stderr.contains("note: Uploaded 1 image(s) to PROJ-1: shot.png (id 300)"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("warning:"), "{stderr}");
+
+    // Yes to the upload, no to the write.
+    let (succeeded, stdout, stderr, writes) = run(document, &[], "y\nn\n").await;
+    assert!(succeeded, "{stderr}");
+    assert_eq!(writes, ["POST"], "{stdout}{stderr}");
+    assert!(
+        stdout.contains(
+            "1 image(s) were already uploaded to PROJ-1 and will stay there if you answer no."
+        ),
+        "{stdout}"
+    );
+
+    // No frontmatter: refused before the upload is asked about.
+    let (succeeded, stdout, stderr, writes) = run("![s](shot.png)\n", &[], "y\ny\n").await;
+    assert!(!succeeded);
+    assert!(stderr.contains("frontmatter"), "{stderr}");
+    assert!(!stdout.contains("Upload them?"), "{stdout}");
+    assert!(writes.is_empty(), "{writes:?}");
+}

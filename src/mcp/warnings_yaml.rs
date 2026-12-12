@@ -6,6 +6,9 @@
 //! dry-run preview, carries its own warnings inside that document instead
 //! ([`prepend_warnings_key`]), so the result still parses as one YAML document
 //! (issue #340).
+//!
+//! The notes of what a call did ([`crate::atlassian::warnings::note`]) are a
+//! block of the same shape under `notes:` ([`notes_block`]).
 
 /// The most warnings a result lists; a last entry counts the rest.
 const MAX_WARNINGS: usize = 50;
@@ -14,6 +17,16 @@ const MAX_WARNINGS: usize = 50;
 /// [`MAX_WARNINGS`] of them. Each is a double-quoted YAML string.
 pub(super) fn warnings_block(warnings: &[String]) -> String {
     listed(warnings, MAX_WARNINGS)
+}
+
+/// `notes` as a YAML document with one key, `notes`, listing each as a
+/// double-quoted YAML string.
+pub(super) fn notes_block(notes: &[String]) -> String {
+    let mut block = String::from("notes:\n");
+    for note in notes {
+        block.push_str(&format!("- {}\n", yaml_quoted(note)));
+    }
+    block
 }
 
 /// Adds `warnings` to `yaml`, a YAML mapping without a `warnings` key, as a
@@ -118,6 +131,14 @@ mod tests {
         assert_eq!(parsed["warnings"][0].as_str(), Some(odd), "{block}");
         assert_eq!(parsed["warnings"][1].as_str(), Some("plain"), "{block}");
         assert_eq!(block.lines().count(), 3, "{block}");
+    }
+
+    #[test]
+    fn notes_are_listed_under_their_own_key() {
+        let parsed: serde_norway::Value =
+            serde_norway::from_str(&notes_block(&["a \"b\"\nc".to_string()])).unwrap();
+        assert_eq!(parsed["notes"][0].as_str(), Some("a \"b\"\nc"));
+        assert!(parsed.get("warnings").is_none());
     }
 
     #[test]

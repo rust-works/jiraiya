@@ -7,6 +7,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocument};
+use crate::atlassian::api::AtlassianApi;
 use crate::atlassian::comment_body::{check_comment_body, render_comment_body_jfm};
 use crate::atlassian::confluence_api::{ConfluenceApi, OnReplies, BLOG_FLAG_CLI};
 use crate::atlassian::confluence_links::{check_body, LinkWrite};
@@ -245,6 +246,7 @@ impl AddCommand {
             },
             Some(&self.id),
             self.upload_images,
+            CommentTarget::Footer(content_type, &self.id),
         )
         .await?;
         let api = api_or_new(api)?;
@@ -305,6 +307,12 @@ impl AddInlineCommand {
             },
             Some(&self.id),
             self.upload_images,
+            CommentTarget::Inline {
+                content_type,
+                id: &self.id,
+                anchor_text: &self.anchor_text,
+                match_index: self.match_index,
+            },
         )
         .await?;
         let api = api_or_new(api)?;
@@ -677,6 +685,11 @@ impl EditCommand {
             },
             self.page_id.as_deref(),
             self.upload_images,
+            CommentTarget::Existing {
+                comment_id: &self.comment_id,
+                kind: self.kind.into(),
+                expected_version: self.expected_version,
+            },
         )
         .await?;
         let api = api_or_new(api)?;
@@ -948,6 +961,7 @@ fn parse_comment_input(
 }
 
 /// Where a comment body comes from and how it is checked.
+#[derive(Clone)]
 struct CommentInput<'a> {
     /// The input file, `None` or `-` for stdin.
     file: Option<&'a str>,
@@ -957,6 +971,63 @@ struct CommentInput<'a> {
     write: CommentWrite<'a>,
     /// Whether media Confluence cannot find is unlinked rather than refused.
     unlink_media: bool,
+}
+
+/// What a comment with images to upload goes to, checked before the upload so
+/// that a comment refused for it uploads nothing.
+enum CommentTarget<'a> {
+    /// A new footer comment on a page or blog post.
+    Footer(ConfluenceContentType, &'a str),
+    /// A new inline comment anchored to text of a page or blog post.
+    Inline {
+        content_type: ConfluenceContentType,
+        id: &'a str,
+        anchor_text: &'a str,
+        match_index: Option<usize>,
+    },
+    /// A new body for a comment.
+    Existing {
+        comment_id: &'a str,
+        kind: CommentKind,
+        expected_version: Option<u32>,
+    },
+}
+
+impl CommentTarget<'_> {
+    /// Reads the target as the write does: that the content is there and is of
+    /// the type named, that the anchor picks one occurrence, or that the
+    /// comment can be edited.
+    async fn check(&self, api: &ConfluenceApi) -> Result<()> {
+        match *self {
+            Self::Footer(content_type, id) => {
+                let read = api.content(content_type).get_content(id).await;
+                api.hint_content_type(read, content_type, id, BLOG_FLAG_CLI)
+                    .await
+                    .map(drop)
+            }
+            Self::Inline {
+                content_type,
+                id,
+                anchor_text,
+                match_index,
+            } => {
+                let anchor = api
+                    .resolve_anchor_in(content_type, id, anchor_text, match_index)
+                    .await;
+                api.hint_content_type(anchor, content_type, id, BLOG_FLAG_CLI)
+                    .await
+                    .map(drop)
+            }
+            Self::Existing {
+                comment_id,
+                kind,
+                expected_version,
+            } => api
+                .check_comment_update(comment_id, kind, expected_version)
+                .await
+                .map(drop),
+        }
+    }
 }
 
 /// The API `made` holds, or one with a new client.
@@ -973,11 +1044,14 @@ fn api_or_new(made: Option<ConfluenceApi>) -> Result<ConfluenceApi> {
 ///
 /// A body with nothing to embed is parsed before any client is made, and
 /// `None` comes back for the API; otherwise the API the embedding used comes
-/// back. Embedding needs `page_id`: without it such a body is refused.
+/// back. Embedding needs `page_id`: without it such a body is refused. Nothing
+/// is uploaded for a body that does not parse, or a `target` that would refuse
+/// it.
 async fn read_comment_with_images(
     input: CommentInput<'_>,
     page_id: Option<&str>,
     upload_images: bool,
+    target: CommentTarget<'_>,
 ) -> Result<(ValidatedAdfDocument, Option<ConfluenceApi>)> {
     let text = read_input(input.file)?;
     if !matches!(input.format, ContentFormat::Jfm) || !has_embeddable_images(&text, upload_images) {
@@ -993,8 +1067,21 @@ async fn read_comment_with_images(
     let (client, _instance_url) = create_client()?;
     let api = ConfluenceApi::new(client);
     let store = ConfluenceAttachmentStore::new(&api, page_id);
-    let text = embed_input_images(&store, text, input.file, upload_images, false, false).await?;
-    let adf = parse_comment_text(&text, input)?;
+    let (api_ref, checked) = (&api, input.clone());
+    let embedded = embed_input_images(
+        &store,
+        text,
+        input.file,
+        upload_images,
+        false,
+        None,
+        |preview| async move {
+            parse_comment_text(&preview, checked)?;
+            target.check(api_ref).await
+        },
+    )
+    .await?;
+    let adf = parse_comment_text(&embedded.markdown, input)?;
     Ok((adf, Some(api)))
 }
 
@@ -4713,5 +4800,115 @@ mod tests {
             }
         }
         assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    // ── --upload-images checks before uploading (issue #891) ────────
+
+    use crate::test_support::image_upload;
+
+    /// The writes `confluence comment <args>` of `content` with
+    /// `--upload-images` made, and its result.
+    #[allow(clippy::future_not_send)]
+    async fn comment_uploading(args: &[&str], content: &str) -> (Result<()>, Vec<String>) {
+        let server = image_upload::confluence().await;
+        let (_dir, file) = image_upload::body_file(content);
+        let _env = crate::test_support::atlassian_env::AtlassianEnvGuard::new(
+            &server.uri(),
+            "u@t.com",
+            "tok",
+        );
+        let args = std::iter::once("comment")
+            .chain(args.iter().copied())
+            .chain([file.as_str(), "--upload-images"]);
+        let result = CommentCommand::try_parse_from(args)
+            .unwrap()
+            .execute()
+            .await;
+        (result, image_upload::writes(&server).await)
+    }
+
+    #[tokio::test]
+    async fn a_comment_that_is_refused_uploads_nothing() {
+        let invalid = format!("![s](shot.png)\n\n{}\n", image_upload::INVALID_BODY);
+        let good = "![s](shot.png)\n";
+        let cases: [(&[&str], &str); 7] = [
+            // A body that fails validation.
+            (&["add", "12345"], &invalid),
+            (
+                &["edit", "555", "--kind", "footer", "--page-id", "12345"],
+                &invalid,
+            ),
+            // A page that is not there as a blog post.
+            (&["add", "12345", "--blog"], good),
+            // An anchor that is not on the page.
+            (&["add-inline", "12345", "--anchor-text", "missing"], good),
+            (
+                &[
+                    "add-inline",
+                    "12345",
+                    "--anchor-text",
+                    "anchor",
+                    "--match-index",
+                    "9",
+                ],
+                good,
+            ),
+            // A comment that has changed, and one that is not there.
+            (
+                &[
+                    "edit",
+                    "555",
+                    "--kind",
+                    "footer",
+                    "--page-id",
+                    "12345",
+                    "--expected-version",
+                    "1",
+                ],
+                good,
+            ),
+            (
+                &["edit", "999", "--kind", "footer", "--page-id", "12345"],
+                good,
+            ),
+        ];
+        for (args, content) in cases {
+            let (result, writes) = comment_uploading(args, content).await;
+            assert!(result.is_err(), "{args:?}");
+            assert!(writes.is_empty(), "{args:?}: {writes:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_comment_that_is_accepted_uploads_then_writes() {
+        let cases: [(&[&str], &str); 3] = [
+            (&["add", "12345"], "POST /wiki/api/v2/footer-comments"),
+            (
+                &["add-inline", "12345", "--anchor-text", "anchor"],
+                "POST /wiki/api/v2/inline-comments",
+            ),
+            (
+                &[
+                    "edit",
+                    "555",
+                    "--kind",
+                    "footer",
+                    "--page-id",
+                    "12345",
+                    "--expected-version",
+                    "2",
+                ],
+                "PUT /wiki/api/v2/footer-comments/555",
+            ),
+        ];
+        for (args, write) in cases {
+            let (result, writes) = comment_uploading(args, "![s](shot.png)\n").await;
+            result.unwrap();
+            assert_eq!(
+                writes,
+                ["POST /wiki/rest/api/content/12345/child/attachment", write],
+                "{args:?}"
+            );
+        }
     }
 }

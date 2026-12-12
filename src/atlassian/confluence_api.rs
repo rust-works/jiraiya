@@ -6323,6 +6323,34 @@ impl ConfluenceApi {
         Ok((version, detail.parent_comment_id))
     }
 
+    /// Reads comment `comment_id` and returns its version, or the refusal
+    /// [`Self::update_page_comment`] makes before it sends anything: a comment
+    /// that is not there as a comment of `kind`, or one at another version than
+    /// `expected_version`.
+    pub(crate) async fn check_comment_update(
+        &self,
+        comment_id: &str,
+        kind: CommentKind,
+        expected_version: Option<u32>,
+    ) -> Result<u32> {
+        self.require_cloud("Editing a Confluence comment", Gap::RichText)?;
+        let (version, _parent) = match self.get_comment_version_and_parent(comment_id, kind).await {
+            Err(err) if is_not_found(&err) => {
+                return Err(self
+                    .comment_not_of_kind(err, comment_id, kind, "changed")
+                    .await)
+            }
+            read => read?,
+        };
+        if let Some(expected) = expected_version.filter(|expected| *expected != version) {
+            anyhow::bail!(
+                "Version conflict: comment {comment_id} is at version {version}, not {expected}. \
+                 List the comments again and reapply the change"
+            );
+        }
+        Ok(version)
+    }
+
     /// Edits an existing footer or inline comment's body.
     ///
     /// `PUT /wiki/api/v2/{segment}/{id}`. Confluence versions comments, so the
@@ -6339,21 +6367,9 @@ impl ConfluenceApi {
         body_adf: &ValidatedAdfDocument,
         expected_version: Option<u32>,
     ) -> Result<()> {
-        self.require_cloud("Editing a Confluence comment", Gap::RichText)?;
-        let (version, _parent) = match self.get_comment_version_and_parent(comment_id, kind).await {
-            Err(err) if is_not_found(&err) => {
-                return Err(self
-                    .comment_not_of_kind(err, comment_id, kind, "changed")
-                    .await)
-            }
-            read => read?,
-        };
-        if let Some(expected) = expected_version.filter(|expected| *expected != version) {
-            anyhow::bail!(
-                "Version conflict: comment {comment_id} is at version {version}, not {expected}. \
-                 List the comments again and reapply the change"
-            );
-        }
+        let version = self
+            .check_comment_update(comment_id, kind, expected_version)
+            .await?;
 
         let adf_json =
             serde_json::to_string(body_adf).context("Failed to serialize ADF document")?;

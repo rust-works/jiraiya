@@ -284,17 +284,34 @@ impl AddCommand {
         } else {
             Some(parse_comment_text(&input, file, &self.format)?)
         };
+        let visibility = self.visibility.into_visibility("comment")?;
         let (client, _instance_url) = create_client()?;
         let adf = if let Some(adf) = early {
             adf
         } else {
             let store = JiraAttachmentStore::new(&client, &self.key);
-            let input =
-                embed_input_images(&store, input, file, self.upload_images, self.dry_run, false)
-                    .await?;
-            parse_comment_text(&input, file, &self.format)?
+            let (client, key, format) = (&client, self.key.as_str(), &self.format);
+            let (visibility, internal) = (visibility.as_ref(), self.internal);
+            let embedded = embed_input_images(
+                &store,
+                input,
+                file,
+                self.upload_images,
+                self.dry_run,
+                None,
+                |preview| async move {
+                    // As the dry run does: the checks of the comment, and of
+                    // who on the issue would see it.
+                    let adf = parse_comment_text(&preview, file, format)?;
+                    NewComment::new(&adf, visibility, internal, Caller::Cli)?
+                        .preview(client, key, Caller::Cli)
+                        .await
+                        .map(drop)
+                },
+            )
+            .await?;
+            parse_comment_text(&embedded.markdown, file, &self.format)?
         };
-        let visibility = self.visibility.into_visibility("comment")?;
         let comment = NewComment::new(&adf, visibility.as_ref(), self.internal, Caller::Cli)?;
         run_add_comment(
             &client,
@@ -356,9 +373,22 @@ impl EditCommand {
             adf
         } else {
             let store = JiraAttachmentStore::new(&client, &self.key);
-            let input =
-                embed_input_images(&store, input, file, self.upload_images, false, false).await?;
-            parse_comment_text(&input, file, &self.format)?
+            let (client, format) = (&client, &self.format);
+            let (key, comment_id) = (self.key.as_str(), self.comment_id.as_str());
+            let embedded = embed_input_images(
+                &store,
+                input,
+                file,
+                self.upload_images,
+                false,
+                None,
+                |preview| async move {
+                    parse_comment_text(&preview, file, format)?;
+                    check_comment_editable(client, key, comment_id).await
+                },
+            )
+            .await?;
+            parse_comment_text(&embedded.markdown, file, &self.format)?
         };
         run_edit_comment(
             &client,
@@ -554,6 +584,17 @@ fn parse_comment_text(
     check_comment_body(&validated, &input_name(file))?;
     check_marks(&validated)?;
     Ok(validated)
+}
+
+/// Checks, before anything is uploaded for it, that comment `comment_id` of
+/// `key` is there to be edited, on a site whose comments jiraiya can edit.
+pub(crate) async fn check_comment_editable(
+    client: &AtlassianClient,
+    key: &str,
+    comment_id: &str,
+) -> Result<()> {
+    client.require_jira_cloud("Editing a Jira comment", ServerDcGap::RichText)?;
+    client.get_comment(key, comment_id).await.map(drop)
 }
 
 /// Fetches and displays comments for an issue.
@@ -2724,5 +2765,68 @@ mod tests {
                 .contains("Failed to parse ADF body of comment 10011 on PROJ-1"),
             "{err}"
         );
+    }
+
+    // ── --upload-images checks before uploading (issue #891) ────────
+
+    use crate::test_support::image_upload;
+
+    /// The writes `jira comment add` (or with `comment_id`, `edit`) of
+    /// `content` with `--upload-images` made, and its result.
+    #[allow(clippy::future_not_send)]
+    async fn comment_uploading(
+        content: &str,
+        comment_id: Option<&str>,
+    ) -> (Result<()>, Vec<String>) {
+        let server = image_upload::jira().await;
+        let (_dir, file) = image_upload::body_file(content);
+        let _env = crate::test_support::atlassian_env::AtlassianEnvGuard::new(
+            &server.uri(),
+            "u@t.com",
+            "tok",
+        );
+        let command = match comment_id {
+            None => vec!["add", "PROJ-1", &file, "--upload-images"],
+            Some(id) => vec!["edit", "PROJ-1", id, &file, "--upload-images"],
+        };
+        let result = match comment_id {
+            None => AddCommand::try_parse_from(command).unwrap().execute().await,
+            Some(_) => {
+                EditCommand::try_parse_from(command)
+                    .unwrap()
+                    .execute()
+                    .await
+            }
+        };
+        (result, image_upload::writes(&server).await)
+    }
+
+    #[tokio::test]
+    async fn a_comment_that_is_refused_uploads_nothing() {
+        let invalid = format!("![s](shot.png)\n\n{}\n", image_upload::INVALID_BODY);
+        for comment_id in [None, Some("10")] {
+            let (result, writes) = comment_uploading(&invalid, comment_id).await;
+            result.unwrap_err();
+            assert!(writes.is_empty(), "{writes:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_edit_of_a_comment_that_is_not_there_uploads_nothing() {
+        let (result, writes) = comment_uploading("![s](shot.png)\n", Some("99")).await;
+        result.unwrap_err();
+        assert!(writes.is_empty(), "{writes:?}");
+    }
+
+    #[tokio::test]
+    async fn a_comment_that_is_accepted_uploads_then_writes() {
+        for (comment_id, write) in [
+            (None, "POST /rest/api/3/issue/PROJ-1/comment"),
+            (Some("10"), "PUT /rest/api/3/issue/PROJ-1/comment/10"),
+        ] {
+            let (result, writes) = comment_uploading("![s](shot.png)\n", comment_id).await;
+            result.unwrap();
+            assert_eq!(writes, ["POST /rest/api/3/issue/PROJ-1/attachments", write]);
+        }
     }
 }

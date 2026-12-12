@@ -364,6 +364,10 @@ impl From<JiraAttachment> for EmbedAttachment {
 pub trait AttachmentStore: Sync {
     /// Names the container in messages, e.g. `PROJ-123` or `page 12345`.
     fn container(&self) -> String;
+    /// The media collection an embedded attachment of the container names.
+    fn collection(&self) -> String {
+        String::new()
+    }
     /// Lists every attachment of the container.
     fn list(&self) -> impl Future<Output = Result<Vec<EmbedAttachment>>> + Send;
     /// Uploads `files` as new attachments, returned in the order of `files`.
@@ -457,6 +461,10 @@ fn confluence_embed_attachment(attachment: ConfluenceAttachment, page_id: &str) 
 impl AttachmentStore for ConfluenceAttachmentStore<'_> {
     fn container(&self) -> String {
         format!("page {}", self.page_id)
+    }
+
+    fn collection(&self) -> String {
+        confluence_collection(self.page_id)
     }
 
     async fn list(&self) -> Result<Vec<EmbedAttachment>> {
@@ -704,6 +712,8 @@ pub struct EmbedOutcome {
     pub warnings: Vec<String>,
     /// The attachments uploaded for local images.
     pub uploaded: Vec<EmbedAttachment>,
+    /// The files a preflight pass ([`embed_body`]) left to be uploaded.
+    pending: Vec<PathBuf>,
 }
 
 /// Rewrites the `attachment:` references (and, with
@@ -724,6 +734,18 @@ pub async fn embed_images<S: AttachmentStore>(
     store: &S,
     markdown: &str,
     options: EmbedOptions<'_>,
+) -> Result<EmbedOutcome> {
+    embed_images_as(store, markdown, options, false).await
+}
+
+/// [`embed_images`], or with `preflight` the same checks and rewriting without
+/// an upload: each file that would be uploaded is embedded as a stand-in, so
+/// the body has the shape it will be written in, and is listed in `pending`.
+async fn embed_images_as<S: AttachmentStore>(
+    store: &S,
+    markdown: &str,
+    options: EmbedOptions<'_>,
+    preflight: bool,
 ) -> Result<EmbedOutcome> {
     let images = find_image_refs(markdown);
     let wanted = |image: &ImageRef<'_>| match classify_target(image.target) {
@@ -753,6 +775,8 @@ pub async fn embed_images<S: AttachmentStore>(
     }
 
     let mut uploaded: Vec<EmbedAttachment> = Vec::new();
+    let mut pending: Vec<PathBuf> = Vec::new();
+    let mut media_refs: HashMap<String, MediaRef> = HashMap::new();
     if options.upload_images {
         let local = upload_local_images(
             store,
@@ -760,20 +784,24 @@ pub async fn embed_images<S: AttachmentStore>(
             &images,
             &attachments,
             options,
+            preflight.then_some(&mut pending),
             &mut warnings,
         )
         .await?;
         for (index, attachment) in local {
             let is_new = !attachments.iter().any(|a| a.id == attachment.id)
                 && !uploaded.iter().any(|a| a.id == attachment.id);
-            if is_new {
+            if is_new && !preflight {
                 uploaded.push(attachment.clone());
+            }
+            // A stand-in has no attachment to read the reference from.
+            if let Some(media) = attachment.media.as_ref().filter(|_| preflight) {
+                media_refs.insert(attachment.id.clone(), media.clone());
             }
             resolved.insert(index, attachment);
         }
     }
 
-    let mut media_refs: HashMap<String, MediaRef> = HashMap::new();
     let mut rewritten = String::with_capacity(markdown.len());
     let mut copied_to = 0;
     for (index, image) in images.iter().enumerate() {
@@ -803,11 +831,22 @@ pub async fn embed_images<S: AttachmentStore>(
         markdown: rewritten,
         warnings,
         uploaded,
+        pending,
     })
 }
 
-/// Embeds the images of a JFM body for a write tool or command, reporting
-/// what it uploaded and any warning through [`warnings::report`].
+/// A body [`embed_body`] has embedded the images of.
+#[derive(Debug, Clone, Default)]
+pub struct EmbeddedBody {
+    /// The body to write.
+    pub markdown: String,
+    /// How many files were uploaded for it.
+    pub uploaded: usize,
+}
+
+/// Embeds the images of a JFM body for a write tool or command, reporting any
+/// warning through [`warnings::report`] and what it uploaded as a note
+/// ([`warnings::note`]).
 ///
 /// `body_path` is the file the body was read from, against whose directory a
 /// relative image path resolves; `None` or `-` for an inline body or stdin,
@@ -815,49 +854,63 @@ pub async fn embed_images<S: AttachmentStore>(
 /// before anything is uploaded ([`EmbedOptions::approve_uploads`]). The body
 /// comes back unchanged, without any request, when there is nothing to embed.
 ///
+/// Before anything is uploaded, and before `approve_uploads` is asked, `check`
+/// is given the body as it will be written, with a stand-in for each image
+/// still to be uploaded: it makes every check of the write that needs no
+/// upload, and its error stops the call with nothing uploaded. It is not
+/// called when there is nothing to upload, or in a dry run.
+///
 /// # Errors
 ///
-/// As [`embed_images`].
-pub async fn embed_body<S: AttachmentStore>(
+/// As [`embed_images`], or the error of `check`.
+pub async fn embed_body<S, F, Fut>(
     store: &S,
     body: String,
     body_path: Option<&Path>,
     upload_images: bool,
     dry_run: bool,
     approve_uploads: Option<ApproveUploads<'_>>,
-) -> Result<String> {
+    check: F,
+) -> Result<EmbeddedBody>
+where
+    S: AttachmentStore,
+    F: FnOnce(String) -> Fut,
+    Fut: Future<Output = Result<()>>,
+{
     if !has_embeddable_images(&body, upload_images) {
-        return Ok(body);
+        return Ok(EmbeddedBody {
+            markdown: body,
+            uploaded: 0,
+        });
     }
     let base_dir = body_base_dir(body_path);
-    let outcome = embed_images(
-        store,
-        &body,
-        EmbedOptions {
-            upload_images,
-            base_dir: base_dir.as_deref(),
-            dry_run,
-            approve_uploads,
-        },
-    )
-    .await?;
-    if !outcome.uploaded.is_empty() {
-        let names: Vec<String> = outcome
-            .uploaded
-            .iter()
-            .map(|a| format!("{} (id {})", a.filename, a.id))
-            .collect();
-        warnings::report(format!(
-            "Uploaded {} image(s) to {}: {}",
-            names.len(),
-            store.container(),
-            names.join(", ")
-        ));
+    let options = EmbedOptions {
+        upload_images,
+        base_dir: base_dir.as_deref(),
+        dry_run,
+        approve_uploads,
+    };
+    let mut outcome = None;
+    if upload_images && !dry_run {
+        let preflight = embed_images_as(store, &body, options, true).await?;
+        if preflight.pending.is_empty() {
+            // Nothing to upload, so this is the body to write.
+            outcome = Some(preflight);
+        } else {
+            check(preflight.markdown).await?;
+        }
     }
+    let outcome = match outcome {
+        Some(outcome) => outcome,
+        None => embed_images(store, &body, options).await?,
+    };
     for warning in outcome.warnings {
         warnings::report(warning);
     }
-    Ok(outcome.markdown)
+    Ok(EmbeddedBody {
+        markdown: outcome.markdown,
+        uploaded: outcome.uploaded.len(),
+    })
 }
 
 /// A local image file the body names.
@@ -869,13 +922,16 @@ struct LocalImage {
 
 /// Uploads (or reuses) the local images of `images`, returning the attachment
 /// each image, by index, resolves to. A dry run uploads nothing and lists the
-/// images it would upload in a warning.
+/// images it would upload in a warning. A preflight pass, which gives
+/// `preflight` to list the files in, uploads nothing either, and resolves each
+/// of their images to a stand-in.
 async fn upload_local_images<S: AttachmentStore>(
     store: &S,
     container: &str,
     images: &[ImageRef<'_>],
     attachments: &[EmbedAttachment],
     options: EmbedOptions<'_>,
+    preflight: Option<&mut Vec<PathBuf>>,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<(usize, EmbedAttachment)>> {
     let mut resolved = Vec::new();
@@ -914,6 +970,24 @@ async fn upload_local_images<S: AttachmentStore>(
     if files.is_empty() {
         return Ok(resolved);
     }
+    if let Some(listed) = preflight {
+        for (index, local) in pending {
+            let number = files.iter().position(|path| *path == local.path);
+            let id = format!("pending-upload-{}", number.unwrap_or_default());
+            let attachment = EmbedAttachment {
+                media: Some(MediaRef {
+                    media_id: id.clone(),
+                    collection: store.collection(),
+                }),
+                id,
+                filename: local.filename,
+                size: Some(local.size),
+            };
+            resolved.push((index, attachment));
+        }
+        *listed = files;
+        return Ok(resolved);
+    }
     if options.dry_run {
         let names: Vec<String> = files.iter().map(|p| display_path(p)).collect();
         warnings.push(format!(
@@ -934,6 +1008,18 @@ async fn upload_local_images<S: AttachmentStore>(
         }
     }
     let created = store.upload(&files).await?;
+    // Said at once: the files stay uploaded whatever fails from here on.
+    if !created.is_empty() {
+        let names: Vec<String> = created
+            .iter()
+            .map(|a| format!("{} (id {})", a.filename, a.id))
+            .collect();
+        warnings::note(format!(
+            "Uploaded {} image(s) to {container}: {}",
+            names.len(),
+            names.join(", ")
+        ));
+    }
     if created.len() != files.len() {
         bail!(
             "Got {} attachment(s) back for {} uploaded image(s) on {container}",
@@ -1969,10 +2055,19 @@ mod tests {
         let server = MockServer::start().await;
         let client = client(&server);
         let store = JiraAttachmentStore::new(&client, "PROJ-1");
-        let body = embed_body(&store, "plain".to_string(), None, true, false, None)
-            .await
-            .unwrap();
-        assert_eq!(body, "plain");
+        let body = embed_body(
+            &store,
+            "plain".to_string(),
+            None,
+            true,
+            false,
+            None,
+            |_| async { Ok(()) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(body.markdown, "plain");
+        assert_eq!(body.uploaded, 0);
         assert!(server.received_requests().await.unwrap().is_empty());
     }
 
@@ -1988,20 +2083,71 @@ mod tests {
 
         let client = client(&server);
         let store = JiraAttachmentStore::new(&client, "PROJ-1");
-        let (body, warnings) = warnings::collect(embed_body(
+        let (body, warnings, notes) = warnings::collect_with_notes(embed_body(
             &store,
             "![x](x.png)\n".to_string(),
             Some(&body_path),
             true,
             false,
             None,
+            |_| async { Ok(()) },
         ))
         .await;
-        assert!(body.unwrap().contains(MEDIA_ID));
+        let body = body.unwrap();
+        assert!(body.markdown.contains(MEDIA_ID));
+        assert_eq!(body.uploaded, 1);
+        // Issue #889: a successful upload is a note, not a warning.
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(notes, ["Uploaded 1 image(s) to PROJ-1: x.png (id 300)"]);
+    }
+
+    /// Issue #891: the check sees the body as it will be written, before any
+    /// upload or question, and its error stops the call.
+    #[tokio::test]
+    async fn embed_body_checks_the_body_before_uploading() {
+        let server = MockServer::start().await;
+        mount_attachments(&server, serde_json::json!([])).await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("x.png"), b"png").unwrap();
+        let body_path = dir.path().join("body.md");
+        let asked = std::sync::atomic::AtomicBool::new(false);
+        let approve = |_: &str, _: &[PathBuf]| {
+            asked.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(true)
+        };
+
+        let client = client(&server);
+        let store = JiraAttachmentStore::new(&client, "PROJ-1");
+        let mut checked = String::new();
+        let seen = &mut checked;
+        let err = embed_body(
+            &store,
+            "![x](x.png){width=50%} and ![y](x.png)\n".to_string(),
+            Some(&body_path),
+            true,
+            false,
+            Some(&approve),
+            |preview| async move {
+                *seen = preview;
+                anyhow::bail!("refused")
+            },
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(err.to_string(), "refused");
+        // A stand-in for each image, one per file.
         assert_eq!(
-            warnings,
-            vec!["Uploaded 1 image(s) to PROJ-1: x.png (id 300)".to_string()]
+            checked.matches("id=pending-upload-0").count(),
+            2,
+            "{checked}"
         );
+        assert!(checked.contains("width=50%"), "{checked}");
+        assert!(!asked.load(std::sync::atomic::Ordering::SeqCst));
+        let requests = server.received_requests().await.unwrap();
+        assert!(requests
+            .iter()
+            .all(|r| r.method == wiremock::http::Method::GET));
     }
 
     // ── Confluence ──────────────────────────────────────────────────

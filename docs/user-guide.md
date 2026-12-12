@@ -2313,7 +2313,10 @@ To embed an attachment without copying that line, write
 a local path, relative to the input file, is uploaded and embedded too. Only
 an image file inside the input file's directory is uploaded (an absolute path,
 a symbolic link or a path leading out of it is refused), and `jira write` lists
-the files and asks before uploading them unless `--force`:
+the files and asks before uploading them unless `--force`. The body is checked
+before anything is uploaded, so a write refused for a reason known by then
+uploads nothing. A successful upload prints a `note:` line, and the question
+before the write says that the uploaded images stay if you answer no:
 
 ```bash
 jiraiya jira comment add PROJ-123 notes.md                    # ![Step 1](attachment:shot.png)

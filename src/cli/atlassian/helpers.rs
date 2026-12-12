@@ -39,7 +39,7 @@ use crate::atlassian::jira_types::{FieldSelection, JiraIssue};
 use crate::atlassian::jira_write::{
     compare_description_field, plan_document_fields, DescriptionEffect, FieldPlan, JiraDocument,
 };
-use crate::atlassian::media_embed::{embed_body, ApproveUploads, AttachmentStore};
+use crate::atlassian::media_embed::{embed_body, ApproveUploads, AttachmentStore, EmbeddedBody};
 use crate::atlassian::recheck::{check_write_of, reread_for_write, Replaced};
 use crate::atlassian::warnings;
 use crate::cli::confirm::ask;
@@ -358,10 +358,27 @@ pub fn print_create_dry_run(
 /// Asks whether to apply the changes just described, printing `Cancelled.` for
 /// any answer but `y`. Fails when standard input holds no answer (see [`ask`]).
 pub fn confirm_apply() -> Result<bool> {
-    ask(
-        "\nApply changes? [y/N] ",
-        &mut io::stdin().lock(),
-        &mut io::stdout(),
+    ask_on_terminal(APPLY_PROMPT)
+}
+
+/// The question a write asks before it is sent.
+const APPLY_PROMPT: &str = "\nApply changes? [y/N] ";
+
+/// Asks `prompt` on the terminal.
+pub(crate) fn ask_on_terminal(prompt: &str) -> Result<bool> {
+    ask(prompt, &mut io::stdin().lock(), &mut io::stdout())
+}
+
+/// The question before a write to `container` (`PROJ-1`, `page 12345`) for
+/// which `uploaded` images were just uploaded: it says that they stay, since a
+/// no stops the write and not the upload.
+pub(crate) fn apply_prompt(uploaded: usize, container: &str) -> String {
+    if uploaded == 0 {
+        return APPLY_PROMPT.to_string();
+    }
+    format!(
+        "\n{uploaded} image(s) were already uploaded to {container} and will stay there if you \
+         answer no.{APPLY_PROMPT}"
     )
 }
 
@@ -592,6 +609,19 @@ pub async fn run_write_jira_document(
     force: bool,
     client: &AtlassianClient,
 ) -> Result<()> {
+    run_write_jira_document_asking(key, description_adf, plan, force, client, confirm_apply).await
+}
+
+/// [`run_write_jira_document`], putting the question before the write to
+/// `confirm`.
+pub(crate) async fn run_write_jira_document_asking(
+    key: &str,
+    description_adf: Option<&ValidatedAdfDocument>,
+    plan: &FieldPlan,
+    force: bool,
+    client: &AtlassianClient,
+    confirm: impl FnOnce() -> Result<bool>,
+) -> Result<()> {
     print_write_warnings(&plan.warnings);
     if description_adf.is_none() && plan.fields.is_empty() {
         safe_println!("No writable changes for {key}; nothing was sent.");
@@ -601,7 +631,7 @@ pub async fn run_write_jira_document(
     if !force {
         safe_println!("About to update {key}:");
         safe_print!("{}", describe_jira_plan(plan));
-        if !confirm_apply()? {
+        if !confirm()? {
             return Ok(());
         }
     }
@@ -1130,35 +1160,43 @@ pub(crate) const UPLOAD_IMAGES_HELP: &str = "Uploads the images a local path nam
 
 /// Embeds the `attachment:` references (and, with `upload_images`, the local
 /// images) of the JFM `input` read from `file` (`None` or `-` for stdin),
-/// using the attachments of `store` ([`embed_body`]). What it uploads, and any
-/// warning, is printed on stderr.
+/// using the attachments of `store` ([`embed_body`]). Any warning, and a note
+/// of what it uploads, is printed on stderr.
 ///
-/// With `ask_before_upload` the files to upload are listed and the user is
-/// asked first ([`confirm_uploads`]): a command that confirms its write
-/// passes it unless `--force`, as the upload comes before that question.
-pub(crate) async fn embed_input_images<S: AttachmentStore>(
+/// `check` makes the checks of the write on the body before anything is
+/// uploaded, so that a write refused for a reason known by then uploads
+/// nothing. `approve`, when set, lists the files and asks before uploading
+/// them: a command that confirms its write passes [`confirm_uploads`] unless
+/// `--force`, as the upload comes before that question.
+pub(crate) async fn embed_input_images<S, F, Fut>(
     store: &S,
     input: String,
     file: Option<&str>,
     upload_images: bool,
     dry_run: bool,
-    ask_before_upload: bool,
-) -> Result<String> {
-    let approve: ApproveUploads<'_> = &confirm_uploads;
+    approve: Option<ApproveUploads<'_>>,
+    check: F,
+) -> Result<EmbeddedBody>
+where
+    S: AttachmentStore,
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
     embed_body(
         store,
         input,
         file.map(Path::new),
         upload_images,
         dry_run,
-        ask_before_upload.then_some(approve),
+        approve,
+        check,
     )
     .await
 }
 
 /// Lists the local images about to be uploaded to `container` and asks on
 /// the terminal whether to upload them.
-fn confirm_uploads(container: &str, files: &[PathBuf]) -> Result<bool> {
+pub(crate) fn confirm_uploads(container: &str, files: &[PathBuf]) -> Result<bool> {
     confirm_uploads_with(container, files, &mut io::stdin().lock(), &mut io::stdout())
 }
 
@@ -1242,6 +1280,18 @@ mod tests {
     use crate::atlassian::confluence_types::{CommentKind, ConfluenceComment};
     use crate::atlassian::editor_draft::EditorDraft;
     use crate::atlassian::error::AtlassianError;
+
+    // ── apply_prompt ───────────────────────────────────────────────
+
+    #[test]
+    fn apply_prompt_says_that_uploaded_images_stay() {
+        assert_eq!(apply_prompt(0, "PROJ-1"), "\nApply changes? [y/N] ");
+        assert_eq!(
+            apply_prompt(2, "PROJ-1"),
+            "\n2 image(s) were already uploaded to PROJ-1 and will stay there if you answer no.\n\
+             Apply changes? [y/N] "
+        );
+    }
 
     // ── confirm_uploads ────────────────────────────────────────────
 

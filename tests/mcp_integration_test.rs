@@ -4866,3 +4866,92 @@ async fn jira_workflow_and_screen_tools_round_trip_through_wiremock() -> Result<
     );
     Ok(())
 }
+
+/// Issue #889: the result of a call that uploaded an image lists it under
+/// `notes`, and carries no warning.
+#[tokio::test]
+async fn a_successful_image_upload_is_a_note_and_no_warning() -> Result<()> {
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let ok = |body: serde_json::Value| ResponseTemplate::new(200).set_body_json(body);
+    Mock::given(method("GET"))
+        .and(path("/rest/api/3/issue/PROJ-1"))
+        .and(query_param("fields", "attachment"))
+        .respond_with(ok(serde_json::json!({"fields": {"attachment": []}})))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/rest/api/3/issue/PROJ-1"))
+        .and(query_param("fields", "project"))
+        .respond_with(ok(serde_json::json!({
+            "id": "1",
+            "key": "PROJ-1",
+            "fields": {"project": {"key": "PROJ", "projectTypeKey": "software"}}
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rest/api/3/issue/PROJ-1/attachments"))
+        .respond_with(ok(serde_json::json!([{
+            "id": "300", "filename": "shot.png", "mimeType": "image/png",
+            "size": 3, "content": "https://x/300"
+        }])))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/rest/api/3/attachment/content/300"))
+        .respond_with(ResponseTemplate::new(303).insert_header(
+            "Location",
+            "https://api.media.atlassian.com/file/0f6c2a1e-1111-2222-3333-444455556666/binary",
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rest/api/3/issue/PROJ-1/comment"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": "1"})))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir()?;
+    std::fs::write(dir.path().join("shot.png"), b"png")?;
+    let body = dir.path().join("body.md");
+    std::fs::write(&body, "![s](shot.png)\n")?;
+
+    let _env = AtlassianEnvGuard::new(&server.uri(), "user@test.com", "token")?;
+    let (client, server_handle) = spawn_server().await;
+    let result = client
+        .call_tool(
+            CallToolRequestParams::new("jira_comment").with_arguments(
+                serde_json::json!({
+                    "key": "PROJ-1",
+                    "action": "add",
+                    "body_path": body.to_str(),
+                    "upload_images": true,
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            ),
+        )
+        .await?;
+    let texts = block_texts(&result);
+    assert!(!result.is_error.unwrap_or(false), "{texts:?}");
+    assert!(
+        !texts.iter().any(|text| text.contains("warning")),
+        "{texts:?}"
+    );
+    let notes: serde_norway::Value = serde_norway::from_str(texts.last().unwrap())?;
+    assert_eq!(
+        notes["notes"][0].as_str(),
+        Some("Uploaded 1 image(s) to PROJ-1: shot.png (id 300)"),
+        "{texts:?}"
+    );
+
+    client.cancel().await?;
+    server_handle.await??;
+    Ok(())
+}

@@ -21,7 +21,7 @@ use super::params_check;
 use super::pasted_url;
 use super::resources;
 use super::toolsets::{ToolAccess, ToolSelection};
-use super::warnings_yaml::warnings_block;
+use super::warnings_yaml::{notes_block, warnings_block};
 use crate::atlassian::{auth, warnings};
 use crate::request_log;
 
@@ -244,10 +244,10 @@ impl ServerHandler for JiraiyaServer {
                     };
                     Ok((target, checked))
                 });
-                let (result, reported, checked) = match (rejection, target) {
+                let (result, reported, noted_done, checked) = match (rejection, target) {
                     (Some(message), _) | (None, Err(message)) => {
                         let result = CallToolResult::error(vec![Content::text(message)]);
-                        (Ok(result.into()), Vec::new(), None)
+                        (Ok(result.into()), Vec::new(), Vec::new(), None)
                     }
                     (None, Ok((target, checked))) => {
                         let tcc = rmcp::handler::server::tool::ToolCallContext::new(
@@ -276,10 +276,12 @@ impl ServerHandler for JiraiyaServer {
                                 )),
                             ),
                         );
-                        let (result, reported) = warnings::collect(call).await;
+                        let (result, reported, noted_done) =
+                            warnings::collect_with_notes(call).await;
                         (
                             tool_failure_as_result(result, registered),
                             reported,
+                            noted_done,
                             checked,
                         )
                     }
@@ -312,7 +314,7 @@ impl ServerHandler for JiraiyaServer {
                     Some(checked) => with_target(result, checked),
                     None => result,
                 };
-                with_warnings(result, &reported)
+                with_notes(with_warnings(result, &reported), &noted_done)
             })
             .await
     }
@@ -449,6 +451,31 @@ fn with_warnings(
             Ok(CallToolResponse::Complete(done))
         }
         // This server's tools complete their calls; the warnings are logged.
+        Ok(other) => Ok(other),
+        Err(mut err) => {
+            err.message = format!("{}\n\n{block}", err.message.trim_end()).into();
+            Err(err)
+        }
+    }
+}
+
+/// Adds the `notes` of what a tool call did, such as its uploads, to its
+/// result: a last content block holding a YAML `notes:` list, after any
+/// `warnings`. A failed call carries them too, as what it did stays done.
+fn with_notes(
+    result: Result<CallToolResponse, McpError>,
+    notes: &[String],
+) -> Result<CallToolResponse, McpError> {
+    if notes.is_empty() {
+        return result;
+    }
+    let block = notes_block(notes);
+    match result {
+        Ok(CallToolResponse::Complete(mut done)) => {
+            done.content.push(Content::text(block));
+            Ok(CallToolResponse::Complete(done))
+        }
+        // This server's tools complete their calls; the notes are logged.
         Ok(other) => Ok(other),
         Err(mut err) => {
             err.message = format!("{}\n\n{block}", err.message.trim_end()).into();
@@ -672,6 +699,24 @@ mod tests {
             texts(&response),
             ["validation failed", "warnings:\n- \"dropped x\"\n"]
         );
+    }
+
+    #[test]
+    fn notes_follow_the_warnings_and_are_not_warnings() {
+        let ok: Result<CallToolResponse, McpError> = Ok(CallToolResponse::Complete(
+            rmcp::model::CallToolResult::success(vec![Content::text("done")]),
+        ));
+        let response = with_warnings(ok, &["w".to_string()]);
+        let response = with_notes(response, &["uploaded".to_string()]).unwrap();
+        assert!(!is_error_result(&response), "{response:?}");
+        assert_eq!(
+            texts(&response),
+            ["done", "warnings:\n- \"w\"\n", "notes:\n- \"uploaded\"\n"]
+        );
+
+        let failed = Err(McpError::internal_error("refused", None));
+        let err = with_notes(failed, &["uploaded".to_string()]).unwrap_err();
+        assert_eq!(err.message, "refused\n\nnotes:\n- \"uploaded\"\n");
     }
 
     #[test]

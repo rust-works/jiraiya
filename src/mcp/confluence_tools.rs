@@ -2902,15 +2902,21 @@ pub async fn get_users_yaml(client: &AtlassianClient, account_ids: &[String]) ->
 ///
 /// `content_path` is the file the content was read from, if any: relative
 /// image paths resolve against its directory. Content with nothing to embed
-/// comes back as it is, without a request.
-pub(super) async fn embed_page_images(
+/// comes back as it is, without a request. `check` makes the checks of the
+/// write before anything is uploaded ([`embed_body`]).
+pub(super) async fn embed_page_images<F, Fut>(
     api: &ConfluenceApi,
     page_id: &str,
     content: String,
     content_path: Option<&str>,
     upload_images: bool,
     dry_run: bool,
-) -> Result<String> {
+    check: F,
+) -> Result<String>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
     if !has_embeddable_images(&content, upload_images) {
         return Ok(content);
     }
@@ -2925,8 +2931,10 @@ pub(super) async fn embed_page_images(
         upload_images,
         dry_run,
         None,
+        check,
     )
     .await
+    .map(|embedded| embedded.markdown)
 }
 
 /// Uploads a file as an attachment and returns YAML for the resulting attachment.
@@ -3847,10 +3855,26 @@ impl JiraiyaServer {
             "content",
         )
         .map_err(tool_error)?;
+        let options = WriteOptions {
+            allow_mismatch: params.allow_mismatch,
+            ignore_version: params.ignore_version,
+            detach_comments: params.detach_comments,
+            unlink_media: params.unlink_media,
+            allow_unchanged: params.allow_unchanged,
+            overwrite_editor_draft: params.overwrite_editor_draft,
+            version_message: params.version_message,
+            dry_run: params.dry_run,
+        };
         let content = if matches!(format, ContentFormat::Jfm)
             && has_embeddable_images(&content, params.upload_images)
         {
             let (client, _url) = create_client().map_err(tool_error)?;
+            // The dry run of the write makes every check of it.
+            let preflight = WriteOptions {
+                dry_run: true,
+                ..options.clone()
+            };
+            let (id, preflight_format) = (params.id.as_str(), format.clone());
             embed_page_images(
                 &ConfluenceApi::new(client),
                 &params.id,
@@ -3858,6 +3882,17 @@ impl JiraiyaServer {
                 params.content_path.as_deref(),
                 params.upload_images,
                 params.dry_run,
+                |preview| async move {
+                    write_content(
+                        ConfluenceContentType::Page,
+                        id,
+                        &preview,
+                        preflight_format,
+                        preflight,
+                    )
+                    .await
+                    .map(drop)
+                },
             )
             .await
             .map_err(tool_error)?
@@ -3869,16 +3904,7 @@ impl JiraiyaServer {
             &params.id,
             &content,
             format,
-            WriteOptions {
-                allow_mismatch: params.allow_mismatch,
-                ignore_version: params.ignore_version,
-                detach_comments: params.detach_comments,
-                unlink_media: params.unlink_media,
-                allow_unchanged: params.allow_unchanged,
-                overwrite_editor_draft: params.overwrite_editor_draft,
-                version_message: params.version_message,
-                dry_run: params.dry_run,
-            },
+            options,
         )
         .await
         .map_err(tool_error)?;
@@ -4872,19 +4898,32 @@ impl JiraiyaServer {
         .map_err(tool_error)?;
         let (client, _url) = create_client().map_err(tool_error)?;
         let api = ConfluenceApi::new(client);
-        let content = embed_page_images(
-            &api,
-            &params.id,
-            content,
-            params.content_path.as_deref(),
-            params.upload_images,
-            false,
-        )
-        .await
-        .map_err(tool_error)?;
+        let content_type = ConfluenceContentType::from_blog_flag(params.blog);
+        let content = {
+            let (api, params_ref) = (&api, &params);
+            embed_page_images(
+                api,
+                &params.id,
+                content,
+                params.content_path.as_deref(),
+                params.upload_images,
+                false,
+                |preview| async move {
+                    let id = params_ref.id.as_str();
+                    let write = CommentWrite::Add(content_type, id);
+                    comment_body(&preview, write, params_ref.unlink_media)?;
+                    let read = api.content(content_type).get_content(id).await;
+                    api.hint_content_type(read, content_type, id, BLOG_FLAG_MCP)
+                        .await
+                        .map(drop)
+                },
+            )
+            .await
+            .map_err(tool_error)?
+        };
         let yaml = add_comment_result(
             &api,
-            ConfluenceContentType::from_blog_flag(params.blog),
+            content_type,
             &params.id,
             &content,
             params.unlink_media,
@@ -4936,19 +4975,39 @@ impl JiraiyaServer {
         .map_err(tool_error)?;
         let (client, _url) = create_client().map_err(tool_error)?;
         let api = ConfluenceApi::new(client);
-        let content = embed_page_images(
-            &api,
-            &params.id,
-            content,
-            params.content_path.as_deref(),
-            params.upload_images,
-            false,
-        )
-        .await
-        .map_err(tool_error)?;
+        let content_type = ConfluenceContentType::from_blog_flag(params.blog);
+        let content = {
+            let (api, params_ref) = (&api, &params);
+            embed_page_images(
+                api,
+                &params.id,
+                content,
+                params.content_path.as_deref(),
+                params.upload_images,
+                false,
+                |preview| async move {
+                    let id = params_ref.id.as_str();
+                    let write = CommentWrite::Add(content_type, id);
+                    comment_body(&preview, write, params_ref.unlink_media)?;
+                    let anchor = api
+                        .resolve_anchor_in(
+                            content_type,
+                            id,
+                            &params_ref.anchor_text,
+                            params_ref.match_index,
+                        )
+                        .await;
+                    api.hint_content_type(anchor, content_type, id, BLOG_FLAG_MCP)
+                        .await
+                        .map(drop)
+                },
+            )
+            .await
+            .map_err(tool_error)?
+        };
         let yaml = add_inline_comment_result(
             &api,
-            ConfluenceContentType::from_blog_flag(params.blog),
+            content_type,
             &params.id,
             &content,
             &params.anchor_text,
@@ -5007,16 +5066,27 @@ impl JiraiyaServer {
         let (client, _url) = create_client().map_err(tool_error)?;
         let api = ConfluenceApi::new(client);
         let content = match params.page_id.as_deref() {
-            Some(page_id) => embed_page_images(
-                &api,
-                page_id,
-                content,
-                params.content_path.as_deref(),
-                params.upload_images,
-                false,
-            )
-            .await
-            .map_err(tool_error)?,
+            Some(page_id) => {
+                let (api, params_ref) = (&api, &params);
+                embed_page_images(
+                    api,
+                    page_id,
+                    content,
+                    params.content_path.as_deref(),
+                    params.upload_images,
+                    false,
+                    |preview| async move {
+                        let comment_id = params_ref.comment_id.as_str();
+                        let write = CommentWrite::Edit(kind, comment_id);
+                        comment_body(&preview, write, params_ref.unlink_media)?;
+                        api.check_comment_update(comment_id, kind, params_ref.expected_version)
+                            .await
+                            .map(drop)
+                    },
+                )
+                .await
+                .map_err(tool_error)?
+            }
             None => content,
         };
         let yaml = edit_comment_result(
@@ -22374,5 +22444,145 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.message.contains("content ID or a space"), "{err:?}");
+    }
+
+    // ── upload_images checks before uploading (issue #891) ──────────
+
+    /// Calls `tool` with `params` against the image upload fixture, `BODY` in
+    /// them replaced by the path of a body file holding `content`; returns
+    /// whether it failed and the writes it made.
+    #[allow(clippy::future_not_send)]
+    async fn call_uploading(
+        tool: &str,
+        mut params: serde_json::Value,
+        content: &str,
+    ) -> (bool, Vec<String>) {
+        use crate::test_support::image_upload;
+
+        let server = image_upload::confluence().await;
+        let (_dir, file) = image_upload::body_file(&content.replace("INSTANCE", &server.uri()));
+        let _env = crate::test_support::atlassian_env::AtlassianEnvGuard::new(
+            &server.uri(),
+            "u@t.com",
+            "tok",
+        );
+        for value in params.as_object_mut().unwrap().values_mut() {
+            if value == "BODY" {
+                *value = file.clone().into();
+            }
+        }
+        params["upload_images"] = true.into();
+        let tools = JiraiyaServer::new();
+        let result = match tool {
+            "confluence_write" => {
+                tools
+                    .confluence_write(Parameters(serde_json::from_value(params).unwrap()))
+                    .await
+            }
+            "confluence_comment_add" => {
+                tools
+                    .confluence_comment_add(Parameters(serde_json::from_value(params).unwrap()))
+                    .await
+            }
+            "confluence_comment_add_inline" => {
+                tools
+                    .confluence_comment_add_inline(Parameters(
+                        serde_json::from_value(params).unwrap(),
+                    ))
+                    .await
+            }
+            _ => {
+                tools
+                    .confluence_comment_edit(Parameters(serde_json::from_value(params).unwrap()))
+                    .await
+            }
+        };
+        (result.is_err(), image_upload::writes(&server).await)
+    }
+
+    const UPLOADING_DOCUMENT: &str = "---\ntype: confluence\ninstance: INSTANCE\npage_id: '12345'\ntitle: My Page\nspace_key: ENG\nversion: 3\n---\n\n![s](shot.png)\n";
+
+    #[tokio::test]
+    async fn refused_writes_with_images_upload_nothing() {
+        use crate::test_support::image_upload::INVALID_BODY;
+
+        let good = "![s](shot.png)\n";
+        let invalid = format!("![s](shot.png)\n\n{INVALID_BODY}\n");
+        let stale = UPLOADING_DOCUMENT.replace("version: 3", "version: 2");
+        let other = UPLOADING_DOCUMENT.replace("'12345'", "'999'");
+        let write = serde_json::json!({"id": "12345", "content_path": "BODY"});
+        let edit = serde_json::json!({
+            "comment_id": "555", "kind": "footer", "page_id": "12345",
+            "content_path": "BODY", "expected_version": 1
+        });
+        let cases = [
+            ("confluence_write", write.clone(), invalid.as_str()),
+            ("confluence_write", write.clone(), stale.as_str()),
+            ("confluence_write", write, other.as_str()),
+            (
+                "confluence_comment_add",
+                serde_json::json!({"id": "12345", "content_path": "BODY"}),
+                invalid.as_str(),
+            ),
+            (
+                "confluence_comment_add",
+                serde_json::json!({"id": "12345", "blog": true, "content_path": "BODY"}),
+                good,
+            ),
+            (
+                "confluence_comment_add_inline",
+                serde_json::json!({"id": "12345", "anchor_text": "missing", "content_path": "BODY"}),
+                good,
+            ),
+            ("confluence_comment_edit", edit, good),
+        ];
+        for (tool, params, content) in cases {
+            let (failed, writes) = call_uploading(tool, params.clone(), content).await;
+            assert!(failed, "{tool} {params}");
+            assert!(writes.is_empty(), "{tool} {params}: {writes:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn accepted_writes_with_images_upload_then_write() {
+        let good = "![s](shot.png)\n";
+        let cases = [
+            (
+                "confluence_write",
+                serde_json::json!({"id": "12345", "content_path": "BODY"}),
+                UPLOADING_DOCUMENT,
+                "PUT /wiki/api/v2/pages/12345",
+            ),
+            (
+                "confluence_comment_add",
+                serde_json::json!({"id": "12345", "content_path": "BODY"}),
+                good,
+                "POST /wiki/api/v2/footer-comments",
+            ),
+            (
+                "confluence_comment_add_inline",
+                serde_json::json!({"id": "12345", "anchor_text": "anchor", "content_path": "BODY"}),
+                good,
+                "POST /wiki/api/v2/inline-comments",
+            ),
+            (
+                "confluence_comment_edit",
+                serde_json::json!({
+                    "comment_id": "555", "kind": "footer", "page_id": "12345",
+                    "content_path": "BODY"
+                }),
+                good,
+                "PUT /wiki/api/v2/footer-comments/555",
+            ),
+        ];
+        for (tool, params, content, write) in cases {
+            let (failed, writes) = call_uploading(tool, params, content).await;
+            assert!(!failed, "{tool}");
+            assert_eq!(
+                writes,
+                ["POST /wiki/rest/api/content/12345/child/attachment", write],
+                "{tool}"
+            );
+        }
     }
 }
