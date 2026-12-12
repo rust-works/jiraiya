@@ -121,13 +121,13 @@ and no Atlassian credentials — useful for authoring, testing, and CI.
 
 `tests/jfm_corpus_round_trip_test.rs` runs the round trip on a directory of
 real ADF bodies (`JIRAIYA_ROUND_TRIP_CORPUS`; ignored without it, since bodies
-from a live site can hold account IDs). Run by hand on 2026-12-10 on the 190
-pages and blog posts of the project's Confluence test site, 186 came back
-identical, four differed only in what an unchanged write sets aside, none
-changed in content, and two held a node (a `mediaGroup`, and code-marked text
-containing a line break) only as `adf-unsupported` JSON. Most of those pages are
-jiraiya's own test pages, so this is server-stored ADF, not a sample of what
-people write.
+from a live site can hold account IDs). Run by hand on 2026-12-13 on 190 pages
+and blog posts saved from the project's Confluence test site on 2026-12-09, 186
+came back identical, four differed only in what an unchanged write sets aside,
+none changed in content, and two held a node (a `mediaGroup`, and code-marked
+text containing a line break) only as `adf-unsupported` JSON. Most of those
+pages are jiraiya's own test pages, so this is server-stored ADF, not a sample
+of what people write.
 
 ## What JFM is *not* claiming
 
