@@ -1476,4 +1476,39 @@ mod tests {
             check_value_schema(&moved, &held).unwrap_or_else(|err| panic!("{err:#}"));
         }
     }
+
+    #[test]
+    fn a_held_bad_mark_is_known_again_after_an_inline_sibling_is_added() {
+        let text = |marks: serde_json::Value| serde_json::json!({"type": "text", "text": "marked", "marks": marks});
+        let doc = |inline: &[serde_json::Value]| {
+            serde_json::json!({"version": 1, "type": "doc", "content": [
+                {"type": "paragraph", "content": inline}
+            ]})
+        };
+        let before = serde_json::json!({"type": "text", "text": "before "});
+        // Each is reported with the position of its node in the paragraph.
+        let refused_anew: Vec<serde_json::Value> = [
+            serde_json::json!([{"type": "border", "attrs": {"size": 1, "color": "#000000"}}]),
+            serde_json::json!([{"type": "code"}, {"type": "strong"}]),
+            serde_json::json!([
+                {"type": "textColor", "attrs": {"color": "#000000"}},
+                {"type": "textColor", "attrs": {"color": "#ffffff"}}
+            ]),
+        ]
+        .into_iter()
+        .filter(|marks| {
+            let held = [doc(&[text(marks.clone())])];
+            assert!(check_value_schema(&held[0], &[]).is_err(), "{marks}");
+            let edited = doc(&[before.clone(), text(marks.clone())]);
+            check_value_schema(&edited, &held).is_err()
+        })
+        .collect();
+        assert!(refused_anew.is_empty(), "{refused_anew:?}");
+
+        // A bad attribute is reported with the position of its mark instead.
+        let link = serde_json::json!({"type": "link", "attrs": {}});
+        let held = [doc(&[text(serde_json::json!([link]))])];
+        let edited = doc(&[text(serde_json::json!([{"type": "strong"}, link]))]);
+        check_value_schema(&edited, &held).unwrap();
+    }
 }
