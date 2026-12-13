@@ -114,6 +114,23 @@ impl FilterUpdate {
     }
 }
 
+/// A filter to create.
+#[derive(Debug, Clone, Copy)]
+pub struct NewFilter<'a> {
+    /// Filter name.
+    pub name: &'a str,
+    /// The filter's JQL query.
+    pub jql: &'a str,
+    /// Filter description.
+    pub description: Option<&'a str>,
+    /// Whether to add it to the caller's favourites.
+    pub favourite: bool,
+    /// Who to share it with (empty: the account's default share scope).
+    pub shares: &'a [FilterShareSpec],
+    /// Who besides its owner can edit it.
+    pub editors: &'a [FilterShareSpec],
+}
+
 /// Wire shape of a filter in every `/rest/api/3/filter` response.
 #[derive(Deserialize)]
 struct FilterEntry {
@@ -295,6 +312,31 @@ impl AtlassianClient {
         Ok(entry.into())
     }
 
+    /// The body of `POST /rest/api/3/filter` for `new`, with the IDs of its
+    /// share targets read through `resolver`.
+    pub(crate) async fn filter_create_body(
+        &self,
+        resolver: &mut ShareResolver<'_>,
+        new: &NewFilter<'_>,
+    ) -> Result<serde_json::Value> {
+        let mut body = serde_json::json!({ "name": new.name, "jql": new.jql });
+        if let Some(d) = new.description {
+            body["description"] = serde_json::Value::String(d.to_string());
+        }
+        if new.favourite {
+            body["favourite"] = serde_json::Value::Bool(true);
+        }
+        if !new.editors.is_empty() {
+            body["editPermissions"] =
+                serde_json::Value::Array(resolver.edit_inputs(new.editors).await?);
+        }
+        if !new.shares.is_empty() {
+            body["sharePermissions"] =
+                serde_json::Value::Array(resolver.share_inputs(new.shares).await?);
+        }
+        Ok(body)
+    }
+
     /// Creates a filter (`POST /rest/api/3/filter`), shared with `shares`
     /// and editable by `editors`. Without `shares` it gets the account's
     /// default share scope.
@@ -308,22 +350,17 @@ impl AtlassianClient {
         editors: &[FilterShareSpec],
     ) -> Result<JiraFilter> {
         let url = self.jira_api_url("filter");
-        let mut body = serde_json::json!({ "name": name, "jql": jql });
-        if let Some(d) = description {
-            body["description"] = serde_json::Value::String(d.to_string());
-        }
-        if favourite {
-            body["favourite"] = serde_json::Value::Bool(true);
-        }
-        let mut resolver = ShareResolver::new(self);
-        if !editors.is_empty() {
-            body["editPermissions"] =
-                serde_json::Value::Array(resolver.edit_inputs(editors).await?);
-        }
-        if !shares.is_empty() {
-            body["sharePermissions"] =
-                serde_json::Value::Array(resolver.share_inputs(shares).await?);
-        }
+        let new = NewFilter {
+            name,
+            jql,
+            description,
+            favourite,
+            shares,
+            editors,
+        };
+        let body = self
+            .filter_create_body(&mut ShareResolver::new(self), &new)
+            .await?;
         // Server and Data Center create filters, and jiraiya lists none of
         // your own there.
         let check = if self.auth_mode() == AuthMode::Bearer {

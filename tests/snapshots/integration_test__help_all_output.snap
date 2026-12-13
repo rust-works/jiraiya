@@ -3978,6 +3978,7 @@ Options:
       --favourite                  Also adds the filter to your favourites
       --share <SPEC>               Shares the filter with SPEC: project:KEY, project:KEY:ROLE, group:NAME, group-id:ID, user:ACCOUNT_ID, authenticated or global. Repeat for more. KEY may be the project's URL
       --editor <SPEC>              Lets SPEC edit the filter: project:KEY, project:KEY:ROLE, group:NAME, group-id:ID or user:ACCOUNT_ID. Repeat for more. KEY may be the project's URL
+      --dry-run                    Prints the filter that would be created without creating it. Reads Jira to check what it would refuse (the name, the JQL and the shares), and says what could not be checked
   -h, --help                       Print help
 
 
@@ -4056,12 +4057,14 @@ jiraiya jira filter share add - Shares a filter with a project, project role, gr
 
 Shares a filter with a project, project role, group, user, every logged-in user or everyone, or with `--edit` lets one edit it (mirrors the `jira_filter_share_add` MCP tool)
 
-Usage: add [OPTIONS] <--project <KEY>|--group <NAME>|--group-id <ID>|--user <USER>|--authenticated|--global> <FILTER_ID>
+Usage: add [OPTIONS] <--share <SPEC>|--editor <SPEC>|--project <KEY>|--group <NAME>|--group-id <ID>|--user <USER>|--authenticated|--global> <FILTER_ID>
 
 Arguments:
   <FILTER_ID>  Filter ID (from `filter list`). Also takes the filter's URL
 
 Options:
+      --share <SPEC>     Shares with SPEC: project:KEY, project:KEY:ROLE, group:NAME, group-id:ID, user:ACCOUNT_ID, authenticated or global. KEY may be the project's URL
+      --editor <SPEC>    Lets SPEC edit the filter, as `--share SPEC --edit` does: project:KEY, project:KEY:ROLE, group:NAME, group-id:ID or user:ACCOUNT_ID. KEY may be the project's URL
       --project <KEY>    Shares with this project (key or ID), or with one role in it with `--role`. Also takes the project's URL
       --role <ROLE>      Shares with this role (name or ID) of `--project` instead of the whole project
       --group <NAME>     Shares with this group, by name

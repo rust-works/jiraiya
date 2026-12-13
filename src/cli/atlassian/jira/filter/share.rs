@@ -31,6 +31,9 @@ pub enum ShareSubcommands {
     /// Lists who a filter is shared with, or with `--edit` who else can edit it (mirrors the `jira_filter_share_list` MCP tool).
     List(ShareListCommand),
     /// Shares a filter with a project, project role, group, user, every logged-in user or everyone, or with `--edit` lets one edit it (mirrors the `jira_filter_share_add` MCP tool).
+    ///
+    /// Name the target with `--share SPEC` or `--editor SPEC`, as `filter
+    /// create` does, or with the flag for its kind.
     Add(ShareAddCommand),
     /// Removes one of a filter's share or edit permissions; on Server/Data Center a share that lets edit takes the edit with it (mirrors the `jira_filter_share_remove` MCP tool).
     Remove(ShareRemoveCommand),
@@ -100,19 +103,29 @@ impl ShareListCommand {
 }
 
 /// Shares a filter with one project, project role, group or user, with every
-/// logged-in user, or with everyone; or, with `--edit`, lets one project,
-/// project role, group or user edit it. Only the filter's owner can.
+/// logged-in user, or with everyone; or, with `--edit` or `--editor`, lets one
+/// project, project role, group or user edit it. Only the filter's owner can.
 #[derive(Parser)]
 #[command(group(
     ArgGroup::new("target")
         .required(true)
-        .args(["project", "group", "group_id", "user", "authenticated", "global"])
+        .args(["share", "editor", "project", "group", "group_id", "user", "authenticated", "global"])
 ))]
 pub struct ShareAddCommand {
     /// Filter ID (from `filter list`).
     /// Also takes the filter's URL.
     #[arg(value_parser = pasted_url::filter_id)]
     pub filter_id: String,
+
+    /// Shares with SPEC: project:KEY, project:KEY:ROLE, group:NAME, group-id:ID, user:ACCOUNT_ID, authenticated or global.
+    /// KEY may be the project's URL.
+    #[arg(long, value_name = "SPEC", value_parser = pasted_url::share_spec)]
+    pub share: Option<FilterShareSpec>,
+
+    /// Lets SPEC edit the filter, as `--share SPEC --edit` does: project:KEY, project:KEY:ROLE, group:NAME, group-id:ID or user:ACCOUNT_ID.
+    /// KEY may be the project's URL.
+    #[arg(long, value_name = "SPEC", value_parser = pasted_url::share_spec)]
+    pub editor: Option<FilterShareSpec>,
 
     /// Shares with this project (key or ID), or with one role in it with `--role`.
     /// Also takes the project's URL.
@@ -124,7 +137,7 @@ pub struct ShareAddCommand {
         long,
         value_name = "ROLE",
         requires = "project",
-        conflicts_with_all = ["group", "group_id", "user", "authenticated", "global"]
+        conflicts_with_all = ["share", "editor", "group", "group_id", "user", "authenticated", "global"]
     )]
     pub role: Option<String>,
 
@@ -167,7 +180,8 @@ impl ShareAddCommand {
     async fn execute_with(self, client: Result<(AtlassianClient, String)>) -> Result<()> {
         let (client, _instance_url) = client?;
         let spec = self.spec();
-        let shares = if self.edit {
+        let edit = self.edit || self.editor.is_some();
+        let shares = if edit {
             client
                 .add_filter_edit_permission(&self.filter_id, &spec)
                 .await?
@@ -176,13 +190,15 @@ impl ShareAddCommand {
                 .add_filter_share_permission(&self.filter_id, &spec)
                 .await?
         };
-        print_listing(&shares, &self.output, || added_listing(&shares, self.edit))
+        print_listing(&shares, &self.output, || added_listing(&shares, edit))
     }
 
     /// The target the flags name. Clap requires exactly one, and `--role`
     /// only with `--project`.
     fn spec(&self) -> FilterShareSpec {
-        if let Some(project) = &self.project {
+        if let Some(spec) = self.share.as_ref().or(self.editor.as_ref()) {
+            spec.clone()
+        } else if let Some(project) = &self.project {
             FilterShareSpec::Project {
                 project: project.clone(),
                 role: self.role.clone(),
@@ -1185,5 +1201,60 @@ mod tests {
                 .starts_with("Filter 10000 has no edit permission 9."),
             "{err}"
         );
+    }
+
+    #[test]
+    fn add_takes_a_spec_as_filter_create_does() {
+        for spec in [
+            "project:PROJ",
+            "project:PROJ:Developers",
+            "group:devs",
+            "group-id:g-1",
+            "user:acc-1",
+            "authenticated",
+            "global",
+        ] {
+            let expected: FilterShareSpec = spec.parse().unwrap();
+            for flag in ["--share", "--editor"] {
+                assert_eq!(parse_add(&[flag, spec]).unwrap().spec(), expected, "{spec}");
+            }
+        }
+        let url = parse_add(&[
+            "--share",
+            "project:https://example.atlassian.net/browse/PROJ:Developers",
+        ])
+        .unwrap();
+        assert_eq!(url.spec(), "project:PROJ:Developers".parse().unwrap());
+    }
+
+    #[test]
+    fn add_takes_one_spec_and_no_other_target_beside_it() {
+        for args in [
+            ["--share", "global", "--editor", "group:devs"].as_slice(),
+            ["--share", "global", "--share", "authenticated"].as_slice(),
+            ["--share", "group:devs", "--group", "devs"].as_slice(),
+            ["--editor", "group:devs", "--authenticated"].as_slice(),
+            ["--share", "project:PROJ", "--role", "Developers"].as_slice(),
+        ] {
+            assert!(parse_add(args).is_err(), "{args:?}");
+        }
+        assert!(parse_add(&["--share", "nonsense"]).is_err());
+    }
+
+    #[tokio::test]
+    async fn add_editor_spec_writes_back_the_edit_permissions() {
+        let server = MockServer::start().await;
+        mount_filter_edits(&server, serde_json::json!([]), 1).await;
+        mount_put_edits(
+            &server,
+            serde_json::json!([{"type": "group", "group": {"name": "devs"}}]),
+            1,
+        )
+        .await;
+        parse_add(&["--editor", "group:devs"])
+            .unwrap()
+            .execute_with(client_for(&server))
+            .await
+            .unwrap();
     }
 }

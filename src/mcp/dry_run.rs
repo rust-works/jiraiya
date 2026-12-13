@@ -43,6 +43,12 @@ struct DryRunRequest {
     /// (e.g. link removal).
     #[serde(skip_serializing_if = "Option::is_none")]
     body: Option<serde_json::Value>,
+    /// Warnings about the request that would not stop it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
+    /// What the call may still be refused for, not checked by the dry run.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    not_checked: Vec<String>,
 }
 
 /// Renders a would-be request as YAML. `serde_json::Value` serializes cleanly
@@ -58,6 +64,8 @@ pub fn dry_run_request_yaml(
         method,
         path,
         body,
+        warnings: Vec::new(),
+        not_checked: Vec::new(),
     })
 }
 
@@ -75,6 +83,29 @@ pub fn dry_run_outcome_yaml(
         method,
         path,
         body,
+        warnings: Vec::new(),
+        not_checked: Vec::new(),
+    })
+}
+
+/// [`dry_run_outcome_yaml`] for a dry run that checked what the call would be
+/// refused for: `warnings` that would not stop it, and what was `not_checked`.
+pub fn dry_run_checked_yaml(
+    outcome: String,
+    method: &'static str,
+    path: String,
+    body: Option<serde_json::Value>,
+    warnings: Vec<String>,
+    not_checked: Vec<String>,
+) -> Result<String> {
+    render(DryRunRequest {
+        dry_run: true,
+        outcome: Some(outcome),
+        method,
+        path,
+        body,
+        warnings,
+        not_checked,
     })
 }
 

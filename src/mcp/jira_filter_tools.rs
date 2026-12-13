@@ -11,13 +11,13 @@ use rmcp::{
 };
 use serde::Deserialize;
 
-use super::dry_run::dry_run_delete_yaml;
+use super::dry_run::{dry_run_checked_yaml, dry_run_delete_yaml};
 use super::error::tool_error;
 use super::jira_filter_share_tools::{share_specs, FilterShareTarget, TargetList};
 use super::server::JiraiyaServer;
 use super::truncate::{build_record_result, build_truncated_result, confirmation_result};
 use crate::atlassian::client::AtlassianClient;
-use crate::atlassian::jira_filter::{FilterListScope, FilterUpdate};
+use crate::atlassian::jira_filter::{FilterListScope, FilterUpdate, NewFilter};
 use crate::cli::atlassian::helpers::create_client;
 
 /// Default `limit` of `jira_filter_list`, matching `jira filter list`.
@@ -80,6 +80,12 @@ pub struct FilterCreateParams {
     /// users).
     #[serde(default)]
     pub editors: Vec<FilterShareTarget>,
+    /// When true, check what Jira would refuse without writing, and return the
+    /// would-be request (`outcome`, method, path, body, and `not_checked`
+    /// where something could not be checked) without creating the filter.
+    /// Defaults to `false`.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 /// Parameters for the `jira_filter_update` tool.
@@ -170,6 +176,26 @@ pub(crate) async fn filter_create_yaml(
 ) -> Result<String> {
     let shares = share_specs(TargetList::Share, Some(&params.share))?.unwrap_or_default();
     let editors = share_specs(TargetList::Editors, Some(&params.editors))?.unwrap_or_default();
+    if params.dry_run {
+        let plan = client
+            .plan_filter_create(&NewFilter {
+                name: &params.name,
+                jql: &params.jql,
+                description: params.description.as_deref(),
+                favourite: params.favourite,
+                shares: &shares,
+                editors: &editors,
+            })
+            .await?;
+        return dry_run_checked_yaml(
+            format!("Filter {:?} would be created.", params.name),
+            plan.request.method,
+            client.path_of(&plan.request.url),
+            plan.request.body,
+            plan.warnings,
+            plan.not_checked,
+        );
+    }
     let filter = client
         .create_filter(
             &params.name,
@@ -316,8 +342,11 @@ impl JiraiyaServer {
                        shaped like `jira_filter_share_add`'s target (`project` with an optional \
                        `role`, `group`, `group_id`, `account_id`, and for `share` also \
                        `authenticated` or `global`). Without `share` it gets your default \
-                       share scope. Returns YAML for the new filter. Mirrors \
-                       `jiraiya jira filter create`.",
+                       share scope. Returns YAML for the new filter. Set `dry_run: true` to \
+                       check, without writing, what Jira would refuse (the name, the JQL and \
+                       who may be shared with) and preview the request; `not_checked` lists \
+                       what could not be checked. Defaults to false. Mirrors \
+                       `jiraiya jira filter create` (and `--dry-run`).",
         annotations(
             title = "Create Jira filter",
             read_only_hint = false,
@@ -336,7 +365,11 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(filter_change_result(yaml))
+        Ok(if params.dry_run {
+            build_truncated_result(yaml)
+        } else {
+            filter_change_result(yaml)
+        })
     }
 
     /// Tool: update a saved filter.
@@ -878,6 +911,7 @@ mod tests {
                 favourite: false,
                 share: vec![],
                 editors: vec![],
+                dry_run: false,
             }))
             .await,
             s.jira_filter_update(Parameters(FilterUpdateParams {
@@ -1048,5 +1082,53 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(texts(&deleted), ["status: ok\n"]);
+    }
+
+    #[tokio::test]
+    async fn filter_create_dry_run_previews_the_request_without_posting() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/filter/my"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/filter"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let params: FilterCreateParams =
+            serde_json::from_value(serde_json::json!({"name": "Bugs", "jql": "", "dry_run": true}))
+                .unwrap();
+        let yaml = filter_create_yaml(&mock_client(&server), &params)
+            .await
+            .unwrap();
+        assert_eq!(
+            yaml,
+            "dry_run: true\noutcome: Filter \"Bugs\" would be created.\nmethod: POST\n\
+             path: /rest/api/3/filter\nbody:\n  jql: ''\n  name: Bugs\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn filter_create_dry_run_fails_as_jira_would() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/filter/my"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!([{"id": "7", "name": "Bugs"}])),
+            )
+            .mount(&server)
+            .await;
+        let params: FilterCreateParams =
+            serde_json::from_value(serde_json::json!({"name": "Bugs", "jql": "", "dry_run": true}))
+                .unwrap();
+        let err = filter_create_yaml(&mock_client(&server), &params)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("already have a filter"), "{err}");
     }
 }
