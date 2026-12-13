@@ -18,9 +18,10 @@ types:
   variables.
 - **`kind: "http"`**: one per outbound request, recorded inside the client's
   retry loop so retries and transport failures appear too. A request is
-  recorded once its response arrives, so one that a
-  [cancelled MCP call](mcp.md#cancellation) abandons before then has no
-  record. A request the client could not build is recorded too, such as a
+  recorded once its response arrives or it fails, and one that jiraiya stops
+  waiting for first is recorded as
+  [abandoned](#abandoned-requests). A request the client could not build is
+  recorded too, such as a
   `jira attachment add` upload whose file cannot be read: it was never sent,
   so its record has an error and no status, and its elapsed time is the time
   spent building it. A record holds the service (`jira` or `confluence`),
@@ -39,6 +40,24 @@ it, so `--id <invocation_id>` pulls a run and all of its requests. The
 
 A record of a kind this version does not know (written by a newer one) is read
 as `unknown` rather than rejected.
+
+### Abandoned requests
+
+A request that jiraiya gives up on before it has finished has the `error`
+`abandoned before the response was complete`. That happens when a
+[cancelled MCP call](mcp.md#cancellation) that changes nothing drops the
+request in flight, and when a command that sends several requests at once
+gives up the rest after one fails.
+
+The record has no `status_code` (`ERR` in `oneline` output), and its
+`elapsed_ms` is how long jiraiya had waited, which is how to trace a hung or
+slow request. It does not say whether the request reached the site. With
+`JIRAIYA_LOG_BODIES=1` a request can also be abandoned while its response body
+is read, and then has the status. Without it, such a request was recorded when
+its headers arrived, with no error.
+
+A process that is killed, such as a CLI command stopped by Ctrl-C, records
+nothing for the request in flight.
 
 ## Location
 
@@ -139,6 +158,7 @@ jiraiya log --query 'service:jira -status:2xx'        # jira requests that did n
 jiraiya log --query 'elapsed:>1000'                   # requests slower than 1s
 jiraiya log --query 'kind:invocation exit_code:>0'    # failed runs
 jiraiya log --query 'kind:invocation exit_code:130'   # MCP calls the client cancelled
+jiraiya log --query 'error:abandoned'                 # requests given up unanswered
 jiraiya log --query 'source:mcp tool:confluence_write'
 ```
 

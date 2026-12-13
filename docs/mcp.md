@@ -832,8 +832,8 @@ request, however many pages of a listing were left:
 - a [resource](#resources) read.
 
 The request in flight when the cancel arrives is abandoned. The
-[request log](log.md) records a request once its response arrives, so it lists
-the requests answered before the cancel and none after it.
+[request log](log.md#abandoned-requests) lists the requests answered before the
+cancel, then that one as abandoned, and none after it.
 
 Other long-running tools stop at the next safe point:
 
