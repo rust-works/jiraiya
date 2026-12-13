@@ -3414,12 +3414,20 @@ is sent as
   file (`body_path`, `content_path` or the input file), and must stay inside
   it: an absolute path, a symbolic link, or a path that leads out of the
   directory (by `..` or through a linked directory) is refused, so an inline or
-  stdin body embeds no local image. A percent-encoded path such as
-  `my%20shot.png` is decoded, unless a file has that very name, and these rules
-  apply to what it decodes to. Only a file with an image extension (`png`,
+  stdin body embeds no local image. Only a file with an image extension (`png`,
   `jpg`, `jpeg`, `gif`, `webp`, `svg`, `bmp`, `tif`, `tiff`, `ico`, `avif`,
-  `heic`) of at most 25 MiB is uploaded. A file of the same name and size as an
-  attachment already there reuses it, and a file named twice is uploaded once.
+  `heic`) of at most 25 MiB is uploaded. A path with percent escapes, such as
+  `my%20shot.png`, is read as follows. A relative path that as written has one
+  of these extensions and names something there is taken as written. Otherwise
+  it is decoded, once, and the decoded path is used when it is rooted (and so
+  refused), or has one of these extensions and names something there; if not,
+  the path is taken as written. A path that does not decode (a `%` before two
+  characters that are not both hex digits, or bytes that are not UTF-8) is also
+  taken as written. The rules above apply to whichever path is used. So
+  `photo%2Epng`, which as written has no image extension, means `photo.png`
+  when that exists, even beside a file literally named `photo%2Epng`. A file of
+  the same name and size as an attachment already there reuses it, and a file
+  named twice is uploaded once.
   A dry run uploads nothing and lists what it would upload. `jira write`,
   `confluence write` and `confluence blog write`, which ask before writing, first list the files and ask
   before uploading them, unless `--force`; their question before the write then
