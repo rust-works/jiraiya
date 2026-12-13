@@ -44,14 +44,25 @@ as `unknown` rather than rejected.
 ### Abandoned requests
 
 A request that jiraiya gives up on before it has finished has the `error`
-`abandoned before the response was complete`. That happens when a
-[cancelled MCP call](mcp.md#cancellation) that changes nothing drops the
-request in flight, and when a command that sends several requests at once
-gives up the rest after one fails.
+`abandoned before the response was complete`. That happens when:
+
+- a [cancelled MCP call](mcp.md#cancellation) that changes nothing drops its
+  requests in flight;
+- a command or tool that sends several requests at once gives up the rest after
+  one fails;
+- one that reads ahead has all it needs and drops the reads still in flight, as
+  `confluence stale --limit` and the `confluence_stale_pages` tool do on
+  reaching their limit. The command succeeds, and its log still lists these;
+- `jiraiya-mcp` shuts down, as when its client closes stdin, with requests in
+  flight. Their calls have no invocation record;
+- `jiraiya auth logout` stops waiting for Atlassian to answer its revocation
+  of an OAuth login.
 
 The record has no `status_code` (`ERR` in `oneline` output), and its
 `elapsed_ms` is how long jiraiya had waited, which is how to trace a hung or
-slow request. It does not say whether the request reached the site. With
+slow request. It does not say whether the request reached the site, so a
+change recorded this way, such as a write in flight when `jiraiya-mcp` shut
+down, may or may not have been made: check the site. With
 `JIRAIYA_LOG_BODIES=1` a request can also be abandoned while its response body
 is read, and then has the status. Without it, such a request was recorded when
 its headers arrived, with no error.
@@ -158,7 +169,7 @@ jiraiya log --query 'service:jira -status:2xx'        # jira requests that did n
 jiraiya log --query 'elapsed:>1000'                   # requests slower than 1s
 jiraiya log --query 'kind:invocation exit_code:>0'    # failed runs
 jiraiya log --query 'kind:invocation exit_code:130'   # MCP calls the client cancelled
-jiraiya log --query 'error:abandoned'                 # requests given up unanswered
+jiraiya log --query 'error:abandoned'                 # requests given up unfinished
 jiraiya log --query 'source:mcp tool:confluence_write'
 ```
 
