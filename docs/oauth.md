@@ -359,6 +359,10 @@ jiraiya login --scope "<the scopes auth status shows> write:servicedesk-request"
 Without the scope the internal comment is refused with an error naming it, and
 nothing is posted in its place. An API token needs none of this.
 
+The option was tried with a login that had both `read:servicedesk-request` and
+`write:servicedesk-request`. Atlassian's description asks only for the `write`
+scope for this operation, but a login without the `read` one has not been tried.
+
 ### Admin-level scopes
 
 A few operations are listed under an administrator-level scope even though they
@@ -551,10 +555,11 @@ these worked:
   `401` and whose refresh token is no longer accepted, and another saved login of
   the same app keeps working. `jiraiya login` over an OAuth login runs the same
   revocation and has only been tried against mock servers.
-- **`jira comment add --internal`** (2026-12-13), with a login whose scopes
-  include `write:servicedesk-request`, on a Service Management project: the
-  comment is added as an internal one, and an issue that is not a customer
-  request is answered `404`. No login without the scope has tried it.
+- **`jira comment add --internal`** (2026-12-13), with a login that had both
+  `read:servicedesk-request` and `write:servicedesk-request`, on a Service
+  Management project: Jira reports the comment as internal, and an issue that is
+  not a customer request is answered `404`. No login without either scope has
+  tried it, and the portal was not checked as a customer.
 - **Default OAuth login on whiteboards, databases, Smart Links, slides and v1
   content reads**: `GET /wiki/api/v2/{whiteboards,databases,embeds,slides}/{id}`
   and `GET /wiki/api/v2/slides/{id}/direct-children` return `401` (with scope

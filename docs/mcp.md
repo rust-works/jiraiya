@@ -1702,7 +1702,9 @@ service project the result carries a [warning](#warnings) that customers can
 see the comment; a project type jiraiya does not recognise is warned of too;
 and when the type cannot be read, nothing is sent. A `visibility` restriction
 does not silence the warning. `jira_transition` has no dry run, so its warning
-comes with the call that adds the comment.
+comes with the call that adds the comment. Who sees a comment or a file was
+checked on a service project by what Jira's APIs report, **not by what a
+signed-in customer sees** in the portal.
 
 For a note to the team only, call `jira_comment` with `action: "add"` and
 `internal: true`. It uses the Service Management API's create request comment
@@ -1710,9 +1712,14 @@ operation with `public: false`, takes plain text only and no `visibility`, and
 **never posts a public comment instead** when that fails. The rules are those of
 `--internal` in the [user
 guide](user-guide.md#comments-on-a-service-management-project), which also says
-what Jira formats in that text, and that `jira_comment_edit`,
-`jira_comment_patch` and the property tools do not change whether a comment is
-internal.
+what Jira formats in that text.
+
+`jira_comment_edit` and `jira_comment_patch` do not change whether a comment is
+internal. After the property tools set or deleted `sd.public.comment`, Jira's
+APIs reported the same visibility as before; the portal was not checked, so do
+not rely on the property either way. `jira_comment_edit` with `upload_images` on
+an internal comment uploads the image as an attachment of the issue, and whether
+a customer can see that file is not known.
 
 ### A comment with a new link (`jira_link_create`)
 
