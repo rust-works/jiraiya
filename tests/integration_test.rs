@@ -1194,6 +1194,16 @@ fn binary_prints_the_url_of_each_browser_command() {
             "jira open https://example.atlassian.net/browse/PROJ-2 --no-browser",
             "/browse/PROJ-2",
         ),
+        (
+            CLOUD,
+            "jira board open 3 --print",
+            "/secure/RapidBoard.jspa?rapidView=3",
+        ),
+        (
+            CLOUD,
+            "jira board open https://example.atlassian.net/jira/software/c/projects/P/boards/42/backlog",
+            "/secure/RapidBoard.jspa?rapidView=42",
+        ),
         (CLOUD, "jira read PROJ-1 --web", "/browse/PROJ-1"),
         (
             CLOUD,

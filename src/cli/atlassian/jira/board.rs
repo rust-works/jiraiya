@@ -41,8 +41,8 @@ pub enum BoardSubcommands {
     List(ListCommand),
     /// Opens a board in the web browser, or prints its URL.
     ///
-    /// Opens `/secure/RapidBoard.jspa?rapidView=ID`, which Jira redirects to
-    /// the board's page. No request is sent, so an ID with no board is not
+    /// Opens `/secure/RapidBoard.jspa?rapidView=ID`, which Jira Cloud redirects
+    /// to the board's page. No request is sent, so an ID with no board is not
     /// refused here: Jira shows that it was not found.
     Open(open::OpenCommand),
     /// Lists issues on a board (mirrors the `jira_board_issues` MCP tool).
