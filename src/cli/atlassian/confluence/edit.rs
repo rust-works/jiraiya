@@ -6,7 +6,7 @@ use clap::Parser;
 use crate::atlassian::confluence_api::ConfluenceApi;
 use crate::atlassian::confluence_types::ConfluenceContentType;
 use crate::atlassian::confluence_write::check_version_message;
-use crate::cli::atlassian::helpers::{create_client, run_edit};
+use crate::cli::atlassian::helpers::{create_client, run_edit, UPLOAD_IMAGES_EDIT_HELP};
 use crate::cli::atlassian::pasted_url;
 
 /// Interactive fetch-edit-push cycle for a Confluence page.
@@ -21,6 +21,9 @@ pub struct EditCommand {
     /// neither the title nor the body. A draft keeps no message.
     #[arg(long, value_name = "TEXT")]
     pub message: Option<String>,
+
+    #[arg(long, help = UPLOAD_IMAGES_EDIT_HELP)]
+    pub upload_images: bool,
 }
 
 impl EditCommand {
@@ -36,6 +39,7 @@ impl EditCommand {
             &self.id,
             self.message,
             &instance_url,
+            self.upload_images,
         )
         .await
     }
@@ -51,6 +55,7 @@ mod tests {
         let cmd = EditCommand {
             message: None,
             id: "12345".to_string(),
+            upload_images: false,
         };
         assert_eq!(cmd.id, "12345");
     }
@@ -65,6 +70,7 @@ mod tests {
         let err = EditCommand {
             message: None,
             id: "777".to_string(),
+            upload_images: false,
         }
         .execute()
         .await
@@ -78,6 +84,7 @@ mod tests {
         let cmd = EditCommand {
             id: "12345".to_string(),
             message: Some("  ".to_string()),
+            upload_images: false,
         };
         let err = cmd.execute().await.unwrap_err();
         assert!(err.to_string().contains("is blank"), "{err}");

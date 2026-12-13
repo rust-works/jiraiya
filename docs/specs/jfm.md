@@ -3383,7 +3383,8 @@ product shows as the attachment's ID:
 | Jira       | named only by the redirect of `GET /rest/api/3/attachment/content/{id}` | empty (`collection=`) |
 | Confluence | the attachment's `fileId` (`file_id`)                              | `contentId-<pageId>` |
 
-The write tools and commands that take one JFM body resolve it for you. An
+The write tools and commands that take one JFM body resolve it for you, as do
+a section edit (`patch`) for its new content and an interactive `edit`. An
 image whose target is `attachment:` followed by an attachment ID or an exact
 filename names an attachment of the issue, page or blog post being written, and
 is rewritten into the file image before the body is converted:
@@ -3410,9 +3411,8 @@ is sent as
 - Attributes written after the image (`width`, `layout`, …) are kept;
   `type`, `id` and `collection` are replaced.
 - Images in fenced code blocks and inline code are left alone.
-- Every other write (`create`, `patch`, `confluence push`, an interactive
-  `edit`, an ADF body, a field value, a template body) embeds no `attachment:`
-  reference and refuses one before writing anything, naming it: sent as it is,
+- Every other write (`create`, `confluence push`, an ADF body, a field value,
+  a template body) embeds no `attachment:` reference and refuses one before writing anything, naming it: sent as it is,
   it would be a broken external image. So is a `jira clone` of an issue whose
   description or rich-text field holds one. The scheme is matched without
   regard to case. In a template body in storage format, only the `<ri:url>` of
@@ -3429,13 +3429,23 @@ is sent as
   creates content (a `create`, a new comment or reply, a page from a template,
   a clone) refuse it all the same. A JFM body given to a `write` or comment
   command has its references resolved as above, held or not.
+- A `patch` and an interactive `edit` resolve them too, but leave one that
+  matches no attachment as it is, with a warning, when the content holds it
+  already (in a section edit, only when it replaces a section: an append adds
+  what it names). One that now matches an attachment is embedded, so uploading
+  the file and accepting the same text repairs the image. An interactive `edit`
+  that leaves the body as it was embeds nothing and sends the body as it was
+  read.
 - With `upload_images` (MCP) or `--upload-images` (CLI), an image whose target
   is a local path, `![shot](img/shot.png)`, is uploaded as an attachment and
   embedded the same way. The path is relative to the directory of the body
   file (`body_path`, `content_path` or the input file), and must stay inside
   it: an absolute path, a symbolic link, or a path that leads out of the
   directory (by `..` or through a linked directory) is refused, so an inline or
-  stdin body embeds no local image. Only a file with an image extension (`png`,
+  stdin body embeds no local image. For an interactive `edit`, the body file is
+  the document being edited, in a temporary directory that `edit` prints and
+  deletes, with everything in it, when the session ends: copy an image there to
+  name it. Only a file with an image extension (`png`,
   `jpg`, `jpeg`, `gif`, `webp`, `svg`, `bmp`, `tif`, `tiff`, `ico`, `avif`,
   `heic`) of at most 25 MiB is uploaded. A path with percent escapes, such as
   `my%20shot.png`, is read as follows. A relative path that as written has one

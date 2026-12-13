@@ -818,6 +818,15 @@ quit. Only what you changed is sent: respelling the description's markdown is
 not a change. See [editor](configuration.md#editor) for the editor variables and
 what happens to the file when a change fails or is applied only in part.
 
+`![alt](attachment:<id or filename>)` typed into the description embeds an
+attachment of the issue. With `--upload-images`, an image given by a local path
+is uploaded and embedded, after you are asked. The path is relative to the
+directory of the document being edited, which `edit` prints: copy the image
+there first (`![shot](shot.png)`), since that directory is deleted, with
+everything in it, when the session ends. `confluence edit` and
+`confluence blog edit` do the same with the attachments of the page or blog
+post. Nothing is uploaded for a change that would be refused.
+
 ### Editing without notifying
 
 ```bash
@@ -2849,11 +2858,16 @@ jiraiya jira comment add PROJ-123 notes.md                    # ![Step 1](attach
 jiraiya jira comment add PROJ-123 notes.md --upload-images    # ![Step 1](img/shot.png)
 ```
 
+`jira patch`, `jira comment patch` (in the section's new content) and
+`jira edit` do the same, with `--upload-images` too; for `jira edit` a local
+path is relative to the directory of the document being edited (see
+[Editing in your editor](#editing-in-your-editor)).
+
 A reference to no attachment of the issue fails, and nothing is sent. See
-"Embedding attachments by name" in the [JFM specification](specs/jfm.md). No
-other command embeds an attachment by name: `create`, `patch`, `edit` and the
-rest refuse a new `attachment:` image before writing anything, so create the issue
-or page without it, upload the file, and add the image with one of those above.
+"Embedding attachments by name" in the [JFM specification](specs/jfm.md).
+`create` and the rest embed no attachment by name and refuse a new
+`attachment:` image before writing anything, so create the issue or page
+without it, upload the file, and add the image with one of those above.
 
 `download` and `images` write to the current directory unless `--output-dir` is
 given. They never replace a file: if any destination exists, nothing is
@@ -3350,6 +3364,13 @@ jiraiya confluence patch 12345678 install.md --section Install --version 7
   `jira comment patch` do the same.
 - `--message` stores a [version message](#version-messages) with the new
   version (`confluence patch` and `confluence blog patch` only).
+- `![alt](attachment:<id or filename>)` in the new content is embedded as an
+  attachment of the page, blog post or issue, and `--upload-images` uploads and
+  embeds images given by a local path, relative to the input file, listing them
+  and asking first unless `--force`. The edit is checked before anything is
+  uploaded, and `--dry-run` uploads nothing. A reference that matches no
+  attachment fails the edit, except one the body holds already, which a replace
+  of its section leaves as it is.
 
 The MCP tools are `confluence_patch`, `confluence_blog_patch`, `jira_patch` and
 `jira_comment_patch` (see [Section edits](mcp.md#section-edits-_patch-tools)).
@@ -5129,7 +5150,10 @@ jiraiya confluence attachment restore att98765                 # from the trash;
   `edit` commands (`reply` and `edit` with `--page-id`, the page or blog post
   the comment is on) embed `![alt](attachment:<id or filename>)` as an
   attachment of the page or blog post, and with `--upload-images` upload and
-  embed images given by a local path, relative to the input file. See "Embedding attachments by name" in the
+  embed images given by a local path, relative to the input file. So do
+  `confluence patch` (in the section's new content), `confluence edit` (where a
+  local path is relative to the directory of the document being edited) and
+  their `blog` forms. See "Embedding attachments by name" in the
   [JFM specification](specs/jfm.md).
 
   For a non-image file, embed it inline with

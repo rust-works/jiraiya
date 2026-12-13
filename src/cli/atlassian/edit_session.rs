@@ -244,8 +244,8 @@ impl EditSession {
     }
 }
 
-/// Lets the user edit `original`, and applies the result with `apply` until it
-/// succeeds or the user leaves. A change that fails to apply is reported and
+/// Lets the user edit `original`, and applies the result with `apply`, which is
+/// also given the file it was edited in, until it succeeds or the user leaves. A change that fails to apply is reported and
 /// the menu shown again; leaving after that is an error. So is a change that is
 /// applied only in part, which ends the session at once and keeps the file.
 pub(crate) async fn edit_and_apply<F, Fut>(
@@ -256,7 +256,7 @@ pub(crate) async fn edit_and_apply<F, Fut>(
     mut apply: F,
 ) -> Result<()>
 where
-    F: FnMut(String) -> Fut + Send,
+    F: FnMut(String, PathBuf) -> Fut + Send,
     Fut: Future<Output = Result<Applied>> + Send,
 {
     let mut session = EditSession::create(id, original)?;
@@ -265,7 +265,7 @@ where
             .menu(read_line, open_editor)
             .with_context(|| format!("The document is kept in {}", session.file.display()))?;
         match choice {
-            Choice::Accept(content) => match apply(content).await {
+            Choice::Accept(content) => match apply(content, session.file.clone()).await {
                 Ok(Applied::Whole) => {
                     session.discard();
                     return Ok(());
@@ -325,7 +325,7 @@ mod tests {
                 fs::write(path, edits.next().expect("an edit to make"))?;
                 Ok(())
             },
-            |content| {
+            |content, _| {
                 applied.lock().unwrap().push(content);
                 let outcome = outcomes
                     .next()
@@ -479,7 +479,7 @@ mod tests {
                 fs::write(path, content)?;
                 Ok(())
             },
-            |content| {
+            |content, _| {
                 applied.lock().unwrap().push(content);
                 async { Ok(Applied::Whole) }
             },
@@ -497,7 +497,7 @@ mod tests {
             ORIGINAL.to_string(),
             &mut |line| io::BufRead::read_line(&mut input, line),
             &mut |_| Err(anyhow!("no editor")),
-            |_| async { Ok(Applied::Whole) },
+            |_, _| async { Ok(Applied::Whole) },
         )
         .await
         .unwrap();
@@ -525,7 +525,7 @@ mod tests {
                 fs::write(path, "changed\n")?;
                 Ok(())
             },
-            |_| async { Ok(Applied::Whole) },
+            |_, _| async { Ok(Applied::Whole) },
         )
         .await
         .unwrap_err();
@@ -560,7 +560,7 @@ mod tests {
                 fs::write(path, "changed\n")?;
                 Ok(())
             },
-            |_| {
+            |_, _| {
                 *applied.lock().unwrap() += 1;
                 async { Err(LiveDocDraftDiffers("Refusing to write".to_string()).into()) }
             },

@@ -4,7 +4,8 @@
 use anyhow::Result;
 use clap::Parser;
 
-use crate::atlassian::api::AtlassianApi;
+use crate::atlassian::adf_patch::PatchEdit;
+use crate::atlassian::api::{AtlassianApi, ContentItem};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_media::OnUnknownMedia;
 use crate::atlassian::content_patch::{
@@ -15,9 +16,10 @@ use crate::atlassian::editor_draft::OnEditorDraft;
 use crate::atlassian::inline_comment::OnDetach;
 use crate::atlassian::jira_api::{JiraApi, JiraFieldApi};
 use crate::atlassian::jira_deployment::ServerDcGap;
-use crate::cli::atlassian::helpers::{confirm_apply, create_client};
+use crate::atlassian::media_embed::{ApproveUploads, JiraAttachmentStore};
+use crate::cli::atlassian::helpers::{ask_on_terminal, confirm_uploads, create_client};
 use crate::cli::atlassian::pasted_url;
-use crate::cli::atlassian::patch::{run_patch, PatchArgs};
+use crate::cli::atlassian::patch::{embed_and_run_patch, PatchArgs};
 
 /// Edits one section of a JIRA issue's description or rich-text field in place.
 #[derive(Parser)]
@@ -56,7 +58,24 @@ impl PatchCommand {
     where
         F: FnOnce() -> Result<AtlassianClient>,
     {
-        let (edit, read) = self.args.edit(PatchProduct::Jira)?;
+        self.dispatch_asking(make_client, &confirm_uploads, ask_on_terminal)
+            .await
+    }
+
+    /// [`Self::dispatch`], putting the question before an upload to `approve`
+    /// and the one before the edit to `confirm`.
+    async fn dispatch_asking<F, C>(
+        self,
+        make_client: F,
+        approve: ApproveUploads<'_>,
+        confirm: C,
+    ) -> Result<()>
+    where
+        F: FnOnce() -> Result<AtlassianClient>,
+        C: FnOnce(&str) -> Result<bool>,
+    {
+        let asked = self.args.edit(PatchProduct::Jira)?;
+        let read = asked.read.clone();
         let client = make_client()?;
         let instance_url = client.instance_url().to_string();
         let checks = PatchChecks {
@@ -78,44 +97,40 @@ impl PatchCommand {
                 resolve_rich_text_edit_field(&editmeta, field_arg, "--field")?;
             let api = JiraFieldApi::new(client, field_id, field_name);
             let current = api.get_content(&self.key).await?;
-            let checks = hold_to_read_for(
-                read.as_ref(),
-                &current,
-                &api.jira_target(),
-                &instance_url,
-                &edit,
-                checks,
-            )?;
-            return run_patch(
+            let target = api.jira_target();
+            let store = JiraAttachmentStore::new(api.client(), &self.key);
+            return embed_and_run_patch(
                 &api,
-                &current,
-                &edit,
-                checks,
+                &store,
+                current,
+                asked,
+                &|current: &ContentItem, edit: &PatchEdit| {
+                    hold_to_read_for(read.as_ref(), current, &target, &instance_url, edit, checks)
+                },
                 "issue",
                 &self.args,
-                confirm_apply,
+                approve,
+                confirm,
             )
             .await;
         }
         client.require_jira_cloud("Editing a Jira issue's description", ServerDcGap::RichText)?;
         let api = JiraApi::new(client);
         let current = api.get_content(&self.key).await?;
-        let checks = hold_to_read_for(
-            read.as_ref(),
-            &current,
-            &api.jira_target(),
-            &instance_url,
-            &edit,
-            checks,
-        )?;
-        run_patch(
+        let target = api.jira_target();
+        let store = JiraAttachmentStore::new(api.client(), &self.key);
+        embed_and_run_patch(
             &api,
-            &current,
-            &edit,
-            checks,
+            &store,
+            current,
+            asked,
+            &|current: &ContentItem, edit: &PatchEdit| {
+                hold_to_read_for(read.as_ref(), current, &target, &instance_url, edit, checks)
+            },
             "issue",
             &self.args,
-            confirm_apply,
+            approve,
+            confirm,
         )
         .await
     }
@@ -126,6 +141,7 @@ impl PatchCommand {
 mod tests {
     use super::*;
     use crate::cli::atlassian::format::ContentFormat;
+    use crate::cli::atlassian::patch::run_patch;
     use crate::test_support::{mount_sectioned_issue, put_bodies, sectioned_body};
 
     fn command() -> PatchCommand {
@@ -144,6 +160,7 @@ mod tests {
                 format: ContentFormat::Jfm,
                 force: true,
                 dry_run: false,
+                upload_images: false,
             },
             field: None,
             overwrite_changed_section: false,
@@ -276,7 +293,7 @@ mod tests {
                 stale_read: None,
                 on_changed_section: OnChangedSection::Refuse(None),
             };
-            let edit = args.edit(PatchProduct::Jira).unwrap().0;
+            let edit = args.edit(PatchProduct::Jira).unwrap().edit;
             run_patch(&api, &current, &edit, checks, "issue", &args, || Ok(agreed))
                 .await
                 .unwrap();
@@ -488,6 +505,143 @@ mod tests {
         assert_eq!(
             sent[0]["fields"]["description"]["content"][0]["content"][0]["attrs"]["url"],
             "attachment:a.png"
+        );
+    }
+
+    // ── attachment: references and --upload-images (rust-works/jiraiya#937) ──
+
+    use crate::test_support::image_upload::{
+        self, body_file, writes, MEDIA_ID, OLD_ISSUE_MEDIA_ID,
+    };
+
+    /// Appends `markdown` to the `Usage` section of PROJ-1, or of its field
+    /// `field`, from a file beside `shot.png`, answering `upload` to the
+    /// question before an upload. Returns the result, the writes, the updates
+    /// and the questions.
+    async fn embed(
+        markdown: &str,
+        upload: bool,
+        adjust: impl FnOnce(&mut PatchCommand),
+    ) -> (Result<()>, Vec<String>, Vec<serde_json::Value>, Vec<String>) {
+        let server = image_upload::jira().await;
+        image_upload::set_description(&server, &image_upload::usage_body("Call it."), true).await;
+        let (_dir, file) = body_file(markdown);
+        let mut cmd = command();
+        cmd.args.find = None;
+        cmd.args.replace = None;
+        cmd.args.append = true;
+        cmd.args.force = false;
+        cmd.args.upload_images = true;
+        cmd.args.file = Some(file);
+        adjust(&mut cmd);
+        let mut questions = Vec::new();
+        let result = Box::pin(cmd.dispatch_asking(
+            || AtlassianClient::new(&server.uri(), "u@t.com", "token"),
+            &|_, _| Ok(upload),
+            |question| {
+                questions.push(question.to_string());
+                Ok(true)
+            },
+        ))
+        .await;
+        let writes = writes(&server).await;
+        let sent = put_bodies(&server).await;
+        (result, writes, sent, questions)
+    }
+
+    const UPLOAD: &str = "POST /rest/api/3/issue/PROJ-1/attachments";
+    const UPDATE: &str = "PUT /rest/api/3/issue/PROJ-1";
+
+    #[tokio::test]
+    async fn a_section_edit_embeds_attachments_and_uploads_local_images() {
+        let markdown = "![o](attachment:old.png)\n\n![s](shot.png)\n";
+        let (result, sent_writes, sent, questions) = embed(markdown, true, |_| {}).await;
+        result.unwrap();
+        assert_eq!(sent_writes, [UPLOAD, UPDATE]);
+        let body = sent[0].to_string();
+        assert!(
+            body.contains(OLD_ISSUE_MEDIA_ID) && body.contains(MEDIA_ID),
+            "{body}"
+        );
+        assert!(
+            questions[0].contains("1 image(s) were already uploaded to PROJ-1"),
+            "{questions:?}"
+        );
+
+        let (result, sent_writes, _, _) = embed(markdown, false, |_| {}).await;
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("Declined uploading"));
+        assert!(sent_writes.is_empty(), "{sent_writes:?}");
+
+        let (result, sent_writes, _, _) =
+            embed(markdown, true, |cmd| cmd.args.dry_run = true).await;
+        result.unwrap();
+        assert!(sent_writes.is_empty(), "{sent_writes:?}");
+
+        let (result, sent_writes, _, _) = embed(
+            "![n](attachment:none.png)\n\n![s](shot.png)\n",
+            true,
+            |_| {},
+        )
+        .await;
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(
+            err.contains("Unknown attachment `attachment:none.png`"),
+            "{err}"
+        );
+        assert!(sent_writes.is_empty(), "{sent_writes:?}");
+
+        // A heading that is not there is found before anything is uploaded.
+        let (result, sent_writes, _, _) = embed(markdown, true, |cmd| {
+            cmd.args.section = Some("Missing".to_string());
+        })
+        .await;
+        assert!(result.is_err());
+        assert!(sent_writes.is_empty(), "{sent_writes:?}");
+    }
+
+    #[tokio::test]
+    async fn a_field_section_edit_embeds_an_attachment_of_the_issue() {
+        let server = image_upload::jira().await;
+        mount_rich_text_field_issue(&server).await;
+        // The field read and the attachment listing are both of the issue.
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "key": "PROJ-1",
+                    "fields": {
+                        "summary": "S",
+                        "customfield_10088": sectioned_body(),
+                        "attachment": [{"id": "301", "filename": "old.png",
+                            "mimeType": "image/png", "size": 9, "content": "https://x/301"}]
+                    }
+                })),
+            )
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        // For the redirect that gives the attachment's media ID.
+        image_upload::set_description(&server, &image_upload::usage_body("Call it."), true).await;
+        let (_dir, file) = body_file("![o](attachment:old.png)\n");
+        let mut cmd = command();
+        cmd.args.find = None;
+        cmd.args.replace = None;
+        cmd.args.section = Some("Install".to_string());
+        cmd.args.file = Some(file);
+        cmd.field = Some("customfield_10088".to_string());
+        cmd.dispatch(|| AtlassianClient::new(&server.uri(), "u@t.com", "token"))
+            .await
+            .unwrap();
+        let sent = put_bodies(&server).await;
+        assert_eq!(sent.len(), 1);
+        assert!(
+            sent[0]["fields"]["customfield_10088"]
+                .to_string()
+                .contains(OLD_ISSUE_MEDIA_ID),
+            "{sent:?}"
         );
     }
 }

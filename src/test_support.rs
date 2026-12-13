@@ -3514,6 +3514,77 @@ pub(crate) mod image_upload {
         sent.into_iter().next().unwrap()
     }
 
+    /// Gives page `12345` of [`confluence`] the body `body`.
+    pub(crate) async fn set_page_body(server: &MockServer, body: &serde_json::Value) {
+        let read = serde_json::json!({
+            "id": "12345",
+            "title": "My Page",
+            "status": "current",
+            "spaceId": "98765",
+            "version": {"number": 3},
+            "body": {"atlas_doc_format": {"value": body.to_string()}}
+        });
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/12345"))
+            .respond_with(ok(&read))
+            .with_priority(1)
+            .mount(server)
+            .await;
+    }
+
+    /// The media ID of the attachment `old.png` that [`set_description`] lists.
+    pub(crate) const OLD_ISSUE_MEDIA_ID: &str = "1c1c1c1c-2222-3333-4444-555555555555";
+
+    /// Gives `PROJ-1` of [`jira`] the description `body`, and the attachment
+    /// `old.png` when `attached`.
+    pub(crate) async fn set_description(
+        server: &MockServer,
+        body: &serde_json::Value,
+        attached: bool,
+    ) {
+        let attachments = if attached {
+            serde_json::json!([{
+                "id": "301", "filename": "old.png", "mimeType": "image/png",
+                "size": 9, "content": "https://x/301"
+            }])
+        } else {
+            serde_json::json!([])
+        };
+        let read = serde_json::json!({
+            "id": "1",
+            "key": "PROJ-1",
+            "fields": {
+                "summary": "T",
+                "description": body,
+                "attachment": attachments,
+                "project": {"key": "PROJ", "projectTypeKey": "software"}
+            }
+        });
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1"))
+            .respond_with(ok(&read))
+            .with_priority(1)
+            .mount(server)
+            .await;
+        let location =
+            format!("https://api.media.atlassian.com/file/{OLD_ISSUE_MEDIA_ID}/binary?token=t");
+        let redirect = ResponseTemplate::new(303).insert_header("Location", location.as_str());
+        mount(
+            server,
+            "GET",
+            "/rest/api/3/attachment/content/301",
+            redirect,
+        )
+        .await;
+    }
+
+    /// A body whose `Usage` section holds `text`.
+    pub(crate) fn usage_body(text: &str) -> serde_json::Value {
+        let markdown = format!("## Usage\n\n{text}\n\n## Install\n\nRun it.\n");
+        let adf = crate::atlassian::convert::markdown_to_adf(&markdown).unwrap();
+        serde_json::to_value(adf).unwrap()
+    }
+
     /// Makes the upload of a file called `name` to page `12345` fail, while
     /// other uploads still succeed.
     pub(crate) async fn refuse_upload_of(server: &MockServer, name: &str) {

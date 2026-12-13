@@ -20,9 +20,9 @@
 //!
 //! `confluence push` publishes the local images of a whole folder of pages
 //! ([`crate::atlassian::confluence_push`]); this module serves the tools that
-//! write one body: a Jira description or comment, a Confluence page or
-//! comment. Both decide which local files a document may name with
-//! `resolve_image_file`.
+//! write one body, or one section of it: a Jira description or comment, a
+//! Confluence page or comment. Both decide which local files a document may
+//! name with `resolve_image_file`.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -32,6 +32,7 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Serialize;
 
+use crate::atlassian::attachment_refs::AttachmentRefs;
 use crate::atlassian::attrs::{format_kv, parse_attrs, Attrs};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_api::{storable_attachment_name, ConfluenceApi};
@@ -847,7 +848,8 @@ pub async fn embed_images<S: AttachmentStore>(
     options: EmbedOptions<'_>,
 ) -> Result<EmbedOutcome> {
     let root = resolve_base_dir(options.base_dir);
-    embed_images_as(store, markdown, options, root.as_deref(), false).await
+    let held = AttachmentRefs::default();
+    embed_images_as(store, markdown, options, root.as_deref(), false, &held).await
 }
 
 /// The directory the local images of a body must stay inside, resolved once
@@ -861,12 +863,17 @@ fn resolve_base_dir(base_dir: Option<&Path>) -> Option<PathBuf> {
 /// [`embed_images`], or with `preflight` the same checks and rewriting without
 /// an upload: each file that would be uploaded is embedded as a stand-in, so
 /// the body has the shape it will be written in, and is listed in `pending`.
+///
+/// An `attachment:` reference that matches nothing is left as it is, with a
+/// warning, as often as `held` has it: what the content written over holds
+/// already may be written back.
 async fn embed_images_as<S: AttachmentStore>(
     store: &S,
     markdown: &str,
     options: EmbedOptions<'_>,
     root: Option<&Path>,
     preflight: bool,
+    held: &AttachmentRefs,
 ) -> Result<EmbedOutcome> {
     let images = find_image_refs(markdown);
     let wanted = |image: &ImageRef<'_>| match classify_target(image.target) {
@@ -887,11 +894,29 @@ async fn embed_images_as<S: AttachmentStore>(
 
     // The `attachment:` references first, so a bad one fails before any upload.
     let mut resolved: HashMap<usize, EmbedAttachment> = HashMap::new();
+    let mut kept: HashMap<&str, usize> = HashMap::new();
     for (index, image) in images.iter().enumerate() {
         if let ImageTarget::Attachment(spec) = classify_target(image.target) {
-            let (attachment, warning) = resolve_attachment(&attachments, &container, spec)?;
-            resolved.insert(index, attachment.clone());
-            warnings.extend(warning);
+            match resolve_attachment(&attachments, &container, spec) {
+                Ok((attachment, warning)) => {
+                    resolved.insert(index, attachment.clone());
+                    warnings.extend(warning);
+                }
+                Err(err) => {
+                    let url = image.target.trim();
+                    let count = kept.entry(url).or_default();
+                    *count += 1;
+                    if *count > held.count(url) {
+                        return Err(err);
+                    }
+                    if *count == 1 {
+                        warnings.push(format!(
+                            "`{url}` matches no attachment of {container}; it is left as the \
+                             content holds it, a broken image"
+                        ));
+                    }
+                }
+            }
         }
     }
 
@@ -998,6 +1023,45 @@ where
     F: FnOnce(String) -> Fut,
     Fut: Future<Output = Result<()>>,
 {
+    let held = AttachmentRefs::default();
+    embed_body_over(
+        store,
+        body,
+        body_path,
+        upload_images,
+        dry_run,
+        approve_uploads,
+        &held,
+        check,
+    )
+    .await
+}
+
+/// [`embed_body`] of a body written over content that holds `held`.
+///
+/// As an edit of that content is: one of the `attachment:` references in `held`
+/// that matches no attachment is left as it is, with a warning, and does not
+/// fail the call. One that does match is embedded like any other.
+///
+/// # Errors
+///
+/// As [`embed_body`].
+#[allow(clippy::too_many_arguments)]
+pub async fn embed_body_over<S, F, Fut>(
+    store: &S,
+    body: String,
+    body_path: Option<&Path>,
+    upload_images: bool,
+    dry_run: bool,
+    approve_uploads: Option<ApproveUploads<'_>>,
+    held: &AttachmentRefs,
+    check: F,
+) -> Result<EmbeddedBody>
+where
+    S: AttachmentStore,
+    F: FnOnce(String) -> Fut,
+    Fut: Future<Output = Result<()>>,
+{
     if !has_embeddable_images(&body, upload_images) {
         return Ok(EmbeddedBody {
             markdown: body,
@@ -1015,7 +1079,7 @@ where
     };
     let mut outcome = None;
     if upload_images && !dry_run {
-        let preflight = embed_images_as(store, &body, options, root, true).await?;
+        let preflight = embed_images_as(store, &body, options, root, true, held).await?;
         if preflight.pending.is_empty() {
             // Nothing to upload, so this is the body to write.
             outcome = Some(preflight);
@@ -1025,7 +1089,7 @@ where
     }
     let outcome = match outcome {
         Some(outcome) => outcome,
-        None => embed_images_as(store, &body, options, root, false).await?,
+        None => embed_images_as(store, &body, options, root, false, held).await?,
     };
     for warning in outcome.warnings {
         warnings::report(warning);

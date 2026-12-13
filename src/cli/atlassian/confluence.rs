@@ -551,6 +551,7 @@ mod tests {
             command: ConfluenceSubcommands::Edit(edit::EditCommand {
                 message: None,
                 id: "12345".to_string(),
+                upload_images: false,
             }),
             instance: crate::cli::atlassian::InstanceArg::default(),
         };

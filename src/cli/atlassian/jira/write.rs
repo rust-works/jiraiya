@@ -580,7 +580,7 @@ impl WriteCommand {
 
 /// Checks a new parent among `fields`, those a write of `key` would send, as a
 /// dry run does: the write itself leaves it to Jira.
-async fn check_new_parent(
+pub(crate) async fn check_new_parent(
     client: &AtlassianClient,
     key: &str,
     fields: &std::collections::BTreeMap<String, serde_json::Value>,

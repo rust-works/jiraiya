@@ -16,7 +16,9 @@ use crate::atlassian::confluence_write::check_version_message;
 use crate::cli::atlassian::format::{
     print_listing, Cell, ContentFormat, Listing, OutputFormat, Table,
 };
-use crate::cli::atlassian::helpers::{create_client, run_edit, UPLOAD_IMAGES_HELP};
+use crate::cli::atlassian::helpers::{
+    create_client, run_edit, UPLOAD_IMAGES_EDIT_HELP, UPLOAD_IMAGES_HELP,
+};
 
 use super::create::CreateCommand;
 use super::delete::DeleteCommand;
@@ -386,6 +388,9 @@ pub struct EditBlogCommand {
     /// changes neither the title nor the body. A draft keeps no message.
     #[arg(long, value_name = "TEXT")]
     pub message: Option<String>,
+
+    #[arg(long, help = UPLOAD_IMAGES_EDIT_HELP)]
+    pub upload_images: bool,
 }
 
 impl EditBlogCommand {
@@ -400,6 +405,7 @@ impl EditBlogCommand {
             &self.id,
             self.message,
             &instance_url,
+            self.upload_images,
         )
         .await
     }
@@ -1113,6 +1119,7 @@ mod tests {
             command: BlogSubcommands::Edit(EditBlogCommand {
                 message: None,
                 id: "777".to_string(),
+                upload_images: false,
             }),
         }
         .execute()
@@ -1235,6 +1242,7 @@ mod tests {
                 format: ContentFormat::Jfm,
                 force: true,
                 dry_run: false,
+                upload_images: false,
             },
             version: Some(2),
             detach_comments: true,
@@ -1367,6 +1375,7 @@ mod tests {
             BlogSubcommands::Edit(EditBlogCommand {
                 message: None,
                 id: "777".to_string(),
+                upload_images: false,
             }),
             BlogSubcommands::Delete(DeleteBlogCommand {
                 id: "777".to_string(),
@@ -1420,6 +1429,7 @@ mod tests {
                 format: ContentFormat::Jfm,
                 force: true,
                 dry_run: false,
+                upload_images: false,
             },
             version: Some(3),
             detach_comments: false,
@@ -1440,6 +1450,7 @@ mod tests {
         let cmd = EditBlogCommand {
             id: "777".to_string(),
             message: Some("  ".to_string()),
+            upload_images: false,
         };
         let err = cmd.execute().await.unwrap_err();
         assert!(err.to_string().contains("is blank"), "{err}");
