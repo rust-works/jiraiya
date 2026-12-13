@@ -11,7 +11,9 @@
 //!
 //! `fontSize` on a paragraph in a quote is refused by the shared validator too,
 //! as Confluence drops it (issue rust-works/jiraiya#706). It stays listed here
-//! for the values the validator does not read (`check_documents`).
+//! for what the validator does not refuse: a document that a field holds
+//! already, which a write may send back (issue rust-works/jiraiya#914), and the
+//! field values the client functions send, which are checked for marks alone.
 //!
 //! It is run where a Jira body or rich-text value is read, so that a dry run
 //! refuses it too, and again by the client functions that send one, so that no
