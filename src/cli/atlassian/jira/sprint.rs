@@ -2,10 +2,14 @@
 
 use std::io::Write;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
 use crate::atlassian::client::AtlassianClient;
+use crate::atlassian::jira_sprint::{
+    SprintClosePlan, SprintCloseResult, SprintCloseTarget, SprintDestination, SprintPosition,
+    SprintSwap,
+};
 use crate::atlassian::jira_types::{AgileSprint, AgileSprintList};
 use crate::cli::atlassian::format::{
     print_listing, write_listing, Cell, Column, Listing, OutputFormat, Table,
@@ -42,6 +46,22 @@ pub enum SprintSubcommands {
     Update(UpdateCommand),
     /// Deletes a sprint (mirrors the `jira_sprint_delete` MCP tool).
     Delete(DeleteCommand),
+    /// Closes an active sprint and moves its open issues on (mirrors the
+    /// `jira_sprint_close` MCP tool).
+    ///
+    /// Closing a sprint cannot be undone. The sprint is closed first, so that
+    /// Jira's sprint report lists its open issues as not completed, and they
+    /// are then added to the board's next sprint (its first future sprint),
+    /// to another sprint, or left in the backlog. An issue is open when its
+    /// status is not in the board's last column. Sub-tasks go where their
+    /// parents go.
+    Close(CloseCommand),
+    /// Swaps the places of two sprints in the backlog (mirrors the
+    /// `jira_sprint_swap` MCP tool).
+    ///
+    /// Each sprint keeps its name, dates and issues. A closed sprint cannot be
+    /// swapped.
+    Swap(SwapCommand),
 }
 
 impl SprintCommand {
@@ -55,6 +75,8 @@ impl SprintCommand {
             SprintSubcommands::Create(cmd) => cmd.execute().await,
             SprintSubcommands::Update(cmd) => cmd.execute().await,
             SprintSubcommands::Delete(cmd) => cmd.execute().await,
+            SprintSubcommands::Close(cmd) => cmd.execute().await,
+            SprintSubcommands::Swap(cmd) => cmd.execute().await,
         }
     }
 }
@@ -95,12 +117,60 @@ impl ListCommand {
     }
 }
 
+/// The sprint a command reads: one named by ID, or the current, previous or
+/// next sprint of a board.
+#[derive(clap::Args)]
+#[command(group(clap::ArgGroup::new("sprint_source").args(["sprint_id", "board_id"]).required(true)))]
+#[command(group(clap::ArgGroup::new("sprint_position").args(["current", "previous", "next"])))]
+pub struct SprintChoice {
+    /// Sprint ID. Also takes a URL with `?sprint=`.
+    #[arg(long, value_parser = pasted_url::sprint_id)]
+    pub sprint_id: Option<u64>,
+
+    /// Board whose current, previous or next sprint to use, in place of
+    /// `--sprint-id`. Also takes the board's URL.
+    #[arg(long, value_parser = pasted_url::board_id, requires = "sprint_position")]
+    pub board_id: Option<u64>,
+
+    /// The board's active sprint.
+    #[arg(long, requires = "board_id", conflicts_with = "sprint_id")]
+    pub current: bool,
+
+    /// The board's closed sprint that was closed last.
+    #[arg(long, requires = "board_id", conflicts_with = "sprint_id")]
+    pub previous: bool,
+
+    /// The board's first future sprint, in backlog order.
+    #[arg(long, requires = "board_id", conflicts_with = "sprint_id")]
+    pub next: bool,
+}
+
+impl SprintChoice {
+    /// The ID of the chosen sprint, reading the board's sprints when it was
+    /// not named by ID.
+    async fn resolve(&self, client: &AtlassianClient) -> Result<u64> {
+        if let Some(id) = self.sprint_id {
+            return Ok(id);
+        }
+        let position = match (self.current, self.previous, self.next) {
+            (true, false, false) => SprintPosition::Current,
+            (false, true, false) => SprintPosition::Previous,
+            (false, false, true) => SprintPosition::Next,
+            _ => anyhow::bail!("Pass one of --current, --previous or --next with --board-id."),
+        };
+        let Some(board_id) = self.board_id else {
+            anyhow::bail!("Pass --sprint-id, or --board-id.");
+        };
+        Ok(client.select_sprint(board_id, position).await?.id)
+    }
+}
+
 /// Shows one sprint.
 #[derive(Parser)]
 pub struct ReadCommand {
-    /// Sprint ID. Also takes a URL with `?sprint=`.
-    #[arg(long, value_parser = pasted_url::sprint_id)]
-    pub sprint_id: u64,
+    /// Which sprint to show.
+    #[command(flatten)]
+    pub sprint: SprintChoice,
 
     /// Output format.
     #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table)]
@@ -111,22 +181,17 @@ impl ReadCommand {
     /// Fetches and displays the sprint.
     pub async fn execute(self) -> Result<()> {
         let (client, _instance_url) = create_client()?;
-        run_read_sprint(
-            &client,
-            self.sprint_id,
-            &self.output,
-            &mut std::io::stdout(),
-        )
-        .await
+        let sprint_id = self.sprint.resolve(&client).await?;
+        run_read_sprint(&client, sprint_id, &self.output, &mut std::io::stdout()).await
     }
 }
 
 /// Lists issues in a sprint.
 #[derive(Parser)]
 pub struct IssuesCommand {
-    /// Sprint ID. Also takes a URL with `?sprint=`.
-    #[arg(long, value_parser = pasted_url::sprint_id)]
-    pub sprint_id: u64,
+    /// Which sprint's issues to list.
+    #[command(flatten)]
+    pub sprint: SprintChoice,
 
     /// JQL filter for issues.
     #[arg(long)]
@@ -152,9 +217,10 @@ impl IssuesCommand {
     /// Fetches and displays sprint issues.
     pub async fn execute(self) -> Result<()> {
         let (client, _instance_url) = create_client()?;
+        let sprint_id = self.sprint.resolve(&client).await?;
         run_sprint_issues(
             &client,
-            self.sprint_id,
+            sprint_id,
             self.jql.as_deref(),
             self.limit,
             &self.fields,
@@ -347,6 +413,281 @@ impl DeleteCommand {
     }
 }
 
+/// Closes an active sprint and moves its open issues on.
+#[derive(Parser)]
+pub struct CloseCommand {
+    /// Sprint ID of the active sprint to close. Also takes a URL with
+    /// `?sprint=`.
+    #[arg(long, value_parser = pasted_url::sprint_id)]
+    pub sprint_id: u64,
+
+    /// Where the open issues go: `next` (the board's first future sprint),
+    /// `backlog`, or the ID or URL of an active or future sprint.
+    #[arg(long, default_value = "next", value_parser = pasted_url::sprint_destination)]
+    pub move_to: SprintDestination,
+
+    /// Board whose last column says which issues are done, and whose next
+    /// sprint is used (default: the board the sprint was created on). Also
+    /// takes the board's URL.
+    #[arg(long, value_parser = pasted_url::board_id)]
+    pub board_id: Option<u64>,
+
+    /// Skips the confirmation prompt.
+    #[arg(long)]
+    pub force: bool,
+
+    /// Prints what would be closed and moved without changing anything.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Output format.
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table)]
+    pub output: OutputFormat,
+}
+
+impl CloseCommand {
+    /// Executes the close command.
+    pub async fn execute(self) -> Result<()> {
+        let (client, _instance_url) = create_client()?;
+        let mut reader = std::io::BufReader::new(std::io::stdin());
+        let mut writer = std::io::stdout();
+        self.execute_with_io(&client, &mut reader, &mut writer, &mut std::io::stderr())
+            .await
+    }
+
+    /// Inner form taking explicit client and IO handles, for unit tests.
+    /// `notice` takes what is about to be done, which is not part of the
+    /// command's output.
+    async fn execute_with_io(
+        self,
+        client: &AtlassianClient,
+        reader: &mut (dyn std::io::BufRead + Send),
+        writer: &mut (dyn std::io::Write + Send),
+        notice: &mut (dyn std::io::Write + Send),
+    ) -> Result<()> {
+        let plan = client
+            .plan_sprint_close(self.sprint_id, self.board_id, self.move_to)
+            .await?;
+        if self.dry_run {
+            return write_listing(&plan, &self.output, writer, || close_plan_listing(&plan));
+        }
+        // Said before anything changes, so the issues are named even if the
+        // command is stopped between the close and the move.
+        safe_writeln!(notice, "{}", close_plan_text(&plan).trim_end())?;
+        let prompt = format!(
+            "Close sprint {} ({})? This cannot be undone. [y/N] ",
+            plan.sprint_id, plan.name
+        );
+        let outcome = guard_destructive_with_io(
+            &GuardOptions {
+                prompt: &prompt,
+                dry_run_message: "",
+                force: self.force,
+                dry_run: false,
+            },
+            reader,
+            writer,
+        )?;
+        match outcome {
+            GuardOutcome::Cancelled | GuardOutcome::DryRun => return Ok(()),
+            GuardOutcome::Proceed => {}
+        }
+        if !self.force {
+            // Nothing is closed if it changed while the question waited.
+            let now = client
+                .plan_sprint_close(self.sprint_id, self.board_id, self.move_to)
+                .await
+                .context("Nothing was closed: the read made again after your answer failed")?;
+            if now != plan {
+                anyhow::bail!(
+                    "Sprint {} was not closed: what closing it would do changed while you were \
+                     asked. Nothing was sent; run the command again",
+                    plan.sprint_id
+                );
+            }
+        }
+
+        let result = client.close_sprint(&plan).await?;
+        write_listing(&result, &self.output, writer, || {
+            close_result_listing(&result)
+        })?;
+        if !result.not_moved.is_empty() {
+            let keys: Vec<&str> = result.not_moved.iter().map(|r| r.issue.as_str()).collect();
+            anyhow::bail!(
+                "Sprint {} is closed, but {} issue(s) were not moved and are in the backlog: {}",
+                plan.sprint_id,
+                keys.len(),
+                keys.join(", ")
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Swaps the places of two sprints.
+#[derive(Parser)]
+pub struct SwapCommand {
+    /// Sprint ID. Also takes a URL with `?sprint=`.
+    #[arg(long, value_parser = pasted_url::sprint_id)]
+    pub sprint_id: u64,
+
+    /// The sprint to swap it with. Also takes a URL with `?sprint=`.
+    #[arg(long, value_name = "SPRINT_ID", value_parser = pasted_url::sprint_id)]
+    pub with: u64,
+
+    /// Output format.
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table)]
+    pub output: OutputFormat,
+}
+
+impl SwapCommand {
+    /// Executes the swap command.
+    pub async fn execute(self) -> Result<()> {
+        let (client, _instance_url) = create_client()?;
+        run_swap_sprints(
+            &client,
+            self.sprint_id,
+            self.with,
+            &self.output,
+            &mut std::io::stdout(),
+        )
+        .await
+    }
+}
+
+/// Swaps two sprints and says which.
+async fn run_swap_sprints(
+    client: &AtlassianClient,
+    sprint_id: u64,
+    with: u64,
+    output: &OutputFormat,
+    out: &mut (dyn Write + Send),
+) -> Result<()> {
+    let swap = client.swap_sprints(sprint_id, with).await?;
+    write_listing(&swap, output, out, || swap_listing(&swap))
+}
+
+/// A swap as a line of text, and a row per sprint in `csv` and `plain`.
+fn swap_listing(swap: &SprintSwap) -> Listing {
+    let text = format!(
+        "Swapped sprint {} ({}) with sprint {} ({}).\n",
+        swap.sprint.id,
+        terminal::line(&swap.sprint.name),
+        swap.with.id,
+        terminal::line(&swap.with.name),
+    );
+    let rows = [&swap.sprint, &swap.with]
+        .map(|sprint| vec![Cell::new(sprint.id.to_string()), Cell::new(&sprint.name)]);
+    Listing::new(Table::new(["ID", "NAME"]).rows(rows)).text(text)
+}
+
+/// `N issue(s): A, B`, or `none`.
+fn counted(keys: &[String]) -> String {
+    if keys.is_empty() {
+        "none".to_string()
+    } else {
+        format!("{}: {}", keys.len(), keys.join(", "))
+    }
+}
+
+/// What closing a sprint will do, in lines.
+fn close_plan_text(plan: &SprintClosePlan) -> String {
+    let mut text = format!(
+        "Sprint {} ({}) on board {}\n",
+        plan.sprint_id,
+        terminal::line(&plan.name),
+        plan.board_id
+    );
+    text.push_str(&format!(
+        "Completed issues: {}\n",
+        plan.completed_issues.len()
+    ));
+    text.push_str(&format!("Open issues: {}\n", counted(&plan.open_issues)));
+    if !plan.subtasks_moving_with_parent.is_empty() {
+        text.push_str(&format!(
+            "Sub-tasks going with their parents: {}\n",
+            counted(&plan.subtasks_moving_with_parent)
+        ));
+    }
+    if !plan.subtasks_staying.is_empty() {
+        text.push_str(&format!(
+            "Open sub-tasks staying with the closed sprint: {}\n",
+            counted(&plan.subtasks_staying)
+        ));
+    }
+    if !plan.open_issues.is_empty() {
+        match &plan.move_to {
+            Some(SprintCloseTarget::Sprint { sprint_id, name }) => text.push_str(&format!(
+                "Open issues move to sprint {sprint_id} ({}).\n",
+                terminal::line(name)
+            )),
+            _ => text.push_str("Open issues go to the backlog.\n"),
+        }
+    }
+    text
+}
+
+/// A dry run of a close: the lines of [`close_plan_text`], and a row per issue
+/// in `csv` and `plain`.
+fn close_plan_listing(plan: &SprintClosePlan) -> Listing {
+    let groups = [
+        ("open", &plan.open_issues),
+        ("completed", &plan.completed_issues),
+        ("subtask-moving", &plan.subtasks_moving_with_parent),
+        ("subtask-staying", &plan.subtasks_staying),
+    ];
+    let rows = groups.into_iter().flat_map(|(group, keys)| {
+        keys.iter()
+            .map(move |key| vec![Cell::new(key), Cell::new(group)])
+    });
+    let text = format!(
+        "Would close this sprint; nothing was changed.\n{}",
+        close_plan_text(plan)
+    );
+    Listing::new(Table::new(["ISSUE", "GROUP"]).rows(rows)).text(text)
+}
+
+/// What closing a sprint did: in lines, and a row per open issue in `csv` and
+/// `plain`.
+fn close_result_listing(result: &SprintCloseResult) -> Listing {
+    let plan = &result.plan;
+    let mut text = format!(
+        "Closed sprint {} ({}).\n",
+        plan.sprint_id,
+        terminal::line(&plan.name)
+    );
+    match &plan.move_to {
+        _ if plan.open_issues.is_empty() => text.push_str("It had no open issues.\n"),
+        Some(SprintCloseTarget::Sprint { sprint_id, name }) => {
+            text.push_str(&format!(
+                "{} open issue(s) moved to sprint {sprint_id} ({}).\n",
+                result.moved.len(),
+                terminal::line(name)
+            ));
+        }
+        _ => text.push_str(&format!(
+            "{} open issue(s) are in the backlog.\n",
+            plan.open_issues.len()
+        )),
+    }
+    for failure in &result.not_moved {
+        let errors = terminal::line(&failure.errors.join("; "));
+        text.push_str(&format!("{} not moved: {errors}\n", failure.issue));
+    }
+    let rows = plan.open_issues.iter().map(|key| {
+        let to = if result.moved.contains(key) {
+            match &plan.move_to {
+                Some(SprintCloseTarget::Sprint { sprint_id, .. }) => sprint_id.to_string(),
+                _ => "backlog".to_string(),
+            }
+        } else {
+            "backlog".to_string()
+        };
+        vec![Cell::new(key), Cell::new(to)]
+    });
+    Listing::new(Table::new(["ISSUE", "NOW IN"]).rows(rows)).text(text)
+}
+
 /// Fetches and displays sprints for a board.
 async fn run_list_sprints(
     client: &AtlassianClient,
@@ -537,6 +878,8 @@ mod tests {
             start_date: start.map(String::from),
             end_date: end.map(String::from),
             goal: goal.map(String::from),
+            complete_date: None,
+            origin_board_id: None,
         }
     }
 
@@ -683,6 +1026,258 @@ mod tests {
         assert!(table.contains("\nShowing 1 of 100 "), "{table}");
     }
 
+    fn choice(sprint_id: u64) -> SprintChoice {
+        SprintChoice {
+            sprint_id: Some(sprint_id),
+            board_id: None,
+            current: false,
+            previous: false,
+            next: false,
+        }
+    }
+
+    // ── choosing a sprint ──────────────────────────────────────────
+
+    fn parse(args: &str) -> Result<SprintCommand, clap::Error> {
+        SprintCommand::try_parse_from(std::iter::once("sprint").chain(args.split(' ')))
+    }
+
+    #[test]
+    fn a_sprint_is_named_by_id_or_by_a_boards_position() {
+        for accepted in [
+            "read --sprint-id 5",
+            "read --board-id 3 --current",
+            "read --board-id 3 --previous",
+            "issues --board-id 3 --next",
+        ] {
+            assert!(parse(accepted).is_ok(), "{accepted}");
+        }
+        for refused in [
+            "read",
+            "read --board-id 3",
+            "read --current",
+            "read --sprint-id 5 --current",
+            "read --sprint-id 5 --board-id 3 --next",
+            "issues --board-id 3 --current --next",
+            "issues",
+        ] {
+            assert!(parse(refused).is_err(), "{refused}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_board_position_is_resolved_to_its_sprint() {
+        let server = wiremock::MockServer::start().await;
+        for (state, id) in [("active", 7), ("closed", 6), ("future", 8)] {
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path("/rest/agile/1.0/board/3/sprint"))
+                .and(wiremock::matchers::query_param("state", state))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({
+                        "values": [{"id": id, "name": "S", "state": state, "originBoardId": 3}],
+                        "isLast": true
+                    }),
+                ))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let client = mock_client(&server.uri());
+        for (args, id) in [("--current", 7), ("--previous", 6), ("--next", 8)] {
+            let command = parse(&format!("read --board-id 3 {args}")).unwrap();
+            let SprintSubcommands::Read(read) = command.command else {
+                panic!("not a read");
+            };
+            assert_eq!(read.sprint.resolve(&client).await.unwrap(), id);
+        }
+        assert_eq!(choice(5).resolve(&client).await.unwrap(), 5);
+    }
+
+    // ── close ──────────────────────────────────────────────────────
+
+    fn close(move_to: SprintDestination, force: bool, dry_run: bool) -> CloseCommand {
+        CloseCommand {
+            sprint_id: 1,
+            move_to,
+            board_id: None,
+            force,
+            dry_run,
+            output: OutputFormat::Table,
+        }
+    }
+
+    /// Runs `command` answering `input`, and returns the result, its output
+    /// and its notice.
+    async fn run_close(
+        command: CloseCommand,
+        server: &wiremock::MockServer,
+        input: &str,
+    ) -> (Result<()>, String, String) {
+        let client = mock_client(&server.uri());
+        let mut reader = std::io::Cursor::new(input.as_bytes().to_vec());
+        let mut out = Vec::<u8>::new();
+        let mut notice = Vec::<u8>::new();
+        let result = command
+            .execute_with_io(&client, &mut reader, &mut out, &mut notice)
+            .await;
+        (
+            result,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(notice).unwrap(),
+        )
+    }
+
+    #[test]
+    fn close_moves_to_the_next_sprint_by_default() {
+        let command = parse("close --sprint-id 1").unwrap();
+        let SprintSubcommands::Close(close) = command.command else {
+            panic!("not a close");
+        };
+        assert_eq!(close.move_to, SprintDestination::Next);
+        let command = parse("close --sprint-id 1 --move-to backlog").unwrap();
+        let SprintSubcommands::Close(close) = command.command else {
+            panic!("not a close");
+        };
+        assert_eq!(close.move_to, SprintDestination::Backlog);
+        let command = parse(
+            "close --sprint-id 1 --move-to \
+             https://a.atlassian.net/jira/software/projects/P/boards/3?sprint=9",
+        );
+        let command = command.unwrap();
+        let SprintSubcommands::Close(close) = command.command else {
+            panic!("not a close");
+        };
+        assert_eq!(close.move_to, SprintDestination::Sprint(9));
+        assert!(parse("close --sprint-id 1 --move-to soon").is_err());
+    }
+
+    #[tokio::test]
+    async fn close_dry_run_changes_nothing() {
+        let server = crate::test_support::sprint::closing_site().await;
+        let (result, out, notice) =
+            run_close(close(SprintDestination::Next, true, true), &server, "").await;
+        result.unwrap();
+        assert!(
+            out.starts_with("Would close this sprint; nothing was changed.\n"),
+            "{out}"
+        );
+        assert!(out.contains("Open issues: 1: P-1\n"), "{out}");
+        assert!(
+            out.contains("Open issues move to sprint 2 (Two).\n"),
+            "{out}"
+        );
+        assert!(notice.is_empty(), "{notice}");
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn close_declined_changes_nothing() {
+        let server = crate::test_support::sprint::closing_site().await;
+        let (result, out, notice) =
+            run_close(close(SprintDestination::Next, false, false), &server, "n\n").await;
+        result.unwrap();
+        assert!(
+            out.contains("Close sprint 1 (One)? This cannot be undone. [y/N] Cancelled."),
+            "{out}"
+        );
+        assert!(notice.contains("Open issues: 1: P-1"), "{notice}");
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn close_confirmed_closes_then_moves() {
+        let server = crate::test_support::sprint::closing_site().await;
+        crate::test_support::sprint::accept_writes(&server).await;
+        let (result, out, _) =
+            run_close(close(SprintDestination::Next, false, false), &server, "y\n").await;
+        result.unwrap();
+        assert!(out.contains("Closed sprint 1 (One).\n"), "{out}");
+        assert!(
+            out.contains("1 open issue(s) moved to sprint 2 (Two).\n"),
+            "{out}"
+        );
+        assert_eq!(
+            crate::test_support::writes_sent(&server).await,
+            [
+                "POST /rest/agile/1.0/sprint/1",
+                "POST /rest/agile/1.0/sprint/2/issue"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn close_to_the_backlog_sends_the_close_alone() {
+        let server = crate::test_support::sprint::closing_site().await;
+        crate::test_support::sprint::accept_writes(&server).await;
+        let (result, out, _) =
+            run_close(close(SprintDestination::Backlog, true, false), &server, "").await;
+        result.unwrap();
+        assert!(out.contains("1 open issue(s) are in the backlog."), "{out}");
+        assert_eq!(
+            crate::test_support::writes_sent(&server).await,
+            ["POST /rest/agile/1.0/sprint/1"]
+        );
+    }
+
+    #[tokio::test]
+    async fn close_fails_when_an_issue_is_not_moved() {
+        let server = crate::test_support::sprint::closing_site().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/agile/1.0/sprint/2/issue"))
+            .respond_with(wiremock::ResponseTemplate::new(207).set_body_json(
+                serde_json::json!({"entries": [
+                    {"issueKey": "P-1", "status": 400, "errors": ["No"]}
+                ]}),
+            ))
+            .mount(&server)
+            .await;
+        crate::test_support::sprint::accept_writes(&server).await;
+        let (result, out, _) =
+            run_close(close(SprintDestination::Next, true, false), &server, "").await;
+        assert!(out.contains("P-1 not moved: No"), "{out}");
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Sprint 1 is closed, but 1 issue(s) were not moved and are in the backlog: P-1"
+        );
+    }
+
+    #[tokio::test]
+    async fn close_is_refused_when_the_issues_changed_while_asked() {
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::sprint::mount_issues_once(&server, &[("P-9", "1")]).await;
+        crate::test_support::sprint::mount_closing_site(&server).await;
+        let (result, _, _) =
+            run_close(close(SprintDestination::Next, false, false), &server, "y\n").await;
+        let err = result.unwrap_err().to_string();
+        assert!(err.starts_with("Sprint 1 was not closed:"), "{err}");
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    // ── swap ───────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn swap_posts_the_other_sprint_and_names_both() {
+        let server = crate::test_support::sprint::closing_site().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/agile/1.0/sprint/1/swap"))
+            .and(wiremock::matchers::body_json(
+                serde_json::json!({"sprintToSwapWith": 2}),
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let mut out = Vec::new();
+        run_swap_sprints(&client, 1, 2, &OutputFormat::Table, &mut out)
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "Swapped sprint 1 (One) with sprint 2 (Two).\n"
+        );
+    }
+
     // ── dispatch ───────────────────────────────────────────────────
 
     #[test]
@@ -702,7 +1297,7 @@ mod tests {
     fn sprint_command_issues_variant() {
         let cmd = SprintCommand {
             command: SprintSubcommands::Issues(IssuesCommand {
-                sprint_id: 10,
+                sprint: choice(10),
                 jql: None,
                 limit: 50,
                 fields: vec![],

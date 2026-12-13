@@ -23,6 +23,7 @@ use std::cell::RefCell;
 use url::Url;
 
 use crate::atlassian::jira_filter_share::FilterShareSpec;
+use crate::atlassian::jira_sprint::SprintDestination;
 use crate::atlassian::pasted_url::{is_url, resolve, RefKind};
 
 thread_local! {
@@ -191,6 +192,20 @@ pub fn board_id(input: &str) -> Result<u64, String> {
 /// A URL that names no sprint, or a value that is not a number.
 pub fn sprint_id(input: &str) -> Result<u64, String> {
     parse_number(RefKind::Sprint, input)
+}
+
+/// Where a closing sprint's open issues go: `next`, `backlog`, a sprint ID or
+/// a URL with `?sprint=`.
+///
+/// # Errors
+///
+/// Any other value, and a URL that names no sprint.
+pub fn sprint_destination(input: &str) -> Result<SprintDestination, String> {
+    if is_url(input) {
+        sprint_id(input).map(SprintDestination::Sprint)
+    } else {
+        input.parse()
+    }
 }
 
 /// A Jira saved filter ID, or a URL with `?filter=`.

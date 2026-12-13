@@ -2004,6 +2004,73 @@ goal of a closed sprint and ignores the rest, so on a closed sprint `sprint
 update` refuses a new `--state`, `--start-date` or `--end-date` without sending
 anything.
 
+#### Current, previous and next sprint
+
+`sprint read` and `sprint issues` take `--board-id` with `--current`,
+`--previous` or `--next` in place of `--sprint-id`:
+
+```bash
+jiraiya jira sprint read --board-id 1 --current
+jiraiya jira sprint issues --board-id 1 --next
+```
+
+- `--current` is the board's active sprint. With several (parallel sprints) it
+  fails and lists them, so name one by ID.
+- `--previous` is the closed sprint that was closed last.
+- `--next` is the first future sprint in the board's backlog order.
+
+Only sprints created on the board are picked. A board also lists other boards'
+sprints that hold its issues.
+
+#### Closing a sprint
+
+```bash
+jiraiya jira sprint close --sprint-id 10 --dry-run      # what would move, and where
+jiraiya jira sprint close --sprint-id 10                # to the next sprint
+jiraiya jira sprint close --sprint-id 10 --move-to 12   # to another sprint
+jiraiya jira sprint close --sprint-id 10 --move-to backlog
+```
+
+`sprint close` closes an active sprint and moves its open issues on. A closed
+sprint cannot be reopened, so it asks first (`--force` skips the question, and
+`--dry-run` changes nothing). If what it would do changes while the question
+waits, it closes nothing.
+
+- **Open** means not in the board's last column with statuses, as when Jira
+  completes a sprint, whatever the status's category. `--board-id` takes the
+  columns, and the next sprint, from another board that shows the sprint; the
+  default is the board the sprint was created on.
+- **Where they go** is `--move-to`: `next` (the default, as `--next` above), a
+  future or active sprint by ID or URL, or `backlog`. With open issues and no
+  next sprint, nothing is closed.
+- **Sub-tasks** go where their parents go. An open sub-task of a completed
+  issue cannot be moved by itself and stays with the closed sprint; the command
+  names it. A team-managed project's sprint listings do not include sub-tasks,
+  so none are named there.
+
+The sprint is closed first and its open issues are added to the other sprint
+afterwards, at most 50 per request, so Jira's sprint report lists them as not
+completed. (Issues moved out of a sprint before it is closed are reported as
+removed from it.) Closing puts open issues in the backlog, so if a request that
+moves them fails, they are there; the error says the sprint is closed and gives
+the `sprint add` command that moves them, which is safe to repeat. The issues
+are also named on standard error before anything changes, in case the command
+is stopped in between.
+
+Jira lists a sprint's issues from its search index, so an issue added to or
+removed from the sprint in the last few seconds can be missed or still counted.
+An issue you cannot see is not moved either: it goes to the backlog.
+
+#### Swapping sprints
+
+```bash
+jiraiya jira sprint swap --sprint-id 11 --with 12
+```
+
+`sprint swap` exchanges the places of two sprints in the backlog order, which
+changes which one is next. Each keeps its name, dates and issues. A closed
+sprint is refused. Running it again swaps them back.
+
 #### Backlog and ranking
 
 ```bash

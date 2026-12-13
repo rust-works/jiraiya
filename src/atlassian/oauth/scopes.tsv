@@ -159,6 +159,7 @@ jira-software	POST	/rest/agile/1.0/sprint/{sprintId}	write:sprint:jira-software	
 jira-software	DELETE	/rest/agile/1.0/sprint/{sprintId}	delete:sprint:jira-software	spec
 jira-software	GET	/rest/agile/1.0/sprint/{sprintId}/issue	read:issue-details:jira read:jql:jira read:sprint:jira-software	spec
 jira-software	POST	/rest/agile/1.0/sprint/{sprintId}/issue	write:sprint:jira-software	spec
+jira-software	POST	/rest/agile/1.0/sprint/{sprintId}/swap	write:sprint:jira-software	spec
 jira-software	GET	/rest/software/1.0/board/{boardId}/backlog	read:board-scope:jira-software read:issue-details:jira	spec
 jira-software	GET	/rest/software/1.0/board/{boardId}/issue	read:board-scope:jira-software read:issue-details:jira	spec
 jira-software	GET	/rest/software/1.0/sprint/{sprintId}/issue	read:issue-details:jira read:jql:jira read:sprint:jira-software	spec

@@ -19482,16 +19482,7 @@ impl AtlassianClient {
 
             let page_count = resp.values.len() as u32;
             reported = resp.total.or(reported);
-            for s in resp.values {
-                all_sprints.push(AgileSprint {
-                    id: s.id,
-                    name: s.name,
-                    state: s.state,
-                    start_date: s.start_date,
-                    end_date: s.end_date,
-                    goal: s.goal,
-                });
-            }
+            all_sprints.extend(resp.values.into_iter().map(AgileSprint::from));
 
             if resp.is_last || page_count == 0 {
                 break;
@@ -19592,14 +19583,7 @@ impl AtlassianClient {
         )
         .await?;
 
-        Ok(AgileSprint {
-            id: entry.id,
-            name: entry.name,
-            state: entry.state,
-            start_date: entry.start_date,
-            end_date: entry.end_date,
-            goal: entry.goal,
-        })
+        Ok(entry.into())
     }
 
     /// Updates an existing sprint, changing only the supplied fields.
@@ -19926,14 +19910,7 @@ impl AtlassianClient {
             "Failed to parse sprint response",
         )
         .await?;
-        Ok(AgileSprint {
-            id: entry.id,
-            name: entry.name,
-            state: entry.state,
-            start_date: entry.start_date,
-            end_date: entry.end_date,
-            goal: entry.goal,
-        })
+        Ok(entry.into())
     }
 
     /// Moves issues to the backlog, taking them out of their active and future

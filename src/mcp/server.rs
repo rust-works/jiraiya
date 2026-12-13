@@ -1301,6 +1301,8 @@ mod tests {
             "jira_sprint_create",
             "jira_sprint_update",
             "jira_sprint_delete",
+            "jira_sprint_close",
+            "jira_sprint_swap",
             "jira_watcher_list",
             "jira_watcher_add",
             "jira_watcher_remove",

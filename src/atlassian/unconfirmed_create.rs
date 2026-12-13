@@ -184,6 +184,7 @@ mod tests {
         MoveMappings, PlannedTransition,
     };
     use crate::atlassian::jira_notify::{JiraNotification, NotifyRecipients, NotifyRole};
+    use crate::atlassian::jira_sprint::SprintDestination;
     use crate::atlassian::jira_types::WorklogWriteOptions;
 
     const NO_RESPONSE: &str = ": the request was sent, but no response came back. Before trying \
@@ -988,6 +989,33 @@ mod tests {
         assert_commands_parse(&text);
         #[cfg(feature = "mcp")]
         assert_tools_exist(&text);
+    }
+
+    #[tokio::test]
+    async fn a_lost_sprint_close_or_swap_says_how_to_check_it() {
+        let server = crate::test_support::sprint::closing_site().await;
+        drop_post(&server, "/rest/agile/1.0/sprint/1").await;
+        drop_post(&server, "/rest/agile/1.0/sprint/1/swap").await;
+        let client = client(&server);
+        let plan = client
+            .plan_sprint_close(1, None, SprintDestination::Next)
+            .await
+            .unwrap();
+        assert_unconfirmed(
+            client.close_sprint(&plan).await,
+            "Sprint 1 may have been closed, and none of its open issues were moved",
+            "with `jira sprint read --sprint-id 1` (MCP: `jira_sprint_read` with `sprint_id: \
+             1`). If it is closed, its open issues are in the backlog: move them with `jira \
+             sprint add --sprint-id 2 --issues P-1` (MCP: `jira_sprint_add` with `sprint_id: 2` \
+             and `issue_keys`)",
+        );
+        assert_unconfirmed(
+            client.swap_sprints(1, 2).await,
+            "Sprints 1 and 2 may have been swapped",
+            "with `jira sprint list --board-id 3 --state active,future --limit 0` (MCP: \
+             `jira_sprint_list` with `board_id: 3`, `state: active,future` and `limit: 0`), \
+             since swapping them again would put them back",
+        );
     }
 
     #[tokio::test]

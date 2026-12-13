@@ -83,6 +83,8 @@ async fn list_tools_includes_jira_extension_tools() -> Result<()> {
         "jira_sprint_add",
         "jira_sprint_create",
         "jira_sprint_update",
+        "jira_sprint_close",
+        "jira_sprint_swap",
         "jira_watcher_list",
         "jira_watcher_add",
         "jira_watcher_remove",
