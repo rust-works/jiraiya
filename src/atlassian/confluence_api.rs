@@ -3602,11 +3602,28 @@ impl ConfluenceApi {
         let warning = if space_unscoped {
             // The position was read by other scopes, so whatever failed of
             // that is said too.
-            let mut warnings = vec![format!(
-                "{moved} {page_id} was moved, but its space could not be read: {} (see \
+            let mut warnings = Vec::new();
+            // What failed before the move for another reason says so itself.
+            if let Some(error) = from_space
+                .as_ref()
+                .err()
+                .filter(|error| !is_scope_mismatch(error))
+            {
+                warnings.push(format!(
+                    "{moved} {page_id} was moved, but the space it was in could not be read \
+                     beforehand: {error:#}"
+                ));
+            }
+            let unknown = if from_space.as_ref().err().is_some_and(is_scope_mismatch) {
+                "the space it left and the space it is in now"
+            } else {
+                "the space it is in now"
+            };
+            warnings.push(format!(
+                "{moved} {page_id} was moved, but {unknown} could not be read: {} (see \
                  docs/oauth.md).",
                 self.lacked_move_scopes(memo.space_refused.as_slice())
-            )];
+            ));
             let unread: Vec<String> = [item.as_ref().err(), ancestors.as_ref().err()]
                 .into_iter()
                 .flatten()
@@ -4062,8 +4079,9 @@ impl ConfluenceApi {
     /// Content the v2 read of its type found, when the login's scopes refused
     /// the read of its space with `refusal`: what the v1 read gives and, when
     /// that is gone or refused, what the v2 read gave, with why the space is
-    /// not known (rust-works/jiraiya#913). A v1 read that is gone, or refused
-    /// for its scope, is not asked again in this move.
+    /// not known (rust-works/jiraiya#913). Once a v1 read made here is gone, or
+    /// refused for its scope, none is made here again in this move. Content no
+    /// v2 read finds is read by v1 elsewhere, whatever this one said.
     async fn read_without_space_scope(
         &self,
         content_id: &str,
@@ -27940,9 +27958,9 @@ mod oauth_container_tests {
             assert_eq!(
                 result.warning.unwrap(),
                 format!(
-                    "{noun} 123 was moved, but its space could not be read: this OAuth login \
-                     lacks `read:space:confluence`; run `jiraiya login` again (see \
-                     docs/oauth.md)."
+                    "{noun} 123 was moved, but the space it left and the space it is in now \
+                     could not be read: this OAuth login lacks `read:space:confluence`; run \
+                     `jiraiya login` again (see docs/oauth.md)."
                 )
             );
             assert_eq!(requests(&site, "/wiki/api/v2/spaces/98").await, 1);
@@ -27975,6 +27993,101 @@ mod oauth_container_tests {
             "{warning}"
         );
         assert!(warning.contains("ancestors are down"), "{warning}");
+    }
+
+    /// A read before the move that failed for another reason is still said, so
+    /// that the content is not read as having stayed in its space.
+    #[tokio::test]
+    async fn an_allowed_move_says_the_space_it_left_is_unknown_too() {
+        let (site, api) = site().await;
+        // The page's read fails before the move, and answers after it.
+        Mock::given(method("GET"))
+            .and(path(gateway_path("confluence", "/wiki/api/v2/pages/123")))
+            .respond_with(ResponseTemplate::new(500))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&site.server)
+            .await;
+        get(&site, "/wiki/api/v2/pages/123", v2_state("Plans")).await;
+        target_page(&site).await;
+        refuse_the_space(&site).await;
+        get(&site, "/wiki/rest/api/content/123", gone()).await;
+        get(&site, "/wiki/rest/api/content/9", gone()).await;
+        mount_the_move(&site).await;
+        get(
+            &site,
+            "/wiki/api/v2/pages/123/ancestors",
+            json(serde_json::json!({"results": [{"id": "9", "type": "page"}]})),
+        )
+        .await;
+
+        let result = move_123_under_9(&api, CrossSpaceMove::Allow).await.unwrap();
+
+        let warning = result.warning.unwrap();
+        for part in [
+            "the space it was in could not be read beforehand: ",
+            "HTTP 410",
+            "but the space it is in now could not be read: this OAuth login lacks \
+             `read:space:confluence`",
+        ] {
+            assert!(warning.contains(part), "{part}: {warning}");
+        }
+    }
+
+    /// A v1 read answering 403 or 404 is of that content, so v1 is asked again,
+    /// of the target and after the move. One refused for its scope is of the
+    /// login, and is not.
+    #[tokio::test]
+    async fn only_a_v1_read_that_answers_for_the_login_is_not_repeated() {
+        for (refusal, of_the_login) in [
+            (ResponseTemplate::new(403), false),
+            (ResponseTemplate::new(404), false),
+            (refused(), true),
+        ] {
+            let (site, api) = site().await;
+            get(&site, "/wiki/api/v2/pages/123", v2_state("Plans")).await;
+            target_page(&site).await;
+            refuse_the_space(&site).await;
+            // Refused before the move, and answering after it.
+            Mock::given(method("GET"))
+                .and(path(gateway_path(
+                    "confluence",
+                    "/wiki/rest/api/content/123",
+                )))
+                .respond_with(refusal)
+                .up_to_n_times(1)
+                .with_priority(1)
+                .mount(&site.server)
+                .await;
+            for id in ["123", "9"] {
+                get(
+                    &site,
+                    &format!("/wiki/rest/api/content/{id}"),
+                    json(serde_json::json!({
+                        "type": "page", "status": "current", "space": {"key": "OPS"},
+                    })),
+                )
+                .await;
+            }
+            mount_the_move(&site).await;
+            get(
+                &site,
+                "/wiki/api/v2/pages/123/ancestors",
+                json(serde_json::json!({"results": []})),
+            )
+            .await;
+
+            let result = move_123_under_9(&api, CrossSpaceMove::Allow).await.unwrap();
+
+            let (space, after, target) = if of_the_login {
+                (None, 1, 0)
+            } else {
+                (Some("OPS"), 2, 1)
+            };
+            assert_eq!(result.space_key.as_deref(), space);
+            assert_eq!(requests(&site, "/wiki/rest/api/content/123").await, after);
+            assert_eq!(requests(&site, "/wiki/rest/api/content/9").await, target);
+        }
     }
 
     /// The status the v2 read gave still refuses what Confluence would.

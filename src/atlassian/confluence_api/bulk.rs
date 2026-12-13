@@ -797,6 +797,15 @@ impl ConfluenceApi {
                  it (`id != {target}`). Nothing was moved."
             );
         }
+        // Checked before the ancestors are read, which would be for nothing
+        // without it.
+        let space = if allow_cross_space {
+            None
+        } else {
+            Some(content.space_key().with_context(|| {
+                format!("Failed to read the space of the target {target}; nothing was moved")
+            })?)
+        };
         let collection = container_collection(content.content_type.as_deref()).unwrap_or("pages");
         let above_target = self.complete_ancestor_ids(collection, target).await?;
         if let Some(over) = above_target
@@ -824,10 +833,7 @@ impl ConfluenceApi {
             })
             .collect();
 
-        if !allow_cross_space {
-            let space = content
-                .space_key()
-                .with_context(|| format!("The target {target}; nothing was moved"))?;
+        if let Some(space) = space {
             let mut elsewhere = Vec::new();
             for (found, step) in matches.iter().zip(&steps) {
                 if !matches!(step, Step::Change(_)) {
@@ -2272,13 +2278,16 @@ mod tests {
             json!({"id": "9", "type": "page", "status": "current"}),
         )
         .await;
-        mount_above(&server, "pages", "9", &[]).await;
-        mount_above(&server, "pages", "1", &[]).await;
         let error = format!("{:#}", plan(&server, move_to("9")).await.unwrap_err());
         assert!(
-            error.starts_with("The target 9; nothing was moved"),
+            error.starts_with("Failed to read the space of the target 9; nothing was moved: "),
             "{error}"
         );
+        // No ancestors are mocked: none are read before the refusal.
+        let sent = server.received_requests().await.unwrap();
+        assert!(!sent
+            .iter()
+            .any(|request| request.url.path().ends_with("/ancestors")));
         assert!(writes(&server).await.is_empty());
     }
 
@@ -2338,9 +2347,17 @@ mod tests {
             .await
             .unwrap_err();
         let text = format!("{error:#}");
-        assert!(text.contains("nothing was moved"), "{text}");
+        assert!(
+            text.starts_with("Failed to read the space of the target 9; nothing was moved: "),
+            "{text}"
+        );
         assert!(text.contains("`read:space:confluence`"), "{text}");
         assert!(!text.contains("--allow-cross-space"), "{text}");
+        // Refused before any ancestors are read for nothing.
+        let sent = site.server.received_requests().await.unwrap();
+        assert!(!sent
+            .iter()
+            .any(|request| request.url.path().ends_with("/ancestors")));
 
         let change = BulkChange::Move {
             target: "9".to_string(),
