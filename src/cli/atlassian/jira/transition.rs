@@ -17,6 +17,7 @@ use crate::atlassian::error::AtlassianError;
 use crate::atlassian::jira_deployment::{ServerDcGap, TRANSITION_USER_FIELD};
 use crate::atlassian::jira_marks::check_marks;
 use crate::atlassian::jira_named_ids::{check_unlisted_ids, WriteTarget};
+use crate::atlassian::jira_team::offer_teams;
 use crate::atlassian::jira_types::{
     JiraAuthoredComment, JiraComment, JiraTransition, JiraVisibility,
 };
@@ -116,8 +117,8 @@ pub struct ExecuteCommand {
     /// number field takes a number, a user-valued custom field an account
     /// ID, a version picker a version's name or ID, time tracking
     /// `{originalEstimate: 2h, remainingEstimate: 1h}`, a cascading select a
-    /// parent value or `{value: Parent, child: Child}`, and a sprint a
-    /// numeric sprint ID). Array fields accept
+    /// parent value or `{value: Parent, child: Child}`, a sprint a numeric
+    /// sprint ID, and a team its ID or whole name). Array fields accept
     /// comma-separated values (`Labels=a,b,c`) or a list (`Labels=[a, b]`);
     /// components and versions are named or given by ID.
     /// Names resolve against the transition's screen fields.
@@ -233,11 +234,15 @@ async fn resolve_execute_transition(
     if names_user_field(&scalars, metas.get(&matched.id)) {
         client.require_jira_cloud(TRANSITION_USER_FIELD, ServerDcGap::AccountIds)?;
     }
+    let screen = match metas.get(&matched.id) {
+        Some(screen) => Some(offer_teams(client, &scalars, screen).await?),
+        None => None,
+    };
     let resolved = resolve_transition_fields(
         &scalars,
         resolution,
         matched,
-        metas.get(&matched.id),
+        screen.as_deref(),
         "`jira write --set-field`",
     )?;
     if let Some(screen) = metas.get(&matched.id) {
@@ -3100,5 +3105,40 @@ mod tests {
             })
         );
         assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn run_execute_transition_looks_a_team_name_up() {
+        // Issue rust-works/jiraiya#516.
+        use crate::atlassian::jira_team::test_support::{team_meta, TEAM_ID};
+        use crate::atlassian::jql_reference::test_support::mount_suggestions;
+
+        let server = wiremock::MockServer::start().await;
+        mount_expanded_transitions(
+            &server,
+            serde_json::json!({"customfield_10500": team_meta()}),
+        )
+        .await;
+        mount_suggestions(
+            &server,
+            serde_json::json!([{"value": TEAM_ID, "displayName": "Platform"}]),
+        )
+        .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/transitions",
+            ))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "fields": {"customfield_10500": TEAM_ID}
+            })))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let set_fields = vec!["Team=Platform".to_string()];
+        run_execute_transition(&client, "PROJ-1", "Resolve", &set_fields, None, None)
+            .await
+            .unwrap();
     }
 }

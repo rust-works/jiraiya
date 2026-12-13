@@ -32,6 +32,7 @@ use crate::atlassian::custom_fields::{list_elements, rich_text_scalar_to_api_val
 use crate::atlassian::jira_bulk::{describe_keys, BulkFieldOption, MoveMappings, ProjectIssueType};
 use crate::atlassian::jira_bulk_edit::pick_option;
 use crate::atlassian::jira_deployment::ServerDcGap;
+use crate::atlassian::jira_team::{is_team_id, TEAM_CUSTOM_TYPE};
 use crate::atlassian::jira_types::{CreateMetaField, JiraStatus, TEXTAREA_CUSTOM_TYPE};
 
 /// The status an issue is in.
@@ -341,6 +342,15 @@ pub fn plan_field_mappings(
         }
         if value.is_null() || value.as_str().is_some_and(|v| v.trim().is_empty()) {
             bail!("Give a value for field \"{}\" ({id})", field.name);
+        }
+        // Jira takes a team's ID, and a move looks no name up.
+        if field.custom.as_deref() == Some(TEAM_CUSTOM_TYPE)
+            && !value.as_str().is_some_and(|v| is_team_id(v.trim()))
+        {
+            bail!(
+                "Field \"{}\" ({id}) takes a team's ID in a move, not its name",
+                field.name
+            );
         }
         let entry = if is_rich_text(field) {
             serde_json::json!({
@@ -1024,5 +1034,24 @@ mod tests {
                 .contains("Project DEST lists no statuses for issue type \"Story\""),
             "{e}"
         );
+    }
+
+    #[test]
+    fn a_move_takes_a_teams_id_and_not_its_name() {
+        // Issue rust-works/jiraiya#516.
+        let team = [screen_field(
+            "customfield_10500",
+            "Team",
+            "team",
+            Some(TEAM_CUSTOM_TYPE),
+        )];
+        let id = "00000000-0000-4000-8000-00000000000a";
+        let planned = plan_field_mappings(&[text("Team", id)], &team).unwrap();
+        assert_eq!(
+            planned["customfield_10500"],
+            serde_json::json!({"retain": true, "type": "raw", "value": [id]})
+        );
+        let e = plan_field_mappings(&[text("Team", "Platform")], &team).unwrap_err();
+        assert!(e.to_string().contains("a team's ID in a move"), "{e}");
     }
 }

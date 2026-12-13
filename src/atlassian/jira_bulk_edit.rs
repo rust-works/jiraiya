@@ -25,6 +25,7 @@ use crate::atlassian::custom_fields::{
     rich_text_scalar_to_api_value, user_list_elements,
 };
 use crate::atlassian::jira_bulk::{BulkEditableField, BulkFieldOption};
+use crate::atlassian::jira_team::TEAM_CUSTOM_TYPE;
 use crate::atlassian::request_url::path_segment;
 
 /// What a [`FieldEdit`] does to its field.
@@ -507,6 +508,12 @@ fn find_field<'a>(name: &str, fields: &'a [BulkEditableField]) -> Result<&'a Bul
 
 /// The bucket and entry for one edit.
 fn edit_slot(edit: &FieldEdit, field: &BulkEditableField) -> Result<Slot> {
+    if field.field_type == TEAM_CUSTOM_TYPE {
+        bail!(
+            "Jira's bulk edit takes no Team field (`editedFieldsInput` has no entry for one); set \
+             it issue by issue with `jira write --set-field` (MCP: `jira_edit`)"
+        );
+    }
     let Some(shape) = Shape::of(&field.field_type) else {
         bail!(
             "its type ({}) cannot be given a value here; write the edit as Jira's \
@@ -1818,5 +1825,15 @@ mod tests {
                 .await
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn a_team_field_cannot_be_bulk_edited() {
+        // Issue rust-works/jiraiya#516: `editedFieldsInput` has no entry for one.
+        let fields = [field("customfield_10500", "Team", TEAM_CUSTOM_TYPE)];
+        let err = build_field_edits(&[set("Team", "Platform")], &fields).unwrap_err();
+        let said = format!("{err:#}");
+        assert!(said.contains("takes no Team field"), "{said}");
+        assert!(said.contains("jira write --set-field"), "{said}");
     }
 }

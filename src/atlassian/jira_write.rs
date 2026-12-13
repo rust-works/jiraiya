@@ -46,6 +46,9 @@ use crate::atlassian::jira_label::check_labels;
 use crate::atlassian::jira_named_ids::{
     check_unlisted_ids, offering_held, saying_archived, WriteTarget,
 };
+use crate::atlassian::jira_team::{
+    change_preview, is_team_field, names_held_team, offer_teams, unused_name,
+};
 use crate::atlassian::jira_types::{
     AssignableScope, EditMeta, EditMetaField, FieldSelection, JiraField, JiraIssue,
     JiraUserSearchResult,
@@ -1336,19 +1339,35 @@ async fn plan_custom_fields(
                 }
             }
         }
+        // The team the issue holds, given by its ID or name, is no change, and
+        // is not looked up.
+        if let [id] = ids.as_slice() {
+            let team = editmeta.fields.get(*id).is_some_and(is_team_field);
+            let held = existing.iter().find(|raw| names_held_team(value, raw));
+            if let Some(held) = held.filter(|_| team) {
+                if let Some(unused) = unused_name(value, held) {
+                    plan.decline(format!(
+                        "`{name}` names the team the issue holds by its `id`, so its `name` \
+                         (\"{unused}\") was not applied"
+                    ));
+                }
+                continue;
+            }
+        }
         // What converting the value warns about.
         let mut dropped = Vec::new();
         let (id, payload) = {
             let one = BTreeMap::from([(name.clone(), value.clone())]);
+            let teams = offer_teams(client, &one, editmeta).await?;
             let (resolved, warned) =
-                warnings::observe(|| resolve_custom_fields_over(&one, &[], editmeta));
+                warnings::observe(|| resolve_custom_fields_over(&one, &[], &teams));
             // An archived version the issue holds can be named too, though
             // the screen leaves it out.
             let mut wider = None;
             let resolved = resolved.or_else(|refused| {
                 wider = ids
                     .first()
-                    .and_then(|id| offering_held(editmeta, id, &current_values(current, id)));
+                    .and_then(|id| offering_held(&teams, id, &current_values(current, id)));
                 match &wider {
                     Some(wider) => resolve_custom_fields_over(&one, &[], wider),
                     None => Err(refused),
@@ -1365,7 +1384,7 @@ async fn plan_custom_fields(
                     continue;
                 }
                 Err(err) => {
-                    let screen = wider.as_ref().unwrap_or(editmeta);
+                    let screen = wider.as_ref().unwrap_or(&teams);
                     let target = WriteTarget::Issue(key);
                     let err = saying_archived(client, target, &one, screen, err).await;
                     return Err(on_edit_screen(err));
@@ -1392,10 +1411,16 @@ async fn plan_custom_fields(
         if plan.fields.contains_key(&id) {
             return Err(conflict(name, &id));
         }
-        let from = existing
-            .first()
-            .map_or_else(|| preview_optional(""), preview_raw);
-        plan.set(&id, name, payload, from, preview_document_value(value));
+        let (from, to) = if editmeta.fields.get(&id).is_some_and(is_team_field) {
+            // A team as a read gives it is too long to tell one from another.
+            change_preview(existing.first(), value, &payload)
+        } else {
+            let from = existing
+                .first()
+                .map_or_else(|| preview_optional(""), preview_raw);
+            (from, preview_document_value(value))
+        };
+        plan.set(&id, name, payload, from, to);
     }
 
     for (index, existing) in sections {
@@ -6324,5 +6349,87 @@ mod tests {
                 }
             }
         }
+    }
+
+    // ── Team field (rust-works/jiraiya#516) ──────────────────
+
+    use crate::atlassian::jira_team::test_support::{team_meta, team_read, OTHER_ID, TEAM_ID};
+    use crate::atlassian::jql_reference::test_support::mount_suggestions;
+
+    /// Plans `value` for the Team of `PROJ-1`, which holds `Platform`.
+    async fn plan_team(server: &MockServer, value: &str) -> Result<FieldPlan> {
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/editmeta"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"fields": {"customfield_10500": team_meta()}}),
+                ),
+            )
+            .mount(server)
+            .await;
+        let mut current = issue();
+        current.custom_fields.push(custom(
+            "customfield_10500",
+            "Team",
+            team_read(TEAM_ID, "Platform"),
+        ));
+        let doc = document(
+            &format!("summary: Old summary\ncustom_fields:\n  Team: {value}\n"),
+            "Body\n",
+        );
+        plan_document_fields(
+            &client(&server.uri()),
+            "PROJ-1",
+            &on_site(&doc, server),
+            &current,
+            &BTreeMap::new(),
+            &mut None,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn the_held_team_is_no_change_however_it_is_given() {
+        for value in [TEAM_ID, "Platform", &format!("{{id: {TEAM_ID}}}")] {
+            let server = MockServer::start().await;
+            let plan = plan_team(&server, value).await.unwrap();
+            assert!(plan.fields.is_empty(), "{value}");
+            assert!(plan.not_applied.is_empty(), "{value}");
+            // Nothing is looked up.
+            assert!(!request_paths(&server)
+                .await
+                .iter()
+                .any(|p| p.contains("suggestions")));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_name_edited_beside_the_held_teams_id_is_declined() {
+        let server = MockServer::start().await;
+        let plan = plan_team(&server, &format!("{{id: {TEAM_ID}, name: Ops}}"))
+            .await
+            .unwrap();
+        assert!(plan.fields.is_empty());
+        assert!(
+            format!("{:?}", plan.not_applied).contains("was not applied"),
+            "{:?}",
+            plan.not_applied
+        );
+    }
+
+    #[tokio::test]
+    async fn a_document_changes_the_team_by_name() {
+        let server = MockServer::start().await;
+        mount_suggestions(
+            &server,
+            serde_json::json!([{"value": OTHER_ID, "displayName": "Ops"}]),
+        )
+        .await;
+        let plan = plan_team(&server, "Ops").await.unwrap();
+        assert_eq!(plan.fields["customfield_10500"], OTHER_ID);
+        let change = plan.changes["customfield_10500"].to_string();
+        assert!(change.contains("Platform"), "{change}");
+        assert!(change.contains("Ops"), "{change}");
+        assert!(change.contains(OTHER_ID), "{change}");
     }
 }

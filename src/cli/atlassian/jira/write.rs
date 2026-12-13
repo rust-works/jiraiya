@@ -94,8 +94,9 @@ pub struct WriteCommand {
     /// keeps one the list leaves out, which is warned of). Time tracking takes
     /// a mapping (`{originalEstimate: 2h, remainingEstimate: 1h}`), cascading
     /// selects take a parent option or `{value: Parent, child: Child}` (or
-    /// IDs), and the Sprint field takes a positive numeric sprint ID. An empty
-    /// VALUE clears the field. Overrides values
+    /// IDs), and the Sprint field takes a positive numeric sprint ID. The Team
+    /// field takes a team's ID or whole name. An empty VALUE clears the field.
+    /// Overrides values
     /// from the frontmatter `custom_fields:` map for the same name. Setting
     /// the description this way needs `--no-content` (or no FILE), since a
     /// document's body is the description; it is sent only when it differs

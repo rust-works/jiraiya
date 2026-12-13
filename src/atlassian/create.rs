@@ -31,6 +31,7 @@ use crate::atlassian::jira_hierarchy::check_parent_input;
 use crate::atlassian::jira_label::check_labels;
 use crate::atlassian::jira_marks::check_marks;
 use crate::atlassian::jira_named_ids::{check_unlisted_ids, saying_archived, WriteTarget};
+use crate::atlassian::jira_team::offer_teams;
 use crate::atlassian::jira_types::{
     AssignableScope, CreateScreen, EditMeta, JiraCreatedIssue, JiraField,
 };
@@ -579,7 +580,8 @@ pub async fn resolve_create_custom_fields(
     }
     let screen = read_create_screen(client, project, issue_type).await?;
     let target = WriteTarget::Project(project);
-    let fields = match resolve_custom_fields(custom_scalars, custom_sections, &screen.meta) {
+    let teams = offer_teams(client, custom_scalars, &screen.meta).await?;
+    let fields = match resolve_custom_fields(custom_scalars, custom_sections, &teams) {
         Ok(fields) => fields,
         Err(err) => {
             let err = saying_archived(client, target, custom_scalars, &screen.meta, err).await;
@@ -674,15 +676,18 @@ pub async fn plan_create_fields(
         None
     };
     let explicit = match &screen {
-        Some(screen) => match resolve_custom_fields(&create.set_fields, &[], &screen.meta) {
-            Ok(explicit) => explicit,
-            Err(err) => {
-                let target = WriteTarget::Project(&create.project);
-                let set = &create.set_fields;
-                let err = saying_archived(client, target, set, &screen.meta, err).await;
-                return Err(on_create_screen(err));
+        Some(screen) => {
+            let teams = offer_teams(client, &create.set_fields, &screen.meta).await?;
+            match resolve_custom_fields(&create.set_fields, &[], &teams) {
+                Ok(explicit) => explicit,
+                Err(err) => {
+                    let target = WriteTarget::Project(&create.project);
+                    let set = &create.set_fields;
+                    let err = saying_archived(client, target, set, &screen.meta, err).await;
+                    return Err(on_create_screen(err));
+                }
             }
-        },
+        }
         None => BTreeMap::new(),
     };
     // Issue #200: one of the two would be silently lost.
@@ -938,7 +943,8 @@ async fn plan_document_custom_fields(
             // No field or several: the resolver says which.
             _ => {}
         }
-        let resolved = match resolve_custom_fields(&one, &[], screen) {
+        let teams = offer_teams(client, &one, screen).await?;
+        let resolved = match resolve_custom_fields(&one, &[], &teams) {
             Ok(resolved) => resolved,
             // A user named without an account ID is not looked up.
             Err(err) if err.downcast_ref::<UserWithoutAccountId>().is_some() => {
@@ -3786,5 +3792,71 @@ mod tests {
             planned.warnings,
             ["`Sprint` only lists closed sprints, which a new issue cannot be put into; skipped"]
         );
+    }
+
+    // ── Team field (rust-works/jiraiya#516) ──────────────────
+
+    use crate::atlassian::jira_team::test_support::{team_meta, team_read, TEAM_ID};
+    use crate::atlassian::jql_reference::test_support::mount_suggestions;
+
+    /// A create screen with a Team field.
+    async fn team_site() -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_create_screen(
+            &server,
+            "PROJ",
+            "Task",
+            serde_json::json!({
+                "summary": {"name": "Summary", "schema": {"type": "string"}},
+                "customfield_10500": team_meta(),
+            }),
+        )
+        .await;
+        server
+    }
+
+    fn platform() -> serde_json::Value {
+        serde_json::json!([{"value": TEAM_ID, "displayName": "<b>Platform</b>"}])
+    }
+
+    #[tokio::test]
+    async fn a_create_looks_an_explicit_team_name_up() {
+        let server = team_site().await;
+        mount_suggestions(&server, platform()).await;
+        let mut create = resolve("").unwrap();
+        create.set_fields = BTreeMap::from([("Team".to_string(), "Platform".into())]);
+        let plan = plan_create_fields(&client(&server), &create).await.unwrap();
+        assert_eq!(plan.fields["customfield_10500"], TEAM_ID);
+    }
+
+    #[tokio::test]
+    async fn a_create_sends_the_team_of_a_read_document_by_its_id() {
+        // As a clone gives it: nothing is looked up.
+        let server = team_site().await;
+        let read = serde_json::to_string(&team_read(TEAM_ID, "Platform")).unwrap();
+        let create = resolve(&format!("custom_fields:\n  Team: {read}\n")).unwrap();
+        let plan = plan_create_fields(&client(&server), &create).await.unwrap();
+        assert_eq!(plan.fields["customfield_10500"], TEAM_ID);
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+    }
+
+    #[tokio::test]
+    async fn a_create_looks_a_documents_team_name_up() {
+        let server = team_site().await;
+        mount_suggestions(&server, platform()).await;
+        let create = resolve("custom_fields:\n  Team: Platform\n").unwrap();
+        let plan = plan_create_fields(&client(&server), &create).await.unwrap();
+        assert_eq!(plan.fields["customfield_10500"], TEAM_ID);
+    }
+
+    #[tokio::test]
+    async fn create_custom_fields_look_a_team_name_up() {
+        let server = team_site().await;
+        mount_suggestions(&server, platform()).await;
+        let scalars = BTreeMap::from([("Team".to_string(), "Platform".into())]);
+        let fields = resolve_create_custom_fields(&client(&server), "PROJ", "Task", &scalars, &[])
+            .await
+            .unwrap();
+        assert_eq!(fields.fields["customfield_10500"], TEAM_ID);
     }
 }

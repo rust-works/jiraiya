@@ -755,6 +755,22 @@ check; `jira write`, which is refused there anyway, checks `--assignee` and
   future sprint, and sends it as an integer; an empty value (or `[]`) sends
   `null` to clear it. Use `jira sprint list` to find sprint IDs, or
   [`jira sprint add`](#boards-and-sprints) to move multiple issues at once.
+- **Teams.** Jira's Team field takes a team's ID
+  (`'Team=00000000-0000-4000-8000-000000000000'`) or its whole name
+  (`'Team=Platform'`), and sends the ID; an empty value clears it. A name is
+  looked up among the values Jira suggests for the field, which needs no scope
+  beyond `read:jira-work`: an exact match first, then one in any case. It is
+  refused when no suggested team has it, or more than one does, naming the
+  teams and their IDs. Jira suggests only a few teams for a text, and a team
+  created minutes ago may not be among them yet, so give the ID if its name is
+  not found; `jira jql suggest 'cf[<number>]' TEXT` (the number of the field's
+  `customfield_` ID) lists teams. An ID is not checked before the request, and
+  Jira refuses one it does not know, so a dry run accepts it. A `custom_fields:`
+  entry takes the same, or the mapping a read gives, whose `id` decides: to
+  change the team, edit the `id` or replace the entry with a name. A create or
+  [clone](#cloning-issues) carries the team over. `jira move --field` takes the
+  ID only, and `jira bulk edit` cannot set a team, as Jira's bulk edit has no
+  entry for one.
 - **Other types.** The assignee and reporter, attachments and other
   structured fields cannot be set this way, and are refused before the request;
   use `--assignee`, `--reporter` or `jira attachment upload`.

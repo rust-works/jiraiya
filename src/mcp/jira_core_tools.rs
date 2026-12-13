@@ -49,6 +49,7 @@ use crate::atlassian::jira_hierarchy::{
 };
 use crate::atlassian::jira_marks::{check_field_marks, check_marks};
 use crate::atlassian::jira_named_ids::{check_unlisted_ids, resolve_naming_held, WriteTarget};
+use crate::atlassian::jira_team::offer_teams;
 use crate::atlassian::jira_types::{
     AssignableScope, FieldSelection, JiraComment, JiraReportedVisibility, JiraTransition,
     JiraVisibility, JiraVisibilityChange, JiraVisibilityType,
@@ -270,7 +271,8 @@ pub struct JiraCreateParams {
     /// name the screen does not list is refused), `{originalEstimate,
     /// remainingEstimate}` (or snake_case) for time tracking, a parent string
     /// or `{value, child}` (or `{id, child: {id}}`) for cascading selects, and
-    /// a positive numeric sprint ID for the Sprint field. `null` or `""` gives
+    /// a positive numeric sprint ID for the Sprint field, and a team's ID or
+    /// whole name for the Team field. `null` or `""` gives
     /// a field no value, as in `jira_edit`. Use this for fields
     /// a project requires at create time — without them JIRA rejects the
     /// create with HTTP 400. To change fields after creation use `jira_edit`.
@@ -403,7 +405,8 @@ pub struct JiraEditParams {
     /// Affects versions), time tracking `{originalEstimate,
     /// remainingEstimate}` (or snake_case), cascading selects a parent value
     /// or `{value, child}` (or `{id, child: {id}}`), and the Sprint field a
-    /// positive numeric sprint ID (sent as an integer, cleared with `null`).
+    /// positive numeric sprint ID (sent as an integer, cleared with `null`),
+    /// and the Team field a team's ID or whole name (sent as the ID).
     /// Rich-text fields (e.g. Acceptance Criteria) take JFM
     /// markdown (auto-converted to ADF) or a raw ADF document object
     /// (`{"type": "doc", ...}`) which is validated and forwarded as-is.
@@ -487,7 +490,8 @@ pub struct JiraTransitionParams {
     /// an account ID, a version picker a version's name or ID, a components
     /// or versions field a list of them, time tracking `{originalEstimate,
     /// remainingEstimate}`, a cascading select a parent value or `{value,
-    /// child}`, and a sprint a positive numeric sprint ID). Names resolve
+    /// child}`, a sprint a positive numeric sprint ID, and a team its ID or
+    /// whole name). Names resolve
     /// against the transition's screen fields. `null` or `""` clears a field,
     /// as in `jira_edit`.
     #[serde(default)]
@@ -1518,7 +1522,8 @@ async fn resolve_on_edit_screen(
 ) -> Result<std::collections::BTreeMap<String, serde_json::Value>> {
     let target = WriteTarget::Issue(key);
     let cached = cache.editmeta(client, key).await?;
-    if let Ok(resolved) = resolve_custom_fields(scalars, &[], &cached) {
+    let teams = offer_teams(client, scalars, &cached).await?;
+    if let Ok(resolved) = resolve_custom_fields(scalars, &[], &teams) {
         // A name of digits the cached screen lacks was taken for an ID.
         if check_unlisted_ids(client, target, &cached, &resolved)
             .await
@@ -1788,11 +1793,15 @@ async fn resolve_mcp_transition(
     if names_user_field(&scalars, metas.get(&matched.id)) {
         client.require_jira_cloud(TRANSITION_USER_FIELD, ServerDcGap::AccountIds)?;
     }
+    let screen = match metas.get(&matched.id) {
+        Some(screen) => Some(offer_teams(client, &scalars, screen).await?),
+        None => None,
+    };
     let resolved = resolve_transition_fields(
         &scalars,
         resolution,
         &matched,
-        metas.get(&matched.id),
+        screen.as_deref(),
         "the `jira_edit` tool",
     )?;
     if let Some(screen) = metas.get(&matched.id) {
@@ -14008,5 +14017,69 @@ mod tests {
         );
         assert_eq!(format!("{dry:#}"), message);
         assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    // ── Team field (rust-works/jiraiya#516) ──────────────────
+
+    /// Answers the suggestions with one team, `Platform`.
+    async fn mount_platform_team(server: &MockServer) {
+        use crate::atlassian::jira_team::test_support::TEAM_ID;
+        crate::atlassian::jql_reference::test_support::mount_suggestions(
+            server,
+            serde_json::json!([{"value": TEAM_ID, "displayName": "Platform"}]),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn run_jira_edit_looks_a_team_name_up() {
+        use crate::atlassian::jira_team::test_support::{team_meta, TEAM_ID};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/editmeta"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"fields": {"customfield_10500": team_meta()}}),
+                ),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        mount_platform_team(&server).await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/PROJ-1"))
+            .and(body_json(serde_json::json!({
+                "fields": {"customfield_10500": TEAM_ID}
+            })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let fields = edit_fields(&[("Team", serde_json::json!("Platform"))]);
+        run_jira_edit(&client, &mock_cache(), "PROJ-1", &fields, false)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn run_jira_transition_looks_a_team_name_up() {
+        use crate::atlassian::jira_team::test_support::{team_meta, TEAM_ID};
+
+        let server = MockServer::start().await;
+        mount_expanded_transitions(
+            &server,
+            serde_json::json!({"customfield_10500": team_meta()}),
+        )
+        .await;
+        mount_platform_team(&server).await;
+        let client = mock_client(&server.uri());
+        let fields = edit_fields(&[("Team", serde_json::json!("Platform"))]);
+        let (_, resolved) =
+            resolve_mcp_transition(&client, "PROJ-1", "Resolve", None, Some(&fields))
+                .await
+                .unwrap();
+        assert_eq!(resolved.fields["customfield_10500"], TEAM_ID);
     }
 }
