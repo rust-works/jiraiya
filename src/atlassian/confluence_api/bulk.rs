@@ -2367,6 +2367,51 @@ mod tests {
         assert_eq!(plan.matched(), 1);
     }
 
+    /// A target whose space lookup fails for another reason is reported by
+    /// that failure, not by the gone v1 read after it, and a bulk move allowed
+    /// into another space needs only the target (rust-works/jiraiya#938).
+    #[tokio::test]
+    async fn a_target_whose_space_lookup_fails() {
+        let server = MockServer::start().await;
+        mount_pages(&server, &["1"]).await;
+        mount_get(
+            &server,
+            "/wiki/api/v2/pages/9",
+            json!({"id": "9", "status": "current", "spaceId": "98"}),
+        )
+        .await;
+        for (at, status) in [
+            ("/wiki/api/v2/spaces/98", 500),
+            ("/wiki/rest/api/content/9", 410),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(at))
+                .respond_with(ResponseTemplate::new(status))
+                .mount(&server)
+                .await;
+        }
+        mount_above(&server, "pages", "9", &[]).await;
+        mount_above(&server, "pages", "1", &[]).await;
+
+        let error = format!("{:#}", plan(&server, move_to("9")).await.unwrap_err());
+        assert!(
+            error.starts_with(
+                "Failed to read the space of the target 9; nothing was moved: Failed to look \
+                 up the key of Confluence space 98: "
+            ),
+            "{error}"
+        );
+        assert!(error.contains("HTTP 500"), "{error}");
+        assert!(!error.contains("410"), "{error}");
+
+        let change = BulkChange::Move {
+            target: "9".to_string(),
+            allow_cross_space: true,
+        };
+        assert_eq!(plan(&server, change).await.unwrap().matched(), 1);
+        assert!(writes(&server).await.is_empty());
+    }
+
     #[tokio::test]
     async fn restrictions_that_cannot_be_read_change_nothing() {
         let server = MockServer::start().await;

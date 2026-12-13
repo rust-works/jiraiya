@@ -2876,10 +2876,18 @@ pub(crate) struct ConfluenceContentSpaceResponse {
     /// Trashed content has none.
     #[serde(default)]
     pub(crate) space: Option<ConfluenceContentSpace>,
-    /// Why `space` is not known of content a v2 read found, when the scopes of
-    /// an OAuth login refused the read of the space.
+    /// Why `space` is not known of content a v2 read found, when the read of
+    /// the space failed and the v1 read was gone or refused.
     #[serde(skip)]
-    pub(crate) space_unscoped: Option<String>,
+    pub(crate) space_unread: Option<SpaceUnread>,
+}
+
+/// Why the space of content a v2 read found is not known.
+pub(crate) enum SpaceUnread {
+    /// The scopes of an OAuth login refused the read of the space.
+    Scope(String),
+    /// The read of the space failed for another reason.
+    Failed(String),
 }
 
 #[derive(Deserialize)]
@@ -2890,8 +2898,14 @@ pub(crate) struct ConfluenceContentSpace {
 impl ConfluenceContentSpaceResponse {
     /// The key of the space the content is in.
     pub(crate) fn space_key(&self) -> Result<String> {
-        if let Some(why) = &self.space_unscoped {
-            return Err(AtlassianError::OAuthScopeMismatch(why.clone()).into());
+        match &self.space_unread {
+            Some(SpaceUnread::Scope(why)) => {
+                return Err(AtlassianError::OAuthScopeMismatch(why.clone()).into());
+            }
+            // Not the failed request's own error: its 403 or 404 is of the
+            // space, and would be read as one of the content.
+            Some(SpaceUnread::Failed(why)) => return Err(anyhow::anyhow!("{why}")),
+            None => {}
         }
         self.space
             .as_ref()

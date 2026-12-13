@@ -5218,7 +5218,9 @@ descriptions do not list, so they can change or go without notice:
   only when the v2 reads in the table do not answer with the content: for any
   other type (such as a whiteboard, database, Smart Link, slide, comment or
   attachment), for an ID that does not exist or that you may not view, and when
-  a v2 read, or the read of the space's key, fails. v2 also publishes reads of
+  a v2 read, or the read of the space's key, fails. Where only the space's read
+  failed, and the v1 read is gone or refused, a move reports the space read's
+  failure. v2 also publishes reads of
   whiteboards, databases and Smart Links. The table leaves them out, as their
   scopes (`read:whiteboard:confluence`, `read:database:confluence` and
   `read:embed:confluence`) are not in the default set of an
