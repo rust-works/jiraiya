@@ -41,7 +41,7 @@ use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_marks::check_marks;
 use crate::atlassian::jira_types::JiraCreatedIssue;
 use crate::atlassian::request_url::{path_segment, query_list, query_value};
-use crate::atlassian::unconfirmed_create::is_unconfirmed;
+use crate::atlassian::unconfirmed_create::{is_unconfirmed, Create};
 use crate::atlassian::warnings;
 use crate::utils::terminal;
 
@@ -242,6 +242,66 @@ impl BulkOperation {
             Self::Unwatch => "unwatch",
         }
     }
+}
+
+/// What to say of a submit of `operation` with `body` that is not known to
+/// have failed. No task ID came back and Jira lists no bulk tasks, so what
+/// can be checked is the issues themselves.
+fn unconfirmed_submit(operation: BulkOperation, body: &serde_json::Value) -> Create {
+    let keys = submitted_keys(body);
+    let of = if keys.is_empty() {
+        String::new()
+    } else {
+        format!(" of {}", describe_keys(&keys))
+    };
+    let key = keys.first().map_or("KEY", String::as_str);
+    let check = match operation {
+        BulkOperation::Move => format!(
+            "where each issue is now, such as with `jira read {key}` (MCP: `jira_read`), \
+             which reads a moved issue by its old key too"
+        ),
+        BulkOperation::Transition => {
+            format!("each issue's status, such as with `jira read {key}` (MCP: `jira_read`)")
+        }
+        BulkOperation::Edit => format!(
+            "each issue's history, such as with `jira changelog {key} --limit 0` (MCP: \
+             `jira_changelog` with `limit: 0`)"
+        ),
+        BulkOperation::Delete => format!(
+            "whether each issue is still there, such as with `jira read {key}` (MCP: \
+             `jira_read`)"
+        ),
+        BulkOperation::Watch | BulkOperation::Unwatch => format!(
+            "each issue's watchers, such as with `jira watcher list {key}` (MCP: \
+             `jira_watcher_list`)"
+        ),
+    };
+    Create::new(
+        format!("The bulk {}{of} may have been submitted", operation.noun()),
+        format!("{check}. Jira runs a bulk operation in the background, so allow it time"),
+    )
+}
+
+/// The issues a bulk operation's request `body` names, wherever its
+/// operation puts them.
+fn submitted_keys(body: &serde_json::Value) -> Vec<String> {
+    let transitions = body["bulkTransitionInputs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|input| &input["selectedIssueIdsOrKeys"]);
+    let moves = body["targetToSourcesMapping"]
+        .as_object()
+        .into_iter()
+        .flat_map(serde_json::Map::values)
+        .map(|sources| &sources["issueIdsOrKeys"]);
+    std::iter::once(&body["selectedIssueIdsOrKeys"])
+        .chain(transitions)
+        .chain(moves)
+        .filter_map(serde_json::Value::as_array)
+        .flatten()
+        .filter_map(|key| key.as_str().map(str::to_string))
+        .collect()
 }
 
 /// The task a submitted bulk operation runs as.
@@ -1175,6 +1235,8 @@ impl AtlassianClient {
     /// ([`interrupt::requested`]) is not submitted, also when the cancel
     /// arrives while an OAuth token is refreshed for it, and fails with
     /// [`Cancelled`] (rust-works/jiraiya#710).
+    ///
+    /// A failure that may have left the operation submitted says so.
     pub async fn submit_bulk_operation(
         &self,
         operation: BulkOperation,
@@ -1188,13 +1250,19 @@ impl AtlassianClient {
             }
             Ok(())
         };
+        let unconfirmed = unconfirmed_submit(operation, body);
         let response = self
             .post_json_checked(&url, body, check)
             .await
-            .with_context(|| format!("Failed to send bulk {} request", operation.noun()))?;
-        Self::parse_json(
-            Self::ensure_success(response).await?,
+            .map_err(|error| {
+                unconfirmed.send_failed(
+                    error.context(format!("Failed to send bulk {} request", operation.noun())),
+                )
+            })?;
+        Self::parse_created(
+            Self::ensure_created(response, &unconfirmed).await?,
             "Failed to parse JIRA bulk operation response",
+            &unconfirmed,
         )
         .await
     }
@@ -2107,6 +2175,40 @@ mod tests {
         assert!(
             body["targetToSourcesMapping"]["DEST,10113,DEST-7"].is_object(),
             "{body}"
+        );
+    }
+
+    #[test]
+    fn a_submit_names_the_issues_its_request_holds() {
+        let said = |body: serde_json::Value| {
+            let error = unconfirmed_submit(BulkOperation::Delete, &body)
+                .response_unread(anyhow::anyhow!("bad body"));
+            error.to_string().split(':').next().unwrap().to_string()
+        };
+        let many: Vec<String> = (1..=12).map(|n| format!("A-{n}")).collect();
+        assert_eq!(
+            said(delete_request_body(&many, true)),
+            "The bulk delete of A-1, A-2, A-3, A-4, A-5, A-6, A-7, A-8, A-9, A-10 and 2 more \
+             may have been submitted"
+        );
+        // Every group of a transition, and every mapping of a move.
+        assert_eq!(
+            said(serde_json::json!({"bulkTransitionInputs": [
+                {"selectedIssueIdsOrKeys": ["A-1"]},
+                {"selectedIssueIdsOrKeys": ["B-1"]},
+            ]})),
+            "The bulk delete of A-1, B-1 may have been submitted"
+        );
+        assert_eq!(
+            said(serde_json::json!({"targetToSourcesMapping": {
+                "P,1": {"issueIdsOrKeys": ["A-1"]},
+                "P,2": {"issueIdsOrKeys": ["A-2"]},
+            }})),
+            "The bulk delete of A-1, A-2 may have been submitted"
+        );
+        assert_eq!(
+            said(serde_json::json!({})),
+            "The bulk delete may have been submitted"
         );
     }
 

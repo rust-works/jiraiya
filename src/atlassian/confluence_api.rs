@@ -403,6 +403,30 @@ fn new_folder_create(folder: &NewFolder) -> Create {
     )
 }
 
+/// What a version restore that got no answer is checked by. A restore makes a
+/// new version each time it is sent, so one that was carried out is in the
+/// history after the version the restore was planned against.
+fn unconfirmed_version_restore(restore: &VersionRestore) -> Create {
+    let VersionRestore {
+        content_type,
+        page_id: id,
+        version,
+        current_version,
+        ..
+    } = restore;
+    let (blog_flag, blog_param) = match content_type {
+        ConfluenceContentType::Page => ("", ""),
+        ConfluenceContentType::BlogPost => (" --blog", " with `blog: true`"),
+    };
+    Create::new(
+        format!("Version {version} of {content_type} {id} may have been restored"),
+        format!(
+            "with `confluence history {id}{blog_flag}` (MCP: `confluence_history`{blog_param}) \
+             for a version after {current_version}: a restore that was carried out made one"
+        ),
+    )
+}
+
 /// Reads the new comment's ID from a successful create-comment response.
 async fn created_comment_id(response: reqwest::Response) -> Result<String> {
     let created: ConfluenceCreatedComment =
@@ -5630,7 +5654,8 @@ impl ConfluenceApi {
     }
 
     /// Sends a planned version restore, returning the number of the version
-    /// it made.
+    /// it made. A failure that may have left it made says so: sent again, it
+    /// makes another version.
     pub async fn send_version_restore(&self, restore: &VersionRestore) -> Result<u32> {
         self.require_cloud(
             "Restoring an earlier version of a Confluence page or blog post",
@@ -5641,19 +5666,22 @@ impl ConfluenceApi {
             self.client.instance_url(),
             version_restore_path(&restore.page_id)?
         );
+        let unconfirmed = unconfirmed_version_restore(restore);
         let response = self
             .client
             .post_json(&url, &restore.request)
             .await
-            .with_context(|| {
-                format!(
+            .map_err(|error| {
+                unconfirmed.send_failed(error.context(format!(
                     "Failed to restore Confluence {} version",
                     restore.content_type
-                )
+                )))
             })?;
-        let restored: ConfluenceVersionRestoreResponse = AtlassianClient::parse_json(
-            AtlassianClient::ensure_success(response).await?,
+        let response = AtlassianClient::ensure_created(response, &unconfirmed).await?;
+        let restored: ConfluenceVersionRestoreResponse = AtlassianClient::parse_created(
+            response,
             "Failed to parse Confluence version restore response",
+            &unconfirmed,
         )
         .await?;
         Ok(restored.number)

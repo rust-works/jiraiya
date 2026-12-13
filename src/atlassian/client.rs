@@ -20563,6 +20563,8 @@ impl AtlassianClient {
     /// deprecated there. A client authenticated with a personal access token
     /// (Server or Data Center) keeps the `DELETE` form, whose query takes no
     /// custom fields, so `move_custom_fields` is refused there.
+    ///
+    /// With a move, a failure that may have left the version deleted says so.
     pub async fn delete_project_version(
         &self,
         version_id: &str,
@@ -20576,12 +20578,33 @@ impl AtlassianClient {
             move_affected_issues_to,
             move_custom_fields,
         )?;
-        let response = match request.body {
-            Some(body) => self.post_json(&request.url, &body).await?,
-            None => self.delete(&request.url).await?,
+        let swaps = move_fix_issues_to.is_some()
+            || move_affected_issues_to.is_some()
+            || !move_custom_fields.is_empty();
+        let unconfirmed = swaps.then(|| {
+            Create::new(
+                format!(
+                    "Version {version_id} may have been deleted, with its issues moved as asked"
+                ),
+                format!(
+                    "with `jira version show {version_id}` (MCP: `jira_version_get`), which \
+                     finds no version once it is deleted"
+                ),
+            )
+        });
+        let sent = match request.body {
+            Some(body) => self.post_json(&request.url, &body).await,
+            None => self.delete(&request.url).await,
         };
+        let response = sent.map_err(|error| match &unconfirmed {
+            Some(unconfirmed) => unconfirmed.send_failed(error),
+            None => error,
+        })?;
 
-        Self::ensure_success(response).await?;
+        match &unconfirmed {
+            Some(unconfirmed) => Self::ensure_created(response, unconfirmed).await?,
+            None => Self::ensure_success(response).await?,
+        };
 
         Ok(())
     }

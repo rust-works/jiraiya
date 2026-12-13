@@ -3,6 +3,11 @@
 //! show what became of it (rust-works/jiraiya#785), so its failure says so,
 //! and how to check.
 //!
+//! So do the other writes that have an effect again if repeated
+//! (rust-works/jiraiya#786): a notification, a Confluence version restore, a
+//! bulk operation and a version delete that moves issues. They are described
+//! by a [`Create`] too.
+//!
 //! A create is not sent again to find out: the retry loop (`utils::http`)
 //! sends a `POST` a second time only after an answer that says it was not
 //! processed, never after a request that got no answer or a server error.
@@ -17,7 +22,8 @@ use reqwest::StatusCode;
 
 use crate::atlassian::error::AtlassianError;
 
-/// What to say of one create when it is not known to have failed.
+/// What to say of one create, or other write that has an effect again if
+/// repeated, when it is not known to have failed.
 #[derive(Debug)]
 pub(crate) struct Create {
     /// What may have happened, such as `The comment may have been added to
@@ -171,7 +177,12 @@ mod tests {
         CommentKind, ConfluenceContentType, CopyDestination, CopyOptions, InlineAnchor, NewFolder,
         PageStatus, TitleOptions,
     };
-    use crate::atlassian::jira_bulk::{run_bulk_create, BulkIssueSpec, BulkLinkSpec};
+    use crate::atlassian::jira_bulk::{
+        delete_request_body, edit_request_body, move_request_body, run_bulk_create,
+        transition_request_body, watch_request_body, BulkIssueSpec, BulkLinkSpec, BulkOperation,
+        MoveMappings, PlannedTransition,
+    };
+    use crate::atlassian::jira_notify::{JiraNotification, NotifyRecipients, NotifyRole};
     use crate::atlassian::jira_types::WorklogWriteOptions;
 
     const NO_RESPONSE: &str = ": the request was sent, but no response came back. Before trying \
@@ -1511,5 +1522,297 @@ mod tests {
              `confluence_space_get` with `space: ENG`); Confluence deletes spaces in the \
              background",
         );
+    }
+
+    // ── other writes with an effect again if repeated ───────────────────
+
+    /// A server with the reads a version restore is planned from, which
+    /// answers every `POST` and `DELETE` with `answer`, and hangs up on one
+    /// without an answer.
+    async fn writing_server(answer: Option<ResponseTemplate>) -> MockServer {
+        let server = MockServer::start().await;
+        for at in ["/wiki/api/v2/pages/12345", "/wiki/api/v2/blogposts/777"] {
+            Mock::given(method("GET"))
+                .and(path(at))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "id": at.rsplit('/').next().unwrap(), "title": "Plan", "status": "current",
+                    "spaceId": "1", "version": {"number": 4},
+                })))
+                .mount(&server)
+                .await;
+        }
+        for verb in ["POST", "DELETE"] {
+            let write = Mock::given(method(verb));
+            match answer.clone() {
+                Some(answer) => write.respond_with(answer),
+                None => write.respond_with_err(|_: &Request| {
+                    io::Error::from(io::ErrorKind::ConnectionReset)
+                }),
+            }
+            .mount(&server)
+            .await;
+        }
+        server
+    }
+
+    /// One failed write: its error, what it may have done and what to check.
+    struct Failed {
+        error: anyhow::Error,
+        outcome: String,
+        check: String,
+    }
+
+    fn notification() -> JiraNotification {
+        let to = NotifyRecipients::new(&[NotifyRole::Reporter], &[], &[]);
+        JiraNotification::from_jfm("Ready", "Please look.", to).unwrap()
+    }
+
+    /// The body of each bulk operation, naming `A-1` and `A-2`.
+    fn bulk_submits() -> [(BulkOperation, serde_json::Value); 6] {
+        let keys = ["A-1".to_string(), "A-2".to_string()];
+        let transition = PlannedTransition {
+            transition_id: "31".to_string(),
+            transition_name: "Done".to_string(),
+            issues: keys.to_vec(),
+        };
+        [
+            (
+                BulkOperation::Move,
+                move_request_body(&keys, "B", "10001", None, &MoveMappings::default(), true)
+                    .unwrap(),
+            ),
+            (
+                BulkOperation::Transition,
+                transition_request_body(&[transition], true),
+            ),
+            (
+                BulkOperation::Edit,
+                edit_request_body(&keys, &json!({}), &["labels".to_string()], true),
+            ),
+            (BulkOperation::Delete, delete_request_body(&keys, true)),
+            (BulkOperation::Watch, watch_request_body(&keys)),
+            (BulkOperation::Unwatch, watch_request_body(&keys)),
+        ]
+    }
+
+    /// What each bulk operation of [`bulk_submits`] says to check.
+    fn bulk_check(operation: BulkOperation) -> String {
+        let check = match operation {
+            BulkOperation::Move => {
+                "where each issue is now, such as with `jira read A-1` (MCP: `jira_read`), \
+                 which reads a moved issue by its old key too"
+            }
+            BulkOperation::Transition => {
+                "each issue's status, such as with `jira read A-1` (MCP: `jira_read`)"
+            }
+            BulkOperation::Edit => {
+                "each issue's history, such as with `jira changelog A-1 --limit 0` (MCP: \
+                 `jira_changelog` with `limit: 0`)"
+            }
+            BulkOperation::Delete => {
+                "whether each issue is still there, such as with `jira read A-1` (MCP: \
+                 `jira_read`)"
+            }
+            BulkOperation::Watch | BulkOperation::Unwatch => {
+                "each issue's watchers, such as with `jira watcher list A-1` (MCP: \
+                 `jira_watcher_list`)"
+            }
+        };
+        format!("{check}. Jira runs a bulk operation in the background, so allow it time")
+    }
+
+    /// Each write of rust-works/jiraiya#786, failing against `server`.
+    async fn each_repeatable_write(server: &MockServer) -> Vec<Failed> {
+        let client = client(server);
+        let api = confluence(server);
+        let mut failed = vec![Failed {
+            error: client
+                .notify_issue("PROJ-1", &notification())
+                .await
+                .unwrap_err(),
+            outcome: "The notification about PROJ-1 may have been sent".to_string(),
+            check: "with one of its recipients whether the email arrived, allowing time for \
+                    Jira's mail queue: Jira adds nothing to the issue and leaves you out of \
+                    your own notification, so jiraiya cannot look it up"
+                .to_string(),
+        }];
+        for (content_type, id, noun, flag, param) in [
+            (ConfluenceContentType::Page, "12345", "page", "", ""),
+            (
+                ConfluenceContentType::BlogPost,
+                "777",
+                "blog post",
+                " --blog",
+                " with `blog: true`",
+            ),
+        ] {
+            let restore = api
+                .plan_version_restore_of(content_type, id, 2, None, false, None)
+                .await
+                .unwrap();
+            failed.push(Failed {
+                error: api.send_version_restore(&restore).await.unwrap_err(),
+                outcome: format!("Version 2 of {noun} {id} may have been restored"),
+                check: format!(
+                    "with `confluence history {id}{flag}` (MCP: `confluence_history`{param}) \
+                     for a version after 4: a restore that was carried out made one"
+                ),
+            });
+        }
+        for (operation, body) in bulk_submits() {
+            failed.push(Failed {
+                error: client
+                    .submit_bulk_operation(operation, &body)
+                    .await
+                    .unwrap_err(),
+                outcome: format!(
+                    "The bulk {} of A-1, A-2 may have been submitted",
+                    operation.noun()
+                ),
+                check: bulk_check(operation),
+            });
+        }
+        let field = [("customfield_10010".to_string(), "10001".to_string())];
+        for (fix, affected, fields) in [
+            (Some("10001"), None, &[][..]),
+            (None, Some("10001"), &[][..]),
+            (None, None, &field[..]),
+        ] {
+            failed.push(Failed {
+                error: client
+                    .delete_project_version("10000", fix, affected, fields)
+                    .await
+                    .unwrap_err(),
+                outcome: DELETED_VERSION.to_string(),
+                check: DELETED_VERSION_CHECK.to_string(),
+            });
+        }
+        failed
+    }
+
+    const DELETED_VERSION: &str =
+        "Version 10000 may have been deleted, with its issues moved as asked";
+
+    const DELETED_VERSION_CHECK: &str = "with `jira version show 10000` (MCP: \
+                                         `jira_version_get`), which finds no version once it \
+                                         is deleted";
+
+    /// How many `POST`s and `DELETE`s `server` was sent.
+    async fn writes_sent(server: &MockServer) -> usize {
+        let requests = server.received_requests().await.unwrap();
+        requests
+            .iter()
+            .filter(|request| request.method.as_str() != "GET")
+            .count()
+    }
+
+    #[tokio::test]
+    async fn a_lost_repeatable_write_says_it_may_have_happened_and_is_sent_once() {
+        let server = writing_server(None).await;
+        let failed = each_repeatable_write(&server).await;
+        assert_eq!(writes_sent(&server).await, failed.len());
+        for Failed {
+            error,
+            outcome,
+            check,
+        } in failed
+        {
+            assert_unconfirmed::<()>(Err(error), &outcome, &check);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_repeatable_write_answered_with_a_server_error_says_what_a_lost_one_does() {
+        for status in GATEWAY_AND_SERVER_ERRORS {
+            let answer = ResponseTemplate::new(status).insert_header("Retry-After", "0");
+            let server = writing_server(Some(answer)).await;
+            let failed = each_repeatable_write(&server).await;
+            assert_eq!(writes_sent(&server).await, failed.len(), "{status}");
+            for Failed {
+                error,
+                outcome,
+                check,
+            } in failed
+            {
+                assert!(is_unconfirmed(&error), "{error:#}");
+                let text = error.to_string();
+                assert_eq!(text, format!("{outcome}{}{check}", answered(status)));
+                assert_commands_parse(&text);
+                #[cfg(feature = "mcp")]
+                assert_tools_exist(&text);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_repeatable_write_is_not_said_to_have_happened() {
+        for status in [400, 401, 403, 404, 409, 501, 503] {
+            let server = writing_server(Some(ResponseTemplate::new(status))).await;
+            for Failed { error, .. } in each_repeatable_write(&server).await {
+                assert!(!is_unconfirmed(&error), "{status}: {error:#}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_success_of_a_restore_or_bulk_submit_says_it_may_have_happened() {
+        let server =
+            writing_server(Some(ResponseTemplate::new(200).set_body_string("<html>"))).await;
+        let api = confluence(&server);
+        let restore = api
+            .plan_version_restore("12345", 2, None, false)
+            .await
+            .unwrap();
+        let mut errors = vec![api.send_version_restore(&restore).await.unwrap_err()];
+        let client = client(&server);
+        for (operation, body) in bulk_submits() {
+            errors.push(
+                client
+                    .submit_bulk_operation(operation, &body)
+                    .await
+                    .unwrap_err(),
+            );
+        }
+        for error in errors {
+            assert!(is_unconfirmed(&error), "{error:#}");
+            assert!(
+                error
+                    .to_string()
+                    .contains("Atlassian answered with success"),
+                "{error:#}"
+            );
+        }
+    }
+
+    /// Server and Data Center delete a version with a `DELETE`.
+    #[tokio::test]
+    async fn on_server_or_data_center_a_lost_version_delete_with_moves_says_so_too() {
+        let server = writing_server(None).await;
+        assert_unconfirmed(
+            crate::test_support::pat_client(&server.uri())
+                .delete_project_version("10000", Some("10001"), None, &[])
+                .await,
+            DELETED_VERSION,
+            DELETED_VERSION_CHECK,
+        );
+    }
+
+    /// A delete that moves nothing only finds no version the second time, so
+    /// its failure is reported as it was.
+    #[tokio::test]
+    async fn a_version_delete_without_moves_is_reported_as_it_was() {
+        for answer in [None, Some(ResponseTemplate::new(502))] {
+            let server = writing_server(answer).await;
+            for client in [
+                client(&server),
+                crate::test_support::pat_client(&server.uri()),
+            ] {
+                let error = client
+                    .delete_project_version("10000", None, None, &[])
+                    .await
+                    .unwrap_err();
+                assert!(!is_unconfirmed(&error), "{error:#}");
+            }
+        }
     }
 }

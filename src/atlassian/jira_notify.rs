@@ -27,6 +27,7 @@ use crate::atlassian::document::markdown_body;
 use crate::atlassian::error::AtlassianError;
 use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::request_url::path_segment;
+use crate::atlassian::unconfirmed_create::Create;
 
 /// What Jira says about every notification, for the reply.
 pub const NOTIFY_NOTE: &str = "Jira queues the email and reports no delivery result, and it \
@@ -255,15 +256,26 @@ impl AtlassianClient {
     /// # Errors
     ///
     /// When [`Self::notify_issue_path`] refuses the notification, or Jira
-    /// does (an unknown issue, user or group, or no recipients).
+    /// does (an unknown issue, user or group, or no recipients). A failure
+    /// that may have left the email queued says so.
     pub async fn notify_issue(&self, key: &str, notification: &JiraNotification) -> Result<()> {
         let url = format!(
             "{}{}",
             self.instance_url(),
             self.notify_issue_path(key, notification)?
         );
-        let response = self.post_json(&url, &notification.body()).await?;
-        Self::ensure_success(response)
+        // Jira keeps no record of a notification, so only a recipient can
+        // tell whether it went.
+        let unconfirmed = Create::new(
+            format!("The notification about {key} may have been sent"),
+            "with one of its recipients whether the email arrived, allowing time for Jira's \
+             mail queue: Jira adds nothing to the issue and leaves you out of your own \
+             notification, so jiraiya cannot look it up",
+        );
+        let response = self
+            .post_create(&url, &notification.body(), &unconfirmed)
+            .await?;
+        Self::ensure_created(response, &unconfirmed)
             .await
             .map_err(with_no_recipients_hint)?;
         Ok(())
