@@ -15,6 +15,7 @@ jobs:
   check:
     name: Check upstream @atlaskit/adf-schema for drift
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       DRIFT_LABEL: adf-schema-drift
