@@ -59,6 +59,10 @@ const IMAGE_EXTENSIONS: &[&str] = &[
     "png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "tif", "tiff", "ico", "avif", "heic",
 ];
 
+/// The longest path tried before a `?` or `#` of an image target. No file has
+/// a longer one, and the bound keeps a target full of them cheap to read.
+const MAX_IMAGE_PATH_BYTES: usize = 4096;
+
 /// The largest local image uploaded, in bytes.
 const MAX_LOCAL_IMAGE_BYTES: u64 = 25 * 1024 * 1024;
 
@@ -201,7 +205,9 @@ pub(crate) fn classify_target(target: &str) -> ImageTarget<'_> {
     if let Some(spec) = attachment_spec(target) {
         return ImageTarget::Attachment(spec.trim());
     }
-    if target.is_empty() || target.starts_with('#') || has_url_scheme(target) {
+    // `#top` is an anchor; `#1.png` can be a file.
+    let anchor = target.starts_with('#') && !may_name_an_image(target);
+    if target.is_empty() || anchor || has_url_scheme(target) {
         return ImageTarget::Other;
     }
     ImageTarget::LocalPath(target)
@@ -1288,34 +1294,85 @@ pub(crate) fn percent_decode(input: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// The path an image target means. Editors often write a space as `%20`.
+/// The path an image target means.
 ///
-/// It is `written` when that is not rooted, has an image extension and names
-/// something. Otherwise it is what `written` percent-decodes to, once, when
-/// that is rooted (for the caller to refuse), or has an image extension and
-/// names something. Otherwise it is `written`.
+/// It is `written`, percent-decoded as [`decoded_path_meant`] says, when that
+/// is rooted (for the caller to refuse) or names an image. Otherwise a `?` or
+/// `#` may start a query or fragment: of the parts of `written` before one, the
+/// longest that names an image, each read the same way, so that a file whose
+/// name holds `#` or `?` can have a query after it. When none names one, it is
+/// the shortest with an image extension, for the caller to say is missing, or
+/// else all of `written`.
 ///
-/// `names_a_file` says whether something is at a path. It is never given a
-/// rooted path, since on Windows looking a share up reaches another machine,
-/// nor a name without an image extension.
+/// A path "names an image" when it has an image extension and something is at
+/// it. `names_a_file` says whether something is. It is never given a rooted
+/// path, since on Windows looking a share up reaches another machine, nor a
+/// name without an image extension.
 fn image_path_meant(written: &str, mut names_a_file: impl FnMut(&str) -> bool) -> Cow<'_, str> {
+    let rooted = |path: &str| is_rooted(Path::new(path));
+    let whole = decoded_path_meant(written, &mut names_a_file);
+    if rooted(&whole) || names_an_image(&whole, &mut names_a_file) {
+        return whole;
+    }
+    let mut shortest = None;
+    for part in before_query_or_fragment(written) {
+        let path = decoded_path_meant(part, &mut names_a_file);
+        if rooted(&path) || names_an_image(&path, &mut names_a_file) {
+            return path;
+        }
+        if has_image_extension(Path::new(&*path)) {
+            shortest = Some(path);
+        }
+    }
+    shortest.unwrap_or(whole)
+}
+
+/// The path `written` means with no query or fragment in it. Editors often
+/// write a space as `%20`.
+///
+/// It is `written` when that names an image ([`names_an_image`]). Otherwise it
+/// is what `written` percent-decodes to, once, when that is rooted or names an
+/// image. Otherwise it is `written`.
+fn decoded_path_meant<'a>(
+    written: &'a str,
+    names_a_file: &mut impl FnMut(&str) -> bool,
+) -> Cow<'a, str> {
     let Some(decoded) = percent_decode(written) else {
         return Cow::Borrowed(written);
     };
-    let mut exists = |path: &str| {
-        !is_rooted(Path::new(path)) && has_image_extension(Path::new(path)) && names_a_file(path)
-    };
-    if !exists(written) && (is_rooted(Path::new(&decoded)) || exists(&decoded)) {
+    if !names_an_image(written, names_a_file)
+        && (is_rooted(Path::new(&decoded)) || names_an_image(&decoded, names_a_file))
+    {
         Cow::Owned(decoded)
     } else {
         Cow::Borrowed(written)
     }
 }
 
+/// Whether `path` is not rooted, has an image extension and names something.
+fn names_an_image(path: &str, names_a_file: &mut impl FnMut(&str) -> bool) -> bool {
+    !is_rooted(Path::new(path)) && has_image_extension(Path::new(path)) && names_a_file(path)
+}
+
+/// `target` cut before each `?` or `#` in it, the longest first.
+fn before_query_or_fragment(target: &str) -> impl Iterator<Item = &str> {
+    target
+        .rmatch_indices(['?', '#'])
+        .map(|(end, _)| &target[..end])
+        .filter(|part| part.len() <= MAX_IMAGE_PATH_BYTES)
+}
+
+/// Whether `target`, or a part of it before a `?` or `#`, ends like an image.
+fn may_name_an_image(target: &str) -> bool {
+    std::iter::once(target)
+        .chain(before_query_or_fragment(target))
+        .any(|path| has_image_extension(Path::new(path)))
+}
+
 /// The file the image path `written` names, if it may be uploaded.
 ///
-/// A percent-encoded path is first read as [`image_path_meant`] says, and every
-/// rule below applies to the path so read.
+/// A percent-encoded path, and one with a query or fragment, is first read as
+/// [`image_path_meant`] says, and every rule below applies to the path so read.
 ///
 /// The path comes from a document, which may be text someone else wrote (an
 /// issue read back, a pasted template, a downloaded page), so only an image
@@ -1659,6 +1716,10 @@ mod tests {
             ImageTarget::Other
         );
         assert_eq!(classify_target("#anchor"), ImageTarget::Other);
+        assert_eq!(
+            classify_target("#1.png?v=1"),
+            ImageTarget::LocalPath("#1.png?v=1")
+        );
         assert_eq!(classify_target(""), ImageTarget::Other);
     }
 
@@ -2473,9 +2534,14 @@ mod tests {
                 "%5C%5Chost.invalid%5Cshare%5Cshot.png",
                 r"C:my%20shot.png",
                 r"\img\my%20shot.png",
+                r"\\?\C:\my%20shot.png",
             ]);
         }
+        let targets = targets.iter().flat_map(|target| {
+            ["", "?v=1", "#top", "?v=100%"].map(|suffix| format!("{target}{suffix}"))
+        });
         for written in targets {
+            let written = written.as_str();
             let mut looked_up = Vec::new();
             let meant = image_path_meant(written, |path| {
                 looked_up.push(path.to_string());
@@ -2487,6 +2553,16 @@ mod tests {
             );
             assert!(is_rooted(Path::new(&*meant)), "{written}: {meant}");
         }
+    }
+
+    #[test]
+    fn before_query_or_fragment_skips_parts_too_long_to_name_a_file() {
+        let long = "a".repeat(MAX_IMAGE_PATH_BYTES + 1);
+        let target = format!("x.png?{long}#top");
+        assert_eq!(
+            before_query_or_fragment(&target).collect::<Vec<_>>(),
+            ["x.png"]
+        );
     }
 
     #[tokio::test]

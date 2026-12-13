@@ -3444,11 +3444,26 @@ is sent as
   refused), or has one of these extensions and names something there; if not,
   the path is taken as written. A path that does not decode (a `%` before two
   characters that are not both hex digits, or bytes that are not UTF-8) is also
-  taken as written. The rules above apply to whichever path is used. So
-  `photo%2Epng`, which as written has no image extension, means `photo.png`
-  when that exists, even beside a file literally named `photo%2Epng`. A file of
-  the same name and size as an attachment already there reuses it, and a file
-  named twice is uploaded once.
+  taken as written. So `photo%2Epng`, which as written has no image extension,
+  means `photo.png` when that exists, even beside a file literally named
+  `photo%2Epng`.
+
+  A `?` or `#` in a local image path can be part of a file's name, or start a
+  query or fragment that is not part of it, as in `shot.png?v=2`. A path that,
+  read as above, is relative, has an image extension and names something there
+  is that file, so `shot#2.png` is the file `shot#2.png`. Otherwise the parts of
+  the target before each `?` and `#` are read the same way, the longest first,
+  and the first that names such a file is used, so `shot#2.png?v=2` is also
+  `shot#2.png`. When none names a file, the error is about the shortest part
+  with an image extension (`gone.png?v=2` reports that `gone.png` does not
+  exist), or about the whole path when no part has one. Only a `?` or `#`
+  written as itself counts: `%3F` and `%23` are characters of a name. A target
+  that starts with `#`, such as `#top`, is an anchor and is not uploaded unless
+  it has an image extension (`#1.png`); `confluence push` refuses an anchor used
+  as an image. The rules above apply to whichever path is used.
+
+  A file of the same name and size as an attachment already there reuses it,
+  and a file named twice is uploaded once.
   A dry run uploads nothing and lists what it would upload. `jira write`,
   `confluence write` and `confluence blog write`, which ask before writing, first list the files and ask
   before uploading them, unless `--force`; their question before the write then
