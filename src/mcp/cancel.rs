@@ -1396,6 +1396,40 @@ mod server_tests {
         assert_eq!(requests(&site, Some("/rest/api/3/issue")).await, 0);
     }
 
+    /// A close cancelled while its `POST` is in flight still moves the open
+    /// issues, so the record says what became of the move.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_sprint_close_records_what_became_of_the_move() {
+        for (moved, recorded) in [
+            (204, "Closed sprint 1; 1 of 1 open issues moved"),
+            (
+                400,
+                "Sprint 1 is closed, but its open issues were not all moved to sprint 2",
+            ),
+        ] {
+            let guard = EnvGuard::take();
+            let site = MockServer::start().await;
+            let _home = guard.set_credentials(&site.uri());
+            let endpoint = "/rest/agile/1.0/sprint/1";
+            let closed = ResponseTemplate::new(200).set_body_json(json!({}));
+            mount_held_after(&site, "POST", endpoint, 0, closed).await;
+            Mock::given(method("POST"))
+                .and(path("/rest/agile/1.0/sprint/2/issue"))
+                .respond_with(ResponseTemplate::new(moved))
+                .expect(1)
+                .mount(&site)
+                .await;
+            crate::test_support::sprint::mount_closing_site(&site).await;
+
+            let arguments = json!({"sprint_id": 1, "confirm": true});
+            // The sprint's `GET` and then its `POST`, which share the path.
+            let error =
+                cancel_while_writing(&site, "jira_sprint_close", arguments, endpoint, 2).await;
+
+            assert!(error.contains(recorded), "{error}");
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_cancelled_batched_move_sends_no_further_batch() {
         let guard = EnvGuard::take();

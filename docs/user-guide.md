@@ -109,6 +109,8 @@ show.
 | A single item (see below)                                            | `FIELD`, `VALUE`: a row for each field, and for each entry of a list in it                                       |
 | `jira search --count`, `jira filter share default`                   | The one value, as `COUNT` or `SCOPE`                                                                             |
 | `jira rank`, `jira backlog add`, `jira board add`, `jira sprint add` | `ISSUE`, `OK`, `ERRORS`: a row for every issue                                                                   |
+| `jira sprint close`                                                  | `ISSUE`, `NOW IN`: a row for each open issue (with `--dry-run`, `ISSUE`, `GROUP`: for every issue)               |
+| `jira sprint swap`                                                   | `ID`, `NAME`: a row for each of the two sprints                                                                  |
 | `jira comment list`, `confluence comment list` and `replies`         | A row for each comment, with its whole body                                                                      |
 | `confluence comment audit`                                           | A row for each inline comment                                                                                    |
 | `jira changelog`                                                     | `KEY`, `DATE`, `AUTHOR`, `FIELD`, `FROM`, `TO`: a row for each changed field                                                                        |
@@ -347,13 +349,14 @@ These commands ask for confirmation:
 | `jira version delete`      | `confluence attachment delete`  |
 | `jira component delete`    | `confluence watcher remove`     |
 | `jira sprint delete`       | `confluence restriction revoke` |
-| `jira link remove`         | `confluence access set`         |
-| `jira link remote delete`  | `confluence access revoke`      |
-| `jira label remove`        | `confluence status clear`       |
-| `jira watcher remove`      | `confluence archive`            |
-| `jira vote remove`         | `confluence bulk`               |
-| `jira attachment delete`   | `confluence push`               |
-| `jira move`                | `confluence property delete`    |
+| `jira sprint close`        | `confluence access set`         |
+| `jira link remove`         | `confluence access revoke`      |
+| `jira link remote delete`  | `confluence status clear`       |
+| `jira label remove`        | `confluence archive`            |
+| `jira watcher remove`      | `confluence bulk`               |
+| `jira vote remove`         | `confluence push`               |
+| `jira attachment delete`   | `confluence property delete`    |
+| `jira move`                |                                 |
 | `jira bulk transition`     |                                 |
 | `jira bulk edit`           |                                 |
 | `jira bulk create`         |                                 |
@@ -414,9 +417,12 @@ Delete PROJ-123 (Fix login)? [y/N]
   set` and `access revoke` read in every case, `--force` included, to find what
   the ID is, and send nothing when there is nothing to change. The other commands
   in the table preview without calling the API.
-- After a `y` to one of these deletes, which cannot be undone, the target is
-  read again, and nothing is deleted if it changed while the question waited:
-  run the command again to be asked about it as it is.
+  [`jira sprint close`](#closing-a-sprint) reads the sprint, its board and its
+  issues whether or not it asks.
+- After a `y` to one of these deletes, or to `jira sprint close`, none of which
+  can be undone, the target is read again, and nothing is deleted or closed if
+  it changed while the question waited: run the command again to be asked about
+  it as it is.
 
   | Command                     | Refused after the `y` when this changed                                                       |
   |-----------------------------|-----------------------------------------------------------------------------------------------|
@@ -428,6 +434,7 @@ Delete PROJ-123 (Fix login)? [y/N]
   | `jira version delete`       | the name, description or dates, or whether it is released or archived                         |
   | `jira component delete`     | the name, description, lead or default assignee                                               |
   | `jira sprint delete`        | the name, state, goal or dates                                                                |
+  | `jira sprint close`         | the name, where the open issues would go, or which issues are open, completed or sub-tasks    |
   | `jira filter delete`        | the name, description or JQL                                                                  |
   | `jira link remote delete`   | the title, URL, summary or relationship                                                       |
   | `confluence comment delete` | the body (resolving or reopening alone does not stop it; replies are as [below](#comments-1)) |
@@ -2042,7 +2049,8 @@ waits, it closes nothing.
   default is the board the sprint was created on.
 - **Where they go** is `--move-to`: `next` (the default, as `--next` above), a
   future or active sprint by ID or URL, or `backlog`. With open issues and no
-  next sprint, nothing is closed.
+  next sprint, nothing is closed. Nor is anything closed when the future
+  sprints cannot be read, or when `--board-id` names a board without sprints.
 - **Sub-tasks** go where their parents go. An open sub-task of a completed
   issue cannot be moved by itself and stays with the closed sprint; the command
   names it. A team-managed project's sprint listings do not include sub-tasks,
@@ -2051,11 +2059,18 @@ waits, it closes nothing.
 The sprint is closed first and its open issues are added to the other sprint
 afterwards, at most 50 per request, so Jira's sprint report lists them as not
 completed. (Issues moved out of a sprint before it is closed are reported as
-removed from it.) Closing puts open issues in the backlog, so if a request that
-moves them fails, they are there; the error says the sprint is closed and gives
-the `sprint add` command that moves them, which is safe to repeat. The issues
-are also named on standard error before anything changes, in case the command
-is stopped in between.
+removed from it.) Closing puts open issues in the backlog, so if moving them
+fails, the ones not moved are there, and the error gives the `sprint add`
+command that moves them, with the `--instance` and `--profile` you used:
+
+- If Jira refuses some issues, or a request, the sprint is closed and those
+  issues are in the backlog.
+- If no answer comes back, or a server or gateway error does, some or all of
+  them may have been moved. The error says so, and how to see which.
+- The issues are also named on standard error before anything changes, in case
+  the command is stopped in between. Running `sprint close` again on a closed
+  sprint closes nothing, and says how to search for unfinished issues left in
+  the backlog.
 
 Jira lists a sprint's issues from its search index, so an issue added to or
 removed from the sprint in the last few seconds can be missed or still counted.

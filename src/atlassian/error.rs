@@ -262,23 +262,26 @@ fn ignored_note(ignored: &[String], profile: Option<&str>) -> String {
 }
 
 /// The `auth login` command that writes to the `env` map credentials are
-/// read from. A profile name that is not a plain word is quoted for a POSIX
-/// shell and attached with `=`, so one starting with `-` is not read as a flag.
+/// read from.
 fn login_command(profile: Option<&str>) -> String {
-    let Some(name) = profile else {
-        return "jiraiya auth login".to_string();
-    };
+    match profile {
+        Some(name) => format!("jiraiya {} auth login", profile_flag(name)),
+        None => "jiraiya auth login".to_string(),
+    }
+}
+
+/// `--profile NAME`, for a command a message tells the caller to run. A
+/// profile name that is not a plain word is quoted for a POSIX shell and
+/// attached with `=`, so one starting with `-` is not read as a flag.
+pub(crate) fn profile_flag(name: &str) -> String {
     let plain = name.starts_with(|c: char| c.is_ascii_alphanumeric())
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
     if plain {
-        format!("jiraiya --profile {name} auth login")
+        format!("--profile {name}")
     } else {
-        format!(
-            "jiraiya --profile='{}' auth login",
-            name.replace('\'', r"'\''")
-        )
+        format!("--profile='{}'", name.replace('\'', r"'\''"))
     }
 }
 

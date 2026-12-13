@@ -872,7 +872,8 @@ which it waits for, so that what it did is known:
 
 `jira_sprint_close` is not among them: a call cancelled before the sprint is
 closed changes nothing, and one cancelled after it still moves every open issue,
-rather than leave them half moved.
+rather than leave them half moved. If that move then fails, the request log
+records the error with the cancelled call.
 
 Nothing is undone: what was made before the cancel stays, so a cancelled clone
 can lack some of its links, the `Cloners` one among them. Check the request log
@@ -1597,6 +1598,7 @@ where that call would fail before writing. These read from the site:
 | `jira_comment_delete`           | the comment                                                                                                                                                                                                       |
 | `jira_attachment_delete`        | the attachment                                                                                                                                                                                                    |
 | `jira_sprint_delete`            | the sprint                                                                                                                                                                                                        |
+| `jira_sprint_close`             | the sprint, the board's columns and the sprint's issues; the future sprints, or the `move_to` sprint; with `board_id`, that board's active sprints                                                                |
 | `jira_version_release`          | the version, any `move_unfixed_issues_to` target, and the unresolved issue count                                                                                                                                  |
 | `jira_version_merge`            | both versions                                                                                                                                                                                                     |
 | `jira_version_delete`           | the version                                                                                                                                                                                                       |

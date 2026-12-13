@@ -172,6 +172,7 @@ mod tests {
 
     use super::*;
     use crate::atlassian::adf_validated::ValidatedAdfDocument;
+    use crate::atlassian::auth::{with_call_target, CallTarget};
     use crate::atlassian::client::AtlassianClient;
     use crate::atlassian::confluence_api::ConfluenceApi;
     use crate::atlassian::confluence_types::{
@@ -184,7 +185,7 @@ mod tests {
         MoveMappings, PlannedTransition,
     };
     use crate::atlassian::jira_notify::{JiraNotification, NotifyRecipients, NotifyRole};
-    use crate::atlassian::jira_sprint::SprintDestination;
+    use crate::atlassian::jira_sprint::{SprintClosePlan, SprintCloseTarget, SprintDestination};
     use crate::atlassian::jira_types::WorklogWriteOptions;
 
     const NO_RESPONSE: &str = ": the request was sent, but no response came back. Before trying \
@@ -1001,8 +1002,10 @@ mod tests {
             .plan_sprint_close(1, None, SprintDestination::Next)
             .await
             .unwrap();
+        // So that no `JIRAIYA_INSTANCE` another test sets gets into the text.
+        let unselected = CallTarget::default;
         assert_unconfirmed(
-            client.close_sprint(&plan).await,
+            with_call_target(unselected(), client.close_sprint(&plan)).await,
             "Sprint 1 may have been closed, and none of its open issues were moved",
             "with `jira sprint read --sprint-id 1` (MCP: `jira_sprint_read` with `sprint_id: \
              1`). If it is closed, its open issues are in the backlog: move them with `jira \
@@ -1010,11 +1013,52 @@ mod tests {
              and `issue_keys`)",
         );
         assert_unconfirmed(
-            client.swap_sprints(1, 2).await,
+            with_call_target(unselected(), client.swap_sprints(1, 2)).await,
             "Sprints 1 and 2 may have been swapped",
             "with `jira sprint list --board-id 3 --state active,future --limit 0` (MCP: \
              `jira_sprint_list` with `board_id: 3`, `state: active,future` and `limit: 0`), \
              since swapping them again would put them back",
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lost_move_of_a_closed_sprints_issues_says_they_may_have_moved() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/agile/1.0/sprint/1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .mount(&server)
+            .await;
+        drop_post(&server, "/rest/agile/1.0/sprint/2/issue").await;
+        // The selection a caller made goes on every command it is told to run.
+        let target = CallTarget {
+            profile: Some("work".to_string()),
+            instance: Some("https://x.atlassian.net".to_string()),
+            ..CallTarget::default()
+        };
+        let plan = SprintClosePlan {
+            sprint_id: 1,
+            name: "One".to_string(),
+            board_id: 3,
+            move_to: Some(SprintCloseTarget::Sprint {
+                sprint_id: 2,
+                name: "Two".to_string(),
+            }),
+            open_issues: vec!["P-1".to_string()],
+            completed_issues: Vec::new(),
+            subtasks_moving_with_parent: Vec::new(),
+            subtasks_staying: Vec::new(),
+        };
+        assert_unconfirmed(
+            with_call_target(target, client(&server).close_sprint(&plan)).await,
+            "Sprint 1 is closed, and some or all of its open issues may have been moved to \
+             sprint 2",
+            "which of them sprint 2 holds, with `jira sprint issues --sprint-id 2 --limit 0 \
+             --instance https://x.atlassian.net --profile work` (MCP: `jira_sprint_issues` with \
+             `sprint_id: 2` and `limit: 0`, with the same `instance` and `profile`). The others \
+             are in the backlog: move them with `jira sprint add --sprint-id 2 --issues P-1 \
+             --instance https://x.atlassian.net --profile work` (MCP: `jira_sprint_add` with \
+             `sprint_id: 2` and `issue_keys`, with the same `instance` and `profile`)",
         );
     }
 

@@ -937,12 +937,16 @@ pub(crate) async fn sprint_close_yaml(
     }
     let result = client.close_sprint(&plan).await?;
     // Noted for the record of a cancelled call (rust-works/jiraiya#582).
-    TaskCall::current().record(format!(
+    let mut done = format!(
         "Closed sprint {}; {} of {} open issues moved",
         plan.sprint_id,
         result.moved.len(),
         plan.open_issues.len()
-    ));
+    );
+    if let Some(command) = &result.move_them_with {
+        done.push_str(&format!("; move the rest with {command}"));
+    }
+    TaskCall::current().record(done);
     serde_norway::to_string(&result).context("Failed to serialize the close as YAML")
 }
 
@@ -3976,7 +3980,8 @@ impl JiraiyaServer {
                        which issues would move. The sprint is closed first, then the issues are \
                        added at most 50 per request; if that fails, the error says how to move \
                        them. Returns YAML with `open_issues`, `moved` and `not_moved`; check \
-                       `not_moved`. Mirrors `jiraiya jira sprint close`.",
+                       `not_moved`, and `move_them_with` says how to add those. Mirrors \
+                       `jiraiya jira sprint close`.",
         annotations(
             title = "Close Jira sprint",
             read_only_hint = false,

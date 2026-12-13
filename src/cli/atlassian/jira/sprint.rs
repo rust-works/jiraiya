@@ -513,8 +513,14 @@ impl CloseCommand {
         })?;
         if !result.not_moved.is_empty() {
             let keys: Vec<&str> = result.not_moved.iter().map(|r| r.issue.as_str()).collect();
+            let how = result
+                .move_them_with
+                .as_deref()
+                .map_or_else(String::new, |command| {
+                    format!(". Once what Jira refused is put right, move them with {command}")
+                });
             anyhow::bail!(
-                "Sprint {} is closed, but {} issue(s) were not moved and are in the backlog: {}",
+                "Sprint {} is closed, but {} issue(s) were not moved and are in the backlog: {}{how}",
                 plan.sprint_id,
                 keys.len(),
                 keys.join(", ")
@@ -1232,12 +1238,19 @@ mod tests {
             .mount(&server)
             .await;
         crate::test_support::sprint::accept_writes(&server).await;
-        let (result, out, _) =
-            run_close(close(SprintDestination::Next, true, false), &server, "").await;
+        // As a call that selected nothing, so no `JIRAIYA_INSTANCE` another
+        // test sets gets into the command quoted.
+        let (result, out, _) = crate::atlassian::auth::with_call_target(
+            crate::atlassian::auth::CallTarget::default(),
+            run_close(close(SprintDestination::Next, true, false), &server, ""),
+        )
+        .await;
         assert!(out.contains("P-1 not moved: No"), "{out}");
         assert_eq!(
             result.unwrap_err().to_string(),
-            "Sprint 1 is closed, but 1 issue(s) were not moved and are in the backlog: P-1"
+            "Sprint 1 is closed, but 1 issue(s) were not moved and are in the backlog: P-1. Once \
+             what Jira refused is put right, move them with `jira sprint add --sprint-id 2 \
+             --issues P-1` (MCP: `jira_sprint_add` with `sprint_id: 2` and `issue_keys`)"
         );
     }
 
@@ -1248,6 +1261,31 @@ mod tests {
         crate::test_support::sprint::mount_closing_site(&server).await;
         let (result, _, _) =
             run_close(close(SprintDestination::Next, false, false), &server, "y\n").await;
+        let err = result.unwrap_err().to_string();
+        assert!(err.starts_with("Sprint 1 was not closed:"), "{err}");
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn close_is_refused_when_the_destination_changed_while_asked() {
+        let server = wiremock::MockServer::start().await;
+        // The first read finds another next sprint than the second.
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/agile/1.0/board/3/sprint"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "values": [{"id": 4, "name": "Four", "state": "future", "originBoardId": 3}],
+                    "isLast": true
+                })),
+            )
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        crate::test_support::sprint::mount_closing_site(&server).await;
+        let (result, _, notice) =
+            run_close(close(SprintDestination::Next, false, false), &server, "y\n").await;
+        assert!(notice.contains("sprint 4 (Four)"), "{notice}");
         let err = result.unwrap_err().to_string();
         assert!(err.starts_with("Sprint 1 was not closed:"), "{err}");
         assert!(crate::test_support::writes_sent(&server).await.is_empty());
