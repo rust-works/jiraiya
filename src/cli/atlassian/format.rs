@@ -55,6 +55,7 @@ use crate::atlassian::confluence_types::{
 use crate::atlassian::jira_board::{
     AgileBoardSummary, AgileBoardVersionList, AgileQuickFilterList,
 };
+use crate::atlassian::jira_form::JiraForm;
 use crate::atlassian::jira_label::JiraLabelList;
 use crate::atlassian::jira_permissions::JiraPermissionsCheck;
 use crate::atlassian::jira_picker::IssuePickerResult;
@@ -954,6 +955,12 @@ impl JsonlSerialize for JiraUserSearchResults {
 impl JsonlSerialize for JiraUserGetResults {
     fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
         write_items_jsonl(self.users.iter(), out)
+    }
+}
+
+impl JsonlSerialize for JiraForm {
+    fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
+        write_scalar_jsonl(self, out)
     }
 }
 

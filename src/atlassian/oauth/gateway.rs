@@ -4,7 +4,8 @@
 //! `https://api.atlassian.com/ex/jira/{cloud ID}/rest/...` and Confluence's at
 //! `https://api.atlassian.com/ex/confluence/{cloud ID}/wiki/...`, the path
 //! after the product being the one on the site (Confluence's keeps its
-//! `/wiki`).
+//! `/wiki`). Jira Forms, which no site serves, is at
+//! `/ex/jira/{cloud ID}/forms/...`.
 //!
 //! The rest of jiraiya builds every URL from the site, as it always has, so
 //! that web links, same-site checks and the Server and Data Center paths are
@@ -33,6 +34,12 @@ const ROUTES: &[Route] = &[
         prefix: "/rest/",
         target: Target::Product("jira"),
     },
+    // Jira Forms. The site does not serve it; `jira_form.rs` names it so for
+    // an OAuth login only.
+    Route {
+        prefix: "/forms/",
+        target: Target::Product("jira"),
+    },
 ];
 
 /// One row of [`ROUTES`].
@@ -51,11 +58,15 @@ enum Target {
     Unsupported(&'static str),
 }
 
-/// The products the gateway serves, as `/ex/<product>/` names them.
+/// The products the gateway serves, as `/ex/<product>/` names them, each once.
 fn products() -> impl Iterator<Item = &'static str> {
-    ROUTES.iter().filter_map(|route| match route.target {
-        Target::Product(product) => Some(product),
-        Target::Unsupported(_) => None,
+    let mut seen = Vec::new();
+    ROUTES.iter().filter_map(move |route| match route.target {
+        Target::Product(product) if !seen.contains(&product) => {
+            seen.push(product);
+            Some(product)
+        }
+        Target::Product(_) | Target::Unsupported(_) => None,
     })
 }
 
@@ -132,8 +143,8 @@ impl Gateway {
         let path = parsed.path();
         let Some(route) = ROUTES.iter().find(|r| path.starts_with(r.prefix)) else {
             bail!(
-                "OAuth cannot reach {path}: only the Jira and Confluence REST APIs (/rest/... and \
-                 /wiki/...) go through the Atlassian API gateway"
+                "OAuth cannot reach {path}: only the Jira, Jira Forms and Confluence REST APIs \
+                 (/rest/..., /forms/... and /wiki/...) go through the Atlassian API gateway"
             );
         };
         match route.target {
@@ -217,6 +228,10 @@ mod tests {
             (
                 format!("{SITE}/rest/software/1.0/board/1/issue"),
                 format!("{ex}/jira/{CLOUD}/rest/software/1.0/board/1/issue"),
+            ),
+            (
+                format!("{SITE}/forms/issue/PROJ-1/form"),
+                format!("{ex}/jira/{CLOUD}/forms/issue/PROJ-1/form"),
             ),
             (
                 format!("{SITE}/wiki/rest/api/search?cql=type%3Dpage"),

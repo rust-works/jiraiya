@@ -19,6 +19,7 @@ pub(crate) mod edit_meta;
 pub(crate) mod epic;
 pub(crate) mod field;
 pub(crate) mod filter;
+pub(crate) mod form;
 pub(crate) mod group;
 pub(crate) mod jql;
 pub(crate) mod label;
@@ -214,6 +215,11 @@ pub enum JiraSubcommands {
     Project(project::ProjectCommand),
     /// Manages JIRA entity properties on issues, projects, comments and users.
     Property(property::PropertyCommand),
+    /// Reads, answers, submits and reopens the forms on a JIRA issue (Jira Forms, formerly ProForma).
+    ///
+    /// Forms are a Jira Cloud feature. `list` and `get` read; `answer` saves
+    /// answers to an open form, and `submit` and `reopen` change its status.
+    Form(form::FormCommand),
     /// Lists JIRA issue priorities.
     Priority(priority::PriorityCommand),
     /// Lists JIRA issue resolutions.
@@ -329,6 +335,7 @@ impl JiraCommand {
             JiraSubcommands::Dev(cmd) => cmd.execute().await,
             JiraSubcommands::Project(cmd) => cmd.execute().await,
             JiraSubcommands::Property(cmd) => cmd.execute().await,
+            JiraSubcommands::Form(cmd) => cmd.execute().await,
             JiraSubcommands::Priority(cmd) => cmd.execute().await,
             JiraSubcommands::Resolution(cmd) => cmd.execute().await,
             JiraSubcommands::Field(cmd) => cmd.execute().await,

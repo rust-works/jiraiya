@@ -151,6 +151,17 @@ pub const TOOLSETS: &[Toolset] = &[
         ],
     },
     Toolset {
+        name: "jira-forms",
+        description: "Forms (Jira Forms, ProForma) on issues",
+        tools: &[
+            "jira_form_list",
+            "jira_form_get",
+            "jira_form_answer",
+            "jira_form_submit",
+            "jira_form_reopen",
+        ],
+    },
+    Toolset {
         name: "jira-links",
         description: "Issue links, remote links and parents",
         tools: &[

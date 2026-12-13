@@ -67,6 +67,7 @@ pub mod jira_epic;
 pub mod jira_filter;
 pub mod jira_filter_create_check;
 pub mod jira_filter_share;
+pub mod jira_form;
 pub mod jira_group_role;
 pub mod jira_hierarchy;
 pub mod jira_label;
