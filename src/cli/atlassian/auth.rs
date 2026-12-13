@@ -405,7 +405,10 @@ pub(super) enum Replacement {
 }
 
 /// Revokes the OAuth login that has just been saved over, as far as that
-/// works, and says how it went. `before` is `settings.json` as it was, and
+/// works, and says how it went. Before asking, it says that it is about to:
+/// the old token is out of `settings.json` by now, so an interrupted wait
+/// would otherwise leave it valid with nothing said. `before` is
+/// `settings.json` as it was, and
 /// `app` gives the OAuth app's credentials, asked only when there is a token to
 /// revoke. A revocation that is not done never fails the login, which is saved
 /// by now.
@@ -425,6 +428,8 @@ pub(super) async fn revoke_replaced_login(
     err: &mut (dyn Write + Send),
 ) -> io::Result<()> {
     let reason = if let Some(refresh) = oauth_store::stored_tokens(before, profile).refresh {
+        // A standard error that takes nothing does not stop the revocation.
+        let _ = report_revoking(replacement, timeout, err);
         match request_revocation(app(), &refresh, endpoints, timeout).await {
             Ok(()) => return safe_writeln!(err, "Revoked the OAuth login that was replaced."),
             Err(reason) => reason,
@@ -441,6 +446,27 @@ pub(super) async fn revoke_replaced_login(
         }
     };
     report_replaced_login(replacement, &reason, err)
+}
+
+/// Says that the replaced login is about to be revoked, and what to do if the
+/// wait is interrupted.
+fn report_revoking(
+    replacement: Replacement,
+    timeout: Duration,
+    err: &mut dyn Write,
+) -> io::Result<()> {
+    let reach = match replacement {
+        Replacement::OAuthLogin => ", the new one too if it is one of them",
+        Replacement::OtherCredential => "",
+    };
+    safe_writeln!(
+        err,
+        "The new credentials are saved. Revoking the OAuth login that was replaced (waiting up \
+         to {} seconds for Atlassian). If you interrupt this, that login may still work: to end \
+         it, remove the app's access at https://id.atlassian.com/manage-profile/apps, which ends \
+         every login that account made with that app{reach}.",
+        timeout.as_secs()
+    )
 }
 
 /// Says that the OAuth login just replaced in `settings.json` could not be
@@ -1353,10 +1379,18 @@ mod tests {
                 .expect(1)
                 .mount(&server)
                 .await;
-            assert_eq!(
-                log_in_over(&path, None, &MapEnv::new(), &server).await,
-                "Revoked the OAuth login that was replaced.\n"
-            );
+            let text = log_in_over(&path, None, &MapEnv::new(), &server).await;
+            let (revoking, outcome) = text.split_once('\n').unwrap();
+            for expected in [
+                "The new credentials are saved. Revoking",
+                "waiting up to 30 seconds",
+                "If you interrupt this",
+                "https://id.atlassian.com/manage-profile/apps",
+            ] {
+                assert!(revoking.contains(expected), "{text}");
+            }
+            assert!(!revoking.contains("the new one too"), "{text}");
+            assert_eq!(outcome, "Revoked the OAuth login that was replaced.\n");
         }
 
         #[tokio::test]
@@ -1432,8 +1466,35 @@ mod tests {
                 let (_dir, path) = settings_file(&serde_json::json!({"env": map}));
                 let text = log_in_over(&path, None, &MapEnv::new(), &server).await;
                 assert!(text.contains("could not revoke"), "{login}: {text}");
+                // Nothing to wait for, so nothing is said of a wait.
+                assert!(!text.contains("Revoking"), "{login}: {text}");
                 assert!(server.received_requests().await.unwrap().is_empty());
             }
+        }
+
+        #[tokio::test]
+        async fn a_replaced_login_is_revoked_even_if_nothing_can_be_said_of_it() {
+            let server = MockServer::start().await;
+            mount_revocation(&server, 200).await;
+            let before: Settings = serde_json::from_value(
+                serde_json::json!({"env": logged_in(&serde_json::json!({}))}),
+            )
+            .unwrap();
+            let raw = MapEnv::new();
+            // A standard error that takes nothing, as a closed pipe does.
+            let mut closed: &mut [u8] = &mut [];
+            revoke_replaced_login(
+                Replacement::OtherCredential,
+                &before,
+                None,
+                || app_credentials_in(&before, None, &raw),
+                &endpoints(&server),
+                REVOKE_TIMEOUT,
+                &mut closed,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(revoked_tokens(&server).await, [REFRESH]);
         }
 
         #[tokio::test]

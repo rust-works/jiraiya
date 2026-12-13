@@ -961,7 +961,22 @@ mod tests {
     async fn a_login_over_an_earlier_one_revokes_the_replaced_refresh_token() {
         let fx = Fixture::new().await;
         fx.write_settings(&an_earlier_login());
-        mount_revoke(&fx, 200).await;
+        // By the time the old token is revoked, the new login is saved, the
+        // settings lock is free and the user has been told of the wait.
+        let (at_request, told) = (fx.path(), fx.err.clone());
+        Mock::given(method("POST"))
+            .and(path("/oauth/revoke"))
+            .respond_with(move |_: &wiremock::Request| {
+                let saved = std::fs::read_to_string(&at_request).unwrap();
+                let saved_first =
+                    saved.contains(REFRESH) && !saved.contains("earlier-refresh-token");
+                let free = Settings::lock_for(&at_request, Duration::ZERO).is_ok();
+                let said = told.text().contains("Revoking the OAuth login");
+                let ready = saved_first && free && said;
+                ResponseTemplate::new(if ready { 200 } else { 500 })
+            })
+            .mount(&fx.server)
+            .await;
         let signed = fx
             .login(
                 &fx.options(),
@@ -980,14 +995,48 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(&revoked[0].body).unwrap();
         assert_eq!(body["token"], "earlier-refresh-token");
         let err = fx.err.text();
-        assert!(
-            err.contains("Revoked the OAuth login that was replaced."),
-            "{err}"
-        );
-        assert!(!err.contains("manage-profile"), "{err}");
+        for expected in [
+            "waiting up to 30 seconds",
+            "the new one too if it is one of them",
+            "Revoked the OAuth login that was replaced.",
+        ] {
+            assert!(err.contains(expected), "{err}");
+        }
+        assert!(!err.contains("could not revoke"), "{err}");
         let shown = format!("{}{err}", fx.out.text());
         assert!(!shown.contains("earlier-"), "{shown}");
         fx.assert_no_secrets_shown();
+    }
+
+    #[tokio::test]
+    async fn a_login_in_a_profile_revokes_that_profiles_login_not_the_base_maps() {
+        let fx = Fixture::new().await;
+        let mut settings = an_earlier_login();
+        let mut work = an_earlier_login()["env"].clone();
+        work["ATLASSIAN_OAUTH_REFRESH_TOKEN"] = "work-refresh-token".into();
+        settings["profiles"] = serde_json::json!({"work": {"env": work}});
+        fx.write_settings(&settings);
+        mount_revoke(&fx, 200).await;
+        let signed = fx
+            .login(
+                &fx.options(),
+                &MapEnv::new(),
+                Some("work"),
+                &Browser::new(Visit::Approve),
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert!(signed.replaced);
+        let revoked = requests_to(&fx, "/oauth/revoke").await;
+        assert_eq!(revoked.len(), 1);
+        let body: serde_json::Value = serde_json::from_slice(&revoked[0].body).unwrap();
+        assert_eq!(body["token"], "work-refresh-token");
+        assert_eq!(
+            fx.stored()["env"]["ATLASSIAN_OAUTH_REFRESH_TOKEN"],
+            "earlier-refresh-token"
+        );
     }
 
     #[tokio::test]
