@@ -1796,8 +1796,11 @@ pub(crate) struct ConfluenceUpdateCommentRequest {
 
 /// Minimal read of a single comment (`GET /wiki/api/v2/{segment}/{id}`) — just
 /// enough to learn its current `version.number` (required to build the next
-/// version on update) and its place in a thread. Reuses the shared
-/// [`ConfluenceCommentVersion`] shape.
+/// version on update), its place in a thread and what it is on. Reuses the
+/// shared [`ConfluenceCommentVersion`] shape.
+///
+/// Cloud names what a comment is on with one of the four content IDs, for a
+/// reply at any depth as for the comment that starts a thread.
 #[derive(Deserialize)]
 pub(crate) struct ConfluenceCommentDetail {
     /// Set on a reply.
@@ -1808,6 +1811,38 @@ pub(crate) struct ConfluenceCommentDetail {
     pub(crate) resolution_status: Option<String>,
     #[serde(default)]
     pub(crate) version: Option<ConfluenceCommentVersion>,
+    #[serde(rename = "pageId", default)]
+    pub(crate) page_id: Option<String>,
+    #[serde(rename = "blogPostId", default)]
+    pub(crate) blog_post_id: Option<String>,
+    #[serde(rename = "customContentId", default)]
+    pub(crate) custom_content_id: Option<String>,
+    /// Set instead of the three above on a comment on an attachment, which
+    /// does not name the content holding the attachment.
+    #[serde(rename = "attachmentId", default)]
+    pub(crate) attachment_id: Option<String>,
+}
+
+impl ConfluenceCommentDetail {
+    /// The content the comment says it is on, as its v2 collection name and ID.
+    pub(crate) fn owner(&self) -> Option<(&'static str, &str)> {
+        content_owner(&self.page_id, &self.blog_post_id, &self.custom_content_id)
+    }
+}
+
+/// The v2 collection and ID of whichever of the three content IDs is set.
+fn content_owner<'a>(
+    page_id: &'a Option<String>,
+    blog_post_id: &'a Option<String>,
+    custom_content_id: &'a Option<String>,
+) -> Option<(&'static str, &'a str)> {
+    [
+        ("pages", page_id),
+        ("blogposts", blog_post_id),
+        ("custom-content", custom_content_id),
+    ]
+    .into_iter()
+    .find_map(|(collection, id)| id.as_deref().map(|id| (collection, id)))
 }
 
 /// What a Confluence watch is on: a page or blog post, a space, or a label.
@@ -2141,13 +2176,7 @@ pub(crate) struct ConfluenceAttachmentEntry {
 impl ConfluenceAttachmentEntry {
     /// The content holding the attachment, as its v2 collection name and ID.
     pub(crate) fn owner(&self) -> Option<(&'static str, &str)> {
-        [
-            ("pages", &self.page_id),
-            ("blogposts", &self.blog_post_id),
-            ("custom-content", &self.custom_content_id),
-        ]
-        .into_iter()
-        .find_map(|(collection, id)| id.as_deref().map(|id| (collection, id)))
+        content_owner(&self.page_id, &self.blog_post_id, &self.custom_content_id)
     }
 }
 

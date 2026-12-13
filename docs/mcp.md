@@ -1301,6 +1301,9 @@ a path leading out of it is refused, so an inline `body` or `content` embeds no
 local image. Nothing is uploaded for a write that is refused for a reason known
 without the upload, and what is uploaded is listed under [`notes`](#notes); when
 a Confluence upload fails part way, the error names the files already uploaded.
+`confluence_comment_reply` and `confluence_comment_edit` refuse a `page_id`
+that is not the page or blog post the comment is on before they look anything
+up there or upload to it.
 See "Embedding attachments by name" in the JFM specification.
 
 Attachment uploads (`jira_attachment_upload`, `confluence_attachment_upload`,
