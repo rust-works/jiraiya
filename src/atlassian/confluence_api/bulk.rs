@@ -2282,6 +2282,74 @@ mod tests {
         assert!(writes(&server).await.is_empty());
     }
 
+    /// Under a login without `read:space:confluence`
+    /// (rust-works/jiraiya#913), a bulk move that checks the spaces names the
+    /// scope, and one allowed into another space needs only the target.
+    #[tokio::test]
+    async fn a_target_whose_space_the_login_cannot_read() {
+        use crate::test_support::oauth_site::{gateway_path, OAuthSite};
+
+        let (site, client) = OAuthSite::start(3600).await;
+        let api = ConfluenceApi::new(client);
+        let answer = |status: u16, body: serde_json::Value| {
+            ResponseTemplate::new(status).set_body_json(body)
+        };
+        for (at, template) in [
+            (
+                "/wiki/rest/api/search",
+                answer(
+                    200,
+                    json!({"results": [hit("1", "page", "ENG")], "totalSize": 1}),
+                ),
+            ),
+            (
+                "/wiki/api/v2/pages/9",
+                answer(
+                    200,
+                    json!({"id": "9", "status": "current", "spaceId": "98"}),
+                ),
+            ),
+            (
+                "/wiki/api/v2/spaces/98",
+                answer(
+                    401,
+                    json!({"message": "Unauthorized; scope does not match"}),
+                ),
+            ),
+            ("/wiki/rest/api/content/9", answer(410, json!({}))),
+            (
+                "/wiki/api/v2/pages/9/ancestors",
+                answer(200, json!({"results": []})),
+            ),
+            (
+                "/wiki/api/v2/pages/1/ancestors",
+                answer(200, json!({"results": []})),
+            ),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(gateway_path("confluence", at)))
+                .respond_with(template)
+                .mount(&site.server)
+                .await;
+        }
+
+        let error = api
+            .plan_bulk(CQL, move_to("9"), BULK_CLI)
+            .await
+            .unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("nothing was moved"), "{text}");
+        assert!(text.contains("`read:space:confluence`"), "{text}");
+        assert!(!text.contains("--allow-cross-space"), "{text}");
+
+        let change = BulkChange::Move {
+            target: "9".to_string(),
+            allow_cross_space: true,
+        };
+        let plan = api.plan_bulk(CQL, change, BULK_CLI).await.unwrap();
+        assert_eq!(plan.matched(), 1);
+    }
+
     #[tokio::test]
     async fn restrictions_that_cannot_be_read_change_nothing() {
         let server = MockServer::start().await;
