@@ -13,6 +13,7 @@ use crate::atlassian::adf_validated::{
     fill_missing_local_ids, validate_with_source, ValidatedAdfDocument,
 };
 use crate::atlassian::api::{AtlassianApi, ContentItem, ContentMetadata};
+use crate::atlassian::attachment_refs::AttachmentRefs;
 use crate::atlassian::auth;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_api::{ConfluenceApi, EDIT_CLI};
@@ -801,8 +802,10 @@ fn page_body_warnings(markdown: &str) -> Vec<String> {
 
 /// `adf`, the body of a page or blog post as it was read, to be sent back.
 fn body_as_read(adf: &serde_json::Value) -> Result<ValidatedAdfDocument> {
-    Ok(ValidatedAdfDocument::try_new(
+    Ok(ValidatedAdfDocument::try_new_over(
         serde_json::from_value(adf.clone()).context("Failed to parse ADF description")?,
+        None,
+        &AttachmentRefs::of_value(adf),
     )?)
 }
 
@@ -878,7 +881,11 @@ async fn apply_page_edit(
     }
     let mut validated = match &original.body_adf {
         Some(adf) if untouched => body_as_read(adf)?,
-        _ => ValidatedAdfDocument::try_new_with_source(content.adf, content.source.as_deref())?,
+        _ => ValidatedAdfDocument::try_new_over(
+            content.adf,
+            content.source.as_deref(),
+            &AttachmentRefs::of_stored(original.body_adf.as_ref()),
+        )?,
     };
     // An edit has no flag to detach comments, unlink media or overwrite the
     // editor's draft: the document is kept, and can be written with one.
@@ -1053,9 +1060,10 @@ async fn apply_jira_edit(
         } else {
             DescriptionEffect::of(original, &adf)?
         };
+        let stored = AttachmentRefs::of_stored(original.description_adf.as_ref());
         let validated = effect
             .sends()
-            .then(|| ValidatedAdfDocument::try_new_with_source(adf, Some(&after.body)))
+            .then(|| ValidatedAdfDocument::try_new_over(adf, Some(&after.body), &stored))
             .transpose()?;
         if let Some(adf) = &validated {
             check_marks(adf)?;
@@ -4522,5 +4530,69 @@ mod tests {
                 "{err}"
             );
         }
+    }
+
+    // ── an `attachment:` image nothing embeds (rust-works/jiraiya#915) ──
+
+    #[tokio::test]
+    async fn an_edit_of_a_page_holding_an_attachment_image_can_repair_it() {
+        let api = MockApi::confluence_page(Some(crate::test_support::broken_image_body()));
+        let added = ("Run it.", "Run it.\n\n![b](attachment:b.png)");
+        let err = apply_edit(&api, &api.content, &[added]).await.unwrap_err();
+        assert!(format!("{err:#}").contains("`attachment:b.png`"), "{err:#}");
+        assert!(
+            !format!("{err:#}").contains("`attachment:a.png`"),
+            "{err:#}"
+        );
+        assert!(!api.was_update_called());
+
+        // What the page holds is written back, or removed.
+        for (replacement, kept) in [
+            (("Run it.", "Build it."), true),
+            (("title: Test Page", "title: Renamed"), true),
+            (("![a](attachment:a.png)", "No image."), false),
+        ] {
+            let api = MockApi::confluence_page(Some(crate::test_support::broken_image_body()));
+            apply_edit(&api, &api.content, &[replacement])
+                .await
+                .unwrap();
+            let sent = api.update_body.lock().unwrap().clone().unwrap().to_string();
+            assert_eq!(sent.contains("attachment:a.png"), kept, "{sent}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_issue_edit_adds_no_attachment_image_but_keeps_the_one_held() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1"))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let mut issue = edit_issue();
+        let shown = issue_to_jfm_document(&issue, &server.uri())
+            .unwrap()
+            .render()
+            .unwrap();
+        let added = replaced(&shown, &[("\nBody", "\nBody\n\n![a](attachment:a.png)")]);
+        let err = apply_jira_edit("PROJ-1", &client, &issue, &shown, &added)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("`attachment:a.png`"), "{err:#}");
+        assert!(server.received_requests().await.unwrap().is_empty());
+
+        issue.description_adf = Some(crate::test_support::broken_image_body());
+        let shown = issue_to_jfm_document(&issue, &server.uri())
+            .unwrap()
+            .render()
+            .unwrap();
+        let changed = replaced(&shown, &[("Run it.", "Build it.")]);
+        apply_jira_edit("PROJ-1", &client, &issue, &shown, &changed)
+            .await
+            .unwrap();
+        let sent = crate::test_support::put_bodies(&server).await;
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].to_string().contains("attachment:a.png"), "{sent:?}");
     }
 }

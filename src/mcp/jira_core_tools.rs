@@ -21,13 +21,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_patch::SectionSelector;
-use crate::atlassian::adf_validated::{
-    body_to_validated_adf, markdown_to_validated_adf, ValidatedAdfDocument,
-};
+use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocument};
 use crate::atlassian::api::AtlassianApi;
+use crate::atlassian::attachment_refs::AttachmentRefs;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::comment_body::{check_comment_body, render_comment_body_jfm};
 use crate::atlassian::convert::adf_to_markdown;
+use crate::atlassian::convert::markdown_to_adf;
 use crate::atlassian::create::{
     create_planned_jira_issue, plan_create_fields, resolve_create_custom_fields,
     resolve_jira_create, summary_field,
@@ -1533,6 +1533,56 @@ async fn resolve_on_edit_screen(
     Ok(resolved)
 }
 
+/// `markdown`, converted to the description of issue `key`: an `attachment:`
+/// reference the description holds already may be kept.
+async fn description_over(
+    client: &AtlassianClient,
+    key: &str,
+    markdown: &str,
+) -> Result<ValidatedAdfDocument> {
+    let adf = markdown_to_adf(markdown)?;
+    let stored = AttachmentRefs::of_description(client, key, &adf).await?;
+    Ok(ValidatedAdfDocument::try_new_over(
+        adf,
+        Some(markdown),
+        &stored,
+    )?)
+}
+
+/// Refuses `fields`, which are passed through as given, when one adds an
+/// `attachment:` media URL to what that field of issue `key` holds. The issue
+/// is read only when one holds a URL.
+async fn check_field_refs(
+    client: &AtlassianClient,
+    key: &str,
+    fields: &std::collections::BTreeMap<String, serde_json::Value>,
+) -> Result<()> {
+    let mut read = None;
+    for (id, value) in fields {
+        let refs = AttachmentRefs::of_value(value);
+        if refs.is_empty() {
+            continue;
+        }
+        let issue = match &mut read {
+            Some(issue) => issue,
+            none => none.insert(
+                client
+                    .get_issue_with_fields(key, FieldSelection::All)
+                    .await?,
+            ),
+        };
+        let stored = if id == "description" {
+            issue.description_adf.as_ref()
+        } else {
+            let field = issue.custom_fields.iter().find(|field| field.id == *id);
+            field.map(|field| &field.value)
+        };
+        refs.check(&AttachmentRefs::of_stored(stored))
+            .with_context(|| format!("The field `{id}` cannot be sent"))?;
+    }
+    Ok(())
+}
+
 /// Updates a JIRA issue. Any combination of description (`content`),
 /// `assignee`, `reporter`, and arbitrary `fields` may be supplied; absent
 /// inputs leave the corresponding JIRA values untouched. At least one of
@@ -1568,16 +1618,20 @@ async fn run_jira_write(
                 ReadFormat::Jfm => {
                     if opens_frontmatter(c) {
                         let doc = JiraDocument::parse(c)?;
-                        let adf = markdown_to_validated_adf(&doc.body)?;
+                        let adf = description_over(client, key, &doc.body).await?;
                         document = Some(doc);
                         adf
                     } else {
-                        markdown_to_validated_adf(strip_bom(c))?
+                        description_over(client, key, strip_bom(c)).await?
                     }
                 }
                 // `null`, which an ADF read gives for no description, is an
                 // empty one, and a rendered read is refused.
-                ReadFormat::Adf => ValidatedAdfDocument::try_new(AdfDocument::from_json_str(c)?)?,
+                ReadFormat::Adf => {
+                    let adf = AdfDocument::from_json_str(c)?;
+                    let stored = AttachmentRefs::of_description(client, key, &adf).await?;
+                    ValidatedAdfDocument::try_new_over(adf, None, &stored)?
+                }
             };
             check_marks(&validated)?;
             Some(validated)
@@ -1672,6 +1726,7 @@ async fn run_jira_write(
     if effect.is_some_and(|effect| !effect.sends()) {
         adf = None;
     }
+    check_field_refs(client, key, &merged).await?;
 
     // Something was supplied, so nothing left means it is all unchanged.
     if adf.is_none() && merged.is_empty() {
@@ -13554,5 +13609,110 @@ mod tests {
             "{refused:?}"
         );
         assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    // ── an `attachment:` image nothing embeds (rust-works/jiraiya#915) ──
+
+    #[tokio::test]
+    async fn run_jira_write_adds_no_attachment_image_but_keeps_the_one_held() {
+        let server = MockServer::start().await;
+        let stored = crate::test_support::broken_image_body();
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "key": "PROJ-1",
+                "fields": {"summary": "T", "description": stored, "customfield_2": stored}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/PROJ-1"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        let uri = server.uri();
+        let write =
+            |content: Option<String>, format: ReadFormat, fields: Option<serde_json::Value>| {
+                let client = mock_client(&uri);
+                async move {
+                    let fields = fields.map(|fields| serde_json::from_value(fields).unwrap());
+                    run_jira_write(
+                        &client,
+                        &mock_cache(),
+                        "PROJ-1",
+                        content.as_deref(),
+                        format,
+                        None,
+                        None,
+                        fields.as_ref(),
+                        false,
+                    )
+                    .await
+                }
+            };
+        let added = "![a](attachment:a.png)\n\n![b](attachment:b.png)\n";
+        let mut twice = stored.clone();
+        let image = twice["content"][0].clone();
+        twice["content"].as_array_mut().unwrap().push(image);
+
+        for (content, format, fields) in [
+            (Some(added.to_string()), ReadFormat::Jfm, None),
+            (Some(twice.to_string()), ReadFormat::Adf, None),
+            (
+                None,
+                ReadFormat::Jfm,
+                Some(serde_json::json!({"customfield_2": twice})),
+            ),
+        ] {
+            let err = write(content, format, fields).await.unwrap_err();
+            assert!(format!("{err:#}").contains("`attachment:"), "{err:#}");
+        }
+        assert!(crate::test_support::put_bodies(&server).await.is_empty());
+
+        let mut changed = stored.clone();
+        changed["content"][2]["content"][0]["text"] = serde_json::json!("Changed.");
+        write(Some(changed.to_string()), ReadFormat::Adf, None)
+            .await
+            .unwrap();
+        write(
+            Some("![a](attachment:a.png)\n".to_string()),
+            ReadFormat::Jfm,
+            None,
+        )
+        .await
+        .unwrap();
+        write(
+            None,
+            ReadFormat::Jfm,
+            Some(serde_json::json!({"customfield_2": changed})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(crate::test_support::put_bodies(&server).await.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn run_jira_create_refuses_an_attachment_image_before_any_request() {
+        let server = MockServer::start().await;
+        let client = mock_client(&server.uri());
+        let params: JiraCreateParams = serde_json::from_value(serde_json::json!({
+            "project": "PROJ", "summary": "S", "description": "![a](attachment:a.png)"
+        }))
+        .unwrap();
+        let err = run_jira_create(&client, &params).await.unwrap_err();
+        assert!(format!("{err:#}").contains("`attachment:a.png`"), "{err:#}");
+
+        let issues: Vec<BulkIssueSpec> = serde_json::from_value(serde_json::json!([
+            {"project": "PROJ", "summary": "A"},
+            {"project": "PROJ", "summary": "B", "description": "![a](attachment:a.png)"}
+        ]))
+        .unwrap();
+        let err = run_jira_bulk_create(&client, &issues, &[], false)
+            .await
+            .unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("Issue 2 of the batch"), "{message}");
+        assert!(message.contains("`attachment:a.png`"), "{message}");
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 }

@@ -2400,4 +2400,43 @@ mod tests {
             ]
         );
     }
+
+    // ── an `attachment:` image nothing embeds (rust-works/jiraiya#915) ──
+
+    #[tokio::test]
+    async fn a_create_with_an_attachment_image_makes_no_client() {
+        let adf = crate::test_support::broken_image_body().to_string();
+        let document = "---\ntype: confluence\ninstance: https://org.atlassian.net\n\
+                        title: T\nspace_key: ENG\n---\n\n![a](attachment:a.png)\n";
+        for content_type in [ConfluenceContentType::Page, ConfluenceContentType::BlogPost] {
+            for dry_run in [false, true] {
+                for (format, input) in [(ContentFormat::Jfm, document), (ContentFormat::Adf, &adf)]
+                {
+                    let (_dir, mut cmd) = blog_command(input);
+                    cmd.format = format;
+                    cmd.dry_run = dry_run;
+                    cmd.space = Some("ENG".to_string());
+                    cmd.title = Some("T".to_string());
+                    // A blog post's document says that it is one.
+                    if content_type == ConfluenceContentType::BlogPost
+                        && matches!(cmd.format, ContentFormat::Jfm)
+                    {
+                        fs::write(
+                            cmd.file.as_deref().unwrap(),
+                            input.replace(
+                                "type: confluence\n",
+                                "type: confluence\ncontent_type: blogpost\n",
+                            ),
+                        )
+                        .unwrap();
+                    }
+                    let err = cmd
+                        .dispatch_as(content_type, || anyhow::bail!("no client is made"))
+                        .await
+                        .unwrap_err();
+                    assert!(format!("{err:#}").contains("`attachment:a.png`"), "{err:#}");
+                }
+            }
+        }
+    }
 }

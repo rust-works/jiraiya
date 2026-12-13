@@ -11,6 +11,7 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 
+use crate::atlassian::attachment_refs::AttachmentRefs;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::delete_target::UNREAD_AFTER_ANSWER;
 use crate::atlassian::jira_bulk::{
@@ -673,6 +674,9 @@ impl EditCommand {
         let (keys, edits, actions, removals) = if let Some(text) = edits {
             let edits = parse_edits(text)?;
             check_documents(&edits).context("The edits cannot be sent")?;
+            AttachmentRefs::of_value(&edits)
+                .check(&AttachmentRefs::default())
+                .context("The edits cannot be sent")?;
             let actions = if self.actions.is_empty() {
                 derive_edit_actions(&edits)?
             } else {
@@ -1687,6 +1691,31 @@ pub(crate) mod tests {
         let message = format!("{:#}", result.unwrap_err());
         assert!(
             message.starts_with("The edits cannot be sent: Jira refuses"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_refuses_edits_holding_an_attachment_image() {
+        // Nothing listens there: a request would fail with another error.
+        let client = mock_client("http://127.0.0.1:1");
+        let cmd = EditCommand {
+            selection: selection(&["P-1"]),
+            edits: Some("-".to_string()),
+            set_fields: vec![],
+            add_fields: vec![],
+            remove_fields: vec![],
+            actions: vec![],
+            write: forced(),
+        };
+        let edits = r#"{"richTextFields": [{"fieldId": "environment", "richText": {"adfValue":
+            {"version": 1, "type": "doc", "content": [{"type": "mediaSingle", "content":
+                [{"type": "media", "attrs": {"type": "external", "url": "attachment:a.png"}}]}]}}}]}"#;
+        let (result, _) =
+            run_out(async |r, w| cmd.run_with_io(&client, Some(edits), FAST, r, w).await).await;
+        let message = format!("{:#}", result.unwrap_err());
+        assert!(
+            message.starts_with("The edits cannot be sent: Refused to send `attachment:a.png`"),
             "{message}"
         );
     }

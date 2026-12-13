@@ -5,6 +5,7 @@ use clap::Parser;
 
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::api::{AtlassianApi, ContentItem};
+use crate::atlassian::attachment_refs::AttachmentRefs;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_api::{ConfluenceApi, WRITE_CLI};
 use crate::atlassian::confluence_links::{body_warnings, LinkWrite};
@@ -201,10 +202,7 @@ impl WriteCommand {
             }
             return Err(refusal);
         }
-        let validated = ValidatedAdfDocument::try_new_with_source(
-            content.adf.clone(),
-            content.source.as_deref(),
-        )?;
+        let validated = schema_checked(&content)?;
         self.plan_write(
             &content,
             &validated,
@@ -248,6 +246,8 @@ impl WriteCommand {
             checks.on_mismatch,
             checks.on_stale,
         )?;
+        AttachmentRefs::of_doc(&content.adf)
+            .check(&AttachmentRefs::of_stored(current.body_adf.as_ref()))?;
         let (media_warnings, rebuilt) = resolve_write_media(
             &api,
             &current,
@@ -379,10 +379,7 @@ impl WriteCommand {
         }
 
         // Validate before the first request is made.
-        let validated = ValidatedAdfDocument::try_new_with_source(
-            content.adf.clone(),
-            content.source.as_deref(),
-        )?;
+        let validated = schema_checked(&content)?;
         let (client, instance_url) = make_client()?;
         let confluence = ConfluenceApi::new(client);
         let Some((current, plan, rebuilt)) = self
@@ -452,6 +449,8 @@ impl WriteCommand {
                     checks.on_mismatch,
                     checks.on_stale,
                 )?;
+                AttachmentRefs::of_doc(&content.adf)
+                    .check(&AttachmentRefs::of_stored(current.body_adf.as_ref()))?;
                 let (media_warnings, _) = resolve_write_media(
                     &api,
                     &current,
@@ -486,6 +485,7 @@ impl WriteCommand {
             // just cannot say how the page would change.
             Err(err) => {
                 let err = offline_reason(err)?;
+                AttachmentRefs::of_doc(&content.adf).check(&AttachmentRefs::default())?;
                 let media_warnings = check_unknown_media(
                     &content.adf,
                     BodyWrite::Document,
@@ -611,6 +611,17 @@ async fn run_write(
     safe_println!("{report}");
 
     Ok(())
+}
+
+/// `content`'s body, checked against the schema before anything is read. Its
+/// `attachment:` references are checked once the page is read, against those
+/// the page holds.
+fn schema_checked(content: &PageContent) -> Result<ValidatedAdfDocument> {
+    Ok(ValidatedAdfDocument::try_new_over(
+        content.adf.clone(),
+        content.source.as_deref(),
+        &AttachmentRefs::of_doc(&content.adf),
+    )?)
 }
 
 #[cfg(test)]
@@ -2800,6 +2811,50 @@ mod tests {
         assert_eq!(
             written.notes,
             ["Uploaded 1 image(s) to page 12345: shot.png (id att1)"]
+        );
+    }
+
+    // ── an `attachment:` image nothing embeds (rust-works/jiraiya#915) ──
+
+    /// Writes the raw ADF `body` to a page holding `stored`.
+    async fn write_adf(
+        stored: &serde_json::Value,
+        body: &serde_json::Value,
+        dry_run: bool,
+    ) -> (Result<()>, Vec<serde_json::Value>) {
+        let server = mock_page_holding("Old", stored, "current", 3, serde_json::json!([])).await;
+        write_to(server, &body.to_string(), |cmd| {
+            cmd.format = ContentFormat::Adf;
+            cmd.dry_run = dry_run;
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_raw_body_adding_an_attachment_image_is_not_sent() {
+        let empty = serde_json::json!({"version": 1, "type": "doc", "content": []});
+        let broken = crate::test_support::broken_image_body();
+        for dry_run in [false, true] {
+            let (result, sent) = write_adf(&empty, &broken, dry_run).await;
+            let err = format!("{:#}", result.unwrap_err());
+            assert!(err.contains("`attachment:a.png`"), "{err}");
+            assert!(sent.is_empty(), "{sent:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_raw_body_keeps_the_attachment_image_the_page_holds() {
+        let stored = crate::test_support::broken_image_body();
+        let mut body = stored.clone();
+        body["content"][2]["content"][0]["text"] = serde_json::json!("Changed.");
+        let (result, sent) = write_adf(&stored, &body, false).await;
+        result.unwrap();
+        assert_eq!(sent.len(), 1);
+        let written: serde_json::Value =
+            serde_json::from_str(sent[0]["body"]["value"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            written["content"][0]["content"][0]["attrs"]["url"],
+            "attachment:a.png"
         );
     }
 }

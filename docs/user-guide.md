@@ -2591,7 +2591,10 @@ jiraiya jira comment add PROJ-123 notes.md --upload-images    # ![Step 1](img/sh
 ```
 
 A reference to no attachment of the issue fails, and nothing is sent. See
-"Embedding attachments by name" in the [JFM specification](specs/jfm.md).
+"Embedding attachments by name" in the [JFM specification](specs/jfm.md). No
+other command embeds an attachment by name: `create`, `patch`, `edit` and the
+rest refuse an `attachment:` image before writing anything, so create the issue
+or page without it, upload the file, and add the image with one of those above.
 
 `download` and `images` write to the current directory unless `--output-dir` is
 given. They never replace a file: if any destination exists, nothing is

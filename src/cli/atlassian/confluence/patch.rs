@@ -581,4 +581,71 @@ mod tests {
         assert!(err.to_string().contains("is blank"), "{err}");
         assert!(sent.is_empty(), "{sent:?}");
     }
+
+    // ── an `attachment:` image nothing embeds (rust-works/jiraiya#915) ──
+
+    #[tokio::test]
+    async fn a_section_edit_adding_an_attachment_image_is_not_sent() {
+        for dry_run in [false, true] {
+            let server = wiremock::MockServer::start().await;
+            mount_sectioned_content(&server, ConfluenceContentType::Page, "12345").await;
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("section.md");
+            std::fs::write(&file, "![a](attachment:a.png)\n").unwrap();
+            let mut cmd = command("12345", &file);
+            cmd.args.append = true;
+            cmd.args.dry_run = dry_run;
+            let result = cmd
+                .dispatch(ConfluenceContentType::Page, || {
+                    let client = AtlassianClient::new(&server.uri(), "u@t.com", "token")?;
+                    Ok((client, server.uri()))
+                })
+                .await;
+            let err = format!("{:#}", result.unwrap_err());
+            assert!(err.contains("`attachment:a.png`"), "{err}");
+            assert!(put_bodies(&server).await.is_empty());
+        }
+    }
+
+    /// Replaces the `section` of a page holding a broken image before its
+    /// first heading, returning the body sent.
+    async fn repair(section: &str, markdown: &str) -> serde_json::Value {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "12345", "title": "Plan", "status": "current", "spaceId": "1",
+                    "version": {"number": 3},
+                    "body": {"atlas_doc_format": {
+                        "value": crate::test_support::broken_image_body().to_string()}}
+                })),
+            )
+            .mount(&server)
+            .await;
+        mount_sectioned_content(&server, ConfluenceContentType::Page, "12345").await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("section.md");
+        std::fs::write(&file, markdown).unwrap();
+        let mut cmd = command("12345", &file);
+        cmd.args.section = Some(section.to_string());
+        cmd.dispatch(ConfluenceContentType::Page, || {
+            let client = AtlassianClient::new(&server.uri(), "u@t.com", "token")?;
+            Ok((client, server.uri()))
+        })
+        .await
+        .unwrap();
+        let sent = put_bodies(&server).await;
+        assert_eq!(sent.len(), 1);
+        serde_json::from_str(sent[0]["body"]["value"].as_str().unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_section_edit_writes_back_the_attachment_image_elsewhere() {
+        let sent = repair("Usage", "Use it.\n").await;
+        assert_eq!(
+            sent["content"][0]["content"][0]["attrs"]["url"],
+            "attachment:a.png"
+        );
+    }
 }

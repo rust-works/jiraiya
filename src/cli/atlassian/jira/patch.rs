@@ -430,4 +430,64 @@ mod tests {
         );
         assert!(pat_server.received_requests().await.unwrap().is_empty());
     }
+
+    // ── an `attachment:` image nothing embeds (rust-works/jiraiya#915) ──
+
+    /// Appends `markdown` to the `Usage` section of PROJ-1, whose description
+    /// is `body`, returning the result and the updates sent.
+    async fn append_to(
+        body: serde_json::Value,
+        markdown: &str,
+        dry_run: bool,
+    ) -> (Result<()>, Vec<serde_json::Value>) {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"key": "PROJ-1", "fields": {
+                    "summary": "S", "description": body}})),
+            )
+            .mount(&server)
+            .await;
+        mount_sectioned_issue(&server).await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("section.md");
+        std::fs::write(&file, markdown).unwrap();
+        let mut cmd = command();
+        cmd.args.find = None;
+        cmd.args.replace = None;
+        cmd.args.append = true;
+        cmd.args.dry_run = dry_run;
+        cmd.args.file = Some(file.to_str().unwrap().to_string());
+        let result = cmd
+            .dispatch(|| AtlassianClient::new(&server.uri(), "u@t.com", "token"))
+            .await;
+        (result, put_bodies(&server).await)
+    }
+
+    #[tokio::test]
+    async fn a_section_edit_adding_an_attachment_image_is_not_sent() {
+        for dry_run in [false, true] {
+            // Also beside one the description holds already.
+            for body in [sectioned_body(), crate::test_support::broken_image_body()] {
+                let (result, sent) = append_to(body, "![a](attachment:a.png)\n", dry_run).await;
+                let err = format!("{:#}", result.unwrap_err());
+                assert!(err.contains("`attachment:a.png`"), "{err}");
+                assert!(sent.is_empty(), "{sent:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_section_edit_writes_back_the_attachment_image_elsewhere() {
+        let (result, sent) =
+            append_to(crate::test_support::broken_image_body(), "More.\n", false).await;
+        result.unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            sent[0]["fields"]["description"]["content"][0]["content"][0]["attrs"]["url"],
+            "attachment:a.png"
+        );
+    }
 }

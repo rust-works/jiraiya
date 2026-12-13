@@ -38,6 +38,7 @@ use serde::Serialize;
 use crate::atlassian::adf::{AdfDocument, AdfMark, AdfNode};
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::api::{AtlassianApi, ContentItem, ContentMetadata};
+use crate::atlassian::attachment_refs::AttachmentRefs;
 use crate::atlassian::confluence_api::ConfluenceApi;
 use crate::atlassian::confluence_media::{resolve_write_media, BodyWrite, OnUnknownMedia};
 use crate::atlassian::confluence_types::{
@@ -296,8 +297,9 @@ pub async fn reanchor_inline_comment(
     remove_annotation(&mut doc, &marker);
     apply_annotation(&mut doc, anchor_text, match_index, &marker)?;
 
-    let validated =
-        ValidatedAdfDocument::try_new(doc).context("re-anchored ADF failed schema validation")?;
+    let stored = AttachmentRefs::of_stored(item.body_adf.as_ref());
+    let validated = ValidatedAdfDocument::try_new_over(doc, None, &stored)
+        .context("re-anchored ADF failed schema validation")?;
     let warnings = check_write_draft(&content, page_id, &item, on_draft).await?;
     if !dry_run {
         // The new ADF is the old page with a mark moved: writing it over a newer

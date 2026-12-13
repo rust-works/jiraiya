@@ -24,6 +24,7 @@ use crate::atlassian::adf_patch::jfm_diff;
 use crate::atlassian::adf_schema::drift::hex_encode;
 use crate::atlassian::adf_validated::{fill_missing_local_ids, ValidatedAdfDocument};
 use crate::atlassian::api::{AtlassianApi, ContentItem, ContentMetadata};
+use crate::atlassian::attachment_refs::AttachmentRefs;
 use crate::atlassian::confluence_api::{
     title_taken, ConfluenceApi, ContentTypeHint, WRITE_CLI, WRITE_MCP,
 };
@@ -2087,9 +2088,13 @@ async fn plan_connected_existing_page(
         known_ids,
     );
     fill_missing_local_ids(&mut preview_adf);
-    let validated =
-        ValidatedAdfDocument::try_new_with_source(preview_adf.clone(), Some(&page.source_body))
-            .with_context(|| format!("in {}", page.discovered.rel_path))?;
+    // An `attachment:` reference the page holds already is written back.
+    let validated = ValidatedAdfDocument::try_new_over(
+        preview_adf.clone(),
+        Some(&page.source_body),
+        &AttachmentRefs::of_stored(current.body_adf.as_ref()),
+    )
+    .with_context(|| format!("in {}", page.discovered.rel_path))?;
 
     let has_new_link_target = page.md_links.iter().any(|l| {
         known_ids
@@ -2852,9 +2857,10 @@ where
             &resolved_ids,
         );
         fill_missing_local_ids(&mut final_adf);
-        let validated = match ValidatedAdfDocument::try_new_with_source(
+        let validated = match ValidatedAdfDocument::try_new_over(
             final_adf.clone(),
             Some(&page.parsed.source_body),
+            &AttachmentRefs::of_stored(page.stored_body.as_ref()),
         ) {
             Ok(v) => v,
             Err(err) => {
@@ -6051,5 +6057,76 @@ mod tests {
         assert!(serde_json::to_string(&create_doc)
             .unwrap()
             .contains("/wiki/spaces/ENG/pages/950"));
+    }
+
+    // ── an `attachment:` image nothing embeds (rust-works/jiraiya#915) ──
+
+    #[tokio::test]
+    async fn push_keeps_the_attachment_image_a_page_holds_and_adds_none() {
+        let server = MockServer::start().await;
+        mount_space(&server, "ENG", "100").await;
+        mount_free_titles(&server, "100").await;
+        let api = test_api(&server);
+        let dir = TempDir::new().unwrap();
+        write_file_in(dir.path(), "index.md", "# T\n\n![a](attachment:a.png)\n");
+
+        // A new page holds nothing yet.
+        let err = plan_push(Some(&api), default_options(dir.path()))
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("`attachment:a.png`"), "{err:#}");
+
+        let mut stored = markdown_to_adf("![a](attachment:a.png)\n\nOld text.\n").unwrap();
+        fill_missing_local_ids(&mut stored);
+        mount_existing_page(
+            &server,
+            "500",
+            "100",
+            "T",
+            "current",
+            3,
+            None,
+            serde_json::to_value(&stored).unwrap(),
+        )
+        .await;
+        Mock::given(method("PUT"))
+            .and(path("/wiki/api/v2/pages/500"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"id": "500", "version": {"number": 4}})),
+            )
+            .mount(&server)
+            .await;
+        write_file_in(
+            dir.path(),
+            "index.md",
+            "# T\n\n![a](attachment:a.png)\n\nNew text.\n",
+        );
+        write_manifest(
+            dir.path(),
+            &BTreeMap::from([(
+                "500".to_string(),
+                PushManifestEntry {
+                    title: "T".to_string(),
+                    path: "index.md".to_string(),
+                    parent_id: None,
+                    root: None,
+                    space_key: Some("ENG".to_string()),
+                    version: Some(3),
+                    attachments: BTreeMap::new(),
+                },
+            )]),
+        )
+        .unwrap();
+
+        let plan = plan_push(Some(&api), default_options(dir.path()))
+            .await
+            .unwrap();
+        apply_push(&api, plan, |_| {}).await.unwrap();
+        let sent = crate::test_support::put_bodies(&server).await;
+        assert_eq!(sent.len(), 1);
+        let body = sent[0]["body"]["value"].as_str().unwrap();
+        assert!(body.contains("attachment:a.png"), "{body}");
+        assert!(body.contains("New text."), "{body}");
     }
 }

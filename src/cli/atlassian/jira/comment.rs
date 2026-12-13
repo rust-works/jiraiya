@@ -7,6 +7,7 @@ use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_patch::SectionSelector;
 use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocument};
 use crate::atlassian::api::AtlassianApi;
+use crate::atlassian::attachment_refs::AttachmentRefs;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::comment_body::{check_comment_body, render_comment_body_jfm};
 use crate::atlassian::confluence_media::OnUnknownMedia;
@@ -379,7 +380,14 @@ impl EditCommand {
         let early = if embeds {
             None
         } else {
-            Some(parse_comment_text(&input, file, &self.format)?)
+            // A comment that holds an `attachment:` reference may keep it.
+            let stored = AttachmentRefs::read_stored(&AttachmentRefs::of_json(&input), || async {
+                let (client, _instance_url) = create_client()?;
+                let comment = client.get_comment(&self.key, &self.comment_id).await?;
+                Ok(comment.body_adf)
+            })
+            .await?;
+            Some(parse_comment_over(&input, file, &self.format, &stored)?)
         };
         let visibility = self.visibility.into_change("comment")?;
         let (client, _instance_url) = create_client()?;
@@ -587,13 +595,24 @@ fn parse_comment_text(
     file: Option<&str>,
     format: &ContentFormat,
 ) -> Result<ValidatedAdfDocument> {
+    parse_comment_over(input, file, format, &AttachmentRefs::default())
+}
+
+/// [`parse_comment_text`] of the new body of a comment that holds the
+/// `attachment:` references in `stored`, which ADF input may keep.
+fn parse_comment_over(
+    input: &str,
+    file: Option<&str>,
+    format: &ContentFormat,
+    stored: &AttachmentRefs,
+) -> Result<ValidatedAdfDocument> {
     let validated: ValidatedAdfDocument = match format {
         ContentFormat::Jfm => body_to_validated_adf(input)?,
         ContentFormat::Adf => {
             refuse_view(input)?;
             let adf: AdfDocument =
                 serde_json::from_str(input).context("Failed to parse ADF JSON input")?;
-            ValidatedAdfDocument::try_new(adf)?
+            ValidatedAdfDocument::try_new_over(adf, None, stored)?
         }
     };
     check_comment_body(&validated, &input_name(file))?;
@@ -2927,5 +2946,65 @@ mod tests {
             result.unwrap();
             assert_eq!(writes, ["POST /rest/api/3/issue/PROJ-1/attachments", write]);
         }
+    }
+
+    // ── an `attachment:` image nothing embeds (rust-works/jiraiya#915) ──
+
+    #[test]
+    fn a_comment_with_an_attachment_image_is_refused() {
+        let adf = crate::test_support::broken_image_body().to_string();
+        for (format, input) in [
+            (ContentFormat::Jfm, "![a](attachment:a.png)\n"),
+            (ContentFormat::Adf, adf.as_str()),
+        ] {
+            let err = parse_comment_text(input, None, &format).unwrap_err();
+            assert!(format!("{err:#}").contains("`attachment:a.png`"), "{err:#}");
+        }
+        let stored = AttachmentRefs::of_json(&adf);
+        parse_comment_over(&adf, None, &ContentFormat::Adf, &stored).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_comment_edit_keeps_the_attachment_image_the_comment_holds() {
+        let stored = crate::test_support::broken_image_body();
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/comment/100",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "100", "body": stored})),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/comment/100",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "100"})),
+            )
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("comment.json");
+        std::fs::write(&file, stored.to_string()).unwrap();
+        let guard = crate::atlassian::auth::test_util::EnvGuard::take();
+        let _home = guard.set_credentials(&server.uri());
+        EditCommand {
+            key: "PROJ-1".to_string(),
+            comment_id: "100".to_string(),
+            file: Some(file.to_str().unwrap().to_string()),
+            format: ContentFormat::Adf,
+            visibility: VisibilityEditArgs::default(),
+            upload_images: false,
+            no_notify: false,
+        }
+        .execute()
+        .await
+        .unwrap();
+        assert_eq!(crate::test_support::put_bodies(&server).await.len(), 1);
     }
 }

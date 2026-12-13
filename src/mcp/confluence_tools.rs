@@ -23,6 +23,7 @@ use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_patch::SectionSelector;
 use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocument};
 use crate::atlassian::api::{AtlassianApi, ContentItem};
+use crate::atlassian::attachment_refs::AttachmentRefs;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::comment_body::{check_comment_body, render_comment_body_jfm};
 use crate::atlassian::confluence_api::{
@@ -6844,8 +6845,11 @@ async fn write_content(
     } = options;
     check_version_message(version_message.as_deref())?;
     let content = parse_page_content(content, format)?;
+    // Its `attachment:` references are checked once the page is read, against
+    // those the page holds.
+    let refs = AttachmentRefs::of_doc(&content.adf);
     let adf =
-        ValidatedAdfDocument::try_new_with_source(content.adf.clone(), content.source.as_deref())?;
+        ValidatedAdfDocument::try_new_over(content.adf.clone(), content.source.as_deref(), &refs)?;
     let on_mismatch = if allow_mismatch {
         OnMismatch::Allow
     } else {
@@ -6889,6 +6893,7 @@ async fn write_content(
         // cannot say how the page would change.
         Err(err) if dry_run => {
             let err = offline_reason(err)?;
+            refs.check(&AttachmentRefs::default())?;
             let media_warnings = check_unknown_media(
                 &content.adf,
                 BodyWrite::Document,
@@ -6923,6 +6928,7 @@ async fn write_content(
         .hint_content_type(api.get_content(id).await, content_type, id, WRITE_MCP)
         .await?;
     let mut plan = plan_page_write(&content, id, &current, &instance_url, on_mismatch, on_stale)?;
+    refs.check(&AttachmentRefs::of_stored(current.body_adf.as_ref()))?;
     let (media_warnings, rebuilt) = resolve_write_media(
         &api,
         &current,
@@ -22887,5 +22893,78 @@ mod tests {
                 }
             }
         }
+    }
+
+    // ── an `attachment:` image nothing embeds (rust-works/jiraiya#915) ──
+
+    #[tokio::test]
+    async fn confluence_write_adds_no_attachment_image_but_keeps_the_one_held() {
+        let _lock = env_lock();
+        let server = wiremock::MockServer::start().await;
+        let stored = crate::test_support::broken_image_body();
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "12345", "title": "Plan", "status": "current", "spaceId": "1",
+                    "version": {"number": 3},
+                    "body": {"atlas_doc_format": {"value": stored.to_string()}}
+                })),
+            )
+            .mount(&server)
+            .await;
+        crate::test_support::mount_sectioned_content(&server, ConfluenceContentType::Page, "12345")
+            .await;
+        let _env = EnvGuard::set(&server.uri());
+        let mut twice = stored.clone();
+        let image = twice["content"][0].clone();
+        twice["content"].as_array_mut().unwrap().push(image);
+
+        for dry_run in [false, true] {
+            let err = run_confluence_write(
+                "12345",
+                &twice.to_string(),
+                ContentFormat::Adf,
+                false,
+                false,
+                dry_run,
+            )
+            .await
+            .unwrap_err();
+            assert!(format!("{err:#}").contains("`attachment:a.png`"), "{err:#}");
+        }
+        assert!(crate::test_support::put_bodies(&server).await.is_empty());
+
+        let mut changed = stored.clone();
+        changed["content"][2]["content"][0]["text"] = serde_json::json!("Changed.");
+        run_confluence_write(
+            "12345",
+            &changed.to_string(),
+            ContentFormat::Adf,
+            false,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(crate::test_support::put_bodies(&server).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn confluence_create_refuses_an_attachment_image_before_any_request() {
+        let _lock = env_lock();
+        let server = wiremock::MockServer::start().await;
+        let _env = EnvGuard::set(&server.uri());
+        for params in [
+            serde_json::json!({"space_key": "ENG", "title": "T",
+                "content": "![a](attachment:a.png)"}),
+            serde_json::json!({"space_key": "ENG", "title": "T", "format": "adf",
+                "content": crate::test_support::broken_image_body().to_string()}),
+        ] {
+            let params: ConfluenceCreateParams = serde_json::from_value(params).unwrap();
+            let err = run_confluence_create(&params).await.unwrap_err();
+            assert!(format!("{err:#}").contains("`attachment:a.png`"), "{err:#}");
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 }

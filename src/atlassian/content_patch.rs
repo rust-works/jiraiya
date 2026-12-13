@@ -16,6 +16,7 @@ use crate::atlassian::adf_patch::{
 };
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::api::{AtlassianApi, ContentItem, ContentMetadata};
+use crate::atlassian::attachment_refs::AttachmentRefs;
 use crate::atlassian::comment_body::check_comment_body;
 use crate::atlassian::confluence_links::{body_warnings, LinkWrite};
 use crate::atlassian::confluence_media::{
@@ -460,7 +461,10 @@ pub async fn plan_patch(
     );
     let next_version = next_version.filter(|_| !unchanged);
     let diff = jfm_diff(&before, &patched.doc)?;
-    let body = ValidatedAdfDocument::try_new(patched.doc)?;
+    // A reference the body holds already, such as in a section the edit does
+    // not touch, is written back.
+    let stored = AttachmentRefs::of_doc(&before);
+    let body = ValidatedAdfDocument::try_new_over(patched.doc, None, &stored)?;
     // The whole body is checked, as new content may land in a quote or panel.
     if matches!(current.metadata, ContentMetadata::Jira { .. }) && !unchanged {
         match &jira_target {

@@ -15,6 +15,7 @@ pub mod adf_patch;
 pub mod adf_schema;
 pub mod adf_validated;
 pub mod api;
+pub mod attachment_refs;
 pub mod attrs;
 pub mod auth;
 pub(crate) mod blog_date;

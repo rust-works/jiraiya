@@ -30,6 +30,7 @@ use super::dry_run::dry_run_request_yaml;
 use super::error::tool_error;
 use super::server::JiraiyaServer;
 use super::truncate::{build_record_result, build_truncated_result};
+use crate::atlassian::attachment_refs::AttachmentRefs;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_bulk::{
     check_move_parent, delete_request_body, derive_edit_actions, describe_delete, describe_keys,
@@ -603,6 +604,9 @@ pub(crate) async fn bulk_edit_yaml(
             ),
             (Some(edits), true) => {
                 check_documents(edits).context("The `edits` cannot be sent")?;
+                AttachmentRefs::of_value(edits)
+                    .check(&AttachmentRefs::default())
+                    .context("The `edits` cannot be sent")?;
                 let actions = match explicit_actions {
                     Some(actions) => actions.clone(),
                     None => derive_edit_actions(edits)?,
@@ -1762,6 +1766,32 @@ mod tests {
             let message = format!("{err:#}");
             assert!(
                 message.starts_with("The `edits` cannot be sent: Jira refuses"),
+                "{message}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bulk_edit_refuses_edits_holding_an_attachment_image() {
+        // Nothing listens there: a request would fail with another error.
+        let client = mock_client("http://127.0.0.1:1");
+        let mut params = field_edit_params(&[], &[]);
+        params.edits = Some(serde_json::json!({"richTextFields": [{
+            "fieldId": "environment",
+            "richText": {"adfValue": {"version": 1, "type": "doc", "content": [
+                {"type": "mediaSingle", "content": [
+                    {"type": "media", "attrs": {"type": "external", "url": "attachment:a.png"}}
+                ]}
+            ]}}
+        }]}));
+        for dry_run in [true, false] {
+            params.dry_run = dry_run;
+            let err = bulk_edit_yaml(&client, &params, Wait::default())
+                .await
+                .unwrap_err();
+            let message = format!("{err:#}");
+            assert!(
+                message.starts_with("The `edits` cannot be sent: Refused to send"),
                 "{message}"
             );
         }
