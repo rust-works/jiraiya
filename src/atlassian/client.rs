@@ -561,7 +561,7 @@ pub struct AtlassianClient {
     /// The deployment the credentials are for: Basic is Cloud and Bearer is
     /// Server or Data Center, and an OAuth login is Cloud, so Basic.
     auth_mode: AuthMode,
-    /// Whether issue and comment edits ask Jira not to email people
+    /// Whether issue and comment edits ask Jira not to email watchers
     /// ([`Self::with_edit_notifications`]).
     suppress_edit_notifications: bool,
     /// Who the credentials are, never the secret: the email for Basic auth,
@@ -16225,7 +16225,7 @@ impl AtlassianClient {
 
     /// The same client, whose edits of an issue
     /// ([`Self::update_issue_with_custom_fields`]) and of a comment
-    /// ([`Self::update_comment`]) ask Jira not to email people about them
+    /// ([`Self::update_comment`]) ask Jira not to email watchers about them
     /// (`notifyUsers=false`) when `notify_users` is `false`. No other request
     /// is affected.
     ///

@@ -3100,7 +3100,8 @@ pub(crate) mod image_upload {
             .await;
     }
 
-    /// The requests `server` received that change the site, as `METHOD path`.
+    /// The requests `server` received that change the site, as `METHOD path`,
+    /// with `?query` after one that has a query.
     pub(crate) async fn writes(server: &MockServer) -> Vec<String> {
         server
             .received_requests()
@@ -3108,7 +3109,10 @@ pub(crate) mod image_upload {
             .unwrap()
             .iter()
             .filter(|r| r.method != wiremock::http::Method::GET)
-            .map(|r| format!("{} {}", r.method, r.url.path()))
+            .map(|r| match r.url.query() {
+                Some(query) => format!("{} {}?{query}", r.method, r.url.path()),
+                None => format!("{} {}", r.method, r.url.path()),
+            })
             .collect()
     }
 

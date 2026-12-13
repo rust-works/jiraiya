@@ -632,7 +632,7 @@ async fn binary_asks_for_no_notification_only_with_no_notify() {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     const ACCOUNT: &str = "123456:00000000-0000-0000-0000-000000000001";
-    const LINE: &str = "Notification: Jira will be asked not to email anyone (--no-notify)";
+    const LINE: &str = "Notification: Jira will be asked not to email watchers (--no-notify)";
 
     let server = MockServer::start().await;
     Mock::given(method("GET"))
@@ -667,6 +667,23 @@ async fn binary_asks_for_no_notification_only_with_no_notify() {
         "---\ntype: jira\ninstance: ''\nkey: PROJ-1\nsummary: Newer\n---\n\nBody\n",
     )
     .unwrap();
+    let unchanged = dir.path().join("unchanged.md");
+    fs::write(
+        &unchanged,
+        "---\ntype: jira\ninstance: ''\nkey: PROJ-1\nsummary: Old summary\n---\n",
+    )
+    .unwrap();
+    let empty = dir.path().join("empty.json");
+    fs::write(&empty, r#"{"version":1,"type":"doc","content":[]}"#).unwrap();
+    let unchanged = ["jira", "write", "PROJ-1", unchanged.to_str().unwrap()];
+    let empty = [
+        "jira",
+        "write",
+        "PROJ-1",
+        empty.to_str().unwrap(),
+        "--format",
+        "adf",
+    ];
     let run = |args: &[&str], stdin: &str| {
         let mut child = jiraiya_unlogged()
             .args(args)
@@ -740,12 +757,29 @@ async fn binary_asks_for_no_notification_only_with_no_notify() {
         assert_eq!(shown.contains(LINE), asked, "{shown}");
         assert_eq!(puts().await.len(), before);
 
+        // Nor does a dry run that would send nothing say anything of it: the
+        // issue's description is as empty as the document's.
+        let shown = run(&[&unchanged[..], flags, &["--dry-run"]].concat(), "");
+        assert!(!shown.contains(LINE), "{shown}");
+        let shown = run(&[&empty[..], flags, &["--dry-run"]].concat(), "");
+        assert!(!shown.contains(LINE), "{shown}");
+
         run(&[&write[..], flags, &["--force"]].concat(), "");
         run(&[&comment[..], flags].concat(), "");
         run(&with(&edit), "e\na\n");
 
         let query = asked.then(|| "notifyUsers=false".to_string());
         assert_eq!(puts().await[before..], vec![query; 3], "{flags:?}");
+    }
+
+    // No request but an edit carried it.
+    for request in server.received_requests().await.unwrap() {
+        let carried = request.url.as_str().contains("notifyUsers");
+        assert!(
+            !carried || request.method.as_str() == "PUT",
+            "{}",
+            request.url
+        );
     }
 }
 

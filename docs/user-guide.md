@@ -764,8 +764,9 @@ jiraiya jira comment edit PROJ-123 10010 revised.md --no-notify
 ```
 
 `--no-notify` (MCP: `notify_users: false` on `jira_write`, `jira_edit` and
-`jira_comment_edit`) asks Jira not to email people about the edit, by sending
-`notifyUsers=false`. It is a request that Jira does not have to honour:
+`jira_comment_edit`) asks Jira not to email the issue's watchers about the
+edit, by sending `notifyUsers=false`. It is a request that Jira does not have to
+honour, and holding the permissions below has not been shown to guarantee it:
 
 - For an issue edit, Atlassian documents that suppressing the email needs the
   Administer Jira or Administer Projects permission, and that without it the
@@ -783,9 +784,14 @@ email was withheld has not been checked. To see which permissions you hold:
 jiraiya jira permissions --project PROJ --permission ADMINISTER,ADMINISTER_PROJECTS
 ```
 
-The confirmation and `--dry-run` of `jira write` say when the flag is set. It
-covers the edit alone: images that `--upload-images` attaches are added by
-requests of their own. What it does to the notification of a mention in the
+The confirmation and `--dry-run` of `jira write` say when the flag is set.
+
+It covers the edit alone. Images that `--upload-images` (MCP: `upload_images`)
+attaches are added by requests of their own, which do not carry it and which
+Jira may email watchers about. They are attached before the edit, and stay if
+you then answer no. To withhold what you can, attach nothing with the edit.
+
+What it does to the notification of a mention in the
 text, or to automation rules, has not been checked. `jira patch` and `jira
 comment patch` do not take it.
 

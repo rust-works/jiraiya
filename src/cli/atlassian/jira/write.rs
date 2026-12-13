@@ -27,7 +27,7 @@ use crate::cli::atlassian::helpers::{
     apply_prompt, ask_on_terminal, confirm_uploads, create_client, embed_input_images,
     prepare_write, print_jira_document_dry_run, print_jira_fields_dry_run,
     print_jira_offline_dry_run, read_input, run_write_jira_document_asking,
-    run_write_jira_with_resolved_fields, FieldPreview, NO_NOTIFY_HELP, NO_NOTIFY_LINE,
+    run_write_jira_with_resolved_fields, FieldPreview, NO_NOTIFY_LINE, NO_NOTIFY_UPLOAD_HELP,
     UPLOAD_IMAGES_HELP,
 };
 use crate::cli::atlassian::pasted_url;
@@ -118,7 +118,7 @@ pub struct WriteCommand {
     #[arg(long, help = UPLOAD_IMAGES_HELP)]
     pub upload_images: bool,
 
-    #[arg(long, help = NO_NOTIFY_HELP)]
+    #[arg(long, help = NO_NOTIFY_UPLOAD_HELP)]
     pub no_notify: bool,
 }
 
@@ -231,9 +231,12 @@ impl WriteCommand {
         };
 
         if self.dry_run {
-            self.dry_run_without_document(body_adf.as_ref(), &scalars, make_client)
-                .await?;
-            self.print_no_notify_preview();
+            if self
+                .dry_run_without_document(body_adf.as_ref(), &scalars, make_client)
+                .await?
+            {
+                self.print_no_notify_preview();
+            }
             return Ok(());
         }
 
@@ -264,13 +267,14 @@ impl WriteCommand {
     /// Shows a write that carries no document. A body is compared with the
     /// issue's description, and `--set-field` values are resolved against its
     /// edit screen, as the write would do both; without either nothing is
-    /// read, and only the site of a pasted URL is checked.
+    /// read, and only the site of a pasted URL is checked. Returns whether the
+    /// write may send anything.
     async fn dry_run_without_document<F>(
         &self,
         body_adf: Option<&AdfDocument>,
         scalars: &Scalars,
         make_client: F,
-    ) -> Result<()>
+    ) -> Result<bool>
     where
         F: FnOnce() -> Result<AtlassianClient>,
     {
@@ -296,7 +300,11 @@ impl WriteCommand {
                     sections: &[],
                 },
             },
-        )
+        )?;
+        let sends_body = body_adf.is_some() && compared.is_none_or(DescriptionEffect::sends);
+        // Fields that could not be checked are taken to be sent.
+        let sends_fields = fields.as_ref().is_none_or(|fields| !fields.is_empty());
+        Ok(sends_body || sends_fields || self.assignee.is_some() || self.reporter.is_some())
     }
 
     /// What the write would do with the raw body `adf`, or `None` when the
@@ -493,7 +501,10 @@ impl WriteCommand {
         if self.dry_run {
             check_new_parent(&client, &current.key, &plan.fields).await?;
             print_jira_document_dry_run(&self.key, &plan, &adf, &document.body)?;
-            self.print_no_notify_preview();
+            // Of a write that would send nothing, there is nothing to ask.
+            if plan.description.sends() || !plan.fields.is_empty() {
+                self.print_no_notify_preview();
+            }
             return Ok(());
         }
 
@@ -2892,6 +2903,35 @@ mod tests {
             assert!(!written.asked_to_upload);
             assert!(written.notes.is_empty(), "{:?}", written.notes);
         }
+    }
+
+    #[tokio::test]
+    async fn no_notify_is_asked_of_the_edit_and_not_of_the_upload() {
+        let server = image_upload::jira().await;
+        let (_dir, file) = body_file(&format!("{FRONTMATTER}![s](shot.png)\n"));
+        let _env = crate::test_support::atlassian_env::AtlassianEnvGuard::new(
+            &server.uri(),
+            "u@t.com",
+            "tok",
+        );
+        let command = [
+            "write",
+            "PROJ-1",
+            &file,
+            "--upload-images",
+            "--no-notify",
+            "--force",
+        ];
+        Box::pin(WriteCommand::try_parse_from(command).unwrap().execute())
+            .await
+            .unwrap();
+        assert_eq!(
+            writes(&server).await,
+            [
+                "POST /rest/api/3/issue/PROJ-1/attachments",
+                "PUT /rest/api/3/issue/PROJ-1?notifyUsers=false",
+            ]
+        );
     }
 
     #[tokio::test]
