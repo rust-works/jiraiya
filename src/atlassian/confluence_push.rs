@@ -3919,6 +3919,54 @@ mod tests {
         assert!(err.starts_with("Push cancelled."), "{err}");
     }
 
+    /// The walk relies on this for a link swapped in while it runs, which
+    /// `symlink_metadata` did not see.
+    #[test]
+    fn a_path_that_resolves_outside_the_pushed_directory_is_refused() {
+        let dir = TempDir::new().unwrap();
+        write_file_in(dir.path(), "pushed/a.md", "a");
+        write_file_in(dir.path(), "outside.md", "SECRET");
+        let pushed = dir.path().join("pushed");
+        let root = fs::canonicalize(&pushed).unwrap();
+
+        assert!(resolve_inside(&pushed.join("a.md"), &pushed, &root).is_ok());
+        let err = resolve_inside(&dir.path().join("outside.md"), &pushed, &root)
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains("resolves outside"), "{err}");
+    }
+
+    #[test]
+    fn manifest_errors_name_what_could_not_be_done() {
+        let dir = TempDir::new().unwrap();
+        let none = dir.path().join("none");
+        let err = write_manifest(&none, &BTreeMap::new()).unwrap_err();
+        assert!(err.to_string().contains("Failed to write"), "{err:#}");
+
+        // A file where a directory is expected is not a missing one, on Unix.
+        #[cfg(unix)]
+        {
+            write_file_in(dir.path(), "file", "");
+            let err = read_manifest(&dir.path().join("file/below")).unwrap_err();
+            assert!(err.to_string().contains("Failed to resolve"), "{err:#}");
+        }
+    }
+
+    #[test]
+    fn a_push_that_wrote_nothing_stops_with_its_own_error() {
+        let nowhere = Path::new("nowhere");
+        let error = stop_push(
+            anyhow::anyhow!("creating a.md"),
+            nowhere,
+            &BTreeMap::new(),
+            false,
+            &[],
+            &[],
+        );
+        assert_eq!(format!("{error:#}"), "creating a.md");
+    }
+
     // ── Which files a page may name as an image ─────────────────────────────
 
     /// Plans the push of a page naming `img/x.png`, changes the files with
