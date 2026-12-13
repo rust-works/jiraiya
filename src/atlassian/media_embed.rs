@@ -24,6 +24,7 @@
 //! comment. Both decide which local files a document may name with
 //! `resolve_image_file`.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Component, Path, PathBuf};
@@ -1137,7 +1138,8 @@ async fn upload_local_images<S: AttachmentStore>(
 fn local_image(raw: &str, base_dir: Option<&Path>) -> Result<LocalImage> {
     const BODY_DIR: &str = "the body file's directory";
     let Some(base) = base_dir else {
-        check_relative_image_path(raw, BODY_DIR, BODY_DIR)?;
+        // Nothing to look up: this only refuses a rooted path, encoded or not.
+        check_relative_image_path(&image_path_meant(raw, |_| false), BODY_DIR, BODY_DIR)?;
         bail!(
             "Cannot resolve the relative image path `{raw}`: give the body as a file \
              (`body_path`/`content_path`, or a file argument) so it resolves against the \
@@ -1206,7 +1208,55 @@ fn check_relative_image_path(raw: &str, base_name: &str, root_name: &str) -> Res
     Ok(())
 }
 
-/// The file the image path `raw` names, if it may be uploaded.
+/// Decodes the `%XX` escapes of `input`. `None` when it holds no `%`, has one
+/// followed by two characters that are not hex digits, or does not decode to
+/// UTF-8.
+pub(crate) fn percent_decode(input: &str) -> Option<String> {
+    if !input.contains('%') {
+        return None;
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// The path an image target means: the one written, unless only its
+/// percent-decoded form names a file. Editors often write a space as `%20`.
+///
+/// `names_a_file` looks a path up. It is never given a rooted path, since on
+/// Windows looking a share up reaches another machine, nor a name without an
+/// image extension. A path that decodes to a rooted one is returned decoded,
+/// for the caller to refuse.
+fn image_path_meant(written: &str, mut names_a_file: impl FnMut(&str) -> bool) -> Cow<'_, str> {
+    let Some(decoded) = percent_decode(written) else {
+        return Cow::Borrowed(written);
+    };
+    let mut exists = |path: &str| {
+        !is_rooted(Path::new(path)) && has_image_extension(Path::new(path)) && names_a_file(path)
+    };
+    if !exists(written) && (is_rooted(Path::new(&decoded)) || exists(&decoded)) {
+        Cow::Owned(decoded)
+    } else {
+        Cow::Borrowed(written)
+    }
+}
+
+/// The file the image path `written` names, if it may be uploaded.
+///
+/// A percent-encoded path is decoded first, unless the path as written names a
+/// file, so every rule below applies to what the path decodes to.
 ///
 /// The path comes from a document, which may be text someone else wrote (an
 /// issue read back, a pasted template, a downloaded page), so only an image
@@ -1217,12 +1267,15 @@ fn check_relative_image_path(raw: &str, base_name: &str, root_name: &str) -> Res
 /// The extension is a check of the name, not of the content.
 ///
 /// Every command that uploads a file because a document names it must take the
-/// path through here.
+/// path, as the document has it, through here.
 ///
 /// # Errors
 ///
 /// For a path that breaks one of the rules, or names no readable file.
-pub(crate) fn resolve_image_file(raw: &str, dir: &ImageDir<'_>) -> Result<ImageFile> {
+pub(crate) fn resolve_image_file(written: &str, dir: &ImageDir<'_>) -> Result<ImageFile> {
+    let raw = &*image_path_meant(written, |path| {
+        std::fs::symlink_metadata(dir.base.join(path)).is_ok()
+    });
     let raw_path = Path::new(raw);
     check_relative_image_path(raw, dir.base_name, dir.root_name)?;
     let not_an_image = || {
@@ -2109,6 +2162,166 @@ mod tests {
             "{err}"
         );
         assert!(!err.contains(r"\\?\"), "{err}");
+    }
+
+    // ── Percent-encoded image paths (issue #916) ────────────────────
+
+    /// What a dry run of `body`, with local images from `base`, would upload.
+    async fn would_upload(base: &Path, body: &str) -> String {
+        let server = MockServer::start().await;
+        mount_attachments(&server, serde_json::json!([])).await;
+        refuse_uploads(&server).await;
+        let client = client(&server);
+        let outcome = embed_images(
+            &JiraAttachmentStore::new(&client, "PROJ-1"),
+            body,
+            with_upload(base, true),
+        )
+        .await
+        .unwrap();
+        outcome.warnings.join("\n")
+    }
+
+    #[tokio::test]
+    async fn embed_images_uploads_a_percent_encoded_path_to_jira() {
+        let server = MockServer::start().await;
+        mount_attachments(&server, serde_json::json!([])).await;
+        mount_upload_of_x(&server).await;
+        mount_media_redirect(&server, "300", MEDIA_ID).await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("my img")).unwrap();
+        std::fs::write(dir.path().join("my img/my shot.png"), b"png").unwrap();
+        let client = client(&server);
+        let outcome = embed_images(
+            &JiraAttachmentStore::new(&client, "PROJ-1"),
+            "![s](my%20img/my%20shot.png) ![s](<my img/my shot.png>)\n",
+            with_upload(dir.path(), false),
+        )
+        .await
+        .unwrap();
+        // One file, so one upload, under its decoded name.
+        assert_eq!(outcome.markdown.matches(MEDIA_ID).count(), 2);
+        assert_eq!(uploaded_names(&server).await, ["my shot.png"]);
+    }
+
+    #[tokio::test]
+    async fn embed_images_uploads_a_percent_encoded_path_to_confluence() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/12345/attachments"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"results": []})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/wiki/rest/api/content/12345/child/attachment"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": [{
+                    "id": "att2",
+                    "title": "my shot.png",
+                    "extensions": {"mediaType": "image/png", "fileSize": 3, "fileId": "f-2"},
+                    "container": {"id": "12345"}
+                }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("my shot.png"), b"png").unwrap();
+        let api = confluence_api(&server);
+        let outcome = embed_images(
+            &ConfluenceAttachmentStore::new(&api, "12345"),
+            "![s](my%20shot.png)\n",
+            with_upload(dir.path(), false),
+        )
+        .await
+        .unwrap();
+        assert!(outcome.markdown.contains("id=f-2"), "{}", outcome.markdown);
+        assert_eq!(uploaded_names(&server).await, ["my shot.png"]);
+    }
+
+    /// The file names of the multipart uploads `server` was sent.
+    async fn uploaded_names(server: &MockServer) -> Vec<String> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method == wiremock::http::Method::POST)
+            .flat_map(|r| {
+                String::from_utf8_lossy(&r.body)
+                    .split("filename=\"")
+                    .skip(1)
+                    .filter_map(|rest| rest.split_once('"').map(|(name, _)| name.to_string()))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn embed_images_takes_a_file_literally_named_with_an_escape() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("my%20shot.png"), b"png").unwrap();
+        for decoded_too in [false, true] {
+            if decoded_too {
+                std::fs::write(dir.path().join("my shot.png"), b"png").unwrap();
+            }
+            let uploads = would_upload(dir.path(), "![s](my%20shot.png)\n").await;
+            assert!(uploads.contains("my%20shot.png"), "{uploads}");
+        }
+    }
+
+    #[tokio::test]
+    async fn embed_images_applies_every_rule_to_a_decoded_path() {
+        const OUTSIDE: &str = "resolves outside the body file's directory";
+        const ABSOLUTE: &str = "Refusing the absolute image path";
+        const EXTENSION: &str = "must have one of the extensions";
+        let dir = tempfile::tempdir().unwrap();
+        let body_dir = dir.path().join("body");
+        std::fs::create_dir(&body_dir).unwrap();
+        std::fs::write(dir.path().join("outside.png"), b"png").unwrap();
+        for name in [".env", "my notes.txt", "credentials"] {
+            std::fs::write(body_dir.join(name), b"secret").unwrap();
+        }
+        let inside = body_dir.join("x.png");
+        std::fs::write(&inside, b"png").unwrap();
+        let absolute = inside.display().to_string().replace(['/', '\\'], "%2F");
+        for (target, refusal) in [
+            ("..%2Foutside.png", OUTSIDE),
+            ("%2E%2E/outside.png", OUTSIDE),
+            ("%2E%2E%2Foutside%2Epng", OUTSIDE),
+            (absolute.as_str(), ABSOLUTE),
+            ("%2Fnowhere%2Fpic.png", ABSOLUTE),
+            ("%2F%2Fhost.invalid%2Fshare%2Fpic.png", ABSOLUTE),
+            ("%2Eenv", EXTENSION),
+            ("my%20notes.txt", EXTENSION),
+            ("x.png%2F..%2Fcredentials", EXTENSION),
+        ] {
+            let err = refused_upload(&body_dir, &format!("![x]({target})\n")).await;
+            assert!(err.contains(refusal), "{target}: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn embed_images_refuses_an_encoded_absolute_path_without_a_body_file() {
+        let server = MockServer::start().await;
+        mount_attachments(&server, serde_json::json!([])).await;
+        let client = client(&server);
+        let err = embed_images(
+            &JiraAttachmentStore::new(&client, "PROJ-1"),
+            "![x](%2Fnowhere%2Fpic.png)\n",
+            EmbedOptions {
+                upload_images: true,
+                ..EmbedOptions::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("Refusing the absolute image path"),
+            "{err:#}"
+        );
     }
 
     #[tokio::test]
