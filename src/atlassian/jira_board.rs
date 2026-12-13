@@ -315,11 +315,16 @@ impl AtlassianClient {
     pub async fn create_board(&self, new: &NewBoard) -> Result<AgileBoardSummary> {
         let (_, body) = new.request_body()?;
         let name = &new.name;
+        // One shell word, and not taken for a flag when it starts with `-`.
+        let word = format!("'{}'", name.replace('\'', "'\\''"));
+        let flag = if name.starts_with('-') { "=" } else { " " };
         let create = Create::new(
             format!("A board named {name:?} may have been created"),
-            "with `jira board list --limit 0` for one of that name (MCP: `jira_board_list` with \
-             `name` set to it and `limit: 0`): Jira allows two boards of one name, so creating \
-             again would make a second",
+            format!(
+                "with `jira board list --name{flag}{word} --limit 0` (MCP: `jira_board_list` \
+                 with `name` set to it and `limit: 0`): Jira allows two boards of one name, so \
+                 creating again would make a second"
+            ),
         );
         let url = format!("{}/rest/agile/1.0/board", self.instance_url());
         let response = self.post_create(&url, &body, &create).await?;
@@ -693,6 +698,113 @@ mod tests {
             "{err}"
         );
         assert!(err.contains("two boards of one name"), "{err}");
+    }
+
+    /// Mocks a `verb` of `at` that is received, and whose connection is then
+    /// dropped with no response. It must be sent once.
+    async fn drop_connection(server: &MockServer, verb: &str, at: &str) {
+        Mock::given(method(verb))
+            .and(path(at))
+            .respond_with_err(|_: &wiremock::Request| {
+                std::io::Error::from(std::io::ErrorKind::ConnectionReset)
+            })
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn create_with_a_dropped_connection_says_how_to_look_for_the_board() {
+        for (name, flag) in [("Team's board", r" 'Team'\''s board'"), ("-x", "='-x'")] {
+            let server = MockServer::start().await;
+            drop_connection(&server, "POST", "/rest/agile/1.0/board").await;
+            let new = NewBoard {
+                name: name.to_string(),
+                ..new_board()
+            };
+            let err = client(&server)
+                .create_board(&new)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("no response came back"), "{err}");
+            let command = format!("jira board list --name{flag} --limit 0");
+            assert!(err.contains(&format!("`{command}`")), "{err}");
+            let mut argv = vec!["jiraiya".to_string()];
+            argv.extend(shlex::split(&command).unwrap());
+            <crate::cli::Cli as clap::Parser>::try_parse_from(&argv).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn create_with_an_unreadable_success_says_the_board_may_exist() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/agile/1.0/board"))
+            .respond_with(ResponseTemplate::new(201).set_body_string("not json"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let err = client(&server)
+            .create_board(&new_board())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with("A board named \"Team\" may have been created"),
+            "{err}"
+        );
+        assert!(err.contains("could not be read"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn delete_with_a_dropped_connection_says_the_board_may_be_gone() {
+        let server = MockServer::start().await;
+        drop_connection(&server, "DELETE", "/rest/agile/1.0/board/7").await;
+        let err = client(&server)
+            .delete_board(7)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with("Board 7 may have been deleted: the request was sent"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_counts_the_name_in_utf16_code_units() {
+        let server = MockServer::start().await;
+        get(
+            &server,
+            "/rest/api/3/filter/10040",
+            200,
+            filter_body("10040"),
+        )
+        .await;
+        get(
+            &server,
+            "/rest/agile/1.0/board",
+            200,
+            boards_body(json!([])),
+        )
+        .await;
+        let client = client(&server);
+        let named = |name: String| NewBoard {
+            name,
+            location: None,
+            ..new_board()
+        };
+        // 255 units in 128 characters, then 256 units in 128 characters.
+        let fits = format!("x{}", "\u{1F600}".repeat(127));
+        client.plan_board_create(&named(fits)).await.unwrap();
+        let too_long = "\u{1F600}".repeat(128);
+        let err = client
+            .plan_board_create(&named(too_long))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("256 characters long"), "{err}");
     }
 
     #[tokio::test]

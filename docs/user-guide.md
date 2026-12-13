@@ -205,7 +205,7 @@ address a browser shows for it, so a link can be pasted as it is:
 | Blog post ID                 | `https://example.atlassian.net/wiki/spaces/SPACE/blog/2026/01/31/123456/Title`; `.../blog/edit-v2/123456`; `viewpage.action?pageId=123456`                                                                                |
 | Page, folder or blog post ID | a tiny link, `https://example.atlassian.net/wiki/x/AbCd` (`/x/AbCd` on Server/Data Center)                                                                                                                                |
 | Space key                    | `https://example.atlassian.net/wiki/spaces/SPACE`, or any page or blog post URL in it; `/display/SPACE/...`; `?spaceKey=SPACE`                                                                                            |
-| Board ID                     | `https://example.atlassian.net/jira/software/projects/PROJ/boards/42` (and its `/backlog` and other views); `RapidBoard.jspa?rapidView=42`                                                                                |
+| Board ID                     | `https://example.atlassian.net/jira/software/projects/PROJ/boards/42` (and its `/backlog` and other views, except to `board delete`); `RapidBoard.jspa?rapidView=42`                                                      |
 | Sprint ID                    | a board or sprint report URL with `?sprint=17`                                                                                                                                                                            |
 | Filter ID                    | `https://example.atlassian.net/issues/?filter=10000`, or any URL with `?filter=`; `?filterId=` or `?requestId=` on a `.jspa` URL                                                                                          |
 | Project key                  | `https://example.atlassian.net/jira/software/projects/PROJ`, or any board, queue or settings page under it; `/projects/PROJ`; `/browse/PROJ`; `/plugins/servlet/project-config/PROJ`; `?projectKey=PROJ` on a `.jspa` URL |
@@ -2116,8 +2116,14 @@ settings go with it. Its filter and issues are kept, **and so are the sprints
 created on it**, in whatever state they were in: they still name the deleted
 board as their origin, a board whose filter covers their issues goes on listing
 them, and an empty one can then be reached only by its ID. The prompt and
-`--dry-run` name them, so close or delete the ones that should not outlive the
-board first. Jira does not delete the board of a team-managed project.
+`--dry-run` name them. To have one not outlive the board, delete it first
+(`jira sprint delete`, which moves its open issues to the backlog); closing a
+sprint keeps it. Jira does not delete the board of a team-managed project.
+
+`board delete` takes the board's ID or its own URL (`.../boards/42`, or
+`RapidBoard.jspa?rapidView=42`). A URL of something on the board, such as its
+backlog, a report, its settings or one with `?selectedIssue=`, is refused, as is
+a `/wiki/` URL.
 
 `sprint add` moves the issues into the sprint, out of any other active or
 future sprint. Like the backlog commands below, it sends at most 50 issues per

@@ -45,6 +45,9 @@ pub enum RefKind {
     Space,
     /// A Jira board ID.
     Board,
+    /// A Jira board ID, for a command that deletes the board: only the
+    /// board's own URL names it, not one of something inside it.
+    OwnBoard,
     /// A Jira sprint ID.
     Sprint,
     /// A Jira saved filter ID.
@@ -67,7 +70,7 @@ impl RefKind {
             Self::BlogPost => "blog post ID",
             Self::Content => "page or blog post ID",
             Self::Space => "space key",
-            Self::Board => "board ID",
+            Self::Board | Self::OwnBoard => "board ID",
             Self::Sprint => "sprint ID",
             Self::Filter => "filter ID",
             Self::Dashboard => "dashboard ID",
@@ -96,6 +99,10 @@ impl RefKind {
             }
             Self::Space => "https://<site>/wiki/spaces/SPACE, or any page URL in the space",
             Self::Board => "https://<site>/jira/software/projects/PROJ/boards/42, or ?rapidView=42",
+            Self::OwnBoard => {
+                "https://<site>/jira/software/projects/PROJ/boards/42 or \
+                 https://<site>/secure/RapidBoard.jspa?rapidView=42"
+            }
             Self::Sprint => "a board or sprint report URL with ?sprint=17",
             Self::Filter => "https://<site>/issues/?filter=10000",
             Self::Dashboard => {
@@ -158,6 +165,7 @@ pub fn resolve(kind: RefKind, input: &str) -> Result<Resolved> {
         RefKind::Content => content_id(&url, true, true),
         RefKind::Space => space_key(&url),
         RefKind::Board => board_id(&url),
+        RefKind::OwnBoard => own_board_id(&url),
         RefKind::Sprint => sprint_id(&url),
         RefKind::Filter => filter_id(&url),
         RefKind::Dashboard => dashboard_id(&url),
@@ -411,6 +419,37 @@ fn board_id(url: &Url) -> Result<String, Unfound> {
         .or_else(|| query(url, "rapidView"))
         .filter(|id| is_number(id))
         .ok_or(Unfound::NONE)
+}
+
+/// The board ID in the URL of a board itself: one that [`board_id`] reads,
+/// whose path ends at `/boards/<id>` with no query, or a
+/// `RapidBoard.jspa?rapidView=<id>` with nothing but the project's key beside
+/// it; neither with a fragment.
+///
+/// A URL of an issue, a report, the backlog or the settings of a board is
+/// refused, as is a Confluence URL, so that pasting one does not delete the
+/// board.
+fn own_board_id(url: &Url) -> Result<String, Unfound> {
+    let id = board_id(url)?;
+    let segments = segments(url);
+    let path: Vec<&str> = segments.iter().map(String::as_str).collect();
+    let confluence = path
+        .iter()
+        .any(|s| matches!(*s, "wiki" | "spaces" | "display"));
+    let ends_at_it = match path.as_slice() {
+        [.., "boards", last] => *last == id && url.query().is_none(),
+        [.., "secure", "RapidBoard.jspa"] => url
+            .query_pairs()
+            .all(|(name, _)| name == "rapidView" || name == "projectKey"),
+        _ => false,
+    };
+    if ends_at_it && !confluence && url.fragment().is_none() {
+        Ok(id)
+    } else {
+        Err(Unfound(Some(
+            "it is not the board's own URL, and only that deletes a board",
+        )))
+    }
 }
 
 /// The sprint ID in a Jira URL: `?sprint=<id>`, or `?sprints=<id>` naming
@@ -705,6 +744,7 @@ mod tests {
             RefKind::Content,
             RefKind::Space,
             RefKind::Board,
+            RefKind::OwnBoard,
             RefKind::Sprint,
             RefKind::Filter,
             RefKind::Project,
@@ -912,6 +952,46 @@ mod tests {
             "https://confluence.example.com/spaces/viewspace.action",
         );
         assert!(message.contains("names no space key"), "{message}");
+    }
+
+    #[test]
+    fn a_url_of_the_board_itself_names_it() {
+        for url in [
+            "https://example.atlassian.net/jira/software/projects/PROJ/boards/42",
+            "https://example.atlassian.net/jira/software/c/projects/PROJ/boards/42/",
+            "https://example.atlassian.net/jira/people/abc/boards/42",
+            "https://example.atlassian.net/secure/RapidBoard.jspa?rapidView=42",
+            "https://jira.example.com/jira/secure/RapidBoard.jspa?rapidView=42&projectKey=PROJ",
+        ] {
+            assert_eq!(value(RefKind::OwnBoard, url), "42", "{url}");
+        }
+    }
+
+    #[test]
+    fn a_url_of_something_on_a_board_does_not_name_it_for_a_delete() {
+        const SITE: &str = "https://example.atlassian.net";
+        for path in [
+            "/jira/software/projects/PROJ/boards/42?selectedIssue=PROJ-1",
+            "/jira/software/projects/PROJ/boards/42/backlog",
+            "/jira/software/c/projects/PROJ/boards/42/reports/burndown",
+            "/jira/software/c/projects/PROJ/boards/42/settings",
+            "/jira/software/projects/PROJ/boards/42#settings",
+            "/secure/RapidBoard.jspa?rapidView=42&selectedIssue=PROJ-1",
+            "/secure/RapidBoard.jspa?rapidView=42&view=reporting",
+            "/secure/RapidView.jspa?rapidView=42&tab=columns",
+            "/wiki/spaces/SPACE/boards/42",
+            "/wiki/secure/RapidBoard.jspa?rapidView=42",
+            "/issues/?jql=a&rapidView=42",
+        ] {
+            let url = format!("{SITE}{path}");
+            let message = error(RefKind::OwnBoard, &url);
+            assert!(
+                message.contains("not the board's own URL"),
+                "{url}: {message}"
+            );
+        }
+        let message = error(RefKind::OwnBoard, &format!("{SITE}/browse/PROJ-1"));
+        assert!(message.contains("names no board ID"), "{message}");
     }
 
     #[test]

@@ -3125,7 +3125,7 @@ Deletes a board, which cannot be undone (mirrors the `jira_board_delete` MCP too
 Usage: delete [OPTIONS] --board-id <BOARD_ID>
 
 Options:
-      --board-id <BOARD_ID>  Board ID. Also takes the board's URL
+      --board-id <BOARD_ID>  Board ID. Also takes the board's own URL, not one of something on it
       --force                Skips the confirmation prompt
       --dry-run              Prints what would be deleted and kept without deleting. Reads the board, and a scrum board's sprints
   -h, --help                 Print help (see more with '--help')

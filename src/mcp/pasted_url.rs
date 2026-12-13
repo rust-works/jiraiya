@@ -101,6 +101,7 @@ pub fn kind_of(tool: &str, param: &str) -> Option<RefKind> {
         return match param {
             "key" | "keys" | "issue" | "issue_keys" | "current_issue_key" | "parent" | "child"
             | "inward" | "outward" | "before" | "after" => Some(RefKind::Issue),
+            "board_id" if tool == "jira_board_delete" => Some(RefKind::OwnBoard),
             "board_id" => Some(RefKind::Board),
             // `move_to` also takes `next` and `backlog`, which are no URLs
             // and so are left as they are.
@@ -160,6 +161,7 @@ fn takes_url(kind: RefKind, list: bool) -> &'static str {
         (RefKind::Content, false) => "Also takes the page's or blog post's URL.",
         (RefKind::Content, true) => "Each may be a page or blog post URL.",
         (RefKind::Board, _) => "Also takes the board's URL.",
+        (RefKind::OwnBoard, _) => "Also takes the board's own URL, not one of something on it.",
         (RefKind::Sprint, _) => "Also takes a URL with `?sprint=`.",
         (RefKind::Filter, _) => "Also takes the filter's URL.",
         (RefKind::Dashboard, _) => "Also takes the dashboard's URL.",
@@ -320,6 +322,8 @@ mod tests {
             ("jira_issue_rank", "before", Some(RefKind::Issue)),
             ("jira_board_add", "after", Some(RefKind::Issue)),
             ("jira_board_issues", "board_id", Some(RefKind::Board)),
+            ("jira_board_delete", "board_id", Some(RefKind::OwnBoard)),
+            ("jira_board_versions", "board_id", Some(RefKind::Board)),
             ("jira_epic_progress", "keys", Some(RefKind::Issue)),
             ("jira_epic_progress", "project", Some(RefKind::Project)),
             ("jira_epic_progress", "board_id", Some(RefKind::Board)),
@@ -401,6 +405,24 @@ mod tests {
         )
         .unwrap();
         assert_eq!(arguments["project"], "NEW");
+    }
+
+    #[test]
+    fn a_board_delete_takes_only_the_url_of_the_board_itself() {
+        let board = "https://example.atlassian.net/jira/software/projects/P/boards/7";
+        let schema = object(json!({"properties": {"board_id": {"type": ["integer", "string"]}}}));
+        for inside in [
+            format!("{board}?selectedIssue=P-1"),
+            "https://example.atlassian.net/wiki/spaces/S/boards/7".to_string(),
+        ] {
+            let mut arguments = object(json!({"board_id": inside, "confirm": true}));
+            let message =
+                resolve_arguments("jira_board_delete", &schema, Some(&mut arguments)).unwrap_err();
+            assert!(message.contains("not the board's own URL"), "{message}");
+        }
+        let mut arguments = object(json!({"board_id": board}));
+        resolve_arguments("jira_board_delete", &schema, Some(&mut arguments)).unwrap();
+        assert_eq!(arguments["board_id"], 7);
     }
 
     /// Parameter names that hold a key or ID on some tool. Each one a Jira or
