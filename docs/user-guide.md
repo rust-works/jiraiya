@@ -5079,10 +5079,13 @@ Both hand-authored folders and `confluence download` directories work:
   the other files there.
 - The `.md` files and `manifest.json` are read the same way, from where `push`
   found them: one that a link stands in the way of by the time it is read ends
-  the push before anything is sent. `push` also does not write `manifest.json`
-  once `DIR` has become a link to somewhere else, or lies below one; what it
-  wrote on Confluence is then not recorded. A link put there in the instant
-  between that check and the write is still followed.
+  the push before anything is sent. A page swapped for a link while the folder
+  is still being walked is not caught if the link leads to another file inside
+  `DIR`; one leading outside is refused. `push` also does not write
+  `manifest.json` once `DIR` has become a link to somewhere else, or lies below
+  one. What it wrote on Confluence is then not recorded, and the error names the
+  pages it created and updated. A link put there in the instant between that
+  check and the write is still followed.
 - `manifest.json` in `DIR` records each page's ID, path (`/`-separated),
   `parent_id`, `space_key`, `version` and attachment SHA-256 digests, preserving
   any `root` entry written by `confluence download`. Re-pushing an unchanged
