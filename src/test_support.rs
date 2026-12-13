@@ -636,6 +636,36 @@ pub(crate) fn expand_in_panel_body(text: &str) -> serde_json::Value {
     body
 }
 
+/// A body of one task list and one decision list: with `""` as the `localId`
+/// of each node, or with none, which Jira refuses (issue #939).
+pub(crate) fn task_and_decision_body(local_ids: bool) -> serde_json::Value {
+    let node = |kind: &str, mut attrs: serde_json::Value, content: serde_json::Value| {
+        if local_ids {
+            attrs["localId"] = serde_json::json!("");
+        }
+        let mut node = serde_json::json!({"type": kind, "content": [content]});
+        if attrs.as_object().is_some_and(|attrs| !attrs.is_empty()) {
+            node["attrs"] = attrs;
+        }
+        node
+    };
+    let text = serde_json::json!({"type": "text", "text": "a"});
+    let task = node(
+        "taskItem",
+        serde_json::json!({"state": "TODO"}),
+        text.clone(),
+    );
+    let decision = node(
+        "decisionItem",
+        serde_json::json!({"state": "DECIDED"}),
+        text,
+    );
+    serde_json::json!({"version": 1, "type": "doc", "content": [
+        node("taskList", serde_json::json!({}), task),
+        node("decisionList", serde_json::json!({}), decision),
+    ]})
+}
+
 /// A body holding one paragraph of `text`.
 pub(crate) fn paragraph_body(text: &str) -> serde_json::Value {
     serde_json::json!({"version": 1, "type": "doc", "content": [

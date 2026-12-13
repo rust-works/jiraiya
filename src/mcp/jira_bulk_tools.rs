@@ -30,7 +30,7 @@ use super::dry_run::dry_run_request_yaml;
 use super::error::tool_error;
 use super::server::JiraiyaServer;
 use super::truncate::{build_record_result, build_truncated_result};
-use crate::atlassian::adf_validated::check_value_schema;
+use crate::atlassian::adf_validated::{check_value_schema, fill_value_local_ids};
 use crate::atlassian::attachment_refs::AttachmentRefs;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_bulk::{
@@ -604,19 +604,21 @@ pub(crate) async fn bulk_edit_yaml(
                  `editedFieldsInput` as `edits`"
             ),
             (Some(edits), true) => {
-                check_documents(edits).context("The `edits` cannot be sent")?;
-                check_value_schema(edits, &[]).context("The `edits` cannot be sent")?;
-                AttachmentRefs::of_value(edits)
+                let mut edits = edits.clone();
+                fill_value_local_ids(&mut edits);
+                check_documents(&edits).context("The `edits` cannot be sent")?;
+                check_value_schema(&edits, &[]).context("The `edits` cannot be sent")?;
+                AttachmentRefs::of_value(&edits)
                     .check(&AttachmentRefs::default())
                     .context("The `edits` cannot be sent")?;
                 let actions = match explicit_actions {
                     Some(actions) => actions.clone(),
-                    None => derive_edit_actions(edits)?,
+                    None => derive_edit_actions(&edits)?,
                 };
                 let keys =
                     resolve_issue_selection(client, &params.keys, params.jql.as_deref()).await?;
-                let removals = check_bulk_ids(client, &keys, edits, &actions).await?;
-                (keys, edits.clone(), actions, removals)
+                let removals = check_bulk_ids(client, &keys, &edits, &actions).await?;
+                (keys, edits, actions, removals)
             }
             (None, false) => {
                 if explicit_actions.is_some() {
@@ -1823,6 +1825,49 @@ mod tests {
                 "{message}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn bulk_edit_gives_a_document_in_the_edits_local_ids() {
+        // Issue rust-works/jiraiya#939.
+        let server = MockServer::start().await;
+        crate::test_support::mount_named_keys(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/bulk/issues/fields"))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({"taskId": "77"})),
+            )
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let mut params = field_edit_params(&[], &[]);
+        params.edits = Some(serde_json::json!({"richTextFields": [{
+            "fieldId": "environment",
+            "richText": {"adfValue": crate::test_support::task_and_decision_body(false)}
+        }]}));
+        let filled = crate::test_support::task_and_decision_body(true);
+        for dry_run in [true, false] {
+            params.dry_run = dry_run;
+            let out = bulk_edit_yaml(&client, &params, Wait::default())
+                .await
+                .unwrap();
+            if dry_run {
+                assert_eq!(out.matches("localId: ''").count(), 4, "{out}");
+            }
+        }
+        let sent: Vec<serde_json::Value> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path() == "/rest/api/3/bulk/issues/fields")
+            .map(|r| r.body_json().unwrap())
+            .collect();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            sent[0]["editedFieldsInput"]["richTextFields"][0]["richText"]["adfValue"],
+            filled
+        );
     }
 
     fn field_edit_params(set: &[(&str, &str)], add: &[(&str, &str)]) -> BulkEditParams {
