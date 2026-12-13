@@ -2998,7 +2998,8 @@ mod tests {
             <p><ac:link><ri:url ri:value=\"attachment:link\"/></ac:link></p>\
             <ac:image ac:width=\"2\"><ri:url ri:value=\"attachment:a&amp;b.png\" /></ac:image>\
             <ac:image/><ri:url ri:value=\"attachment:loose\"/>\
-            <ac:image><ri:url ri:value=\"https://example.com/x.png\"></ri:url></ac:image>";
+            <ac:image><ri:url ri:value=\"https://example.com/x.png\"></ri:url></ac:image>\
+            <p>1 < 2</p>";
         assert_eq!(
             storage_image_urls(storage),
             ["attachment:a&b.png", "https://example.com/x.png"]
