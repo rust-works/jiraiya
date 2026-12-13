@@ -394,6 +394,7 @@ mod tests {
                 force: false,
                 dry_run: false,
                 upload_images: false,
+                no_notify: false,
             }),
             instance: crate::cli::atlassian::InstanceArg::default(),
         };
@@ -405,6 +406,7 @@ mod tests {
         let cmd = JiraCommand {
             command: JiraSubcommands::Edit(edit::EditCommand {
                 key: "PROJ-1".to_string(),
+                no_notify: false,
             }),
             instance: crate::cli::atlassian::InstanceArg::default(),
         };

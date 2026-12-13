@@ -2355,7 +2355,7 @@ impl WorklogAddParams {
 }
 
 /// Jira's default for `notifyUsers`.
-fn default_notify_users() -> bool {
+pub(crate) fn default_notify_users() -> bool {
     true
 }
 

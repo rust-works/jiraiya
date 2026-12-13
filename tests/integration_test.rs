@@ -620,6 +620,135 @@ async fn binary_warns_of_unlinked_media_only_when_it_writes() {
     }
 }
 
+/// `--no-notify` on `jira write`, `jira edit` and `jira comment edit` puts
+/// `notifyUsers=false` on the edit and nothing else, and the prompt and dry
+/// run of a write say what it asks (rust-works/jiraiya#761).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn binary_asks_for_no_notification_only_with_no_notify() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const ACCOUNT: &str = "123456:00000000-0000-0000-0000-000000000001";
+    const LINE: &str = "Notification: Jira will be asked not to email anyone (--no-notify)";
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/rest/api/3/issue/PROJ-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "key": "PROJ-1",
+            "fields": {"summary": "Old summary", "description": null}
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/rest/api/3/issue/PROJ-1"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/rest/api/3/issue/PROJ-1/comment/100"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "100",
+            "author": {"displayName": "Me"},
+            "created": "2026-04-01T10:00:00.000+0000"
+        })))
+        .mount(&server)
+        .await;
+
+    let dir = TempDir::new().unwrap();
+    let body = dir.path().join("comment.md");
+    fs::write(&body, "hello\n").unwrap();
+    let document = dir.path().join("issue.md");
+    fs::write(
+        &document,
+        "---\ntype: jira\ninstance: ''\nkey: PROJ-1\nsummary: Newer\n---\n\nBody\n",
+    )
+    .unwrap();
+    let run = |args: &[&str], stdin: &str| {
+        let mut child = jiraiya_unlogged()
+            .args(args)
+            .env("JIRAIYA_EDITOR", "sed -i.bak s/Old/New/")
+            // Where the editor's file, and `sed`'s copy of it, are made.
+            .env("TMPDIR", dir.path())
+            .env("ATLASSIAN_EMAIL", "user@example.com")
+            .env("ATLASSIAN_API_TOKEN", "token")
+            .env("ATLASSIAN_INSTANCE_URL", server.uri())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("failed to run binary");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(output.status.success(), "{args:?}: {stderr}");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    let puts = || async {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method.as_str() == "PUT")
+            .map(|r| r.url.query().map(String::from))
+            .collect::<Vec<_>>()
+    };
+
+    let write = ["jira", "write", "PROJ-1", "--assignee", ACCOUNT];
+    let comment = [
+        "jira",
+        "comment",
+        "edit",
+        "PROJ-1",
+        "100",
+        body.to_str().unwrap(),
+    ];
+    let edit = ["jira", "edit", "PROJ-1"];
+
+    for flags in [&[][..], &["--no-notify"]] {
+        let asked = !flags.is_empty();
+        let with = |args: &[&'static str]| [args, flags].concat();
+
+        // Neither a dry run nor a declined write sends anything.
+        let before = puts().await.len();
+        let shown = run(&[&write[..], flags, &["--dry-run"]].concat(), "");
+        assert_eq!(shown.contains(LINE), asked, "{shown}");
+        let shown = run(&[&write[..], flags].concat(), "n\n");
+        assert_eq!(shown.contains(LINE), asked, "{shown}");
+        // The same of a document, which is written another way, and of its
+        // dry run with no credentials to read the issue with.
+        let document = ["jira", "write", "PROJ-1", document.to_str().unwrap()];
+        for (more, stdin) in [(&["--dry-run"][..], ""), (&[], "n\n")] {
+            let shown = run(&[&document[..], flags, more].concat(), stdin);
+            assert_eq!(shown.contains(LINE), asked, "{shown}");
+        }
+        let offline = jiraiya_unlogged()
+            .args([&document[..], flags, &["--dry-run"]].concat())
+            .output()
+            .expect("failed to run binary");
+        let shown = String::from_utf8_lossy(&offline.stdout);
+        assert!(offline.status.success(), "{offline:?}");
+        assert_eq!(shown.contains(LINE), asked, "{shown}");
+        assert_eq!(puts().await.len(), before);
+
+        run(&[&write[..], flags, &["--force"]].concat(), "");
+        run(&[&comment[..], flags].concat(), "");
+        run(&with(&edit), "e\na\n");
+
+        let query = asked.then(|| "notifyUsers=false".to_string());
+        assert_eq!(puts().await[before..], vec![query; 3], "{flags:?}");
+    }
+}
+
 /// A write skipped as unchanged omits write-only warnings such as overwriting a
 /// newer version (`--ignore-version`) or applying a mismatched document
 /// (`--allow-mismatch`), while `--allow-unchanged` sends the update and warns

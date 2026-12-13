@@ -425,6 +425,7 @@ pub async fn run_write_jira_with_resolved_fields(
             "{}",
             describe_jira_fields_write(key, title, description, &custom_fields)
         );
+        print_no_notify(client);
         if !confirm_apply()? {
             return Ok(());
         }
@@ -438,6 +439,14 @@ pub async fn run_write_jira_with_resolved_fields(
     safe_println!("Updated {key} successfully.");
 
     Ok(())
+}
+
+/// Says that the edit `client` is about to make asks for no notification,
+/// when it does.
+pub(crate) fn print_no_notify(client: &AtlassianClient) {
+    if client.suppresses_edit_notifications() {
+        safe_println!("{NO_NOTIFY_LINE}");
+    }
 }
 
 /// What a write does to a description it sets: clears it when the value is
@@ -631,6 +640,7 @@ pub(crate) async fn run_write_jira_document_asking(
     if !force {
         safe_println!("About to update {key}:");
         safe_print!("{}", describe_jira_plan(plan));
+        print_no_notify(client);
         if !confirm()? {
             return Ok(());
         }
@@ -1149,6 +1159,16 @@ pub fn read_input(file: Option<&str>) -> Result<String> {
         }
     }
 }
+
+/// The help of `--no-notify` on the commands that edit an issue or a comment.
+pub(crate) const NO_NOTIFY_HELP: &str = "Asks Jira not to email people about this edit \
+     (`notifyUsers=false`). This is not guaranteed: unless you administer Jira or the project, \
+     Jira may email them all the same, or refuse the edit";
+
+/// What a prompt or dry run says of an edit made with `--no-notify`, when
+/// `client` was asked for it.
+pub(crate) const NO_NOTIFY_LINE: &str = "Notification: Jira will be asked not to email anyone \
+     (--no-notify), which it honours only for Jira or project administrators";
 
 /// The help of `--upload-images` on the commands that write a JFM body.
 pub(crate) const UPLOAD_IMAGES_HELP: &str = "Uploads the images a local path names in the JFM \

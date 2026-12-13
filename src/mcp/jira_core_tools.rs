@@ -57,7 +57,6 @@ use crate::atlassian::jira_write::{
     compare_description_field, plan_document_fields, DescriptionEffect, FieldPlan, JiraDocument,
 };
 use crate::atlassian::media_embed::{embed_body, has_embeddable_images, JiraAttachmentStore};
-use crate::atlassian::request_url::path_segment;
 use crate::atlassian::section_view::{section_document, section_document_for, JiraSectionTarget};
 use crate::atlassian::transition_fields::resolve_transition_fields;
 use crate::cli::atlassian::helpers::{create_client, issue_fields_json};
@@ -66,6 +65,7 @@ use crate::cli::atlassian::jira::comment_audience::NewComment;
 use crate::cli::atlassian::jira::read::{dedupe_keys, issue_adf_value, render_jfm};
 use crate::cli::atlassian::jira::transition::TransitionComment;
 use crate::cli::atlassian::jira::visibility::Caller;
+use crate::mcp::jira_tools::default_notify_users;
 
 use super::cancel::TaskCall;
 use super::catalogue_cache::CatalogueCache;
@@ -351,6 +351,14 @@ pub struct JiraWriteParams {
     /// together with `content` (or `content_path`) is rejected.
     #[serde(default)]
     pub fields: Option<std::collections::BTreeMap<String, serde_json::Value>>,
+    /// Whether Jira emails people about the edit (default `true`). `false`
+    /// sends `notifyUsers=false`, which does not guarantee silence: for
+    /// anyone but a Jira or project administrator, Jira may email them all
+    /// the same, or refuse the edit.
+    /// Attachments that `upload_images` adds are separate changes it does
+    /// not cover.
+    #[serde(default = "default_notify_users")]
+    pub notify_users: bool,
     /// When true, validate and return the would-be request (method, path,
     /// body) without updating the issue. Defaults to `false`.
     #[serde(default)]
@@ -397,6 +405,12 @@ pub struct JiraEditParams {
     /// `null` or the empty string `""` clears a field: it is sent as `null`,
     /// or `[]` for a list field.
     pub fields: std::collections::BTreeMap<String, serde_json::Value>,
+    /// Whether Jira emails people about the edit (default `true`). `false`
+    /// sends `notifyUsers=false`, which does not guarantee silence: for
+    /// anyone but a Jira or project administrator, Jira may email them all
+    /// the same, or refuse the edit.
+    #[serde(default = "default_notify_users")]
+    pub notify_users: bool,
     /// When true, resolve and return the would-be request (method, path,
     /// body) without updating the issue. Defaults to `false`.
     #[serde(default)]
@@ -681,6 +695,14 @@ pub struct JiraCommentEditParams {
     /// issue can read it. Not with `visibility`.
     #[serde(default)]
     pub clear_visibility: bool,
+    /// Whether Jira emails people about the edit (default `true`). `false`
+    /// sends `notifyUsers=false`, which does not guarantee silence: for
+    /// anyone but a Jira or project administrator, Jira may email them all
+    /// the same, or refuse the edit.
+    /// Attachments that `upload_images` adds are separate changes it does
+    /// not cover.
+    #[serde(default = "default_notify_users")]
+    pub notify_users: bool,
     /// Uploads the images a local path names in the JFM body (e.g.
     /// `![shot](img/shot.png)`, relative to the `body_path` file's directory)
     /// as attachments of the issue and embeds them, reusing an attachment of
@@ -1413,7 +1435,7 @@ async fn run_jira_edit(
             .iter()
             .map(|(id, value)| (id.clone(), value.clone()))
             .collect();
-        let url = format!("/rest/api/3/issue/{}", path_segment("issue key", key)?);
+        let url = client.path_of(&client.issue_edit_url(key)?);
         let body = Some(serde_json::json!({ "fields": body }));
         return dry_run_request_yaml("PUT", url, body)
             .and_then(|preview| list_unchanged(preview, unchanged_fields));
@@ -1670,7 +1692,7 @@ async fn run_jira_write(
         }
         let mut preview = dry_run_request_yaml(
             "PUT",
-            format!("/rest/api/3/issue/{}", path_segment("issue key", key)?),
+            client.path_of(&client.issue_edit_url(key)?),
             Some(serde_json::json!({ "fields": fields })),
         )?;
         if let Some(plan) = &plan {
@@ -2512,8 +2534,10 @@ impl JiraiyaServer {
                        supplied. Set `dry_run: true` first when uncertain about required fields \
                        or formatting — validates the input and returns the request that would be \
                        sent (method, path, body) without updating the issue; it fails for a new \
-                       `parent` that does not exist or cannot hold the issue. Mirrors the CLI's \
-                       `jiraiya jira write --dry-run`.",
+                       `parent` that does not exist or cannot hold the issue. `notify_users: false` \
+                       asks Jira not to email people about the edit, which it need not honour \
+                       (see the parameter). Mirrors the CLI's `jiraiya jira write --dry-run` (and \
+                       `--no-notify`).",
         annotations(
             title = "Update Jira issue",
             read_only_hint = false,
@@ -2534,6 +2558,7 @@ impl JiraiyaServer {
         )
         .map_err(tool_error)?;
         let (client, _instance_url) = create_client().map_err(tool_error)?;
+        let client = client.with_edit_notifications(params.notify_users);
         let content = match format {
             ReadFormat::Jfm => {
                 let (client, cache, params_ref) = (&client, &self.catalogue_cache, &params);
@@ -2606,7 +2631,9 @@ impl JiraiyaServer {
                        `jira_move`; for hierarchy `jira_link_parent` remains the \
                        canonical surface. Set `dry_run: true` to preview the request (method, \
                        path, body) without updating; it fails for a new parent that does not \
-                       exist or cannot hold the issue. Returns `{status: ok, key, \
+                       exist or cannot hold the issue. `notify_users: false` asks Jira not to \
+                       email people about the edit, which it need not honour (see the \
+                       parameter). Returns `{status: ok, key, \
                        updated_fields}` as YAML, with an empty `updated_fields` when there is \
                        nothing to send, on a dry run too. Mirrors the CLI's `jiraiya jira \
                        write --set-field`.",
@@ -2623,6 +2650,7 @@ impl JiraiyaServer {
         Parameters(params): Parameters<JiraEditParams>,
     ) -> Result<CallToolResult, McpError> {
         let (client, _instance_url) = create_client().map_err(tool_error)?;
+        let client = client.with_edit_notifications(params.notify_users);
         let text = run_jira_edit(
             &client,
             &self.catalogue_cache,
@@ -2959,7 +2987,9 @@ impl JiraiyaServer {
                        is surfaced verbatim. Returns the updated comment metadata as YAML; \
                        fails, naming the comment, when Jira's answer does not show the \
                        restriction change asked for (none, a different group or role, or one \
-                       asked to be removed still there), although the edit was saved.",
+                       asked to be removed still there), although the edit was saved. \
+                       `notify_users: false` asks Jira not to email people about the edit, \
+                       which it need not honour (see the parameter).",
         annotations(
             title = "Edit Jira comment",
             read_only_hint = false,
@@ -2976,6 +3006,7 @@ impl JiraiyaServer {
             require_content_input(params.body.as_deref(), params.body_path.as_deref(), "body")
                 .map_err(tool_error)?;
         let (client, _instance_url) = create_client().map_err(tool_error)?;
+        let client = client.with_edit_notifications(params.notify_users);
         let body = {
             let (client, params_ref) = (&client, &params);
             embed_issue_images(
@@ -9341,10 +9372,95 @@ mod tests {
                 visibility: None,
                 clear_visibility: false,
                 upload_images: false,
+                notify_users: true,
             }))
             .await
             .unwrap();
         assert!(!result.is_error.unwrap_or(false));
+    }
+
+    /// `notify_users: false` reaches the request of each tool that takes it,
+    /// and the dry run shows it; without it the request says nothing
+    /// (rust-works/jiraiya#761).
+    #[tokio::test(flavor = "current_thread")]
+    async fn edit_tools_ask_for_no_notification_only_when_told() {
+        let _lock = env_lock();
+        let server = MockServer::start().await;
+        mount_editmeta_edit(&server, "PROJ-1").await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/PROJ-1"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/PROJ-1/comment/100"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "100",
+                "author": {"displayName": "Me"},
+                "created": "2026-04-01T10:00:00.000+0000"
+            })))
+            .mount(&server)
+            .await;
+        let _env = EnvGuard::set(&server.uri());
+        let srv = JiraiyaServer::new();
+        let account = "123456:00000000-0000-0000-0000-000000000001";
+
+        for (notify, query) in [
+            (serde_json::json!({}), None),
+            (serde_json::json!({"notify_users": true}), None),
+            (
+                serde_json::json!({"notify_users": false}),
+                Some("notifyUsers=false"),
+            ),
+        ] {
+            fn params<T: serde::de::DeserializeOwned>(
+                mut base: serde_json::Value,
+                notify: &serde_json::Value,
+            ) -> Parameters<T> {
+                let base_map = base.as_object_mut().unwrap();
+                base_map.extend(notify.as_object().unwrap().clone());
+                Parameters(serde_json::from_value(base).unwrap())
+            }
+            let result_text = |r: &CallToolResult| r.content[0].as_text().unwrap().text.clone();
+            let before = server.received_requests().await.unwrap().len();
+            let write = |dry_run: bool| serde_json::json!({"key": "PROJ-1", "assignee": account, "dry_run": dry_run});
+            let edit = |dry_run: bool| {
+                serde_json::json!({
+                    "key": "PROJ-1", "fields": {"Labels": ["a"]}, "dry_run": dry_run
+                })
+            };
+            let path = match query {
+                Some(query) => format!("path: /rest/api/3/issue/PROJ-1?{query}\n"),
+                None => "path: /rest/api/3/issue/PROJ-1\n".to_string(),
+            };
+            let shown = srv.jira_write(params(write(true), &notify)).await.unwrap();
+            assert!(
+                result_text(&shown).contains(&path),
+                "{}",
+                result_text(&shown)
+            );
+            let shown = srv.jira_edit(params(edit(true), &notify)).await.unwrap();
+            assert!(
+                result_text(&shown).contains(&path),
+                "{}",
+                result_text(&shown)
+            );
+
+            srv.jira_write(params(write(false), &notify)).await.unwrap();
+            srv.jira_edit(params(edit(false), &notify)).await.unwrap();
+            let comment =
+                serde_json::json!({"key": "PROJ-1", "comment_id": "100", "body": "hello"});
+            srv.jira_comment_edit(params(comment, &notify))
+                .await
+                .unwrap();
+
+            let puts: Vec<_> = server.received_requests().await.unwrap()[before..]
+                .iter()
+                .filter(|r| r.method.as_str() == "PUT")
+                .map(|r| r.url.query().map(String::from))
+                .collect();
+            assert_eq!(puts, vec![query.map(String::from); 3], "{notify}");
+        }
     }
 
     /// Drives the `jira_comment_delete` handler end-to-end through
@@ -9421,6 +9537,7 @@ mod tests {
                 visibility: None,
                 clear_visibility: false,
                 upload_images: false,
+                notify_users: true,
             }))
             .await
             .unwrap_err();
@@ -9800,6 +9917,7 @@ mod tests {
                 visibility: None,
                 clear_visibility: false,
                 upload_images: false,
+                notify_users: true,
             }))
             .await
             .unwrap();

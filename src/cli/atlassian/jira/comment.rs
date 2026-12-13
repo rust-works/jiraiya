@@ -28,7 +28,7 @@ use crate::cli::atlassian::format::{
 };
 use crate::cli::atlassian::helpers::{
     confirm_apply, create_client, embed_input_images, input_name, output_text, read_input,
-    UPLOAD_IMAGES_HELP,
+    NO_NOTIFY_HELP, UPLOAD_IMAGES_HELP,
 };
 use crate::cli::atlassian::jira::comment_audience::NewComment;
 use crate::cli::atlassian::jira::visibility::{
@@ -353,6 +353,9 @@ pub struct EditCommand {
 
     #[arg(long, help = UPLOAD_IMAGES_HELP)]
     pub upload_images: bool,
+
+    #[arg(long, help = NO_NOTIFY_HELP)]
+    pub no_notify: bool,
 }
 
 impl EditCommand {
@@ -370,6 +373,7 @@ impl EditCommand {
         };
         let visibility = self.visibility.into_change("comment")?;
         let (client, _instance_url) = create_client()?;
+        let client = client.with_edit_notifications(!self.no_notify);
         let adf = if let Some(adf) = early {
             adf
         } else {
@@ -1143,6 +1147,7 @@ mod tests {
                 format: ContentFormat::Jfm,
                 visibility: VisibilityEditArgs::default(),
                 upload_images: false,
+                no_notify: false,
             }),
         };
         assert!(matches!(cmd.command, CommentSubcommands::Edit(_)));
@@ -2225,6 +2230,7 @@ mod tests {
                 format: ContentFormat::Jfm,
                 visibility,
                 upload_images: false,
+                no_notify: false,
             }),
         }
         .execute()
@@ -2352,6 +2358,7 @@ mod tests {
                     format: ContentFormat::Jfm,
                     visibility: VisibilityEditArgs::default(),
                     upload_images: false,
+                    no_notify: false,
                 }),
             ] {
                 let error = CommentCommand { command }.execute().await.unwrap_err();

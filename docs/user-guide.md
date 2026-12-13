@@ -755,6 +755,40 @@ quit. Only what you changed is sent: respelling the description's markdown is
 not a change. See [editor](configuration.md#editor) for the editor variables and
 what happens to the file when a change fails or is applied only in part.
 
+### Editing without notifying
+
+```bash
+jiraiya jira write PROJ-123 issue.md --no-notify
+jiraiya jira edit PROJ-123 --no-notify
+jiraiya jira comment edit PROJ-123 10010 revised.md --no-notify
+```
+
+`--no-notify` (MCP: `notify_users: false` on `jira_write`, `jira_edit` and
+`jira_comment_edit`) asks Jira not to email people about the edit, by sending
+`notifyUsers=false`. It is a request that Jira does not have to honour:
+
+- For an issue edit, Atlassian documents that suppressing the email needs the
+  Administer Jira or Administer Projects permission, and that without it the
+  flag is ignored: the edit is made and the watchers are emailed. An ignored
+  flag does not show in Jira's answer.
+- Users also report Jira refusing such an edit with HTTP 403, `To discard the
+  user notification either admin or project admin permissions are required.`
+  jiraiya shows that message and does not send the edit again without the flag.
+- For a comment edit, Atlassian documents no permission either way.
+
+jiraiya has been tried only with an administrator's account, and whether an
+email was withheld has not been checked. To see which permissions you hold:
+
+```bash
+jiraiya jira permissions --project PROJ --permission ADMINISTER,ADMINISTER_PROJECTS
+```
+
+The confirmation and `--dry-run` of `jira write` say when the flag is set. It
+covers the edit alone: images that `--upload-images` attaches are added by
+requests of their own. What it does to the notification of a mention in the
+text, or to automation rules, has not been checked. `jira patch` and `jira
+comment patch` do not take it.
+
 ### Searching
 
 ```bash
@@ -1271,6 +1305,7 @@ jiraiya jira comment edit PROJ-123 10010 revised.md
 jiraiya jira comment edit PROJ-123 10010 revised.md \
   --visibility-type group --visibility-id 00000000-0000-0000-0000-000000000000
 jiraiya jira comment edit PROJ-123 10010 revised.md --clear-visibility
+jiraiya jira comment edit PROJ-123 10010 revised.md --no-notify   # see Editing without notifying
 jiraiya jira comment patch PROJ-123 10010 notes.md --section Notes --dry-run
 jiraiya jira comment patch PROJ-123 10010 --find "v1.2" --replace "v1.3" --force
 jiraiya jira comment delete PROJ-123 10010
