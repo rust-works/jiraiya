@@ -329,10 +329,40 @@ and remote links without a global ID; and Confluence pages, blog posts, drafts o
 either, folders, footer and inline comments, replies, page copies, attachments
 and new attachment versions. An [internal
 comment](user-guide.md#comments-on-a-service-management-project) says, in its
-own words, that Jira did not confirm it, and names the same check. Other writes
-that have an effect each time they are sent, such as `jira notify`, are not
-marked this way, although they too may have been carried out when the response
-is lost or is a server error, so check before repeating one.
+own words, that Jira did not confirm it, and names the same check.
+
+### Writes that have an effect again if repeated
+
+These writes are not creates, and say it too:
+
+```text
+The notification about PROJ-1 may have been sent: the request was sent, but no response came back. Before trying again, check with one of its recipients whether the email arrived, allowing time for Jira's mail queue: Jira adds nothing to the issue and leaves you out of your own notification, so jiraiya cannot look it up
+```
+
+| Write                                          | Repeating it               | What the error says to check                             |
+|------------------------------------------------|----------------------------|----------------------------------------------------------|
+| `jira notify`                                  | Sends a second email       | Ask a recipient; jiraiya cannot look it up               |
+| `confluence restore --version` (and for blogs) | Makes another version      | `confluence history`, for a version after the last       |
+| `jira bulk transition`                         | Submits another task       | The status, with `jira read`                             |
+| `jira bulk edit`                               | Submits another task       | The history, with `jira changelog --limit 0`             |
+| `jira move` (a bulk move)                      | Submits another task       | `jira read`, which follows a moved issue's old key       |
+| `jira bulk delete`                             | Submits another task       | Whether `jira read` still finds the issues               |
+| `jira bulk watch` and `unwatch`                | Submits another task       | `jira watcher list`                                      |
+| `jira version delete` with a `--move-...` flag | Finds no version once done | `jira version show`, which no longer finds a deleted one |
+
+A lost bulk submit returns no task ID, and Jira has no list of bulk tasks, so
+the issues are what can be checked. The task runs in the background: an issue it
+has not reached yet looks unchanged, so allow it time before trying again.
+
+Jira keeps no record of a notification on the issue, gives no delivery result
+and leaves the sender out of it, so only a recipient can say whether it went,
+once Jira's mail queue has had time to send it.
+
+Sharing a filter again with a target it is already shared with replaces that
+share, under a new permission ID, and `jira filter share add --edit` writes
+nothing when the target can already edit, so neither is marked. Jira Cloud was
+checked for this; Server and Data Center were not. Other writes are not marked,
+so check before repeating one that could matter.
 
 ## Installation
 
