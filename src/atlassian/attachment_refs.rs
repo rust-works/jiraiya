@@ -10,7 +10,8 @@
 //! So a write may not add such a URL. Every API send signature takes a
 //! [`ValidatedAdfDocument`](crate::atlassian::adf_validated::ValidatedAdfDocument),
 //! and making one refuses every reference. Field values that are passed
-//! through as JSON are checked with [`AttachmentRefs::check`] too.
+//! through as JSON are checked with [`AttachmentRefs::check`] too, as is a
+//! template body in storage format ([`AttachmentRefs::of_storage`]).
 //!
 //! Content written before this was refused may hold such a URL already, and a
 //! write over it has to be able to send it back: otherwise nothing else in it
@@ -25,7 +26,8 @@ use serde_json::Value;
 
 use crate::atlassian::adf::{AdfDocument, AdfNode};
 use crate::atlassian::client::AtlassianClient;
-use crate::atlassian::media_embed::ATTACHMENT_SCHEME;
+use crate::atlassian::confluence_media::storage_image_urls;
+use crate::atlassian::media_embed::attachment_spec;
 
 /// The `attachment:` media URLs of a document or field value, each with how
 /// often it occurs.
@@ -124,13 +126,20 @@ impl AttachmentRefs {
         .await
     }
 
-    /// Records `url` when it names an attachment. A URL scheme ignores case.
+    /// The references of the images of `body`, in Confluence storage format.
+    #[must_use]
+    pub fn of_storage(body: &str) -> Self {
+        let mut refs = Self::default();
+        for url in storage_image_urls(body) {
+            refs.add_url(&url);
+        }
+        refs
+    }
+
+    /// Records `url` when it names an attachment.
     fn add_url(&mut self, url: &str) {
         let url = url.trim();
-        let is_attachment = url
-            .get(..ATTACHMENT_SCHEME.len())
-            .is_some_and(|scheme| scheme.eq_ignore_ascii_case(ATTACHMENT_SCHEME));
-        if is_attachment {
+        if attachment_spec(url).is_some() {
             *self.0.entry(url.to_string()).or_default() += 1;
         }
     }

@@ -19,7 +19,8 @@ use crate::atlassian::jira_marks::check_marks;
 use crate::atlassian::jira_named_ids::{check_unlisted_ids, resolve_naming_held, WriteTarget};
 use crate::atlassian::jira_types::{EditMeta, FieldSelection, JiraIssue};
 use crate::atlassian::jira_write::{
-    compare_description_field, plan_document_fields, DescriptionEffect, FieldPlan, JiraDocument,
+    check_field_refs, compare_description_field, plan_document_fields, DescriptionEffect,
+    FieldPlan, JiraDocument,
 };
 use crate::atlassian::media_embed::{has_embeddable_images, ApproveUploads, JiraAttachmentStore};
 use crate::atlassian::pasted_url::{check_unread_pasted_urls, offline_reason};
@@ -374,6 +375,7 @@ impl WriteCommand {
                     check_new_parent(&client, &self.key, &fields).await?;
                     // As the write does; the preview then lists what is sent.
                     compare_description_field(&client, &self.key, &mut fields).await?;
+                    check_field_refs(&client, &self.key, &fields).await?;
                     fields
                 }
                 // The rest of the input can still be checked offline.
@@ -3042,5 +3044,134 @@ mod tests {
             traffic(&server).await.1,
             [serde_json::json!({"description": written})]
         );
+    }
+
+    #[tokio::test]
+    async fn a_set_field_keeps_the_attachment_image_the_field_holds_and_adds_none() {
+        let stored = crate::test_support::broken_image_body();
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/editmeta",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"fields": {
+                    "description": {"name": "Description",
+                        "schema": {"type": "string", "system": "description"}},
+                    "environment": {"name": "Environment",
+                        "schema": {"type": "string", "system": "environment"}}
+                }}),
+            ))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "key": "PROJ-1",
+                    "fields": {"summary": "T", "description": stored, "environment": stored},
+                    "names": {"environment": "Environment"},
+                    "schema": {"environment": {"type": "string", "system": "environment"}}
+                })),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1"))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        let document: AdfDocument = serde_json::from_value(stored.clone()).unwrap();
+        let held = crate::atlassian::convert::adf_to_markdown(&document).unwrap();
+        let changed = held.replace("Call it.", "Call it again.");
+        assert_ne!(changed, held);
+        let added = format!("{held}\n![a](attachment:a.png)\n");
+
+        for dry_run in [false, true] {
+            for field in ["description", "Environment"] {
+                let mut c = fields_write(&[&format!("{field}={added}")]);
+                c.dry_run = dry_run;
+                let err = c
+                    .execute_with_client(mock_client(&server.uri()))
+                    .await
+                    .unwrap_err();
+                assert!(format!("{err:#}").contains("`attachment:a.png`"), "{err:#}");
+            }
+        }
+        assert!(crate::test_support::put_bodies(&server).await.is_empty());
+
+        let sets = [
+            format!("description={held}"),
+            format!("Environment={changed}"),
+        ];
+        for dry_run in [true, false] {
+            let mut c = fields_write(&[&sets[0], &sets[1]]);
+            c.dry_run = dry_run;
+            c.execute_with_client(mock_client(&server.uri()))
+                .await
+                .unwrap();
+        }
+        let sent = crate::test_support::put_bodies(&server).await;
+        assert_eq!(sent.len(), 1);
+        let fields = sent[0]["fields"].as_object().unwrap();
+        assert_eq!(fields.keys().collect::<Vec<_>>(), ["environment"]);
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_refuses_an_attachment_image_read_or_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = mount_description(stored_body()).await;
+        for offline in [false, true] {
+            // A JFM document, and a raw ADF body.
+            let mut jfm = cmd("PROJ-1");
+            jfm.file = Some(write_jfm_file(&dir, "![a](attachment:a.png)"));
+            let raw = raw_write(&dir, &crate::test_support::broken_image_body().to_string());
+            for mut c in [jfm, raw] {
+                c.dry_run = true;
+                // Not through `dispatch`, which would resolve the reference.
+                let result = if matches!(c.format, ContentFormat::Jfm) {
+                    let input = fs::read_to_string(c.file.as_deref().unwrap()).unwrap();
+                    let document = JiraDocument::parse(&input).unwrap();
+                    c.write_document(
+                        &document,
+                        &Scalars::default(),
+                        || {
+                            if offline {
+                                no_credentials()
+                            } else {
+                                Ok(mock_client(&server.uri()))
+                            }
+                        },
+                        0,
+                        |_| Ok(true),
+                    )
+                    .await
+                } else if offline {
+                    c.dispatch(no_credentials).await
+                } else {
+                    c.execute_with_client(mock_client(&server.uri())).await
+                };
+                let err = result.unwrap_err();
+                assert!(
+                    format!("{err:#}").contains("`attachment:a.png`"),
+                    "{offline}: {err:#}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn nothing_is_uploaded_for_a_document_adding_an_attachment_image() {
+        // A media node in a fence is not an image the embed rewrites.
+        let node = serde_json::json!({
+            "type": "mediaSingle",
+            "content": [{"type": "media",
+                "attrs": {"type": "external", "url": "attachment:a.png"}}]
+        });
+        let content = format!("{FRONTMATTER}![s](shot.png)\n\n```adf-unsupported\n{node}\n```\n");
+        let written = Box::pin(write_uploading(&content, None)).await;
+        let err = written.result.unwrap_err();
+        assert!(format!("{err:#}").contains("`attachment:a.png`"), "{err:#}");
+        assert!(written.writes.is_empty(), "{:?}", written.writes);
     }
 }

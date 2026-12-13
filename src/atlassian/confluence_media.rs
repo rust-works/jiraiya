@@ -1353,6 +1353,41 @@ fn scan_storage_attachments(xml: &str) -> Vec<StorageAttachment> {
     out
 }
 
+/// The URL of each image of `xml`, storage format: the `ri:value` of every
+/// `<ri:url>` inside an `<ac:image>`, outside XML comments and
+/// `<![CDATA[...]]>` sections.
+pub(crate) fn storage_image_urls(xml: &str) -> Vec<String> {
+    let mut urls = Vec::new();
+    let mut images = 0usize;
+    let mut pos = 0;
+    while let Some(rel) = xml[pos..].find('<') {
+        let start = pos + rel;
+        if let Some(after) = skip_non_element(xml, start) {
+            pos = after;
+            continue;
+        }
+        if let Some(rest) = xml[start..].strip_prefix("</") {
+            let name_len = rest.bytes().take_while(|&b| is_xml_name_byte(b)).count();
+            if &rest[..name_len] == "ac:image" {
+                images = images.saturating_sub(1);
+            }
+            pos = find_tag_close(xml, start + 2, false);
+            continue;
+        }
+        let Some(tag) = parse_start_tag(xml, start) else {
+            pos = start + 1;
+            continue;
+        };
+        if tag.name == "ac:image" && !tag.self_closing {
+            images += 1;
+        } else if tag.name == "ri:url" && images > 0 {
+            urls.extend(tag.attrs.get("ri:value").cloned());
+        }
+        pos = tag.end;
+    }
+    urls
+}
+
 /// Skips an XML comment, CDATA section, processing instruction or `<!...>`
 /// declaration starting at `start`, returning the byte index past it.
 fn skip_non_element(xml: &str, start: usize) -> Option<usize> {
@@ -2954,5 +2989,19 @@ mod tests {
         assert!(warning.contains("content 11111"), "{warning}");
         assert!(warning.contains("collection=contentId-22222"), "{warning}");
         assert!(!warning.contains("UNKNOWN_MEDIA_ID"), "{warning}");
+    }
+
+    #[test]
+    fn storage_image_urls_are_those_of_images() {
+        let storage = "<!-- <ac:image><ri:url ri:value=\"attachment:comment\"/></ac:image> -->\
+            <![CDATA[<ac:image><ri:url ri:value=\"attachment:code\"/></ac:image>]]>\
+            <p><ac:link><ri:url ri:value=\"attachment:link\"/></ac:link></p>\
+            <ac:image ac:width=\"2\"><ri:url ri:value=\"attachment:a&amp;b.png\" /></ac:image>\
+            <ac:image/><ri:url ri:value=\"attachment:loose\"/>\
+            <ac:image><ri:url ri:value=\"https://example.com/x.png\"></ri:url></ac:image>";
+        assert_eq!(
+            storage_image_urls(storage),
+            ["attachment:a&b.png", "https://example.com/x.png"]
+        );
     }
 }

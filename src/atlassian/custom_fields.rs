@@ -18,8 +18,10 @@ use anyhow::{anyhow, bail, Context, Result};
 
 use crate::atlassian::account_id::{is_account_id, not_an_account_id, ACCOUNT_ID_FORMS};
 use crate::atlassian::adf::AdfDocument;
-use crate::atlassian::adf_validated::{markdown_to_validated_adf, ValidatedAdfDocument};
+use crate::atlassian::adf_validated::{AdfValidationError, ValidatedAdfDocument};
+use crate::atlassian::attachment_refs::AttachmentRefs;
 use crate::atlassian::client::AtlassianClient;
+use crate::atlassian::convert::markdown_to_adf;
 use crate::atlassian::document::{
     extract_custom_field_scalar, is_adf_document, keep_scalars_as_written, CustomFieldSection,
 };
@@ -51,7 +53,8 @@ use crate::atlassian::jira_types::TEXTAREA_CUSTOM_TYPE as CUSTOM_TEXTAREA;
 ///   and sent as `{"id"}`. A decimal given where text or a name is expected
 ///   is refused, since YAML and JSON read `2.10` as `2.1`.
 /// - **Sections** must reference rich-text fields; their markdown is
-///   converted to validated ADF via [`markdown_to_validated_adf`].
+///   converted to validated ADF. An `attachment:` image in one, or in a
+///   rich-text scalar, is refused.
 ///
 /// Field names are looked up in [`EditMeta`]; entries already formatted as
 /// `customfield_<digits>` bypass the lookup. An unknown or ambiguous name
@@ -62,6 +65,71 @@ pub fn resolve_custom_fields(
     sections: &[CustomFieldSection],
     editmeta: &EditMeta,
 ) -> Result<BTreeMap<String, serde_json::Value>> {
+    resolve_fields(scalars, sections, editmeta, Unembedded::Refused)
+}
+
+/// [`resolve_custom_fields`] for a write over an issue: a rich-text value may
+/// hold an `attachment:` image, which the issue may hold already.
+///
+/// The caller must check what it sends against what the issue holds
+/// ([`check_field_refs`](crate::atlassian::jira_write::check_field_refs)),
+/// once it has left out what is unchanged.
+pub(crate) fn resolve_custom_fields_over(
+    scalars: &BTreeMap<String, serde_norway::Value>,
+    sections: &[CustomFieldSection],
+    editmeta: &EditMeta,
+) -> Result<BTreeMap<String, serde_json::Value>> {
+    resolve_fields(scalars, sections, editmeta, Unembedded::LeftToCaller)
+}
+
+/// What converting a rich-text value does with an `attachment:` image, which
+/// nothing embeds in a field.
+#[derive(Debug, Clone, Copy)]
+enum Unembedded {
+    /// Refuses it, as for a new issue.
+    Refused,
+    /// Converts it as it is, for the caller to check.
+    LeftToCaller,
+}
+
+impl Unembedded {
+    /// `doc`, converted from `source`, validated.
+    fn validated(
+        self,
+        doc: AdfDocument,
+        source: Option<&str>,
+    ) -> std::result::Result<ValidatedAdfDocument, AdfValidationError> {
+        let held = match self {
+            Self::Refused => AttachmentRefs::default(),
+            Self::LeftToCaller => AttachmentRefs::of_doc(&doc),
+        };
+        ValidatedAdfDocument::try_new_over(doc, source, &held)
+    }
+
+    /// The `markdown` of a field, converted and validated.
+    fn validated_markdown(self, markdown: &str) -> Result<ValidatedAdfDocument> {
+        Ok(self.validated(markdown_to_adf(markdown)?, Some(markdown))?)
+    }
+}
+
+/// What to say of a value for field `name` (`id`) that was not converted.
+fn not_converted(err: &anyhow::Error, name: &str, id: &str) -> String {
+    let unembedded_alone = err
+        .downcast_ref::<AdfValidationError>()
+        .is_some_and(|err| err.violations.is_empty());
+    if unembedded_alone {
+        format!("Custom field '{name}' ({id}) cannot be sent")
+    } else {
+        format!("Custom field '{name}' ({id}) failed ADF nesting validation")
+    }
+}
+
+fn resolve_fields(
+    scalars: &BTreeMap<String, serde_norway::Value>,
+    sections: &[CustomFieldSection],
+    editmeta: &EditMeta,
+    unembedded: Unembedded,
+) -> Result<BTreeMap<String, serde_json::Value>> {
     let mut out: BTreeMap<String, serde_json::Value> = BTreeMap::new();
     let mut claims = FieldClaims::default();
 
@@ -69,7 +137,7 @@ pub fn resolve_custom_fields(
         let (id, field) = lookup_field(editmeta, key)?;
         claims.claim(editmeta, &id, FieldSource::Entry(key))?;
         if field.is_adf_rich_text() {
-            let payload = rich_text_scalar_to_api_value(value, &field.name, &id)?;
+            let payload = rich_text_value(value, &field.name, &id, unembedded)?;
             out.insert(id, payload);
             continue;
         }
@@ -96,12 +164,12 @@ pub fn resolve_custom_fields(
                 field.name, id
             );
         }
-        let validated = markdown_to_validated_adf(&section.body).with_context(|| {
-            format!(
-                "Custom field '{}' ({}) failed ADF nesting validation",
-                field.name, id
-            )
-        })?;
+        let validated = unembedded
+            .validated_markdown(&section.body)
+            .map_err(|err| {
+                let said = not_converted(&err, &field.name, &id);
+                err.context(said)
+            })?;
         let value = field_document(&validated, &field.name, &id)?;
         out.insert(id, value);
     }
@@ -625,6 +693,17 @@ pub(crate) fn rich_text_scalar_to_api_value(
     name: &str,
     id: &str,
 ) -> Result<serde_json::Value> {
+    rich_text_value(value, name, id, Unembedded::Refused)
+}
+
+/// [`rich_text_scalar_to_api_value`], doing with an `attachment:` image what
+/// `unembedded` says.
+fn rich_text_value(
+    value: &serde_norway::Value,
+    name: &str,
+    id: &str,
+    unembedded: Unembedded,
+) -> Result<serde_json::Value> {
     let s = match value {
         serde_norway::Value::String(s) => match flow_collection(s) {
             // `{type: doc, ...}` written as text is the raw ADF escape hatch;
@@ -632,17 +711,19 @@ pub(crate) fn rich_text_scalar_to_api_value(
             Some(mapping)
                 if mapping.get("type").and_then(serde_norway::Value::as_str) == Some("doc") =>
             {
-                return adf_mapping_to_api_value(&mapping, name, id);
+                return adf_mapping_to_api_value(&mapping, name, id, unembedded);
             }
             _ => s.clone(),
         },
         serde_norway::Value::Null => String::new(),
-        serde_norway::Value::Mapping(_) => return adf_mapping_to_api_value(value, name, id),
+        serde_norway::Value::Mapping(_) => {
+            return adf_mapping_to_api_value(value, name, id, unembedded)
+        }
         _ => bail!(
             "Field '{name}' ({id}) is a rich-text field; supply JFM markdown as a string or use a `<!-- field: {name} ({id}) -->` body section"
         ),
     };
-    string_to_rich_text_api_value(&s, name, id)
+    string_to_rich_text_api_value(&s, name, id, unembedded)
 }
 
 /// Validates and forwards a raw ADF document supplied for a rich-text field.
@@ -650,6 +731,7 @@ fn adf_mapping_to_api_value(
     value: &serde_norway::Value,
     name: &str,
     id: &str,
+    unembedded: Unembedded,
 ) -> Result<serde_json::Value> {
     let json = yaml_to_json(value)?;
     if json.get("type").and_then(serde_json::Value::as_str) != Some("doc") {
@@ -660,18 +742,27 @@ fn adf_mapping_to_api_value(
     let doc: AdfDocument = serde_json::from_value(json).with_context(|| {
         format!("Custom field '{name}' ({id}) value is not a valid ADF document")
     })?;
-    let validated = ValidatedAdfDocument::try_new(doc)
-        .with_context(|| format!("Custom field '{name}' ({id}) failed ADF nesting validation"))?;
+    let validated = unembedded.validated(doc, None).map_err(|err| {
+        let err = anyhow::Error::from(err);
+        let said = not_converted(&err, name, id);
+        err.context(said)
+    })?;
     field_document(&validated, name, id)
 }
 
 /// Shared conversion: empty → `null`; otherwise JFM → validated ADF JSON.
-fn string_to_rich_text_api_value(s: &str, field_name: &str, id: &str) -> Result<serde_json::Value> {
+fn string_to_rich_text_api_value(
+    s: &str,
+    field_name: &str,
+    id: &str,
+    unembedded: Unembedded,
+) -> Result<serde_json::Value> {
     if s.is_empty() {
         return Ok(serde_json::Value::Null);
     }
-    let validated = markdown_to_validated_adf(s).with_context(|| {
-        format!("Custom field '{field_name}' ({id}) failed ADF nesting validation")
+    let validated = unembedded.validated_markdown(s).map_err(|err| {
+        let said = not_converted(&err, field_name, id);
+        err.context(said)
     })?;
     field_document(&validated, field_name, id)
 }
@@ -697,6 +788,9 @@ fn field_document(adf: &ValidatedAdfDocument, name: &str, id: &str) -> Result<se
 ///   An empty string becomes `null`, which clears the field.
 /// - Any other value type (number/bool/array/null) is left untouched.
 ///
+/// An `attachment:` image is converted as it is: the caller must check what it
+/// sends against what the issue holds.
+///
 /// Designed for the MCP `jira_write` `fields` escape hatch: lets callers pass
 /// `"customfield_10088": "- bullet\n- bullet"` and get the right ADF on the
 /// wire without hand-crafting the document.
@@ -714,7 +808,7 @@ pub fn convert_textarea_string_values(
         let serde_json::Value::String(s) = value else {
             continue;
         };
-        *value = string_to_rich_text_api_value(s, &field.name, id)?;
+        *value = string_to_rich_text_api_value(s, &field.name, id, Unembedded::LeftToCaller)?;
     }
     Ok(())
 }
@@ -6341,5 +6435,25 @@ content:
                 .to_string()
                 .contains("Ambiguous field name `Duplicate Global`")
         );
+    }
+
+    #[test]
+    fn an_attachment_image_is_refused_as_such_or_left_to_the_caller() {
+        // Issue rust-works/jiraiya#915.
+        let editmeta = meta(&[("customfield_1", "Notes", "string", Some(CUSTOM_TEXTAREA))]);
+        let adf = crate::test_support::broken_image_body().to_string();
+        for value in ["![a](attachment:a.png)", adf.as_str()] {
+            let scalars = BTreeMap::from([(
+                "Notes".to_string(),
+                serde_norway::Value::String(value.to_string()),
+            )]);
+            let err = resolve_custom_fields(&scalars, &[], &editmeta).unwrap_err();
+            let message = format!("{err:#}");
+            assert!(
+                message.starts_with("Custom field 'Notes' (customfield_1) cannot be sent: Refused"),
+                "{message}"
+            );
+            resolve_custom_fields_over(&scalars, &[], &editmeta).unwrap();
+        }
     }
 }

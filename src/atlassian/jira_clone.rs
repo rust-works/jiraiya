@@ -3827,4 +3827,29 @@ mod tests {
         );
         assert_eq!(fields["customfield_107"], json!(15));
     }
+
+    #[tokio::test]
+    async fn a_clone_of_an_attachment_image_creates_nothing() {
+        // Issue rust-works/jiraiya#915: the clone would be a new broken image.
+        let server = MockServer::start().await;
+        let mut fields = original_fields(&server);
+        fields["description"] = crate::test_support::broken_image_body();
+        mount_issue(&server, "PROJ-1", fields, original_edit_screen()).await;
+        mount_screens(&server, "PROJ", &[("Task", "10001", task_screen())]).await;
+        crate::test_support::mount_project_priorities(&server, "PROJ", &["Medium"]).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/field"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .mount(&server)
+            .await;
+
+        let err = plan_clone(&client(&server), "PROJ-1", &CloneOptions::default())
+            .await
+            .unwrap_err();
+
+        assert!(format!("{err:#}").contains("`attachment:a.png`"), "{err:#}");
+        assert!(requests(&server, "POST", "/rest/api/3/issue")
+            .await
+            .is_empty());
+    }
 }

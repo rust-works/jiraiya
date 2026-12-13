@@ -2423,7 +2423,22 @@ fn plan_offline_existing_page(
         known_ids,
     );
     fill_missing_local_ids(&mut preview_adf);
-    ValidatedAdfDocument::try_new_with_source(preview_adf.clone(), Some(&page.source_body))
+    // The page is not read, so what it holds is not known: the push checks.
+    let refs = AttachmentRefs::of_doc(&preview_adf);
+    if let Err(unchecked) = refs.check(&AttachmentRefs::default()) {
+        warnings.push(format!(
+            "{}: {} not checked against the page, which was not read: the push refuses an \
+             `attachment:` image the page does not hold already",
+            page.discovered.rel_path,
+            unchecked
+                .0
+                .iter()
+                .map(|url| format!("`{url}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    ValidatedAdfDocument::try_new_over(preview_adf.clone(), Some(&page.source_body), &refs)
         .with_context(|| format!("in {}", page.discovered.rel_path))?;
     warnings.extend(
         body_warnings(&preview_adf, LinkWrite::Update)
@@ -6128,5 +6143,38 @@ mod tests {
         let body = sent[0]["body"]["value"].as_str().unwrap();
         assert!(body.contains("attachment:a.png"), "{body}");
         assert!(body.contains("New text."), "{body}");
+    }
+
+    #[tokio::test]
+    async fn an_offline_push_plan_leaves_a_page_it_cannot_read_to_the_push() {
+        // Issue rust-works/jiraiya#915: the page may hold the image already.
+        let dir = TempDir::new().unwrap();
+        write_file_in(dir.path(), "index.md", "# T\n\n![a](attachment:a.png)\n");
+        write_manifest(
+            dir.path(),
+            &BTreeMap::from([(
+                "500".to_string(),
+                PushManifestEntry {
+                    title: "T".to_string(),
+                    path: "index.md".to_string(),
+                    parent_id: None,
+                    root: None,
+                    space_key: Some("ENG".to_string()),
+                    version: Some(3),
+                    attachments: BTreeMap::new(),
+                },
+            )]),
+        )
+        .unwrap();
+
+        let plan = plan_push(None, default_options(dir.path())).await.unwrap();
+
+        assert!(
+            plan.warnings
+                .iter()
+                .any(|w| w.contains("`attachment:a.png` not checked against the page")),
+            "{:?}",
+            plan.warnings
+        );
     }
 }

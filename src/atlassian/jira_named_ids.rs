@@ -50,7 +50,7 @@ use tokio::sync::OnceCell;
 
 use crate::atlassian::auth::AuthMode;
 use crate::atlassian::client::AtlassianClient;
-use crate::atlassian::custom_fields::{resolve_custom_fields, Named};
+use crate::atlassian::custom_fields::{resolve_custom_fields, resolve_custom_fields_over, Named};
 use crate::atlassian::jira_bulk::{describe_keys, issue_count, BulkFieldOption};
 use crate::atlassian::jira_bulk_edit::issue_project;
 use crate::atlassian::jira_bulk_read::field_of;
@@ -330,6 +330,9 @@ fn names_archive_bound(screen: &EditMeta, name: &str) -> bool {
 /// that an edit can name one it keeps. A refusal that stands says when it is of
 /// an archived version ([`saying_archived`]).
 ///
+/// It is for a write over the issue, so the caller must check any
+/// `attachment:` image ([`resolve_custom_fields_over`]).
+///
 /// # Errors
 ///
 /// As [`resolve_custom_fields`].
@@ -339,7 +342,7 @@ pub(crate) async fn resolve_naming_held(
     scalars: &BTreeMap<String, serde_norway::Value>,
     screen: &EditMeta,
 ) -> Result<BTreeMap<String, serde_json::Value>> {
-    let refused = match resolve_custom_fields(scalars, &[], screen) {
+    let refused = match resolve_custom_fields_over(scalars, &[], screen) {
         Ok(resolved) => return Ok(resolved),
         Err(err) => err,
     };
@@ -360,7 +363,7 @@ pub(crate) async fn resolve_naming_held(
         wider = offering(wider.as_ref().unwrap_or(screen), field_id, held).or(wider);
     }
     let (screen, refused) = match &wider {
-        Some(wider) => match resolve_custom_fields(scalars, &[], wider) {
+        Some(wider) => match resolve_custom_fields_over(scalars, &[], wider) {
             Ok(resolved) => return Ok(resolved),
             Err(err) => (wider, err),
         },
