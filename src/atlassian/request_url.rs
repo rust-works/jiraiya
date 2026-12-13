@@ -413,8 +413,13 @@ mod builder_tests {
         markdown_to_validated_adf("text").unwrap()
     }
 
+    /// Told not to notify, so that each builder here also pins that it does
+    /// not carry `notifyUsers`, but for the edits of an issue and a comment
+    /// (rust-works/jiraiya#761).
     fn client(server: &MockServer) -> AtlassianClient {
-        AtlassianClient::new(&server.uri(), "user@example.com", "token").unwrap()
+        AtlassianClient::new(&server.uri(), "user@example.com", "token")
+            .unwrap()
+            .with_edit_notifications(false)
     }
 
     #[tokio::test]
@@ -432,7 +437,11 @@ mod builder_tests {
             c.get_issue_with_fields(RAW, FieldSelection::All),
             format!("GET {issue}?fields=*all&expand=names%2Cschema")
         );
-        sends!(s, c.update_issue(RAW, &adf, None), format!("PUT {issue}"));
+        sends!(
+            s,
+            c.update_issue(RAW, &adf, None),
+            format!("PUT {issue}?notifyUsers=false")
+        );
         sends!(s, c.get_editmeta(RAW), format!("GET {issue}/editmeta"));
         sends!(
             s,
@@ -462,7 +471,7 @@ mod builder_tests {
         sends!(
             s,
             c.update_comment(RAW, RAW, &adf, None),
-            format!("PUT {issue}/comment/{ENC}")
+            format!("PUT {issue}/comment/{ENC}?notifyUsers=false")
         );
         sends!(
             s,

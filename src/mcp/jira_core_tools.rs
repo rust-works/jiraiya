@@ -351,10 +351,11 @@ pub struct JiraWriteParams {
     /// together with `content` (or `content_path`) is rejected.
     #[serde(default)]
     pub fields: Option<std::collections::BTreeMap<String, serde_json::Value>>,
-    /// Whether Jira emails people about the edit (default `true`). `false`
-    /// sends `notifyUsers=false`, which does not guarantee silence: for
-    /// anyone but a Jira or project administrator, Jira may email them all
-    /// the same, or refuse the edit.
+    /// Whether Jira emails the issue's watchers about the edit (default
+    /// `true`). `false` sends `notifyUsers=false`, which does not guarantee
+    /// silence: Jira may email them all the same, or refuse the edit. For an
+    /// issue edit Atlassian documents that withholding the email needs Jira
+    /// or project administration.
     /// Attachments that `upload_images` adds are separate changes it does
     /// not cover.
     #[serde(default = "default_notify_users")]
@@ -405,10 +406,11 @@ pub struct JiraEditParams {
     /// `null` or the empty string `""` clears a field: it is sent as `null`,
     /// or `[]` for a list field.
     pub fields: std::collections::BTreeMap<String, serde_json::Value>,
-    /// Whether Jira emails people about the edit (default `true`). `false`
-    /// sends `notifyUsers=false`, which does not guarantee silence: for
-    /// anyone but a Jira or project administrator, Jira may email them all
-    /// the same, or refuse the edit.
+    /// Whether Jira emails the issue's watchers about the edit (default
+    /// `true`). `false` sends `notifyUsers=false`, which does not guarantee
+    /// silence: Jira may email them all the same, or refuse the edit. For an
+    /// issue edit Atlassian documents that withholding the email needs Jira
+    /// or project administration.
     #[serde(default = "default_notify_users")]
     pub notify_users: bool,
     /// When true, resolve and return the would-be request (method, path,
@@ -695,10 +697,11 @@ pub struct JiraCommentEditParams {
     /// issue can read it. Not with `visibility`.
     #[serde(default)]
     pub clear_visibility: bool,
-    /// Whether Jira emails people about the edit (default `true`). `false`
-    /// sends `notifyUsers=false`, which does not guarantee silence: for
-    /// anyone but a Jira or project administrator, Jira may email them all
-    /// the same, or refuse the edit.
+    /// Whether Jira emails the issue's watchers about the edit (default
+    /// `true`). `false` sends `notifyUsers=false`, which does not guarantee
+    /// silence: Jira may email them all the same, or refuse the edit. For an
+    /// issue edit Atlassian documents that withholding the email needs Jira
+    /// or project administration.
     /// Attachments that `upload_images` adds are separate changes it does
     /// not cover.
     #[serde(default = "default_notify_users")]
@@ -2535,7 +2538,7 @@ impl JiraiyaServer {
                        or formatting — validates the input and returns the request that would be \
                        sent (method, path, body) without updating the issue; it fails for a new \
                        `parent` that does not exist or cannot hold the issue. `notify_users: false` \
-                       asks Jira not to email people about the edit, which it need not honour \
+                       asks Jira not to email watchers about the edit, which it need not honour \
                        (see the parameter). Mirrors the CLI's `jiraiya jira write --dry-run` (and \
                        `--no-notify`).",
         annotations(
@@ -2632,7 +2635,7 @@ impl JiraiyaServer {
                        canonical surface. Set `dry_run: true` to preview the request (method, \
                        path, body) without updating; it fails for a new parent that does not \
                        exist or cannot hold the issue. `notify_users: false` asks Jira not to \
-                       email people about the edit, which it need not honour (see the \
+                       email watchers about the edit, which it need not honour (see the \
                        parameter). Returns `{status: ok, key, \
                        updated_fields}` as YAML, with an empty `updated_fields` when there is \
                        nothing to send, on a dry run too. Mirrors the CLI's `jiraiya jira \
@@ -2988,7 +2991,7 @@ impl JiraiyaServer {
                        fails, naming the comment, when Jira's answer does not show the \
                        restriction change asked for (none, a different group or role, or one \
                        asked to be removed still there), although the edit was saved. \
-                       `notify_users: false` asks Jira not to email people about the edit, \
+                       `notify_users: false` asks Jira not to email watchers about the edit, \
                        which it need not honour (see the parameter).",
         annotations(
             title = "Edit Jira comment",

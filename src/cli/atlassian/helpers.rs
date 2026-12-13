@@ -1160,15 +1160,28 @@ pub fn read_input(file: Option<&str>) -> Result<String> {
     }
 }
 
-/// The help of `--no-notify` on the commands that edit an issue or a comment.
-pub(crate) const NO_NOTIFY_HELP: &str = "Asks Jira not to email people about this edit \
-     (`notifyUsers=false`). This is not guaranteed: unless you administer Jira or the project, \
-     Jira may email them all the same, or refuse the edit";
+/// [`NO_NOTIFY_HELP`], as a literal that [`NO_NOTIFY_UPLOAD_HELP`] can extend.
+macro_rules! no_notify_help {
+    () => {
+        "Asks Jira not to email the issue's watchers about this edit (`notifyUsers=false`). Jira \
+         may email them all the same, or refuse the edit: for an issue edit Atlassian documents \
+         that withholding the email needs Jira or project administration"
+    };
+}
 
-/// What a prompt or dry run says of an edit made with `--no-notify`, when
-/// `client` was asked for it.
-pub(crate) const NO_NOTIFY_LINE: &str = "Notification: Jira will be asked not to email anyone \
-     (--no-notify), which it honours only for Jira or project administrators";
+/// The help of `--no-notify` on the commands that edit an issue or a comment.
+pub(crate) const NO_NOTIFY_HELP: &str = no_notify_help!();
+
+/// [`NO_NOTIFY_HELP`] on a command that also takes `--upload-images`.
+pub(crate) const NO_NOTIFY_UPLOAD_HELP: &str = concat!(
+    no_notify_help!(),
+    ". It does not cover the images `--upload-images` attaches, which are added first, by \
+     requests of their own that Jira may email watchers about"
+);
+
+/// What a prompt or dry run says of an edit made with `--no-notify`.
+pub(crate) const NO_NOTIFY_LINE: &str = "Notification: Jira will be asked not to email watchers \
+     (--no-notify); it may email them all the same, or refuse the edit";
 
 /// The help of `--upload-images` on the commands that write a JFM body.
 pub(crate) const UPLOAD_IMAGES_HELP: &str = "Uploads the images a local path names in the JFM \

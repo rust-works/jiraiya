@@ -28,7 +28,7 @@ use crate::cli::atlassian::format::{
 };
 use crate::cli::atlassian::helpers::{
     confirm_apply, create_client, embed_input_images, input_name, output_text, read_input,
-    NO_NOTIFY_HELP, UPLOAD_IMAGES_HELP,
+    NO_NOTIFY_UPLOAD_HELP, UPLOAD_IMAGES_HELP,
 };
 use crate::cli::atlassian::jira::comment_audience::NewComment;
 use crate::cli::atlassian::jira::visibility::{
@@ -354,7 +354,7 @@ pub struct EditCommand {
     #[arg(long, help = UPLOAD_IMAGES_HELP)]
     pub upload_images: bool,
 
-    #[arg(long, help = NO_NOTIFY_HELP)]
+    #[arg(long, help = NO_NOTIFY_UPLOAD_HELP)]
     pub no_notify: bool,
 }
 
@@ -2824,6 +2824,37 @@ mod tests {
         let (result, writes) = comment_uploading("![s](shot.png)\n", Some("99")).await;
         result.unwrap_err();
         assert!(writes.is_empty(), "{writes:?}");
+    }
+
+    #[tokio::test]
+    async fn no_notify_is_asked_of_the_edit_and_not_of_the_upload() {
+        let server = image_upload::jira().await;
+        let (_dir, file) = image_upload::body_file("![s](shot.png)\n");
+        let _env = crate::test_support::atlassian_env::AtlassianEnvGuard::new(
+            &server.uri(),
+            "u@t.com",
+            "tok",
+        );
+        let command = [
+            "edit",
+            "PROJ-1",
+            "10",
+            &file,
+            "--upload-images",
+            "--no-notify",
+        ];
+        EditCommand::try_parse_from(command)
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(
+            image_upload::writes(&server).await,
+            [
+                "POST /rest/api/3/issue/PROJ-1/attachments",
+                "PUT /rest/api/3/issue/PROJ-1/comment/10?notifyUsers=false",
+            ]
+        );
     }
 
     #[tokio::test]
