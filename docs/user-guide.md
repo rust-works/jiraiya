@@ -5066,8 +5066,10 @@ Both hand-authored folders and `confluence download` directories work:
   `jpeg`, `gif`, `webp`, `svg`, `bmp`, `tif`, `tiff`, `ico`, `avif`, `heic`, in
   any case), naming a regular file (not a symbolic link) that is still inside
   `DIR` once resolved, of at most 25 MiB. The extension is checked by name, not
-  by content. An image that breaks a rule fails the whole push, dry runs
-  included, before anything is uploaded or written. A link to a file,
+  by content. A query or fragment (`shot.png?v=2`) is not part of the name,
+  while a file named `shot#2.png` can be written as it is; see the same section
+  for how the two are told apart. An image that breaks a rule fails the whole
+  push, dry runs included, before anything is uploaded or written. A link to a file,
   `[spec](spec.pdf)`, uploads nothing and is sent as written. To put another
   kind of file or a larger one on a page, use `confluence attachment upload`.
 - What is uploaded is what was checked. `push` hashes each image as it checks

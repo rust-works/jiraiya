@@ -984,12 +984,8 @@ fn resolve_local_image(
     canonical_root: &Path,
     raw_url: &str,
 ) -> Result<LocalImage> {
-    let clean = raw_url.split(['?', '#']).next().unwrap_or(raw_url);
-    if clean.trim().is_empty() {
-        bail!("{rel_md}: image has an empty local path");
-    }
     let file = resolve_image_file(
-        clean,
+        raw_url,
         &ImageDir {
             base: md_dir,
             root: canonical_root,
@@ -1002,7 +998,7 @@ fn resolve_local_image(
     // it again, and so would follow a link put there since.
     if !file.path.starts_with(canonical_root) {
         bail!(
-            "{rel_md}: Refusing the local image `{clean}`: the pushed directory is no longer {}",
+            "{rel_md}: Refusing the local image `{raw_url}`: the pushed directory is no longer {}",
             display_path(canonical_root)
         );
     }
@@ -3230,6 +3226,7 @@ mod tests {
     use crate::atlassian::auth::{AtlassianAuth, AtlassianCredentials};
     use crate::atlassian::client::AtlassianClient;
     use crate::atlassian::interrupt::test_support::cancelled;
+    use crate::atlassian::media_embed::{embed_images, EmbedOptions, JiraAttachmentStore};
 
     /// The digest of the fixture file at `path`, as the manifest records it.
     fn sha256_file(path: &Path) -> Result<String> {
@@ -4087,9 +4084,9 @@ mod tests {
             "![x](spec.pdf)",
             "![x](clip.mp4)",
             "![x](.png)",
-            // The query is not part of the file's name.
-            "![x](.env?.png)",
-            "![x](.env#.png)",
+            // Neither a query nor a fragment gives a file an image's name.
+            "![x](.env?v=1)",
+            "![x](.env#top)",
             "![x](%2Eenv)",
             // A missing file is refused for its name, not looked up.
             "![x](nope.txt)",
@@ -4098,6 +4095,15 @@ mod tests {
             assert!(
                 err.starts_with("index.md: Refusing to upload ")
                     && err.contains("must have one of the extensions"),
+                "{image}: {err}"
+            );
+        }
+        // Nothing before the `?` or `#` is an image, so the whole path is the
+        // one that is looked up.
+        for image in ["![x](.env?.png)", "![x](.env#.png)"] {
+            let err = refused_image(dir.path(), image).await;
+            assert!(
+                err.starts_with("index.md: Failed to read image file "),
                 "{image}: {err}"
             );
         }
@@ -4408,6 +4414,196 @@ mod tests {
         assert_eq!(plan.space_key, "ENG");
         assert_eq!(plan.warnings.len(), 2);
         assert!(plan.warnings[0].contains("overridden by explicit space"));
+    }
+
+    /// What `--upload-images` would upload for an image at `target`, in a dry
+    /// run of a body in `dir`: the one file's name, or the error.
+    async fn upload_images_reads(dir: &Path, target: &str) -> Result<String, String> {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"fields": {"attachment": []}})),
+            )
+            .mount(&server)
+            .await;
+        let client = AtlassianClient::new(&server.uri(), "user@example.com", "token").unwrap();
+        let outcome = embed_images(
+            &JiraAttachmentStore::new(&client, "PROJ-1"),
+            &format!("![a]({target})\n"),
+            EmbedOptions {
+                upload_images: true,
+                base_dir: Some(dir),
+                dry_run: true,
+                approve_uploads: None,
+            },
+        )
+        .await
+        .map_err(|err| format!("{err:#}"))?;
+        let [warning] = outcome.warnings.as_slice() else {
+            panic!("{target}: {:?}", outcome.warnings);
+        };
+        let (_, file) = warning.rsplit_once(std::path::MAIN_SEPARATOR).unwrap();
+        Ok(file.to_string())
+    }
+
+    /// What `push` would upload for an image at `target` of a page in `dir`.
+    fn push_reads(dir: &Path, target: &str) -> Result<String, String> {
+        let root = fs::canonicalize(dir).unwrap();
+        resolve_local_image("page.md", &root, &root, target)
+            .map(|image| image.filename)
+            .map_err(|err| {
+                let message = format!("{err:#}");
+                message
+                    .strip_prefix("page.md: ")
+                    .unwrap_or(&message)
+                    .to_string()
+            })
+    }
+
+    /// Both must upload `expected`, or both refuse with a message holding it.
+    async fn assert_both_read(dir: &Path, target: &str, expected: Result<&str, &str>) {
+        let push = push_reads(dir, target);
+        let embed = upload_images_reads(dir, target).await;
+        for (command, read) in [("push", push), ("--upload-images", embed)] {
+            match (expected, &read) {
+                (Ok(name), Ok(file)) => assert_eq!(file, name, "{command}: {target}"),
+                (Err(part), Err(message)) => {
+                    assert!(message.contains(part), "{command}: {target}: {message}");
+                }
+                _ => panic!("{command}: {target}: {read:?}, expected {expected:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn push_and_upload_images_read_a_query_or_fragment_alike() {
+        let dir = TempDir::new().unwrap();
+        for name in [
+            "shot.png",
+            "shot#2.png",
+            "#1.png",
+            "a b.png",
+            "a%23b.png",
+            "c#d.png",
+        ] {
+            write_file_in(dir.path(), name, TINY_PNG);
+        }
+        write_file_in(dir.path(), "secret.txt", "SECRET");
+
+        for (target, name) in [
+            ("shot.png?v=1", "shot.png"),
+            ("shot.png#top", "shot.png"),
+            ("shot.png?v=1#top", "shot.png"),
+            ("shot.png?name=other.png", "shot.png"),
+            ("shot.png#2.png", "shot.png"),
+            ("shot.png?v=100%", "shot.png"),
+            ("shot#2.png", "shot#2.png"),
+            ("shot#2.png?v=1", "shot#2.png"),
+            ("shot#2.png#top", "shot#2.png"),
+            ("shot%232.png", "shot#2.png"),
+            ("#1.png", "#1.png"),
+            ("#1.png?v=1", "#1.png"),
+            ("a%20b.png?v=1", "a b.png"),
+            // As written it names a file, so it is not decoded.
+            ("a%23b.png", "a%23b.png"),
+            ("c%23d.png?v=1", "c#d.png"),
+        ] {
+            assert_both_read(dir.path(), target, Ok(name)).await;
+        }
+
+        for (target, part) in [
+            // Dropping the query or fragment leaves no image.
+            ("secret.txt?v=1", "one of the extensions"),
+            ("secret.txt#x.png", "it does not exist"),
+            // Windows reports a name with `?` as invalid, not as missing.
+            ("secret.txt?x.png", "Failed to read image file"),
+            // An encoded `?` or `#` starts neither.
+            ("secret.txt%3Fx.png", "it does not exist"),
+            ("secret.txt%23.png", "it does not exist"),
+            ("shot.png%3Fv=1", "one of the extensions"),
+            // Neither does one that decoding brings out.
+            ("shot.png%3Fv=1.png", "it does not exist"),
+            // The message names the file meant, when there is none.
+            ("gone.png?v=1", "gone.png: it does not exist"),
+            ("gone#2.png", "gone#2.png: it does not exist"),
+            ("?only-query", "one of the extensions"),
+        ] {
+            assert_both_read(dir.path(), target, Err(part)).await;
+        }
+
+        // A name can hold `?` where the file system allows it.
+        #[cfg(unix)]
+        {
+            write_file_in(dir.path(), "shot?2.png", TINY_PNG);
+            for target in ["shot?2.png", "shot?2.png?v=1", "shot%3F2.png"] {
+                assert_both_read(dir.path(), target, Ok("shot?2.png")).await;
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_query_or_fragment_opens_no_way_around_the_image_rules() {
+        use std::os::unix::fs::symlink;
+        let dir = TempDir::new().unwrap();
+        write_file_in(dir.path(), "outside.png", TINY_PNG);
+        write_file_in(dir.path(), "pages/shot.png", TINY_PNG);
+        write_file_in(dir.path(), "pages/dir.png/inner", "x");
+        write_file_in(dir.path(), "pages/big.png", vec![0; 25 * 1024 * 1024 + 1]);
+        let pages = dir.path().join("pages");
+        symlink("shot.png", pages.join("link#1.png")).unwrap();
+        symlink(dir.path().join("outside.png"), pages.join("out.png")).unwrap();
+        symlink(dir.path(), pages.join("up")).unwrap();
+        let absolute = dir.path().join("outside.png");
+        let absolute = absolute.to_str().unwrap();
+        let encoded = absolute.replace('/', "%2F");
+
+        for (target, part) in [
+            (
+                format!("{absolute}?v=1"),
+                "Refusing the absolute image path",
+            ),
+            (format!("{absolute}#x"), "Refusing the absolute image path"),
+            (format!("{encoded}?v=1"), "Refusing the absolute image path"),
+            (
+                format!("{encoded}?v=100%"),
+                "Refusing the absolute image path",
+            ),
+            (
+                format!("{encoded}%3Fv=1"),
+                "Refusing the absolute image path",
+            ),
+            ("../outside.png?v=1".to_string(), "resolves outside"),
+            ("..%2Foutside.png#x".to_string(), "resolves outside"),
+            ("%2E%2E/outside.png?v=%".to_string(), "resolves outside"),
+            ("up/outside.png?v=1".to_string(), "resolves outside"),
+            // A link whose name holds `#` is not passed over for `link`.
+            ("link#1.png".to_string(), "Refusing the symbolic link"),
+            ("link%231.png?v=1".to_string(), "Refusing the symbolic link"),
+            ("out.png?v=1".to_string(), "Refusing the symbolic link"),
+            ("dir.png#x".to_string(), "is not a regular file"),
+            ("big.png?v=1".to_string(), "MiB"),
+        ] {
+            assert_both_read(&pages, &target, Err(part)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn push_attaches_images_named_with_and_without_a_query_or_fragment() {
+        let dir = TempDir::new().unwrap();
+        write_file_in(dir.path(), "shot.png", TINY_PNG);
+        write_file_in(dir.path(), "shot#2.png", TINY_PNG);
+        write_file_in(
+            dir.path(),
+            "index.md",
+            "# Home\n\n![a](shot.png?v=1)\n\n![b](shot#2.png)\n\n![c](shot.png#top)\n",
+        );
+
+        let plan = plan_push(None, default_options(dir.path())).await.unwrap();
+
+        // `shot.png` once, however its two references are written.
+        assert_eq!(plan.counts.attachments_uploaded, 2);
     }
 
     #[tokio::test]
@@ -6554,7 +6750,7 @@ mod tests {
             "Heading Break"
         );
 
-        // 2. Empty image path (`?query`), protocol-relative remote URL (`//...`), root
+        // 2. Query with no image path (`?query`), protocol-relative remote URL (`//...`), root
         //    `index.md` directory-name fallback, H1 with hard break, duplicate + `./` +
         //    case-insensitive `.md` link, and two manifest entries sharing `space_key`:
         let bad_img = TempDir::new().unwrap();
@@ -6563,7 +6759,7 @@ mod tests {
             .await
             .unwrap_err()
             .to_string()
-            .contains("empty local path"));
+            .contains("Refusing to upload `?only-query`"));
 
         #[cfg(unix)]
         {
