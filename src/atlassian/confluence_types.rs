@@ -2876,6 +2876,10 @@ pub(crate) struct ConfluenceContentSpaceResponse {
     /// Trashed content has none.
     #[serde(default)]
     pub(crate) space: Option<ConfluenceContentSpace>,
+    /// Why `space` is not known of content a v2 read found, when the scopes of
+    /// an OAuth login refused the read of the space.
+    #[serde(skip)]
+    pub(crate) space_unscoped: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -2886,6 +2890,9 @@ pub(crate) struct ConfluenceContentSpace {
 impl ConfluenceContentSpaceResponse {
     /// The key of the space the content is in.
     pub(crate) fn space_key(&self) -> Result<String> {
+        if let Some(why) = &self.space_unscoped {
+            return Err(AtlassianError::OAuthScopeMismatch(why.clone()).into());
+        }
         self.space
             .as_ref()
             .map(|space| space.key.clone())
