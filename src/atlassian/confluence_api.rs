@@ -3652,6 +3652,12 @@ impl ConfluenceApi {
                 self.lacked_move_scopes(&memo.refused)
             ))
         } else {
+            // With the title and ancestors read, only the space is unknown.
+            let missed = if item.is_ok() && ancestors.is_ok() {
+                "the space it is in now could not be read"
+            } else {
+                "its new position could not be read back"
+            };
             let unread: Vec<String> = [
                 item.as_ref().err(),
                 ancestors.as_ref().err(),
@@ -3670,7 +3676,7 @@ impl ConfluenceApi {
             }
             if !unread.is_empty() {
                 warnings.push(format!(
-                    "{moved} {page_id} was moved, but its new position could not be read back: {}",
+                    "{moved} {page_id} was moved, but {missed}: {}",
                     unread.join("; ")
                 ));
             }
@@ -28433,13 +28439,40 @@ mod oauth_container_tests {
                 result.warning.unwrap(),
                 format!(
                     "{noun} 123 was moved, but the space it was in could not be read \
-                     beforehand: {failed} {noun} 123 was moved, but its new position could not \
-                     be read back: {failed}"
+                     beforehand: {failed} {noun} 123 was moved, but the space it is in now could \
+                     not be read: {failed}"
                 )
             );
             assert_eq!(requests(&site, "/wiki/rest/api/content/123").await, 1);
             assert_eq!(requests(&site, "/wiki/rest/api/content/9").await, 0);
         }
+    }
+
+    /// With the ancestors unread too, it is the new position that is said not
+    /// to have been read, with each failure.
+    #[tokio::test]
+    async fn an_allowed_move_whose_space_and_ancestors_fail_says_both() {
+        let (site, api) = site().await;
+        get(&site, "/wiki/api/v2/pages/123", v2_state("Plans")).await;
+        fail_the_space(&site, "98", 500).await;
+        get(&site, "/wiki/rest/api/content/123", gone()).await;
+        mount_the_move(&site).await;
+        get(
+            &site,
+            "/wiki/api/v2/pages/123/ancestors",
+            ResponseTemplate::new(500).set_body_string("ancestors are down"),
+        )
+        .await;
+
+        let result = move_123_under_9(&api, CrossSpaceMove::Allow).await.unwrap();
+
+        let warning = result.warning.unwrap();
+        assert!(
+            warning.contains("its new position could not be read back: "),
+            "{warning}"
+        );
+        assert!(warning.contains("ancestors are down"), "{warning}");
+        assert!(warning.contains(&failed_space("98", 500)), "{warning}");
     }
 
     /// The status the v2 read gave still refuses what Confluence would.
