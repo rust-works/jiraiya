@@ -24,7 +24,7 @@
 //!   The same `PUT` with a `properties` list that sets `sd.public.comment` to
 //!   `{"internal": false}` made it public, so jiraiya's comment body never
 //!   carries `properties`. Setting or deleting that property by its own
-//!   endpoint changed nothing.
+//!   endpoint left the reported visibility unchanged.
 //! - The string body is read as wiki markup.
 //! - An issue of a service project that is not a customer request is answered
 //!   `404`, and nothing is added to it.

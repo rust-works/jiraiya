@@ -1289,7 +1289,11 @@ and warns and refuses as the real call does.
 
 In a Jira Service Management project an ordinary comment is **public**: the
 request's customers can see it. Before it adds a comment, jiraiya reads the
-type of the issue's project (one more request):
+type of the issue's project (one more request).
+
+What this section says about who sees a comment or a file was checked on a
+Service Management project by what Jira's APIs report, **not by what a signed-in
+customer sees** in the portal.
 
 | Project type                                | An ordinary comment                                        |
 |---------------------------------------------|------------------------------------------------------------|
@@ -1321,9 +1325,21 @@ restricted comment as public (`jsdPublic`).
 `comment edit` and `comment patch` add no comment and are not checked. They do
 not change whether a comment is internal: an internal comment stays internal
 when it is edited, restricted or unrestricted, and customers can see the new
-text of a public one. Setting or deleting the `sd.public.comment` property with
-[`jira property`](#entity-properties) does not change who sees an existing
-comment either, so it is no way to hide one.
+text of a public one.
+
+After the `sd.public.comment` property was set or deleted with [`jira
+property`](#entity-properties), Jira's APIs reported the same visibility as
+before, so the property and `jsdPublic` can disagree. The portal was not
+checked: do not rely on the property either way, neither to hide a comment nor
+to tell whether it is hidden.
+
+`comment edit --upload-images` (MCP `jira_comment_edit` with `upload_images`)
+on an internal comment uploads the image as an attachment of the issue. The
+comment stays internal, but **whether a customer can see the attached file is
+not known**: Jira's APIs do not say, and the portal was not checked. Do not
+upload anything a customer must not see; the same applies to a file added with
+[`jira attachment upload`](#attachments). `comment add --internal` uploads
+nothing.
 
 For a note to the team only, add an **internal** comment:
 
@@ -1337,10 +1353,10 @@ operation with `public: false`, and only that way:
 
 - **It never falls back to a public comment.** If Jira refuses the request (an
   issue that is not a customer request, such as one made with `jira create`, a
-  missing permission or OAuth scope), nothing is posted. If Jira does not answer, or answers with a server error,
-  the message says to check the issue before adding the comment again. If its
-  answer does not say the comment is internal, the command fails, naming the
-  comment to check; it deletes nothing.
+  missing permission or OAuth scope), nothing is posted. If Jira does not
+  answer, or answers with a server error, the message says to check the issue
+  before adding the comment again. If its answer does not say the comment is
+  internal, the command fails, naming the comment to check; it deletes nothing.
 - **The body is plain text**, since the operation takes a string rather than
   ADF: paragraphs, line breaks, bare URLs and `:emoji:` names. Headings, lists,
   bold text, code, mentions, links with their own text and anything else are
