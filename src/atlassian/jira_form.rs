@@ -385,8 +385,8 @@ impl Question {
 
 /// What the Jira field linked to a question holds.
 enum FieldNow {
-    /// No field to overwrite: the question is not linked, or it takes files
-    /// or objects, whose field Jira does not report.
+    /// No field to overwrite: the question is not linked, or it takes files,
+    /// whose field Jira does not report.
     Unlinked,
     Holds(Answer),
     /// The question is linked, and Jira did not say what the field holds.
@@ -606,20 +606,23 @@ impl LoadedForm {
 
     /// What the Jira field linked to question `id` holds.
     fn field_now(&self, id: &str) -> FieldNow {
-        let linked = self
-            .raw
-            .design
-            .questions
-            .get(id)
-            .is_some_and(|q| q.jira_field.is_some() && !matches!(q.kind.as_str(), "at" | "ob"));
-        if !linked {
+        let question = self.raw.design.questions.get(id);
+        let Some(question) = question.filter(|q| q.jira_field.is_some() && q.kind != "at") else {
             return FieldNow::Unlinked;
-        }
-        self.external
+        };
+        let answer = self
+            .external
             .fields
             .get(id)
             .and_then(|field| field.answer.as_ref())
-            .map_or(FieldNow::Unread, |answer| FieldNow::Holds(answer.answer()))
+            .map(ExternalAnswer::answer);
+        match answer {
+            // An Assets field may hold objects in a shape jiraiya does not
+            // read, so one that seems empty is not taken to be.
+            Some(answer) if question.kind == "ob" && answer.is_empty() => FieldNow::Unread,
+            Some(answer) => FieldNow::Holds(answer),
+            None => FieldNow::Unread,
+        }
     }
 
     /// Whether question `id` is linked to a field that takes any value.
@@ -2371,8 +2374,8 @@ mod tests {
     }
 
     /// A form with a short text linked to the summary, a paragraph linked to
-    /// the description, a number linked to a field and a file question linked
-    /// to the attachments.
+    /// the description, a number and an Assets question linked to fields and a
+    /// file question linked to the attachments.
     async fn linked_form(answers: Value, fields: Value) -> MockServer {
         let server = MockServer::start().await;
         mount_tenant(&server).await;
@@ -2386,6 +2389,7 @@ mod tests {
                 "3": question("no", "Points", "customfield_1"),
                 "4": question("at", "Files", "attachment"),
                 "5": {"type": "ts", "label": "Plain"},
+                "6": question("ob", "Asset", "customfield_2"),
             }}, "state": {"status": "o", "visibility": "i", "answers": answers}}),
         )
         .await;
@@ -2527,6 +2531,40 @@ mod tests {
         assert_eq!(gate, ["summary"]);
     }
 
+    /// jiraiya cannot answer an Assets question, but a save writes the answer
+    /// the form holds to its field like any other.
+    #[tokio::test]
+    async fn a_stored_assets_answer_is_not_written_back_unasked() {
+        let stored = json!({"6": {"choices": ["a"]}});
+        let asset = |id: &str| holds(json!({"choices": [{"id": id, "name": id}]}));
+        for (field, gate, unread) in [
+            (Some(asset("a")), false, false),
+            (Some(asset("b")), true, false),
+            // Empty, in a shape jiraiya does not read, or not reported.
+            (Some(holds(json!({}))), true, true),
+            (Some(holds(json!({"choices": []}))), true, true),
+            (Some(holds(json!({"objects": ["b"]}))), true, true),
+            (None, true, true),
+        ] {
+            let mut fields = json!({"1": holds(json!({})), "2": holds(json!({})),
+                "3": holds(json!({}))});
+            if let Some(field) = field.clone() {
+                fields["6"] = field;
+            }
+            let (gated_fields, plan) =
+                gated(stored.clone(), fields.clone(), &[input("Plain", &["x"])]).await;
+            assert_eq!(!gated_fields.is_empty(), gate, "{field:?}");
+            assert_eq!(
+                plan.overwrites.iter().any(|o| o.unread),
+                unread,
+                "{field:?}"
+            );
+            // Never answered, so there is nothing to write back.
+            let (gated_fields, _) = gated(json!({}), fields, &[input("Plain", &["x"])]).await;
+            assert!(gated_fields.is_empty(), "{field:?}");
+        }
+    }
+
     #[tokio::test]
     async fn a_field_jira_does_not_report_is_not_overwritten_unasked() {
         // No answer for the summary, and no entry for the description.
@@ -2553,7 +2591,7 @@ mod tests {
             .filter(|q| q.jira_field_unread)
             .map(|q| q.id.as_str())
             .collect();
-        assert_eq!(unread, ["1", "2"]);
+        assert_eq!(unread, ["1", "2", "6"]);
         let submit = transition(&server, JiraFormAction::Submit).await;
         assert!(
             submit.warnings.join("\n").contains("could not read"),
