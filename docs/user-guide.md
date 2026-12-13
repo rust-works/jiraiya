@@ -254,12 +254,13 @@ used as given, as before.
 
 ### Opening in the browser
 
-`jira open` and `confluence open` open an issue, or a page or blog post, in
-the web browser; `--web` on the read and search commands opens what the
-command would have output:
+`jira open`, `jira board open` and `confluence open` open an issue, a board, or
+a page or blog post, in the web browser; `--web` on the read and search commands
+opens what the command would have output:
 
 ```bash
 jiraiya jira open PROJ-123
+jiraiya jira board open 3                            # a board, by ID or URL
 jiraiya confluence open 123456                       # a page or a blog post
 jiraiya jira read PROJ-1 PROJ-2 --web                # one issue search for both
 jiraiya jira search --project PROJ --status Open --web
@@ -271,6 +272,7 @@ jiraiya jira open PROJ-123 --print                   # print the URL instead
 | Command                                                                           | Opens, under the instance URL                                                                |
 |-----------------------------------------------------------------------------------|----------------------------------------------------------------------------------------------|
 | `jira open KEY`, `jira read KEY --web`                                            | `/browse/KEY`                                                                                |
+| `jira board open ID`                                                              | `/secure/RapidBoard.jspa?rapidView=ID`, which Jira redirects to the board                    |
 | `jira read KEY KEY... --web`                                                      | `/issues/?jql=...`, the issue search for `key in (...)`                                      |
 | `jira search ... --web`                                                           | `/issues/?jql=...`, or `/issues/?filter=ID` for `--filter`                                   |
 | `confluence open ID`, `confluence read ID --web`, `confluence blog read ID --web` | `/wiki/pages/viewpage.action?pageId=ID`, which Confluence redirects to the page or blog post |
@@ -283,9 +285,14 @@ does. With a personal access token, Confluence's two addresses are
 `/pages/viewpage.action?pageId=ID` and `/dosearchsite.action?cql=...` (Server
 and Data Center have no `/wiki`).
 
-A page, blog post or filter ID must be a number. A URL over 8,000 bytes (about
-350 keys given to `jira read --web`) is refused, since Jira Cloud answers a much
-longer one with an error. `--web` cannot be combined with the flags that shape
+A board's page is at a different path for a team-managed project, a
+company-managed one and a board of your own. `jira board open` opens the one
+address Jira redirects from, so it does not read the board first; for an ID with
+no board you can see, Jira shows that it was not found.
+
+A board, page, blog post or filter ID must be a number. A URL over 8,000 bytes
+(about 350 keys given to `jira read --web`) is refused, since Jira Cloud answers
+a much longer one with an error. `--web` cannot be combined with the flags that shape
 the output (`--out-file`, `--format`, `--fields`, `--version`, `--limit`, `-o`
 and the like).
 

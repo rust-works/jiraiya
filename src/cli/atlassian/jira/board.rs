@@ -1,5 +1,7 @@
 //! CLI commands for JIRA agile boards.
 
+pub mod open;
+
 use std::io::Write;
 
 use anyhow::Result;
@@ -37,6 +39,12 @@ pub struct BoardCommand {
 pub enum BoardSubcommands {
     /// Lists agile boards (mirrors the `jira_board_list` MCP tool).
     List(ListCommand),
+    /// Opens a board in the web browser, or prints its URL.
+    ///
+    /// Opens `/secure/RapidBoard.jspa?rapidView=ID`, which Jira redirects to
+    /// the board's page. No request is sent, so an ID with no board is not
+    /// refused here: Jira shows that it was not found.
+    Open(open::OpenCommand),
     /// Lists issues on a board (mirrors the `jira_board_issues` MCP tool).
     Issues(IssuesCommand),
     /// Lists a board's backlog in rank order (mirrors the `jira_board_backlog` MCP tool).
@@ -73,6 +81,7 @@ impl BoardCommand {
     pub async fn execute(self) -> Result<()> {
         match self.command {
             BoardSubcommands::List(cmd) => cmd.execute().await,
+            BoardSubcommands::Open(cmd) => cmd.execute(),
             BoardSubcommands::Issues(cmd) => cmd.execute().await,
             BoardSubcommands::Backlog(cmd) => cmd.execute().await,
             BoardSubcommands::Config(cmd) => cmd.execute().await,

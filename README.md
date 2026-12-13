@@ -197,8 +197,9 @@ jiraiya jira search --jql 'project = PROJ AND assignee = currentUser()' -o json
 jiraiya jira jql check 'project = PROJ AND status = Done'
 jiraiya jira jql suggest status
 
-# Open an issue or a search in the browser (--print prints the URL instead)
+# Open an issue, a board or a search in the browser (--print prints the URL instead)
 jiraiya jira open PROJ-123
+jiraiya jira board open 3
 jiraiya jira search --project PROJ --status Open --web
 
 # Create an issue from a JFM file
