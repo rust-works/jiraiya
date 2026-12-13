@@ -107,7 +107,7 @@ What happens:
 5. The login is saved: `ATLASSIAN_INSTANCE_URL` (the site), the cloud ID, the
    tokens, when the access token expires and the scopes granted. It replaces an
    API token, a PAT or an earlier OAuth login saved in the same map (an earlier
-   login is [not revoked](#replacing-a-login)). The app's client ID and secret
+   login is then [revoked](#replacing-a-login)). The app's client ID and secret
    are not written.
 
 It stops before the browser opens if a token of another kind is exported in the
@@ -162,12 +162,27 @@ a new one or to log in.
 ### Replacing a login
 
 `jiraiya login` or `jiraiya auth login` over a saved OAuth login removes it from
-that `env` map but **does not revoke it** at Atlassian. A copy of its tokens (in
-an old backup of `settings.json`, say) may still work, and each use of a refresh
-token renews it: the 3LO guide gives 90 days without use as its expiry. Both
-commands note this on standard error. jiraiya cannot tell whether the access has
-been removed since, so the note also appears when what is replaced is already
-dead; there is nothing to do then.
+that `env` map and then revokes its refresh token, which ends [that login
+only](#revoking-a-login): its access token and refresh token stop working at
+once, also in any copy of them, and other logins of the same account and app
+keep working. The new credentials are saved first, and the command waits at most
+30 seconds for the revocation, with the client ID and secret of the app
+configured for that map. It says on standard error how it went.
+
+When the replaced login cannot be revoked, the new credentials are saved all the
+same, and the command says why:
+
+- there is no plain refresh token in `settings.json` to read: the login never had
+  one (it was made without `offline_access`), or it is kept in a `_FILE`,
+  `_COMMAND` or `_ENV` form, which login does not read;
+- the app's client ID or secret is not set, or the secret cannot be read;
+- Atlassian refuses the revocation or does not answer.
+
+The tokens of that login, or a copy of them (in an old backup of
+`settings.json`, say), may then still work, and each use of a refresh token
+renews it: the 3LO guide gives 90 days without use as its expiry. jiraiya cannot
+tell whether you have removed the app's access since, so the note also appears
+when what is replaced is already dead; there is nothing to do then.
 
 To end it, remove the app's access at
 <https://id.atlassian.com/manage-profile/apps>, signed in to the account of the
@@ -175,10 +190,6 @@ login that was replaced. Atlassian keeps [one grant per app and
 account](#revoking-a-login), and the app stops working wherever that account used
 it: in other profiles and on other machines, and for the login just made if it is
 of the same account and app. Run `jiraiya login` again then.
-
-To have jiraiya ask Atlassian for the revocation first, run `jiraiya logout`
-before logging in again. That [revokes only that login](#revoking-a-login) and
-leaves other logins of the same account and app working.
 
 ### Revoking a login
 
@@ -201,11 +212,10 @@ accepts the refresh token with `HTTP 200`, immediately invalidates that login's
 access token (Jira answers `401`, Confluence `404`) and refresh token
 (refreshing it fails with `HTTP 403: unauthorized_client: refresh_token is
 invalid`), and leaves another login of the same account and app working (both
-its access token and a later refresh succeed). So `jiraiya logout`, and a login
-that [could not be saved](#3-log-in) and revokes its new tokens, end only that
-login, not other profiles or machines. Replacing a login still asks for nothing
-and prints the note above; revoking the replaced token automatically is tracked
-as a follow-up.
+its access token and a later refresh succeed). So `jiraiya logout`, a login that
+[replaces another](#replacing-a-login), and a login that [could not be
+saved](#3-log-in) and revokes its new tokens, end only that login, not other
+profiles or machines.
 
 ## How requests are sent
 
@@ -529,16 +539,20 @@ these worked:
   of writes (pages, blog posts, comments, labels, attachments, folders,
   transitions, watchers, sprints and versions).
 - A login narrowed with `--scope` (`read:jira-work offline_access`): in-scope
-  commands (`jira project list`, `jira search`) succeed, out-of-scope commands
-  (`auth status`, `jira create`, `jira board list`, `confluence space list`)
-  fail with `401` naming the missing scopes, and overwriting an earlier OAuth
-  login prints the replacement note on standard error.
+  commands (`jira project list`, `jira search`) succeed, and out-of-scope
+  commands (`auth status`, `jira create`, `jira board list`,
+  `confluence space list`) fail with `401` naming the missing scopes.
 - **`jiraiya logout` and [revocation](#revoking-a-login)**:
   `POST https://auth.atlassian.com/oauth/revoke` returns `200`, immediately
   invalidates that login's access token (Jira `401`, Confluence `404`) and
   refresh token (`403 unauthorized_client: refresh_token is invalid`), and
   leaves another login of the same account and app working (both access and a
   forced refresh succeed).
+- **`jiraiya auth login` over an OAuth login** (2026-12-13): it revokes the
+  [replaced login](#replacing-a-login), whose access token Jira then refuses with
+  `401` and whose refresh token is no longer accepted, and another saved login of
+  the same app keeps working. `jiraiya login` over an OAuth login runs the same
+  revocation and has only been tried against mock servers.
 - **Default OAuth login on whiteboards, databases, Smart Links, slides and v1
   content reads**: `GET /wiki/api/v2/{whiteboards,databases,embeds,slides}/{id}`
   and `GET /wiki/api/v2/slides/{id}/direct-children` return `401` (with scope

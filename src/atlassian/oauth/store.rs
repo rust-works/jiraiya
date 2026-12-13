@@ -149,17 +149,20 @@ fn sets_a_token(settings: &Settings, profile: Option<&str>) -> bool {
 }
 
 /// Writes a login's `vars` over the `env` map `profile` selects, removing the
-/// keys in `remove`, in one hold of the settings lock. Says whether the map set
-/// an OAuth token before: a login that is gone from the file now, and that
-/// nothing has asked Atlassian to revoke.
+/// keys in `remove`, in one hold of the settings lock. When the map set an
+/// OAuth token before, returns the settings as they were: that login is gone
+/// from the file now, and nothing has asked Atlassian to revoke it. They are
+/// read under the same hold, so their refresh token is the one removed, even
+/// when a refresh was rotating it beside this.
 pub(crate) fn replace_login(
     settings_path: &Path,
     profile: Option<&str>,
     vars: &[(&str, &str)],
     remove: &[&str],
-) -> Result<bool> {
+) -> Result<Option<Settings>> {
     let lock = Settings::lock(settings_path)?;
-    let replaced = sets_a_token(&Settings::load_from_path(settings_path)?, profile);
+    let before = Settings::load_from_path(settings_path)?;
+    let replaced = sets_a_token(&before, profile).then_some(before);
     Settings::replace_env_vars_locked(&lock, settings_path, profile, vars, remove)?;
     Ok(replaced)
 }

@@ -472,7 +472,8 @@ jiraiya auth logout
 
 - **`login`** prompts for the values and saves them in
   `~/.jiraiya/settings.json`, in the active profile's `env` map or in the base
-  one. It does not contact the site; run `auth status` afterwards. Create a
+  one. It does not contact the site; run `auth status` afterwards. An OAuth
+  login it replaces is [revoked](oauth.md#replacing-a-login). Create a
   Cloud API token at
   <https://id.atlassian.com/manage-profile/security/api-tokens>. For what login
   replaces and when it refuses, see

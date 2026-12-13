@@ -285,7 +285,8 @@ impl AuthServer {
 
     /// Asks the server to revoke a token. Atlassian's discovery document names
     /// this endpoint, but its 3LO guide does not say that an app can revoke
-    /// anything or how far a revocation reaches, so the answer decides nothing:
+    /// anything or how far a revocation reaches (a real app settled that for a
+    /// refresh token, rust-works/jiraiya#613), so the answer decides nothing:
     /// the caller only reports it.
     pub(crate) async fn revoke(
         &self,
