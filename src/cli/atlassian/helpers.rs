@@ -38,7 +38,7 @@ use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_marks::check_marks;
 use crate::atlassian::jira_types::{FieldSelection, JiraIssue};
 use crate::atlassian::jira_write::{
-    check_field_refs, compare_description_field, plan_document_fields, DescriptionEffect,
+    check_field_values, compare_description_field, plan_document_fields, DescriptionEffect,
     FieldPlan, JiraDocument,
 };
 use crate::atlassian::media_embed::{embed_body, ApproveUploads, AttachmentStore, EmbeddedBody};
@@ -412,7 +412,7 @@ pub async fn run_write_jira_with_resolved_fields(
         }
         None => compare_description_field(client, key, &mut custom_fields).await?,
     };
-    check_field_refs(client, key, &custom_fields).await?;
+    check_field_values(client, key, &custom_fields).await?;
     let description_adf =
         description_adf.filter(|_| description.is_some_and(DescriptionEffect::sends));
     if description == Some(DescriptionEffect::Unchanged)

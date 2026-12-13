@@ -30,6 +30,7 @@ use super::dry_run::dry_run_request_yaml;
 use super::error::tool_error;
 use super::server::JiraiyaServer;
 use super::truncate::{build_record_result, build_truncated_result};
+use crate::atlassian::adf_validated::check_value_schema;
 use crate::atlassian::attachment_refs::AttachmentRefs;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_bulk::{
@@ -604,6 +605,7 @@ pub(crate) async fn bulk_edit_yaml(
             ),
             (Some(edits), true) => {
                 check_documents(edits).context("The `edits` cannot be sent")?;
+                check_value_schema(edits, &[]).context("The `edits` cannot be sent")?;
                 AttachmentRefs::of_value(edits)
                     .check(&AttachmentRefs::default())
                     .context("The `edits` cannot be sent")?;
@@ -1792,6 +1794,32 @@ mod tests {
             let message = format!("{err:#}");
             assert!(
                 message.starts_with("The `edits` cannot be sent: Refused to send"),
+                "{message}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bulk_edit_refuses_edits_holding_an_invalid_document() {
+        // Issue rust-works/jiraiya#914. Nothing listens there: a request
+        // would fail with another error.
+        let client = mock_client("http://127.0.0.1:1");
+        let mut params = field_edit_params(&[], &[]);
+        params.edits = Some(serde_json::json!({"richTextFields": [{
+            "fieldId": "environment",
+            "richText": {"adfValue": crate::test_support::expand_in_panel_body("a")}
+        }]}));
+        for dry_run in [true, false] {
+            params.dry_run = dry_run;
+            let err = bulk_edit_yaml(&client, &params, Wait::default())
+                .await
+                .unwrap_err();
+            let message = format!("{err:#}");
+            assert!(
+                message.starts_with(
+                    "The `edits` cannot be sent: The field `environment` cannot be sent: \
+                     invalid ADF nesting"
+                ),
                 "{message}"
             );
         }

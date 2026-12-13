@@ -19,7 +19,7 @@ use crate::atlassian::jira_marks::check_marks;
 use crate::atlassian::jira_named_ids::{check_unlisted_ids, resolve_naming_held, WriteTarget};
 use crate::atlassian::jira_types::{EditMeta, FieldSelection, JiraIssue};
 use crate::atlassian::jira_write::{
-    check_field_refs, compare_description_field, plan_document_fields, DescriptionEffect,
+    check_field_values, compare_description_field, plan_document_fields, DescriptionEffect,
     FieldPlan, JiraDocument,
 };
 use crate::atlassian::media_embed::{has_embeddable_images, ApproveUploads, JiraAttachmentStore};
@@ -375,7 +375,7 @@ impl WriteCommand {
                     check_new_parent(&client, &self.key, &fields).await?;
                     // As the write does; the preview then lists what is sent.
                     compare_description_field(&client, &self.key, &mut fields).await?;
-                    check_field_refs(&client, &self.key, &fields).await?;
+                    check_field_values(&client, &self.key, &fields).await?;
                     fields
                 }
                 // The rest of the input can still be checked offline.

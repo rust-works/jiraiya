@@ -18,7 +18,9 @@ use anyhow::{anyhow, bail, Context, Result};
 
 use crate::atlassian::account_id::{is_account_id, not_an_account_id, ACCOUNT_ID_FORMS};
 use crate::atlassian::adf::AdfDocument;
-use crate::atlassian::adf_validated::{AdfValidationError, ValidatedAdfDocument};
+use crate::atlassian::adf_validated::{
+    check_value_schema, AdfValidationError, ValidatedAdfDocument,
+};
 use crate::atlassian::attachment_refs::AttachmentRefs;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::convert::markdown_to_adf;
@@ -55,6 +57,8 @@ use crate::atlassian::jira_types::TEXTAREA_CUSTOM_TYPE as CUSTOM_TEXTAREA;
 /// - **Sections** must reference rich-text fields; their markdown is
 ///   converted to validated ADF. An `attachment:` image in one, or in a
 ///   rich-text scalar, is refused.
+/// - A mapping given to any other field and sent as it is: an ADF document
+///   in it that breaks the schema, or holds an `attachment:` image, is refused.
 ///
 /// Field names are looked up in [`EditMeta`]; entries already formatted as
 /// `customfield_<digits>` bypass the lookup. An unknown or ambiguous name
@@ -69,10 +73,12 @@ pub fn resolve_custom_fields(
 }
 
 /// [`resolve_custom_fields`] for a write over an issue: a rich-text value may
-/// hold an `attachment:` image, which the issue may hold already.
+/// hold an `attachment:` image, which the issue may hold already, and so may a
+/// document given to any other field, which may also break the schema as the
+/// issue's does.
 ///
 /// The caller must check what it sends against what the issue holds
-/// ([`check_field_refs`](crate::atlassian::jira_write::check_field_refs)),
+/// ([`check_field_values`](crate::atlassian::jira_write::check_field_values)),
 /// once it has left out what is unchanged.
 pub(crate) fn resolve_custom_fields_over(
     scalars: &BTreeMap<String, serde_norway::Value>,
@@ -152,6 +158,13 @@ fn resolve_fields(
                 field.name, id
             )
         })?;
+        // A field that is not rich text is sent a mapping as it is, which may
+        // be a document (issue #914). A write over an issue leaves it to the
+        // caller, as for an `attachment:` image.
+        if matches!(unembedded, Unembedded::Refused) {
+            check_new_value(&payload)
+                .with_context(|| format!("Field '{}' ({id}) cannot be sent", field.name))?;
+        }
         out.insert(id, payload);
     }
 
@@ -175,6 +188,13 @@ fn resolve_fields(
     }
 
     Ok(out)
+}
+
+/// Refuses a `value` for new content that holds an `attachment:` image or a
+/// document that breaks the ADF schema.
+fn check_new_value(value: &serde_json::Value) -> Result<()> {
+    AttachmentRefs::of_value(value).check(&AttachmentRefs::default())?;
+    check_value_schema(value, &[])
 }
 
 /// Where a value for a field was written, as [`FieldClaims`] names it.
@@ -6454,6 +6474,40 @@ content:
                 "{message}"
             );
             resolve_custom_fields_over(&scalars, &[], &editmeta).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_document_for_a_field_that_is_not_rich_text_is_checked() {
+        // Issue rust-works/jiraiya#914.
+        let editmeta = meta(&[("customfield_1", "Code", "string", None)]);
+        let scalars = |value: &serde_json::Value| {
+            BTreeMap::from([("Code".to_string(), serde_norway::to_value(value).unwrap())])
+        };
+        let valid = crate::test_support::paragraph_body("a");
+        let resolved = resolve_custom_fields(&scalars(&valid), &[], &editmeta).unwrap();
+        assert_eq!(resolved["customfield_1"], valid);
+
+        for (value, said) in [
+            (
+                crate::test_support::expand_in_panel_body("a"),
+                "invalid ADF nesting",
+            ),
+            (
+                crate::test_support::broken_image_body(),
+                "Refused to send `attachment:a.png`",
+            ),
+        ] {
+            let err = resolve_custom_fields(&scalars(&value), &[], &editmeta).unwrap_err();
+            let message = format!("{err:#}");
+            assert!(
+                message.starts_with(&format!(
+                    "Field 'Code' (customfield_1) cannot be sent: {said}"
+                )),
+                "{message}"
+            );
+            // A write over an issue leaves it to the check against the issue.
+            resolve_custom_fields_over(&scalars(&value), &[], &editmeta).unwrap();
         }
     }
 }

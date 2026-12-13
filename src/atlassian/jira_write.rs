@@ -24,6 +24,7 @@ use serde::Serialize;
 use crate::atlassian::account_id::{is_account_id, ACCOUNT_ID_FORMS};
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_compare::same_document;
+use crate::atlassian::adf_validated::check_value_schema;
 use crate::atlassian::attachment_refs::AttachmentRefs;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_write::same_site;
@@ -479,13 +480,14 @@ fn is_rich_text_value(value: &serde_json::Value) -> bool {
 }
 
 /// Refuses `fields`, which a write of issue `key` is about to send, when one
-/// adds an `attachment:` image to what that field holds. The issue is read only
-/// when one holds such an image.
+/// adds to what that field holds an `attachment:` image, or a way of breaking
+/// the ADF schema ([`check_value_schema`]). The issue is read only when a
+/// value holds such an image or breaks the schema.
 ///
 /// # Errors
 ///
 /// Fails when a field adds one, or the issue cannot be read.
-pub(crate) async fn check_field_refs(
+pub(crate) async fn check_field_values(
     client: &AtlassianClient,
     key: &str,
     fields: &BTreeMap<String, serde_json::Value>,
@@ -493,7 +495,7 @@ pub(crate) async fn check_field_refs(
     let mut read = None;
     for (id, value) in fields {
         let refs = AttachmentRefs::of_value(value);
-        if refs.is_empty() {
+        if refs.is_empty() && check_value_schema(value, &[]).is_ok() {
             continue;
         }
         let issue = match &mut read {
@@ -506,6 +508,8 @@ pub(crate) async fn check_field_refs(
         };
         let held = current_values(issue, id);
         refs.check(&AttachmentRefs::of_stored(held.first()))
+            .map_err(anyhow::Error::from)
+            .and_then(|()| check_value_schema(value, &held))
             .with_context(|| format!("The field `{id}` cannot be sent"))?;
     }
     Ok(())
@@ -568,7 +572,7 @@ pub async fn plan_document_fields(
         plan.set(id, id, value.clone(), from, preview_json(value));
     }
 
-    check_field_refs(client, key, &plan.fields).await?;
+    check_field_values(client, key, &plan.fields).await?;
 
     Ok(plan)
 }

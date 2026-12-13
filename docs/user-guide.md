@@ -697,6 +697,9 @@ check; `jira write`, which is refused there anyway, checks `--assignee` and
   labels, use [`jira label`](#labels-components-and-versions).
 - **Rich text.** Rich-text fields, including `Description`, take JFM Markdown.
   A value that is a YAML mapping with `type: doc` is sent as a raw ADF document.
+  It is checked against the ADF schema first and refused when it breaks it, as
+  a document given to any other field or in the file of
+  `jira bulk edit --edits` is.
   `jira write` sets `Description` this way only without a document (no file, or
   `--no-content`): a document's body is the description, so giving both is an
   error.
@@ -1742,6 +1745,8 @@ jiraiya jira bulk create batch.yaml
     issues, with its reason.
 - `jira bulk edit --edits FILE` takes Jira's `editedFieldsInput` object instead,
   as JSON or YAML (the IDs it checks there are [below](#ids-in-raw-bulk-edits)).
+  An ADF document in it that breaks the ADF schema is refused before anything is
+  read, naming its field.
   `jira bulk fields` lists the field IDs and the multi-value options (`ADD`,
   `REMOVE`, `REPLACE`, `REMOVE_ALL`); `-o yaml` adds the options a field offers
   (`options`, with the IDs the edit sends). The fields to change are taken from

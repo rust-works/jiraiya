@@ -348,6 +348,37 @@ impl AdfSchemaViolation {
             | Self::RepeatedMark { path, .. } => path,
         }
     }
+
+    /// The violation without where it is, its path and its position among its
+    /// siblings, both of which an edit elsewhere in the document can shift.
+    #[must_use]
+    pub(crate) fn without_place(&self) -> Self {
+        let mut violation = self.clone();
+        match &mut violation {
+            Self::DisallowedChild { path, .. }
+            | Self::Arity { path, .. }
+            | Self::MissingText { path }
+            | Self::MissingAttr { path, .. }
+            | Self::InvalidAttr { path, .. } => path.clear(),
+            Self::RepeatedMark {
+                path, inline_index, ..
+            }
+            | Self::DisallowedMark {
+                path, inline_index, ..
+            }
+            | Self::InvalidMarkAttr {
+                path, inline_index, ..
+            }
+            | Self::ForbiddenMarkCombination {
+                path, inline_index, ..
+            } => {
+                path.clear();
+                // Whether there is one says an inline node holds the mark.
+                *inline_index = inline_index.map(|_| 0);
+            }
+        }
+        violation
+    }
 }
 
 impl std::fmt::Display for AdfSchemaViolation {

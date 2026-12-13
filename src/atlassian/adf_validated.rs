@@ -12,12 +12,17 @@
 //! error rather than the opaque HTTP 500 from Confluence that motivates
 //! issue #714.
 //!
+//! A document inside a Jira field value that is sent as it is does not pass
+//! through that type; `check_value_schema` checks it instead.
+//!
 //! See ADR-0005 for the wiring rationale and the per-`(parent, child)` hint
 //! table surfaced through [`AdfValidationError`]'s `Display` impl.
 
 use std::ops::Deref;
 
-use serde::Serialize;
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::atlassian::adf::{AdfDocument, AdfNode};
 use crate::atlassian::adf_hints;
@@ -482,6 +487,115 @@ pub fn validate_with_source(
     }
 }
 
+/// Calls `check` on each ADF document, an object whose `type` is `doc`,
+/// anywhere in `value`: a field value, or a request body of Jira's own shape.
+/// With each comes the `fieldId` of the entry it is in, which a bulk edit's
+/// `editedFieldsInput` names its fields by. A document is not searched for
+/// further ones.
+///
+/// # Errors
+///
+/// As `check`.
+pub(crate) fn for_each_document(
+    value: &Value,
+    check: &mut impl FnMut(Option<&str>, &Value) -> Result<()>,
+) -> Result<()> {
+    visit_documents(value, None, check)
+}
+
+/// [`for_each_document`] below an entry of the field `field`.
+fn visit_documents(
+    value: &Value,
+    field: Option<&str>,
+    check: &mut impl FnMut(Option<&str>, &Value) -> Result<()>,
+) -> Result<()> {
+    match value {
+        Value::Object(members) if members.get("type").and_then(Value::as_str) == Some("doc") => {
+            check(field, value)
+        }
+        Value::Object(members) => {
+            let field = members.get("fieldId").and_then(Value::as_str).or(field);
+            members
+                .values()
+                .try_for_each(|member| visit_documents(member, field, check))
+        }
+        Value::Array(items) => items
+            .iter()
+            .try_for_each(|item| visit_documents(item, field, check)),
+        _ => Ok(()),
+    }
+}
+
+/// Refuses `value`, which is sent as it is rather than as a
+/// [`ValidatedAdfDocument`], when a document anywhere in it could not be made
+/// into one for breaking the schema (issue #914). The value is not changed.
+///
+/// `held` is what the value is written over, such as what its field holds now;
+/// none for new content. A site can hold documents the schema refuses, so a
+/// held document may be sent back as it is, and an edited one may break the
+/// schema in the ways the held ones do, no more often.
+///
+/// `attachment:` references are not looked at: see [`AttachmentRefs`].
+///
+/// # Errors
+///
+/// When a document is not ADF, or breaks the schema in a way `held` does not.
+pub(crate) fn check_value_schema(value: &Value, held: &[Value]) -> Result<()> {
+    let mut held_documents = Vec::new();
+    for held in held {
+        for_each_document(held, &mut |_, document| {
+            held_documents.push(document.clone());
+            Ok(())
+        })?;
+    }
+    // The ways the held documents break the schema, each as often as they do.
+    let mut allowed: Vec<AdfSchemaViolation> = held_documents
+        .iter()
+        .filter_map(|document| parse_for_validation(document).ok())
+        .flat_map(|document| validate_document(&document))
+        .map(|violation| violation.without_place())
+        .collect();
+    for_each_document(value, &mut |field, document| {
+        if held_documents.contains(document) {
+            return Ok(());
+        }
+        let checked = parse_for_validation(document)
+            .context("Not a valid ADF document")
+            .and_then(|document| {
+                let mut added = validate_document(&document);
+                added.retain(|violation| {
+                    let violation = violation.without_place();
+                    match allowed.iter().position(|held| *held == violation) {
+                        Some(found) => {
+                            allowed.swap_remove(found);
+                            false
+                        }
+                        None => true,
+                    }
+                });
+                if added.is_empty() {
+                    Ok(())
+                } else {
+                    Err(AdfValidationError::new(added)
+                        .enriched(&document, None)
+                        .into())
+                }
+            });
+        match field {
+            Some(field) => checked.with_context(|| format!("The field `{field}` cannot be sent")),
+            None => checked,
+        }
+    })
+}
+
+/// The document `value` holds, as [`ValidatedAdfDocument::try_new`] validates
+/// it.
+fn parse_for_validation(value: &Value) -> serde_json::Result<AdfDocument> {
+    let mut document = AdfDocument::deserialize(value)?;
+    fill_missing_local_ids(&mut document);
+    Ok(document)
+}
+
 /// Converts JFM markdown to a validated ADF document, keeping the source
 /// available so any validation failure can be reported with its origin.
 ///
@@ -496,7 +610,7 @@ pub fn validate_with_source(
 /// Returns an error if the document violates the ADF content model. (The
 /// markdown-to-ADF step itself is infallible in practice but its `Result` is
 /// propagated for forward compatibility.)
-pub fn markdown_to_validated_adf(source: &str) -> anyhow::Result<ValidatedAdfDocument> {
+pub fn markdown_to_validated_adf(source: &str) -> Result<ValidatedAdfDocument> {
     let doc = markdown_to_adf(source)?;
     Ok(ValidatedAdfDocument::try_new_with_source(
         doc,
@@ -507,7 +621,7 @@ pub fn markdown_to_validated_adf(source: &str) -> anyhow::Result<ValidatedAdfDoc
 /// Like [`markdown_to_validated_adf`], for a surface that takes a body alone
 /// (a comment or a description): a whole JFM document loses its frontmatter
 /// first, instead of having it sent as text.
-pub fn body_to_validated_adf(input: &str) -> anyhow::Result<ValidatedAdfDocument> {
+pub fn body_to_validated_adf(input: &str) -> Result<ValidatedAdfDocument> {
     markdown_to_validated_adf(&markdown_body(input)?)
 }
 
@@ -1247,5 +1361,119 @@ mod tests {
         let message = ValidatedAdfDocument::try_new(both).unwrap_err().to_string();
         assert!(message.contains("cannot be a child of"), "{message}");
         assert!(message.contains("`attachment:a.png`"), "{message}");
+    }
+
+    // ── documents inside field values (rust-works/jiraiya#914) ──
+
+    /// The refusal of `value` over `held`.
+    fn refusal(value: &serde_json::Value, held: &[serde_json::Value]) -> String {
+        format!("{:#}", check_value_schema(value, held).unwrap_err())
+    }
+
+    #[test]
+    fn a_document_anywhere_in_a_value_is_checked() {
+        let invalid = crate::test_support::expand_in_panel_body("a");
+        for value in [
+            serde_json::json!("{type: doc}"),
+            serde_json::Value::Null,
+            serde_json::json!({"type": "option", "value": "a"}),
+            crate::test_support::paragraph_body("a"),
+            // A task without a `localId` is given one before it is checked.
+            serde_json::json!({"version": 1, "type": "doc", "content": [
+                {"type": "taskList", "content": [{"type": "taskItem", "attrs": {"state": "TODO"}}]}
+            ]}),
+        ] {
+            check_value_schema(&value, &[]).unwrap();
+        }
+        for value in [invalid.clone(), serde_json::json!([{"a": invalid}])] {
+            let message = refusal(&value, &[]);
+            assert!(
+                message.starts_with("invalid ADF nesting — `expand` cannot be a child of `panel`"),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_value_that_is_not_adf_is_refused_unless_held() {
+        for value in [
+            serde_json::json!({"type": "doc"}),
+            serde_json::json!({"type": "doc", "version": 1, "content": [{"text": "a"}]}),
+        ] {
+            let message = refusal(&value, &[]);
+            assert!(
+                message.starts_with("Not a valid ADF document: "),
+                "{message}"
+            );
+            check_value_schema(&value, std::slice::from_ref(&value)).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_field_of_an_entry_is_named() {
+        let edits = serde_json::json!({"richTextFields": [{
+            "fieldId": "environment",
+            "richText": {"adfValue": crate::test_support::expand_in_panel_body("a")}
+        }]});
+        let message = refusal(&edits, &[]);
+        assert!(
+            message.starts_with("The field `environment` cannot be sent: invalid ADF nesting"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_held_document_may_be_edited_but_not_broken_further() {
+        let held = [crate::test_support::expand_in_panel_body("a")];
+        check_value_schema(&held[0], &held).unwrap();
+        // An edit before the break moves it.
+        let mut edited = crate::test_support::expand_in_panel_body("changed");
+        let first = edited["content"][0].clone();
+        edited["content"].as_array_mut().unwrap().insert(0, first);
+        check_value_schema(&edited, &held).unwrap();
+
+        let mut twice = held[0].clone();
+        let panel = twice["content"][1].clone();
+        twice["content"].as_array_mut().unwrap().push(panel);
+        let message = refusal(&twice, &held);
+        // Only the one the held document does not have.
+        assert_eq!(message.matches("cannot be a child").count(), 1, "{message}");
+
+        let mut other = held[0].clone();
+        other["content"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"type": "bulletList", "content": []}));
+        let message = refusal(&other, &held);
+        assert!(message.contains("bulletList"), "{message}");
+        assert!(!message.contains("cannot be a child"), "{message}");
+
+        assert!(check_value_schema(&held[0], &[serde_json::Value::Null]).is_err());
+    }
+
+    #[test]
+    fn a_held_break_of_any_kind_is_known_again_where_it_moves() {
+        let text = |marks: serde_json::Value| serde_json::json!({"type": "text", "text": "a", "marks": marks});
+        let paragraph = |content: serde_json::Value| serde_json::json!({"type": "paragraph", "content": [content]});
+        let doc = |blocks: &[serde_json::Value]| serde_json::json!({"version": 1, "type": "doc", "content": blocks});
+        let held: Vec<serde_json::Value> = [
+            paragraph(serde_json::json!({"type": "text"})),
+            serde_json::json!({"type": "panel", "content": [paragraph(text(serde_json::json!([])))]}),
+            serde_json::json!({"type": "heading", "attrs": {"level": 9}}),
+            paragraph(text(serde_json::json!([{"type": "border", "attrs": {"size": 1, "color": "#000000"}}]))),
+            paragraph(text(serde_json::json!([{"type": "link", "attrs": {}}]))),
+            paragraph(text(serde_json::json!([{"type": "code"}, {"type": "strong"}]))),
+            paragraph(text(serde_json::json!([
+                {"type": "textColor", "attrs": {"color": "#000000"}},
+                {"type": "textColor", "attrs": {"color": "#ffffff"}}
+            ]))),
+        ]
+        .to_vec();
+        for block in held {
+            let held = [doc(std::slice::from_ref(&block))];
+            assert!(check_value_schema(&held[0], &[]).is_err(), "{block}");
+            let moved = doc(&[paragraph(text(serde_json::json!([]))), block]);
+            check_value_schema(&moved, &held).unwrap_or_else(|err| panic!("{err:#}"));
+        }
     }
 }
