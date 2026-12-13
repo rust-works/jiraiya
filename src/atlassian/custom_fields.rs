@@ -32,6 +32,7 @@ use crate::atlassian::jira_bulk_edit::{pick_option, pick_option_by_name};
 use crate::atlassian::jira_hierarchy::check_parent_text;
 use crate::atlassian::jira_label::check_label;
 use crate::atlassian::jira_marks::check_marks;
+use crate::atlassian::jira_team::{is_team_field, team_value, TEAM_CUSTOM_TYPE};
 use crate::atlassian::jira_types::{
     CreateMetaAllowedValue, EditMeta, EditMetaField, JiraField, JiraIssue,
 };
@@ -52,7 +53,9 @@ use crate::atlassian::jira_types::TEXTAREA_CUSTOM_TYPE as CUSTOM_TEXTAREA;
 ///   (a list of them for a multi-user field), never a display name. A
 ///   version picker takes a version's name or ID, and a list of components or
 ///   versions one for each; they are looked up among those the screen offers
-///   and sent as `{"id"}`. A decimal given where text or a name is expected
+///   and sent as `{"id"}`. A Team field takes a team's ID, sent as a string; a
+///   team's name is picked only from those a caller has listed on the field
+///   (see `atlassian::jira_team`). A decimal given where text or a name is expected
 ///   is refused, since YAML and JSON read `2.10` as `2.1`.
 /// - **Sections** must reference rich-text fields; their markdown is
 ///   converted to validated ADF. An `attachment:` image in one, or in a
@@ -841,7 +844,11 @@ pub fn convert_textarea_string_values(
 /// Comments, worklogs, attachments, issue links, the assignee and reporter,
 /// and other structured fields have their own commands and cannot.
 pub(crate) fn accepts_document_value(field: &EditMetaField) -> bool {
-    if field.is_adf_rich_text() || user_field(field).is_some() || is_sprint_field(field) {
+    if field.is_adf_rich_text()
+        || user_field(field).is_some()
+        || is_sprint_field(field)
+        || is_team_field(field)
+    {
         return true;
     }
     match field.schema.kind.as_str() {
@@ -867,7 +874,8 @@ pub(crate) fn accepts_document_value(field: &EditMetaField) -> bool {
 /// A labels field rejects a label containing whitespace, as JIRA would. A
 /// user-valued custom field takes account IDs; see [`user_value`]. A version
 /// picker takes a version's name or ID; see [`version_value`]. A components
-/// or versions list takes one for each element; see [`named_list_value`].
+/// or versions list takes one for each element; see [`named_list_value`]. A
+/// Team field takes a team's ID or name; see [`team_value`].
 ///
 /// A decimal is refused where a field takes text or a name; see
 /// [`number_as_text`]. There a whole number stands for its digits, and a text
@@ -969,6 +977,7 @@ fn scalar_to_api_value(
         ("date", _) => date_value(value, field),
         ("datetime", _) => datetime_value(value, field),
         ("version", _) => version_value(value, field, id),
+        ("team", Some(TEAM_CUSTOM_TYPE)) => team_value(value, field, id),
         // JIRA refuses a number or a boolean for a text field (`Operation value
         // must be a string`), so each is sent as text.
         ("string", _) => match value {
@@ -992,7 +1001,7 @@ fn scalar_to_api_value(
             field.name
         )),
         (other, _) => Err(anyhow!(
-            "Unsupported field type '{other}' for '{}'; custom field writes currently support option, cascading select, textfield, number, date, datetime, time tracking, issue-link, user (by account ID), version (by name or ID), sprint (by numeric ID), and arrays of options, strings/labels, components, versions, or users",
+            "Unsupported field type '{other}' for '{}'; custom field writes currently support option, cascading select, textfield, number, date, datetime, time tracking, issue-link, user (by account ID), version (by name or ID), team (by ID or name), sprint (by numeric ID), and arrays of options, strings/labels, components, versions, or users",
             field.name
         )),
     }

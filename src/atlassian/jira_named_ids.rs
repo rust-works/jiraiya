@@ -54,6 +54,7 @@ use crate::atlassian::custom_fields::{resolve_custom_fields, resolve_custom_fiel
 use crate::atlassian::jira_bulk::{describe_keys, issue_count, BulkFieldOption};
 use crate::atlassian::jira_bulk_edit::issue_project;
 use crate::atlassian::jira_bulk_read::field_of;
+use crate::atlassian::jira_team::offer_teams;
 use crate::atlassian::jira_types::{EditMeta, JiraField, JiraProjectVersion};
 use crate::atlassian::jira_write::matching_ids;
 use crate::atlassian::request_url::path_segment;
@@ -328,7 +329,8 @@ fn names_archive_bound(screen: &EditMeta, name: &str) -> bool {
 /// Fix versions or Affects versions, the issue is read, and the values are
 /// resolved again with the archived versions it holds there offered too, so
 /// that an edit can name one it keeps. A refusal that stands says when it is of
-/// an archived version ([`saying_archived`]).
+/// an archived version ([`saying_archived`]). A team given by name is looked up
+/// ([`offer_teams`]).
 ///
 /// It is for a write over the issue, so the caller must check any
 /// `attachment:` image ([`resolve_custom_fields_over`]).
@@ -342,6 +344,8 @@ pub(crate) async fn resolve_naming_held(
     scalars: &BTreeMap<String, serde_norway::Value>,
     screen: &EditMeta,
 ) -> Result<BTreeMap<String, serde_json::Value>> {
+    let teams = offer_teams(client, scalars, screen).await?;
+    let screen = &*teams;
     let refused = match resolve_custom_fields_over(scalars, &[], screen) {
         Ok(resolved) => return Ok(resolved),
         Err(err) => err,
@@ -3904,5 +3908,35 @@ mod tests {
             assert_eq!(warned.len(), 1, "{warned:?}");
             assert!(warned[0].starts_with(warning), "{warned:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_write_looks_a_team_name_up() {
+        // Issue rust-works/jiraiya#516: the path of `jira write --set-field`.
+        use crate::atlassian::jira_team::test_support::{team_meta, TEAM_ID};
+        use crate::atlassian::jql_reference::test_support::mount_suggestions;
+
+        let server = MockServer::start().await;
+        mount_suggestions(
+            &server,
+            serde_json::json!([{"value": TEAM_ID, "displayName": "Platform"}]),
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/editmeta"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"fields": {"customfield_10500": team_meta()}}),
+                ),
+            )
+            .mount(&server)
+            .await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let screen = client.get_editmeta("PROJ-1").await.unwrap();
+        let scalars = BTreeMap::from([("Team".to_string(), "Platform".into())]);
+        let resolved = resolve_naming_held(&client, "PROJ-1", &scalars, &screen)
+            .await
+            .unwrap();
+        assert_eq!(resolved["customfield_10500"], TEAM_ID);
     }
 }
