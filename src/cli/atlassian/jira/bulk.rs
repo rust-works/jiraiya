@@ -73,7 +73,16 @@ pub enum BulkSubcommands {
     /// `multipleVersionPickerFields` entry of a version picker custom field. Of
     /// several entries for one version field Jira applies the last, one in
     /// `multipleVersionPickerFields` before any in `singleVersionPickerFields`,
-    /// and only that one is checked.
+    /// and only that one's IDs are checked.
+    ///
+    /// Refused too, as Jira refuses them: a `bulkEditMultiSelectFieldOption` of
+    /// a version or component entry that is not one of `ADD`, `REMOVE`,
+    /// `REPLACE` and `REMOVE_ALL` by name (a number as well, though Jira takes
+    /// some); an entry with no `versions`, `version` or `components`; a
+    /// component with no `componentId`; an `ADD`, `REMOVE` or `REPLACE` that
+    /// gives Fix versions, Affects versions or Components no value; and, on a
+    /// version picker of one version, only a misspelt ID such as `1.0`, or only
+    /// a negative one such as `-1` where the field is required.
     ///
     /// On a custom field that picks a single version, Jira does not remove what a
     /// `multipleVersionPickerFields` removal lists: it sets the field to it. So
@@ -3223,7 +3232,8 @@ pub(crate) mod tests {
         mount_task(&server, "fields", "COMPLETE").await;
         let client = mock_client(&server.uri());
         let edits = serde_json::json!({"multipleVersionPickerFields": [
-            {"fieldId": "fixVersions", "bulkEditMultiSelectFieldOption": "REMOVE_ALL"}
+            {"fieldId": "fixVersions", "bulkEditMultiSelectFieldOption": "REMOVE_ALL",
+             "versions": []}
         ]})
         .to_string();
 

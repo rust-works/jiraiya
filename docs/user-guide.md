@@ -1652,11 +1652,14 @@ jiraiya jira bulk create batch.yaml
   | Fix or Affects versions: an archived version, set or added              | Refuses the edit                 | Refuses it               |
   | An archived version removed from either that none of the issues holds   | Refuses the edit                 | Refuses it               |
   | An archived version removed from either that an issue holds             | Keeps it (company-managed)       | Sends it, with a warning |
+  | `ADD`, `REMOVE` or `REPLACE` with no value for either, or Components    | Refuses the edit                 | Refuses it               |
   | `singleVersionPickerFields`, version picker: an unknown ID, or a name   | Refuses the edit                 | Refuses it               |
   | `multipleVersionPickerFields`, version picker: no ID of the project's   | Refuses the edit                 | Refuses it               |
   | `multipleVersionPickerFields`, version picker: a name                   | Refuses the edit                 | Refuses it               |
   | The same: an ID of no version, beside a good one                        | Applies the edit, and ignores it | Sends it, with a warning |
   | The same: another project's version, beside a good one                  | Refuses the edit                 | Sends it, with a warning |
+  | Single-version picker: only a misspelt ID (`1.0`, `" 10000"`)           | Refuses the edit                 | Refuses it               |
+  | Single-version picker, required: only a negative number (`-1`)          | Refuses the edit                 | Refuses it               |
   | Component IDs, none of them the project's                               | Refuses the edit                 | Refuses it               |
   | A name as a component ID                                                | Refuses the edit                 | Refuses it               |
   | A component ID of no component, beside a good one                       | Applies the edit, and ignores it | Sends it, with a warning |
@@ -1664,23 +1667,41 @@ jiraiya jira bulk create batch.yaml
 
   In Fix versions and Affects versions a good ID beside an unknown version ID
   does not save the edit, and a `singleVersionPickerFields` entry of either adds
-  the version. A custom field's type is read, from the field list, only when it
-  is given an ID that is none of the project's, or a `REMOVE` or a `REMOVE_ALL`
-  that lists an ID (see [below](#removals-from-a-single-version-picker)); Jira
-  takes such an ID for some fields that are no version picker, so nothing else
-  is judged. The
+  the version. A value there is a whole number, signed or not (`-1` is read as
+  no version), or a name; `1.0`, a blank or a number with a space beside it
+  gives none. A custom field's type is read, from the field list, only when it
+  is given an ID that is none of the project's, only negative or misspelt
+  values, or a `REMOVE` or a `REMOVE_ALL` that lists an ID (see
+  [below](#removals-from-a-single-version-picker)); Jira takes such an ID for
+  some fields that are no version picker, so nothing else is judged. The
   `multipleVersionPickerFields` rows were seen on a picker of one version; a
-  picker of several is treated alike but has not been tried. An archived version
-  that is removed is judged by the same read of the selected issues that warns
-  of what they keep (above). Jira takes an unknown component ID with `REMOVE_ALL`, so components are
-  not checked there. A version value that is neither a whole number nor has a
-  letter in it (a blank, `1.0`, `-1`) is left to Jira, which takes some (`-1`
-  is read as no version in Fix versions) and refuses others. When
+  picker of several is treated alike for unknown IDs and names but has not been
+  tried. On a picker of one version, a blank, negative or misspelt value beside
+  an unknown ID does not count as a good one. Whether the field is required is
+  read, from the fields the issues can be bulk edited in, only for a negative
+  number; Jira has not been tried with one on an optional picker, so it is sent
+  there. An archived version that is removed is judged by the same read of the
+  selected issues that warns of what they keep (above). Jira takes an unknown
+  component ID with `REMOVE_ALL`, so component IDs are not looked up there. When
   `multipleVersionPickerFields` names a field in more than one entry, Jira
   applies the last; it applies a `singleVersionPickerFields` entry, again the
   last, only to a field the other list does not name. Only the entry it applies
-  is checked. If the project, a list, the fields or the issues cannot be read,
-  the edit goes ahead with a warning of what was not checked.
+  is checked for its IDs. If the project, a list, the fields or the issues
+  cannot be read, the edit goes ahead with a warning of what was not checked.
+
+  Jira also refuses some entries of `multipleVersionPickerFields`,
+  `singleVersionPickerFields` and `multiselectComponents` whatever else the edit
+  holds, a replaced entry or one for a field that is not selected included. So
+  does jiraiya, before it reads anything:
+
+  - a `bulkEditMultiSelectFieldOption` that is missing or is none of `ADD`,
+    `REMOVE`, `REPLACE` and `REMOVE_ALL` in capitals;
+  - an entry with no `versions` or `components` list (`REMOVE_ALL` takes `[]`),
+    or a `singleVersionPickerFields` entry with no `version`;
+  - a component with no `componentId`, or a blank one.
+
+  A number for the option is refused too, though Jira takes `0` to `3` as `ADD`,
+  `REMOVE`, `REPLACE` and `REMOVE_ALL`: the checks here go by the name.
 
   <a id="removals-from-a-single-version-picker"></a>On a custom field that picks
   a single version, Jira does not remove what a `multipleVersionPickerFields`

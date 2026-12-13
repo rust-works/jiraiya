@@ -529,6 +529,184 @@ fn is_checked(id: &str) -> bool {
     number_in(id).is_some() || is_name(id)
 }
 
+/// Whether `value`, given for a version ID, is a whole number as Jira reads
+/// one: digits of any script, with or without a sign (seen live on Cloud).
+fn is_whole_number(value: &str) -> bool {
+    let digits = value.strip_prefix(['+', '-']).unwrap_or(value);
+    !digits.is_empty() && digits.chars().all(char::is_numeric)
+}
+
+/// Whether `id` is a whole number below zero, such as `-1`.
+fn is_negative(id: &str) -> bool {
+    id.starts_with('-') && is_whole_number(id)
+}
+
+/// Whether `id` is no name, no number and not blank: `1.0`, or a number with a
+/// space beside it. Jira reads no version in it (seen live on Cloud).
+fn is_misspelt(id: &str) -> bool {
+    !id.trim().is_empty() && !is_name(id) && !is_whole_number(id)
+}
+
+/// Whether `id` cannot name a version of a version picker of one version:
+/// blank, negative or misspelt. Jira refuses such a value beside an unknown ID
+/// there, as it refuses the unknown ID alone (seen live on Cloud).
+fn is_no_version(id: &str) -> bool {
+    id.trim().is_empty() || is_negative(id) || is_misspelt(id)
+}
+
+/// Whether `ids` give no version to a version picker of one version, and hold
+/// more than blanks: each is one [`is_no_version`] picks, and one is negative
+/// or misspelt.
+fn gives_no_version(ids: &BTreeSet<String>) -> bool {
+    ids.iter().all(|id| is_no_version(id)) && ids.iter().any(|id| !id.trim().is_empty())
+}
+
+/// The options Jira takes in a `bulkEditMultiSelectFieldOption`, in the order
+/// that a number given for one counts them (seen live on Cloud).
+const MULTI_SELECT_OPTIONS: [&str; 4] = ["ADD", "REMOVE", "REPLACE", "REMOVE_ALL"];
+
+/// Refuses `entry`, of the list `list` of a bulk edit, unless its option is one
+/// of [`MULTI_SELECT_OPTIONS`] by name and it has the list `values`. Jira also
+/// takes a number for the option, which the checks here do not read.
+fn check_multi_select_entry(list: &str, entry: &serde_json::Value, values: &str) -> Result<()> {
+    let key = "bulkEditMultiSelectFieldOption";
+    let names = MULTI_SELECT_OPTIONS.join("`, `");
+    match entry.get(key) {
+        Some(serde_json::Value::String(option))
+            if MULTI_SELECT_OPTIONS.contains(&option.as_str()) => {}
+        None | Some(serde_json::Value::Null) => bail!(
+            "An entry of `{list}` has no `{key}`, and Jira refuses a bulk edit with such an \
+             entry. Give one of `{names}`"
+        ),
+        Some(option) => {
+            let read_as = option
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .and_then(|n| MULTI_SELECT_OPTIONS.get(n));
+            if let Some(name) = read_as {
+                bail!(
+                    "An entry of `{list}` gives the number {option} as its `{key}`. Jira takes it \
+                     for `{name}`, but jiraiya's checks do not read it: give the name"
+                );
+            }
+            bail!(
+                "An entry of `{list}` gives {option} as its `{key}`, and Jira takes only `{names}`"
+            );
+        }
+    }
+    if entry.get(values).is_none_or(serde_json::Value::is_null) {
+        bail!(
+            "An entry of `{list}` has no `{values}`, and Jira refuses a bulk edit with such an \
+             entry. `REMOVE_ALL` takes an empty list"
+        );
+    }
+    Ok(())
+}
+
+/// Refuses a version or component entry of `edits`, a bulk edit's
+/// `editedFieldsInput`, that Jira refuses however good the rest is, whether or
+/// not `selectedActions` names its field and whether or not a later entry
+/// replaces it (seen live on Cloud).
+///
+/// # Errors
+///
+/// When an entry lacks its option, its list, its `version` or a `componentId`,
+/// or gives an option that is not the name of one.
+fn check_bulk_shapes(edits: &serde_json::Value) -> Result<()> {
+    let entries = |list: &str| {
+        edits
+            .get(list)
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+    };
+    let list = "multipleVersionPickerFields";
+    for entry in entries(list) {
+        check_multi_select_entry(list, entry, "versions")?;
+    }
+    let list = "singleVersionPickerFields";
+    for entry in entries(list) {
+        if entry.get("version").is_none_or(serde_json::Value::is_null) {
+            bail!(
+                "An entry of `{list}` has no `version`, and Jira refuses a bulk edit with such an \
+                 entry"
+            );
+        }
+    }
+    let list = "multiselectComponents";
+    if let Some(entry) = edits.get(list).filter(|entry| entry.is_object()) {
+        check_multi_select_entry(list, entry, "components")?;
+        let components = entry
+            .get("components")
+            .and_then(serde_json::Value::as_array);
+        let without_id =
+            components
+                .into_iter()
+                .flatten()
+                .any(|component| match component.get("componentId") {
+                    None | Some(serde_json::Value::Null) => true,
+                    Some(serde_json::Value::String(id)) => id.trim().is_empty(),
+                    Some(_) => false,
+                });
+        if without_id {
+            bail!(
+                "A component in `{list}` has no `componentId`, or a blank one, and Jira refuses a \
+                 bulk edit that lists such a component"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Refuses an `ADD`, `REMOVE` or `REPLACE` that gives Fix versions, Affects
+/// versions or Components no value, among `versions`, the entries of `edits`
+/// that Jira applies, and its components. Jira refuses the edit; only
+/// `REMOVE_ALL` takes an empty list (seen live on Cloud).
+///
+/// # Errors
+///
+/// When an entry gives no value.
+fn check_bulk_has_values(
+    edits: &serde_json::Value,
+    actions: &[String],
+    versions: &[BulkVersions<'_>],
+) -> Result<()> {
+    let empty = versions.iter().find(|entry| {
+        ARCHIVE_BOUND.contains(&entry.field)
+            && entry.operation != Some("REMOVE_ALL")
+            && !entry
+                .ids
+                .iter()
+                .any(|id| is_name(id) || is_whole_number(id))
+    });
+    if let Some(entry) = empty {
+        bail!(
+            "Cannot change field \"{}\" ({}) in a bulk edit: its entry gives no version ID, and \
+             Jira refuses such an edit. To empty the field, give `REMOVE_ALL` with an empty \
+             `versions` list in `multipleVersionPickerFields`",
+            archive_bound_name(entry.field),
+            entry.field
+        );
+    }
+    let entry = edits.get("multiselectComponents");
+    let text = |key: &str| entry?.get(key)?.as_str();
+    let lists_none = entry
+        .and_then(|entry| entry.get("components")?.as_array())
+        .is_some_and(Vec::is_empty);
+    if lists_none
+        && text("fieldId") == Some("components")
+        && text("bulkEditMultiSelectFieldOption") != Some("REMOVE_ALL")
+        && actions.iter().any(|action| action == "components")
+    {
+        bail!(
+            "Cannot change field \"Components\" (components) in a bulk edit: its entry lists no \
+             component, and Jira refuses such an edit. To empty the field, give `REMOVE_ALL` with \
+             an empty `components` list"
+        );
+    }
+    Ok(())
+}
+
 /// The last entry of the list `list` of `edits` for the field `field`.
 fn last_entry<'a>(
     edits: &'a serde_json::Value,
@@ -897,11 +1075,17 @@ async fn check_picker_removals(
 /// more lenient than Jira is with Fix versions (seen live for a picker of one
 /// version; one of several has not been observed).
 ///
+/// On a picker of one version, a value [`is_no_version`] picks does not count
+/// beside an unknown ID, an entry that gives only misspelt ones is refused,
+/// and one that gives only negative numbers is refused where the field is
+/// required for the issues `keys` ([`check_required_picker`]).
+///
 /// # Errors
 ///
 /// When Jira would refuse the edit for one of those entries.
 async fn check_bulk_pickers(
     client: &AtlassianClient,
+    keys: &[String],
     project: &str,
     given: &[&BulkVersions<'_>],
     versions: &[JiraProjectVersion],
@@ -910,7 +1094,9 @@ async fn check_bulk_pickers(
     let known = |id: &str| versions.iter().any(|v| v.id == id);
     let doubted: Vec<_> = given
         .iter()
-        .filter(|entry| entry.ids.iter().any(|id| is_checked(id) && !known(id)))
+        .filter(|entry| {
+            entry.ids.iter().any(|id| is_checked(id) && !known(id)) || gives_no_version(&entry.ids)
+        })
         .collect();
     if doubted.is_empty() {
         return Ok(());
@@ -930,11 +1116,26 @@ async fn check_bulk_pickers(
         let Some(field) = field_of_type(fields, entry.field, &VERSION_PICKERS) else {
             continue;
         };
+        let single = field.schema_custom.as_deref() == Some(SINGLE_VERSION_PICKER);
         let values: Vec<Option<&str>> = entry
             .ids
             .iter()
+            .filter(|id| !(single && is_no_version(id)))
             .map(|id| is_checked(id).then_some(id.as_str()))
             .collect();
+        if single && values.is_empty() {
+            if let Some(id) = entry.ids.iter().find(|id| is_misspelt(id)) {
+                bail!(
+                    "Cannot change field \"{}\" ({}) in a bulk edit: {id:?} is not a version ID, \
+                     and Jira refuses a bulk edit that gives that field only such a value",
+                    field.name,
+                    field.id
+                );
+            }
+            if let Some(id) = entry.ids.iter().find(|id| is_negative(id)) {
+                check_required_picker(client, keys, field, id).await?;
+            }
+        }
         let Some(unknown) = unknown_among(&values, known) else {
             continue;
         };
@@ -969,6 +1170,39 @@ async fn check_bulk_pickers(
                 field.name, field.id
             )),
         }
+    }
+    Ok(())
+}
+
+/// Refuses `id`, a negative number given to `field`, a version picker of one
+/// version, when the field is required for the issues `keys`: Jira refuses it
+/// there (seen live on Cloud). Where the field is optional it has not been
+/// observed, and is sent.
+///
+/// # Errors
+///
+/// When the field is required.
+async fn check_required_picker(
+    client: &AtlassianClient,
+    keys: &[String],
+    field: &JiraField,
+    id: &str,
+) -> Result<()> {
+    match client.bulk_editable_fields(keys, Some(&field.name)).await {
+        Ok(listed) => {
+            if listed.iter().any(|one| one.id == field.id && one.required) {
+                bail!(
+                    "Cannot change field \"{}\" ({}) in a bulk edit: it is required, and Jira \
+                     refuses {id:?} as its version ID",
+                    field.name,
+                    field.id
+                );
+            }
+        }
+        Err(err) => warnings::report(format!(
+            "version ID {id:?} of {} not checked: the bulk editable fields were not read: {err:#}",
+            field.id
+        )),
     }
     Ok(())
 }
@@ -1041,7 +1275,9 @@ fn refused_removal(removal: &ArchivedRemoval) -> String {
 
 /// Refuses `edits` and `actions`, a bulk edit's `editedFieldsInput` and
 /// `selectedActions` as written by hand, when Jira would refuse the whole edit
-/// for what they give in Fix versions, Affects versions, Components or a
+/// for the shape of a version or component entry ([`check_bulk_shapes`]), for
+/// an entry that gives no value ([`check_bulk_has_values`]), or for what they
+/// give in Fix versions, Affects versions, Components or a
 /// version picker custom field: a version ID that is none of the project's
 /// ([`check_bulk_versions`], [`check_bulk_pickers`]), an archived version set
 /// or added to Fix versions or Affects versions, a component name, or component
@@ -1054,11 +1290,13 @@ fn refused_removal(removal: &ArchivedRemoval) -> String {
 /// issues hold.
 ///
 /// A `REMOVE`, or a `REMOVE_ALL` that lists an ID, of a custom field reads the
-/// fields. Otherwise only an edit that gives such an ID reads anything: the project of the first of `keys`, the
-/// issues edited (Jira bulk edits these fields only on issues of one project),
-/// and its versions or components; then the fields, for an unknown ID given to
-/// a custom field. The fields are read once. What cannot be read is warned of,
-/// and the edit goes on.
+/// fields. Otherwise only an edit that gives such an ID, or gives a custom
+/// field a negative or misspelt one, reads anything: the project of the first
+/// of `keys`, the issues edited (Jira bulk edits these fields only on issues of
+/// one project), and its versions or components; then the fields, for such a
+/// value given to a custom field; then the fields `keys` can be bulk edited in,
+/// for a negative number given to a picker of one version. The fields are read
+/// once. What cannot be read is warned of, and the edit goes on.
 ///
 /// # Errors
 ///
@@ -1070,11 +1308,16 @@ pub(crate) async fn check_bulk_ids(
     edits: &serde_json::Value,
     actions: &[String],
 ) -> Result<Vec<ArchivedRemoval>> {
+    check_bulk_shapes(edits)?;
     let mut removals = Vec::new();
     let mut versions: Vec<BulkVersions<'_>> = bulk_versions(edits, actions).collect();
+    check_bulk_has_values(edits, actions, &versions)?;
     let fields = SiteFields::new();
     check_picker_removals(client, &versions, &fields).await?;
-    versions.retain(|entry| entry.ids.iter().any(|id| is_checked(id)));
+    versions.retain(|entry| {
+        entry.ids.iter().any(|id| is_checked(id))
+            || (!ARCHIVE_BOUND.contains(&entry.field) && gives_no_version(&entry.ids))
+    });
     let components = bulk_components(edits, actions);
     let asked = !versions.is_empty() || components.iter().any(Option::is_some);
     let Some(first) = keys.first().filter(|_| asked) else {
@@ -1096,7 +1339,7 @@ pub(crate) async fn check_bulk_ids(
                     .iter()
                     .partition(|entry| ARCHIVE_BOUND.contains(&entry.field));
                 check_bulk_versions(&project, &bound, &listed)?;
-                check_bulk_pickers(client, &project, &custom, &listed, &fields).await?;
+                check_bulk_pickers(client, keys, &project, &custom, &listed, &fields).await?;
                 removals = archived_removals(&bound, &listed);
             }
             Err(err) => warnings::report(format!("version IDs not checked: {err:#}")),
@@ -2506,7 +2749,7 @@ mod tests {
     async fn an_unknown_component_beside_another_value_is_only_warned_of() {
         // Jira takes the edit when no component has the unknown ID, and it
         // reads the other values here in ways of its own.
-        for other in [json!(20), json!(20.5), json!(-1), json!(null)] {
+        for other in [json!(20), json!(20.5), json!(-1)] {
             let server = MockServer::start().await;
             mount_bulk_components(&server).await;
 
@@ -2570,18 +2813,9 @@ mod tests {
                 bulk(&[version_edit("fixVersions", "REMOVE_ALL", &[])]),
                 "fixVersions",
             ),
+            // A custom field given only a blank.
             (
-                bulk(&[version_edit("fixVersions", "REPLACE", &[])]),
-                "fixVersions",
-            ),
-            // A custom field given no number and no name.
-            (
-                bulk(&[version_edit("customfield_1", "ADD", &["-1"])]),
-                "customfield_1",
-            ),
-            (single_edit("customfield_1", json!(" 99")), "customfield_1"),
-            (
-                json!({"singleVersionPickerFields": [{"fieldId": "customfield_1"}]}),
+                bulk(&[version_edit("customfield_1", "ADD", &[""])]),
                 "customfield_1",
             ),
             // Neither a custom field nor one of Fix and Affects versions,
@@ -2598,11 +2832,7 @@ mod tests {
             (component_edit("ADD", json!([99])), "labels"),
             // Jira takes any component ID that none has here.
             (component_edit("REMOVE_ALL", json!([99])), "components"),
-            (component_edit("ADD", json!([])), "components"),
-            (
-                component_edit("ADD", json!([-1, "1.5", null])),
-                "components",
-            ),
+            (component_edit("ADD", json!([-1, "1.5"])), "components"),
             (
                 bulk(&[version_edit("fixVersions", "ADD", &["", " ", "-1", "1.0"])]),
                 "fixVersions",
@@ -2828,26 +3058,370 @@ mod tests {
 
     #[tokio::test]
     async fn an_unknown_version_beside_another_value_in_a_pickers_list_is_only_warned_of() {
-        for (field, name) in PICKERS {
-            for other in ["11", "-1", ""] {
+        for (field, name, other) in [
+            ("customfield_1", "Target", "11"),
+            ("customfield_1", "Target", "+011"),
+            // Digits of another script, which Jira reads as an ID.
+            ("customfield_1", "Target", "\u{661}\u{661}"),
+            ("customfield_2", "Found in", "11"),
+            // Not observed for a picker of several versions.
+            ("customfield_2", "Found in", "-1"),
+            ("customfield_2", "Found in", ""),
+        ] {
+            let server = MockServer::start().await;
+            mount_bulk_project(&server, 1).await;
+            mount_fields(&server, 1).await;
+
+            let edits = bulk(&[version_edit(field, "REPLACE", &["99", other])]);
+            let (result, warned) = bulk_check(&server, edits, &[field]).await;
+
+            result.unwrap();
+            assert_eq!(warned.len(), 1, "{warned:?}");
+            assert!(
+                warned[0].starts_with(&format!(
+                    "project P has no version with the ID 99, given for \"{name}\" ({field}): \
+                         Jira ignores"
+                )),
+                "{warned:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_picker_of_one_version_is_refused_an_unknown_id_beside_no_version() {
+        for other in [
+            json!({"versionId": "-1"}),
+            json!({"versionId": ""}),
+            json!({"versionId": "  "}),
+            json!({"versionId": " 11"}),
+            json!({"versionId": "1.0"}),
+            json!({}),
+        ] {
+            for option in ["ADD", "REPLACE"] {
                 let server = MockServer::start().await;
                 mount_bulk_project(&server, 1).await;
                 mount_fields(&server, 1).await;
 
-                let edits = bulk(&[version_edit(field, "REPLACE", &["99", other])]);
-                let (result, warned) = bulk_check(&server, edits, &[field]).await;
+                let versions = json!([{"versionId": "99"}, other]);
+                let edits = listed_edit("customfield_1", option, versions);
+                let (result, warned) = bulk_check(&server, edits, &["customfield_1"]).await;
 
-                result.unwrap();
-                assert_eq!(warned.len(), 1, "{warned:?}");
+                let err = result.unwrap_err().to_string();
                 assert!(
-                    warned[0].starts_with(&format!(
-                        "project P has no version with the ID 99, given for \"{name}\" ({field}): \
-                         Jira ignores"
-                    )),
-                    "{warned:?}"
+                    err.starts_with(
+                        "Cannot change field \"Target\" (customfield_1) in a bulk edit: project P \
+                         has no version with the ID 99, and Jira refuses a bulk edit that gives \
+                         that field none of the project's"
+                    ),
+                    "{other} {option}: {err}"
                 );
+                assert!(warned.is_empty(), "{warned:?}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_picker_of_one_version_is_refused_a_misspelt_id() {
+        for written in [
+            json!("1.0"),
+            json!(1.0),
+            json!(" 11"),
+            json!("11 "),
+            json!("\t11"),
+            json!(" -1"),
+            json!("--1"),
+            json!("+"),
+        ] {
+            for edits in [
+                single_edit("customfield_1", written.clone()),
+                listed_edit("customfield_1", "ADD", json!([{"versionId": written}])),
+            ] {
+                let server = MockServer::start().await;
+                mount_bulk_project(&server, 1).await;
+                mount_fields(&server, 1).await;
+
+                let (result, warned) = bulk_check(&server, edits.clone(), &["customfield_1"]).await;
+
+                let err = result.unwrap_err().to_string();
+                assert!(
+                    err.starts_with(
+                        "Cannot change field \"Target\" (customfield_1) in a bulk edit: "
+                    ),
+                    "{edits}: {err}"
+                );
+                assert!(err.contains("is not a version ID"), "{edits}: {err}");
+                assert!(warned.is_empty(), "{warned:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_misspelt_id_beside_a_version_or_in_another_field_goes_ahead() {
+        for (field, versions, project, fields) in [
+            ("customfield_1", vec![" 11", "11"], 1, 0),
+            ("customfield_1", vec!["-1", "11"], 1, 0),
+            // Jira refuses a blank only where the field is required.
+            ("customfield_1", vec![""], 0, 0),
+            ("customfield_2", vec!["1.0"], 1, 1),
+            ("customfield_3", vec!["-1"], 1, 1),
+        ] {
+            let server = MockServer::start().await;
+            mount_bulk_project(&server, project).await;
+            mount_fields(&server, fields).await;
+
+            let edits = bulk(&[version_edit(field, "ADD", &versions)]);
+            let (result, warned) = bulk_check(&server, edits.clone(), &[field]).await;
+
+            result.unwrap();
+            assert!(warned.is_empty(), "{edits}: {warned:?}");
+        }
+    }
+
+    /// Mounts the fields `P-1` can be bulk edited in: `customfield_1`, required
+    /// or not.
+    async fn mount_editable(server: &MockServer, required: bool) {
+        let listed = ok(json!({"fields": [
+            {"id": "customfield_1", "name": "Target", "type": "version", "isRequired": required}
+        ]}));
+        mount(server, "/rest/api/3/bulk/issues/fields", listed, 1).await;
+    }
+
+    #[tokio::test]
+    async fn a_required_picker_of_one_version_is_refused_a_negative_id() {
+        for (written, required) in [("-1", true), ("-01", true), ("-2", true), ("-1", false)] {
+            for edits in [
+                single_edit("customfield_1", json!(written)),
+                listed_edit("customfield_1", "REPLACE", json!([{"versionId": written}])),
+            ] {
+                let server = MockServer::start().await;
+                mount_bulk_project(&server, 1).await;
+                mount_fields(&server, 1).await;
+                mount_editable(&server, required).await;
+
+                let (result, warned) = bulk_check(&server, edits.clone(), &["customfield_1"]).await;
+
+                assert!(warned.is_empty(), "{warned:?}");
+                if required {
+                    let err = result.unwrap_err().to_string();
+                    assert!(
+                        err.starts_with(&format!(
+                            "Cannot change field \"Target\" (customfield_1) in a bulk edit: it is \
+                             required, and Jira refuses \"{written}\""
+                        )),
+                        "{edits}: {err}"
+                    );
+                } else {
+                    result.unwrap();
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_negative_id_goes_ahead_with_a_warning_when_requiredness_cannot_be_read() {
+        let server = MockServer::start().await;
+        mount_bulk_project(&server, 1).await;
+        mount_fields(&server, 1).await;
+        let refused = ResponseTemplate::new(403);
+        mount(&server, "/rest/api/3/bulk/issues/fields", refused, 1).await;
+
+        let edits = single_edit("customfield_1", json!("-1"));
+        let (result, warned) = bulk_check(&server, edits, &["customfield_1"]).await;
+
+        result.unwrap();
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        assert!(
+            warned[0].starts_with(
+                "version ID \"-1\" of customfield_1 not checked: the bulk editable fields were \
+                 not read"
+            ),
+            "{warned:?}"
+        );
+    }
+
+    // ── shapes and empty lists Jira refuses (rust-works/jiraiya#789)
+
+    /// The refusal of `edits` by a check that reads nothing from `client`.
+    async fn refused_unread(
+        client: &AtlassianClient,
+        edits: &serde_json::Value,
+        actions: &[&str],
+    ) -> String {
+        let keys = strings(&["P-1"]);
+        check_bulk_ids(client, &keys, edits, &strings(actions))
+            .await
+            .unwrap_err()
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn an_option_that_is_not_a_name_is_refused_before_anything_is_read() {
+        let components = |option: &serde_json::Value| {
+            json!({"multiselectComponents": {
+                "fieldId": "components", "bulkEditMultiSelectFieldOption": option,
+                "components": [{"componentId": "99"}]
+            }})
+        };
+        let versions = |option: &serde_json::Value| {
+            json!({"multipleVersionPickerFields": [{
+                "fieldId": "fixVersions", "bulkEditMultiSelectFieldOption": option,
+                "versions": [{"versionId": "99"}]
+            }]})
+        };
+        let server = MockServer::start().await;
+        let client = client(&server);
+        for (option, refusal) in [
+            (json!(0), "gives the number 0 as its"),
+            (json!(1), "Jira takes it for `REMOVE`"),
+            (json!(2), "Jira takes it for `REPLACE`"),
+            (json!(3), "Jira takes it for `REMOVE_ALL`"),
+            (json!(4), "gives 4 as its"),
+            (json!(-1), "gives -1 as its"),
+            (json!(1.0), "gives 1.0 as its"),
+            (json!("remove"), "gives \"remove\" as its"),
+            (json!(" REMOVE"), "Jira takes only `ADD`"),
+            (json!("1"), "Jira takes only"),
+            (json!(true), "gives true as its"),
+            (json!(null), "has no `bulkEditMultiSelectFieldOption`"),
+        ] {
+            for (list, edits) in [
+                ("multiselectComponents", components(&option)),
+                ("multipleVersionPickerFields", versions(&option)),
+            ] {
+                // Refused whether or not the edit selects the field.
+                for actions in [&["fixVersions", "components"][..], &[]] {
+                    let err = refused_unread(&client, &edits, actions).await;
+
+                    assert!(err.starts_with(&format!("An entry of `{list}` ")), "{err}");
+                    assert!(err.contains(refusal), "{option}: {err}");
+                }
+            }
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_entry_that_lacks_a_part_is_refused_wherever_it_stands() {
+        let good = version_edit("fixVersions", "ADD", &["11"]);
+        let without_list =
+            json!({"fieldId": "fixVersions", "bulkEditMultiSelectFieldOption": "REMOVE_ALL"});
+        let component = |listed: serde_json::Value| {
+            json!({"multiselectComponents": {
+                "fieldId": "components", "bulkEditMultiSelectFieldOption": "REMOVE_ALL",
+                "components": listed
+            }})
+        };
+        let server = MockServer::start().await;
+        let client = client(&server);
+        for (edits, refusal) in [
+            (
+                json!({"multipleVersionPickerFields": [without_list, good]}),
+                "has no `versions`",
+            ),
+            (
+                json!({"multipleVersionPickerFields": [{
+                    "fieldId": "fixVersions", "bulkEditMultiSelectFieldOption": "ADD",
+                    "versions": null
+                }]}),
+                "has no `versions`",
+            ),
+            (
+                json!({"singleVersionPickerFields": [{"fieldId": "customfield_1"}]}),
+                "has no `version`,",
+            ),
+            (
+                json!({"singleVersionPickerFields": [
+                    {"fieldId": "fixVersions", "version": null}
+                ]}),
+                "has no `version`,",
+            ),
+            (component(json!(null)), "has no `components`"),
+            (component(json!([{}])), "has no `componentId`"),
+            (
+                component(json!([{"componentId": "11"}, {"componentId": null}])),
+                "has no `componentId`",
+            ),
+            (component(json!([{"componentId": "  "}])), "a blank one"),
+        ] {
+            let err = refused_unread(&client, &edits, &[]).await;
+
+            assert!(err.contains(refusal), "{edits}: {err}");
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_add_remove_or_replace_that_gives_no_value_is_refused() {
+        let nothing = [
+            json!([]),
+            json!([{}]),
+            json!([{"versionId": ""}]),
+            json!([{"versionId": "  "}]),
+            json!([{"versionId": null}]),
+            json!([{"versionId": "1.0"}]),
+            json!([{"versionId": " 11"}]),
+        ];
+        let server = MockServer::start().await;
+        let client = client(&server);
+        for option in ["ADD", "REMOVE", "REPLACE"] {
+            for (field, name) in [
+                ("fixVersions", "Fix versions"),
+                ("versions", "Affects versions"),
+            ] {
+                for versions in &nothing {
+                    let edits = listed_edit(field, option, versions.clone());
+                    let err = refused_unread(&client, &edits, &[field]).await;
+
+                    assert!(
+                        err.starts_with(&format!(
+                            "Cannot change field \"{name}\" ({field}) in a bulk edit: its entry \
+                             gives no version ID"
+                        )),
+                        "{edits}: {err}"
+                    );
+                }
+            }
+
+            let edits = component_edit(option, json!([]));
+            let err = refused_unread(&client, &edits, &["components"]).await;
+            assert!(
+                err.starts_with("Cannot change field \"Components\" (components)"),
+                "{err}"
+            );
+        }
+        let edits = single_edit("fixVersions", json!(""));
+        let err = refused_unread(&client, &edits, &["fixVersions"]).await;
+        assert!(err.contains("gives no version ID"), "{err}");
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_empty_list_that_jira_takes_or_does_not_apply_goes_ahead() {
+        let empty = |option: &str| version_edit("fixVersions", option, &[]);
+        for (edits, actions) in [
+            (bulk(&[empty("REMOVE_ALL")]), "fixVersions"),
+            (component_edit("REMOVE_ALL", json!([])), "components"),
+            // `-1` asks for an empty field.
+            (
+                bulk(&[version_edit("fixVersions", "REPLACE", &["-1"])]),
+                "fixVersions",
+            ),
+        ] {
+            let server = MockServer::start().await;
+
+            let (result, warned) = bulk_check(&server, edits, &[actions]).await;
+
+            result.unwrap();
+            assert!(warned.is_empty(), "{warned:?}");
+        }
+
+        // A later entry replaces this one.
+        let server = MockServer::start().await;
+        mount_bulk_project(&server, 1).await;
+        let edits = bulk(&[empty("ADD"), version_edit("fixVersions", "ADD", &["11"])]);
+        let (result, warned) = bulk_check(&server, edits, &["fixVersions"]).await;
+        result.unwrap();
+        assert!(warned.is_empty(), "{warned:?}");
     }
 
     #[tokio::test]
