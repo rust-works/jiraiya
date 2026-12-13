@@ -3414,7 +3414,9 @@ is sent as
   file (`body_path`, `content_path` or the input file), and must stay inside
   it: an absolute path, a symbolic link, or a path that leads out of the
   directory (by `..` or through a linked directory) is refused, so an inline or
-  stdin body embeds no local image. Only a file with an image extension (`png`,
+  stdin body embeds no local image. A percent-encoded path such as
+  `my%20shot.png` is decoded, unless a file has that very name, and these rules
+  apply to what it decodes to. Only a file with an image extension (`png`,
   `jpg`, `jpeg`, `gif`, `webp`, `svg`, `bmp`, `tif`, `tiff`, `ico`, `avif`,
   `heic`) of at most 25 MiB is uploaded. A file of the same name and size as an
   attachment already there reuses it, and a file named twice is uploaded once.

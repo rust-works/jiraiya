@@ -42,7 +42,7 @@ use crate::atlassian::document::{split_frontmatter, strip_bom, ConfluenceFrontma
 use crate::atlassian::editor_draft::{check_write_draft, OnEditorDraft};
 use crate::atlassian::inline_comment::{check_write_anchors, OnDetach};
 use crate::atlassian::interrupt::{self, Cancelled};
-use crate::atlassian::media_embed::{is_rooted, resolve_image_file, ImageDir};
+use crate::atlassian::media_embed::{percent_decode, resolve_image_file, ImageDir};
 use crate::utils::download::replace_file;
 
 /// File name of the push/download manifest in the root directory.
@@ -881,27 +881,6 @@ fn is_remote_url(url: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
 }
 
-fn percent_decode(input: &str) -> Option<String> {
-    if !input.contains('%') {
-        return None;
-    }
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hi = (bytes[i + 1] as char).to_digit(16)?;
-            let lo = (bytes[i + 2] as char).to_digit(16)?;
-            out.push(((hi << 4) | lo) as u8);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).ok()
-}
-
 fn sha256_file(path: &Path) -> Result<String> {
     let bytes =
         std::fs::read(path).with_context(|| format!("Failed to read {}", path.display()))?;
@@ -923,20 +902,8 @@ fn resolve_local_image(
     if clean.trim().is_empty() {
         bail!("{rel_md}: image has an empty local path");
     }
-    // The path as written, unless only its percent-decoded form names a file.
-    // A rooted path is not looked up: on Windows that reaches another machine.
-    let exists = |path: &str| {
-        !is_rooted(Path::new(path)) && std::fs::symlink_metadata(md_dir.join(path)).is_ok()
-    };
-    let path = match percent_decode(clean) {
-        Some(decoded) if !exists(clean) && (is_rooted(Path::new(&decoded)) || exists(&decoded)) => {
-            decoded
-        }
-        _ => clean.to_string(),
-    };
-
     let file = resolve_image_file(
-        &path,
+        clean,
         &ImageDir {
             base: md_dir,
             root: canonical_root,
