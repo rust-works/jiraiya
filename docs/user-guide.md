@@ -272,7 +272,7 @@ jiraiya jira open PROJ-123 --print                   # print the URL instead
 | Command                                                                           | Opens, under the instance URL                                                                |
 |-----------------------------------------------------------------------------------|----------------------------------------------------------------------------------------------|
 | `jira open KEY`, `jira read KEY --web`                                            | `/browse/KEY`                                                                                |
-| `jira board open ID`                                                              | `/secure/RapidBoard.jspa?rapidView=ID`, which Jira redirects to the board                    |
+| `jira board open ID`                                                              | `/secure/RapidBoard.jspa?rapidView=ID`, which Jira Cloud redirects to the board              |
 | `jira read KEY KEY... --web`                                                      | `/issues/?jql=...`, the issue search for `key in (...)`                                      |
 | `jira search ... --web`                                                           | `/issues/?jql=...`, or `/issues/?filter=ID` for `--filter`                                   |
 | `confluence open ID`, `confluence read ID --web`, `confluence blog read ID --web` | `/wiki/pages/viewpage.action?pageId=ID`, which Confluence redirects to the page or blog post |
@@ -287,8 +287,8 @@ and Data Center have no `/wiki`).
 
 A board's page is at a different path for a team-managed project, a
 company-managed one and a board of your own. `jira board open` opens the one
-address Jira redirects from, so it does not read the board first; for an ID with
-no board you can see, Jira shows that it was not found.
+address Jira Cloud redirects from, so it does not read the board first; for the
+ID of a board that does not exist, Jira shows that it was not found.
 
 A board, page, blog post or filter ID must be a number. A URL over 8,000 bytes
 (about 350 keys given to `jira read --web`) is refused, since Jira Cloud answers

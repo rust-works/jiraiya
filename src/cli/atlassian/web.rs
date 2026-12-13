@@ -88,10 +88,9 @@ pub(crate) fn filter_search_url(instance_url: &str, filter_id: &str) -> Result<S
 /// The web address of agile board `board_id`:
 /// `{instance}/secure/RapidBoard.jspa?rapidView={id}`.
 ///
-/// Jira redirects it to the board's page, whose path depends on where the
-/// board is: a team-managed project, a company-managed one or a user. So no
-/// request has to find that out, and Server and Data Center serve the board
-/// at this address too.
+/// Jira Cloud redirects it to the board's page, whose path depends on where
+/// the board is: a team-managed project, a company-managed one or a user. So
+/// no request has to find that out.
 pub(crate) fn board_url(instance_url: &str, board_id: u64) -> String {
     format!("{instance_url}/secure/RapidBoard.jspa?rapidView={board_id}")
 }
