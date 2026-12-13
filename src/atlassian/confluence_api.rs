@@ -124,6 +124,7 @@ use crate::atlassian::confluence_types::{
     PageUpdate,
     PageVersion,
     SinceFilter,
+    SpaceUnread,
     TitleOptions,
     VersionRestore,
     WatchTarget,
@@ -651,7 +652,7 @@ struct MoveMemo {
     /// covers every space, so no other is asked for.
     space_refused: Option<RefusedRead>,
     /// What the v1 content read said, once it was gone, or refused for the
-    /// login's scopes, after the refusal of a space's read.
+    /// login's scopes, after a failed read of a space.
     v1_closed: Option<String>,
     /// Whether asking the v2 reads of the content last read again would
     /// answer the same: none found it, and each answered 404 or was refused
@@ -3575,7 +3576,7 @@ impl ConfluenceApi {
             .and_then(|content| content.title.clone());
         let space_unscoped = after
             .as_ref()
-            .is_ok_and(|content| content.space_unscoped.is_some());
+            .is_ok_and(|content| matches!(content.space_unread, Some(SpaceUnread::Scope(_))));
         let space_key = after.and_then(|content| content.space_key());
         let (item, ancestors) = match container_collection(content_type.as_deref()) {
             Some(collection) => {
@@ -3986,9 +3987,10 @@ impl ConfluenceApi {
     /// types and the scopes, and otherwise the failure of the v1 read with the
     /// refusals said.
     ///
-    /// Content whose type was read, but whose space the login's scopes refused
-    /// and the v1 read did not give, is returned: its
-    /// [`ConfluenceContentSpaceResponse::space_key`] is that error.
+    /// Content whose type was read, but whose space could not be and the v1
+    /// read, gone or refused, did not give, is returned: its
+    /// [`ConfluenceContentSpaceResponse::space_key`] says why the space read
+    /// failed.
     async fn read_content_space(&self, content_id: &str) -> Result<ConfluenceContentSpaceResponse> {
         self.read_content_space_as(content_id, MOVE_READS, &mut MoveMemo::default())
             .await
@@ -4020,28 +4022,21 @@ impl ConfluenceApi {
             }
         }
         if let Some((content_type, state)) = found {
-            match self.space_key_in_move(&state.space_id, memo).await {
-                Ok(key) => {
-                    return Ok(ConfluenceContentSpaceResponse {
-                        content_type: Some(content_type.to_string()),
-                        title: state.title,
-                        status: Some(state.status),
-                        space: Some(ConfluenceContentSpace { key }),
-                        space_unscoped: None,
-                    })
-                }
-                // The type and status are known, and a new login gets the key.
-                Err(error) if is_scope_mismatch(&error) => {
-                    return self
-                        .read_without_space_scope(content_id, content_type, state, &error, memo)
-                        .await;
-                }
+            return match self.space_key_in_move(&state.space_id, memo).await {
+                Ok(key) => Ok(ConfluenceContentSpaceResponse {
+                    content_type: Some(content_type.to_string()),
+                    title: state.title,
+                    status: Some(state.status),
+                    space: Some(ConfluenceContentSpace { key }),
+                    space_unread: None,
+                }),
+                // The type and status are known, so no refused read is to
+                // blame.
                 Err(error) => {
-                    debug!(%error, "The space of the v2 content could not be read");
-                    // What it is is known, so no refused read is to blame.
-                    refused.clear();
+                    self.read_without_space_key(content_id, content_type, state, &error, memo)
+                        .await
                 }
-            }
+            };
         }
         match self.read_v1_content(content_id).await {
             // Not found, gone or refused, as the v1 read is for what it is
@@ -4076,20 +4071,22 @@ impl ConfluenceApi {
         Ok(key)
     }
 
-    /// Content the v2 read of its type found, when the login's scopes refused
-    /// the read of its space with `refusal`: what the v1 read gives and, when
-    /// that is gone or refused, what the v2 read gave, with why the space is
-    /// not known (rust-works/jiraiya#913). Once a v1 read made here is gone, or
-    /// refused for its scope, none is made here again in this move. Content no
-    /// v2 read finds is read by v1 elsewhere, whatever this one said.
-    async fn read_without_space_scope(
+    /// Content the v2 read of its type found, when the read of its space failed
+    /// with `failure`: what the v1 read gives and, when that is gone or
+    /// refused, what the v2 read gave, with why the space is not known: the
+    /// scopes of the login (rust-works/jiraiya#913) or `failure` itself
+    /// (rust-works/jiraiya#938). Once a v1 read made here is gone, or refused
+    /// for its scope, none is made here again in this move. Content no v2 read
+    /// finds is read by v1 elsewhere, whatever this one said.
+    async fn read_without_space_key(
         &self,
         content_id: &str,
         content_type: &str,
         state: ConfluenceV2ContentState,
-        refusal: &anyhow::Error,
+        failure: &anyhow::Error,
         memo: &mut MoveMemo,
     ) -> Result<ConfluenceContentSpaceResponse> {
+        debug!(error = %failure, "The space of the v2 content could not be read");
         let v1_said = match &memo.v1_closed {
             Some(said) => said.clone(),
             None => match self.read_v1_content(content_id).await {
@@ -4104,26 +4101,30 @@ impl ConfluenceApi {
                 content => return content,
             },
         };
-        let scopes = self.lacked_read_scopes("spaces");
-        let why = if scopes.is_empty() {
-            // The login has the scope, so logging in again will not help.
-            format!("{refusal:#}. The v1 read said: {v1_said}")
+        let why = if is_scope_mismatch(failure) {
+            let scopes = self.lacked_read_scopes("spaces");
+            SpaceUnread::Scope(if scopes.is_empty() {
+                // The login has the scope, so logging in again will not help.
+                format!("{failure:#}. The v1 read said: {v1_said}")
+            } else {
+                format!(
+                    "Atlassian refused this OAuth login the read of a space, which needs {}, and \
+                     the v1 read said: {v1_said}. A login made with an older default scope set, or \
+                     narrowed with `--scope`, lacks it: run `jiraiya login` again, after adding it \
+                     to the app under Permissions in the Atlassian developer console if the app \
+                     does not have it (see docs/oauth.md).",
+                    sentence_list(&scopes, "and")
+                )
+            })
         } else {
-            format!(
-                "Atlassian refused this OAuth login the read of a space, which needs {}, and the \
-                 v1 read said: {v1_said}. A login made with an older default scope set, or \
-                 narrowed with `--scope`, lacks it: run `jiraiya login` again, after adding it to \
-                 the app under Permissions in the Atlassian developer console if the app does not \
-                 have it (see docs/oauth.md).",
-                sentence_list(&scopes, "and")
-            )
+            SpaceUnread::Failed(format!("{failure:#}"))
         };
         Ok(ConfluenceContentSpaceResponse {
             content_type: Some(content_type.to_string()),
             title: state.title,
             status: Some(state.status),
             space: None,
-            space_unscoped: Some(why),
+            space_unread: Some(why),
         })
     }
 
@@ -27722,10 +27723,16 @@ mod oauth_container_tests {
         )
         .await;
 
-        let error = api.read_content_space("123").await.err().unwrap();
+        let content = api.read_content_space("123").await.unwrap();
+        let error = content.space_key().unwrap_err();
 
-        assert!(is_gone(&error), "{error:#}");
-        assert!(!format!("{error:#}").contains("scope"), "{error:#}");
+        let text = format!("{error:#}");
+        assert!(
+            text.starts_with("Failed to look up the key of Confluence space 98: "),
+            "{text}"
+        );
+        assert!(text.contains("HTTP 404"), "{text}");
+        assert!(!text.contains("scope"), "{text}");
     }
 
     /// A move of a board under the default login, refused, says how to move it
@@ -28264,6 +28271,197 @@ mod oauth_container_tests {
         assert!(text.contains("adding scopes is unlikely to help"), "{text}");
         assert!(text.contains("The v1 read said: "), "{text}");
         assert!(!text.contains("allow-cross-space"), "{text}");
+    }
+
+    /// The read of a space, failing with `status` for a reason other than a
+    /// scope (rust-works/jiraiya#938).
+    async fn fail_the_space(site: &OAuthSite, id: &str, status: u16) {
+        get(
+            site,
+            &format!("/wiki/api/v2/spaces/{id}"),
+            ResponseTemplate::new(status).set_body_string("no space today"),
+        )
+        .await;
+    }
+
+    /// How a failed read of space `id` with `status` is said.
+    fn failed_space(id: &str, status: u16) -> String {
+        format!(
+            "Failed to look up the key of Confluence space {id}: Atlassian API request failed: \
+             HTTP {status}: no space today"
+        )
+    }
+
+    #[tokio::test]
+    async fn a_move_whose_space_lookup_fails_reports_it_and_not_the_v1_410() {
+        for status in [403, 404, 500] {
+            let (site, api) = site().await;
+            get(&site, "/wiki/api/v2/pages/123", v2_state("Plans")).await;
+            fail_the_space(&site, "98", status).await;
+            get(&site, "/wiki/rest/api/content/123", gone()).await;
+
+            let error = move_123_under_9(&api, HINTED).await.unwrap_err();
+
+            // The page was found, so it is not said to be missing.
+            let text = format!("{error:#}");
+            assert!(
+                text.starts_with(&format!(
+                    "Failed to read the space of page or folder 123; nothing was moved: {}",
+                    failed_space("98", status)
+                )),
+                "{text}"
+            );
+            assert!(!text.contains("410"), "{text}");
+            assert!(!text.contains("scope"), "{text}");
+            assert!(!text.contains("allow-cross-space"), "{text}");
+            assert!(!moved(&site).await);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_move_reports_a_failed_lookup_of_the_targets_space() {
+        let (site, api) = site().await;
+        get(&site, "/wiki/api/v2/pages/123", v2_state("Plans")).await;
+        space_eng(&site).await;
+        get(
+            &site,
+            "/wiki/api/v2/pages/9",
+            json(serde_json::json!({"id": "9", "status": "current", "spaceId": "99"})),
+        )
+        .await;
+        fail_the_space(&site, "99", 500).await;
+        get(&site, "/wiki/rest/api/content/9", gone()).await;
+
+        let error = move_123_under_9(&api, HINTED).await.unwrap_err();
+
+        let text = format!("{error:#}");
+        assert!(
+            text.starts_with(&format!(
+                "Failed to read the space of target 9; nothing was moved: {}",
+                failed_space("99", 500)
+            )),
+            "{text}"
+        );
+        assert!(!text.contains("410"), "{text}");
+        assert!(!moved(&site).await);
+    }
+
+    #[tokio::test]
+    async fn a_v1_read_refused_or_failed_after_the_space_lookup_failed() {
+        for (answer, reports_the_space) in [
+            (gone(), true),
+            (refused(), true),
+            (ResponseTemplate::new(403), true),
+            (ResponseTemplate::new(404), true),
+            (
+                ResponseTemplate::new(502).set_body_string("v1 is down"),
+                false,
+            ),
+        ] {
+            let (site, api) = site().await;
+            get(&site, "/wiki/api/v2/pages/123", v2_state("Plans")).await;
+            fail_the_space(&site, "98", 500).await;
+            get(&site, "/wiki/rest/api/content/123", answer).await;
+
+            let result = api
+                .read_content_space("123")
+                .await
+                .and_then(|content| content.space_key());
+
+            let error = result.unwrap_err();
+            assert!(!is_scope_mismatch(&error), "{error:#}");
+            let text = format!("{error:#}");
+            assert_eq!(text == failed_space("98", 500), reports_the_space, "{text}");
+            assert_eq!(text.contains("v1 is down"), !reports_the_space, "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_space_lookup_is_still_read_by_v1_when_it_answers() {
+        let (site, api) = site().await;
+        get(&site, "/wiki/api/v2/pages/123", v2_state("Plans")).await;
+        fail_the_space(&site, "98", 500).await;
+        get(
+            &site,
+            "/wiki/rest/api/content/123",
+            json(serde_json::json!({
+                "type": "page", "status": "current", "space": {"key": "ENG"},
+            })),
+        )
+        .await;
+
+        let content = api.read_content_space("123").await.unwrap();
+
+        assert_eq!(content.space_key().unwrap(), "ENG");
+    }
+
+    /// Allowed into another space, the move goes ahead. Both warnings say what
+    /// failed, what moved is still read back as what it is, and the gone v1
+    /// read is asked once.
+    #[tokio::test]
+    async fn an_allowed_move_whose_space_lookup_fails_warns_of_it() {
+        for collection in ["pages", "folders"] {
+            let (site, api) = site().await;
+            let item = format!("/wiki/api/v2/{collection}/123");
+            get(&site, &item, v2_state("Plans")).await;
+            target_page(&site).await;
+            fail_the_space(&site, "98", 500).await;
+            get(&site, "/wiki/rest/api/content/123", gone()).await;
+            get(&site, "/wiki/rest/api/content/9", gone()).await;
+            mount_the_move(&site).await;
+            get(
+                &site,
+                &format!("{item}/ancestors"),
+                json(serde_json::json!({"results": [{"id": "9", "type": "page"}]})),
+            )
+            .await;
+
+            let result = move_123_under_9(&api, CrossSpaceMove::Allow).await.unwrap();
+
+            assert!(moved(&site).await);
+            assert_eq!(result.title.as_deref(), Some("Plans"), "{collection}");
+            assert_eq!(result.ancestors, Some(vec!["9".to_string()]));
+            assert_eq!(result.space_key, None);
+            assert_eq!(result.previous_space_key, None);
+            let noun = if collection == "pages" {
+                "Page"
+            } else {
+                "Folder"
+            };
+            let failed = failed_space("98", 500);
+            assert_eq!(
+                result.warning.unwrap(),
+                format!(
+                    "{noun} 123 was moved, but the space it was in could not be read \
+                     beforehand: {failed} {noun} 123 was moved, but its new position could not \
+                     be read back: {failed}"
+                )
+            );
+            assert_eq!(requests(&site, "/wiki/rest/api/content/123").await, 1);
+            assert_eq!(requests(&site, "/wiki/rest/api/content/9").await, 0);
+        }
+    }
+
+    /// The status the v2 read gave still refuses what Confluence would.
+    #[tokio::test]
+    async fn a_trashed_page_is_not_moved_after_a_failed_space_lookup() {
+        for cross in [HINTED, CrossSpaceMove::Allow] {
+            let (site, api) = site().await;
+            get(
+                &site,
+                "/wiki/api/v2/pages/123",
+                json(serde_json::json!({"id": "123", "status": "trashed", "spaceId": "98"})),
+            )
+            .await;
+            fail_the_space(&site, "98", 500).await;
+            get(&site, "/wiki/rest/api/content/123", gone()).await;
+
+            let error = move_123_under_9(&api, cross).await.unwrap_err();
+
+            let text = format!("{error:#}");
+            assert!(text.contains("page 123 is in the trash"), "{text}");
+            assert!(!moved(&site).await);
+        }
     }
 
     /// Allowed into another space, the move goes ahead and the warning names
