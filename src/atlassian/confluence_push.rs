@@ -45,6 +45,7 @@ use crate::atlassian::inline_comment::{check_write_anchors, OnDetach};
 use crate::atlassian::interrupt::{self, Cancelled};
 use crate::atlassian::media_embed::{percent_decode, resolve_image_file, ImageDir};
 use crate::utils::download::replace_file;
+use crate::utils::path::display_path;
 
 /// File name of the push/download manifest in the root directory.
 pub const MANIFEST_FILE: &str = "manifest.json";
@@ -884,7 +885,7 @@ fn is_remote_url(url: &str) -> bool {
 
 fn sha256_file(path: &Path) -> Result<String> {
     let bytes =
-        std::fs::read(path).with_context(|| format!("Failed to read {}", path.display()))?;
+        std::fs::read(path).with_context(|| format!("Failed to read {}", display_path(path)))?;
     Ok(format!("sha256:{}", hex_encode(&Sha256::digest(&bytes))))
 }
 
@@ -1578,8 +1579,8 @@ fn parse_all_pages(
                          attachment per filename",
                         item.rel_path,
                         resolved.filename,
-                        prev.local_path.display(),
-                        resolved.local_path.display()
+                        display_path(&prev.local_path),
+                        display_path(&resolved.local_path)
                     );
                 }
                 image_url_to_key.insert(raw_url, prev.key_lower.clone());
@@ -3907,6 +3908,72 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("does not match any Markdown file"));
+    }
+
+    // ── Resolved paths in messages (rust-works/jiraiya#929) ─────────────────
+
+    #[tokio::test]
+    async fn same_filename_error_shows_both_files_without_the_verbatim_prefix() {
+        let dir = TempDir::new().unwrap();
+        write_file_in(dir.path(), "a/pic.png", TINY_PNG);
+        write_file_in(dir.path(), "b/pic.png", TINY_PNG);
+        write_file_in(
+            dir.path(),
+            "index.md",
+            "# Home\n\n![One](a/pic.png)\n\n![Two](b/pic.png)\n",
+        );
+        let root = fs::canonicalize(dir.path()).unwrap();
+
+        let err = plan_push(None, default_options(dir.path()))
+            .await
+            .unwrap_err()
+            .to_string();
+
+        let both = format!(
+            "({} and {})",
+            display_path(&root.join("a").join("pic.png")),
+            display_path(&root.join("b").join("pic.png"))
+        );
+        assert!(err.contains(&both) && !err.contains(r"\\?\"), "{err}");
+    }
+
+    #[test]
+    fn hashing_error_shows_the_file_without_the_verbatim_prefix() {
+        let dir = TempDir::new().unwrap();
+        let gone = fs::canonicalize(dir.path()).unwrap().join("gone.png");
+
+        let err = sha256_file(&gone).unwrap_err().to_string();
+
+        assert_eq!(err, format!("Failed to read {}", display_path(&gone)));
+        assert!(!err.contains(r"\\?\"), "{err}");
+    }
+
+    /// A push gives the resolver its resolved directory, which it resolves
+    /// again for each image.
+    #[test]
+    fn unresolvable_pushed_directory_is_shown_without_the_verbatim_prefix() {
+        let dir = TempDir::new().unwrap();
+        write_file_in(dir.path(), "pic.png", TINY_PNG);
+        let gone = fs::canonicalize(dir.path()).unwrap().join("gone");
+
+        let err = resolve_image_file(
+            "pic.png",
+            &ImageDir {
+                base: dir.path(),
+                root: &gone,
+                base_name: "the Markdown file's directory",
+                root_name: "the pushed directory",
+            },
+        )
+        .err()
+        .unwrap()
+        .to_string();
+
+        assert_eq!(
+            err,
+            format!("Failed to resolve directory {}", display_path(&gone))
+        );
+        assert!(!err.contains(r"\\?\"), "{err}");
     }
 
     // ── End-to-end wiremock push, two-pass links/images & idempotent re-push ─
