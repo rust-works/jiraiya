@@ -162,6 +162,23 @@ struct BulkChange {
     items: Vec<JiraChangelogItemResponse>,
 }
 
+/// One change of one field, extracted from a changelog entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FieldChange {
+    /// When the change occurred.
+    pub(crate) at: jiff::Timestamp,
+    /// The changed field's ID, or its name when Jira gives no ID.
+    pub(crate) field_id: String,
+    /// Previous value's ID (`from`).
+    pub(crate) from: Option<String>,
+    /// Previous value as text (`fromString`).
+    pub(crate) from_string: Option<String>,
+    /// New value's ID (`to`).
+    pub(crate) to: Option<String>,
+    /// New value as text (`toString`).
+    pub(crate) to_string: Option<String>,
+}
+
 /// One status transition item extracted from a Jira changelog entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StatusChangeRaw {
@@ -919,6 +936,57 @@ impl AtlassianClient {
                 (id, items)
             })
             .collect())
+    }
+
+    /// Reads the changes of the fields `field_ids` (at most 10) of the issues
+    /// `issue_ids`, by issue ID, deduplicated by change ID and ordered oldest
+    /// first. An issue with none has no entry.
+    ///
+    /// # Errors
+    ///
+    /// Under a personal access token, before anything is sent; when a request
+    /// fails; or when a change has no readable time, since leaving it out
+    /// would misstate the history.
+    pub(crate) async fn bulk_fetch_field_changes(
+        &self,
+        issue_ids: &[String],
+        field_ids: &[&str],
+    ) -> Result<HashMap<String, Vec<FieldChange>>> {
+        self.require_jira_cloud("Reading Jira changelogs in bulk", ServerDcGap::CloudOnly)?;
+        let mut changes: HashMap<String, HashMap<String, BulkChange>> = HashMap::new();
+        for chunk in issue_ids.chunks(BULK_FETCH_CHANGELOGS_MAX) {
+            self.read_changelog_pages(chunk, Some(field_ids), &mut changes)
+                .await?;
+        }
+        let mut fields = HashMap::new();
+        for (id, by_id) in changes {
+            let mut list: Vec<BulkChange> = by_id.into_values().collect();
+            list.sort_by_key(BulkChange::order_key);
+            let mut items = Vec::new();
+            for change in list {
+                let Some(at) = change.created_timestamp() else {
+                    bail!(
+                        "Jira gave no readable time for change {} of issue {id}",
+                        change.id
+                    );
+                };
+                for item in change.items {
+                    let field_id = item.field_id.unwrap_or(item.field);
+                    if field_ids.contains(&field_id.as_str()) {
+                        items.push(FieldChange {
+                            at,
+                            field_id,
+                            from: item.from,
+                            from_string: item.from_string,
+                            to: item.to,
+                            to_string: item.to_string,
+                        });
+                    }
+                }
+            }
+            fields.insert(id, items);
+        }
+        Ok(fields)
     }
 
     /// Reads every page of `POST /rest/api/3/changelog/bulkfetch` for the

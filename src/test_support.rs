@@ -2352,6 +2352,234 @@ pub(crate) fn capture_at(level: tracing::Level, f: impl FnOnce()) -> String {
     logs
 }
 
+pub(crate) mod sprint_report {
+    //! A site with a closed sprint 42 on board 3 (project `PROJ`) whose
+    //! issues were committed, completed, added, removed and re-estimated.
+
+    use serde_json::{json, Value};
+    use wiremock::matchers::{body_partial_json, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    pub(crate) const START: &str = "2026-01-05T09:00:00.000Z";
+    pub(crate) const COMPLETE: &str = "2026-01-19T09:00:00.000Z";
+    const BEFORE: &str = "2026-01-01T09:00:00.000+0000";
+    const DURING: &str = "2026-01-10T09:00:00.000+0000";
+
+    pub(crate) async fn serve(server: &MockServer, verb: &str, at: &str, body: Value) {
+        Mock::given(method(verb))
+            .and(path(at))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(server)
+            .await;
+    }
+
+    pub(crate) fn sprint(state: &str) -> Value {
+        json!({"id": 42, "name": "Sprint 42", "state": state, "originBoardId": 3,
+               "startDate": START, "completeDate": COMPLETE})
+    }
+
+    pub(crate) fn board_config() -> Value {
+        json!({"id": 3, "name": "PROJ board", "type": "scrum",
+               "columnConfig": {"columns": [
+                   {"name": "To Do", "statuses": [{"id": "1"}]},
+                   {"name": "Doing", "statuses": [{"id": "3"}]},
+                   {"name": "Done", "statuses": [{"id": "10"}]}]},
+               "estimation": {"type": "field",
+                   "field": {"fieldId": "customfield_10016", "displayName": "Story Points"}}})
+    }
+
+    /// The reads that say how to read the sprint: the board, the statuses, the
+    /// fields and the board's projects.
+    pub(crate) async fn mount_setup(server: &MockServer) {
+        serve(
+            server,
+            "GET",
+            "/rest/agile/1.0/board/3/configuration",
+            board_config(),
+        )
+        .await;
+        serve(
+            server,
+            "GET",
+            "/rest/api/3/status",
+            json!([
+                {"id": "1", "name": "To Do", "statusCategory": {"key": "new"}},
+                {"id": "3", "name": "In Progress", "statusCategory": {"key": "indeterminate"}},
+                {"id": "10", "name": "Done", "statusCategory": {"key": "done"}}
+            ]),
+        )
+        .await;
+        serve(
+            server,
+            "GET",
+            "/rest/api/3/field",
+            json!([
+                {"id": "customfield_10020", "name": "Sprint", "custom": true,
+                 "schema": {"type": "array",
+                            "custom": "com.pyxis.greenhopper.jira:gh-sprint"}},
+                {"id": "customfield_10016", "name": "Story Points", "custom": true,
+                 "schema": {"type": "number"}},
+                {"id": "timeoriginalestimate", "name": "Original estimate", "custom": false,
+                 "schema": {"type": "number"}}
+            ]),
+        )
+        .await;
+        serve(
+            server,
+            "GET",
+            "/rest/agile/1.0/board/3/project",
+            json!({"values": [{"id": "10000", "key": "PROJ", "name": "Proj"}], "isLast": true}),
+        )
+        .await;
+    }
+
+    fn envelope(n: u32, status: (&str, &str), points: Option<f64>, sprints: &[u64]) -> Value {
+        let sprints: Vec<Value> = sprints
+            .iter()
+            .map(|id| {
+                json!({"id": id, "name": format!("Sprint {id}"),
+                       "state": if *id == 42 { "closed" } else { "future" },
+                       "completeDate": if *id == 42 { Some(COMPLETE) } else { None }})
+            })
+            .collect();
+        let created = if n == 5 { DURING } else { BEFORE };
+        json!({"id": format!("100{n}"), "key": format!("PROJ-{n}"), "fields": {
+            "summary": format!("Issue {n}"),
+            "created": created,
+            "status": {"id": status.0, "name": status.1},
+            "issuetype": {"name": "Task", "subtask": n == 6 || n == 8},
+            "customfield_10016": points,
+            "customfield_10020": sprints,
+        }})
+    }
+
+    fn sprint_change(id: &str, at: &str, from: &str, to: &str) -> Value {
+        json!({"id": id, "created": at, "items": [{"field": "Sprint",
+            "fieldId": "customfield_10020", "from": from, "to": to}]})
+    }
+
+    fn status_change(id: &str, at: &str, from: &str, to: &str) -> Value {
+        let name = |id: &str| if id == "1" { "To Do" } else { "Done" };
+        json!({"id": id, "created": at, "items": [{"field": "status", "fieldId": "status",
+            "from": from, "fromString": name(from), "to": to, "toString": name(to)}]})
+    }
+
+    /// The issues and their histories:
+    ///
+    /// - `PROJ-1` (3 points): committed, done in the sprint.
+    /// - `PROJ-2` (5): committed, not done, carried to sprint 43.
+    /// - `PROJ-3` (2): committed, removed to the backlog, then done and
+    ///   re-estimated while still in the sprint's time.
+    /// - `PROJ-4` (8, then 13): added in the sprint, not done.
+    /// - `PROJ-5` (1): created in the sprint, and done.
+    /// - `PROJ-6`: a sub-task in the sprint.
+    /// - `PROJ-7`: recently updated, never in the sprint.
+    /// - `PROJ-8`: a sub-task taken out of the sprint.
+    pub(crate) async fn mount_issues(server: &MockServer) {
+        let found: Vec<Value> = [1, 2, 4, 5, 6]
+            .iter()
+            .map(|n| json!({"id": format!("100{n}"), "fields": {"project": {"key": "PROJ"}}}))
+            .collect();
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/jql"))
+            .and(body_partial_json(json!({"jql": "sprint = 42"})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"issues": found})))
+            .mount(server)
+            .await;
+        let recent: Vec<Value> = [1, 3, 7, 8]
+            .iter()
+            .map(|n| json!({"id": format!("100{n}")}))
+            .collect();
+        serve(
+            server,
+            "POST",
+            "/rest/api/3/search/jql",
+            json!({"issues": recent}),
+        )
+        .await;
+
+        let log = |n: u32, changes: Vec<Value>| json!({"issueId": format!("100{n}"), "changeHistories": changes});
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/changelog/bulkfetch"))
+            .and(body_partial_json(
+                json!({"fieldIds": ["customfield_10020"]}),
+            ))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"issueChangeLogs": [
+                    log(1, vec![sprint_change("11", BEFORE, "", "42")]),
+                    log(2, vec![
+                        sprint_change("21", BEFORE, "", "42"),
+                        sprint_change("22", "2026-01-19T09:00:01.000+0000", "42", "42, 43"),
+                    ]),
+                    log(3, vec![
+                        sprint_change("31", BEFORE, "", "42"),
+                        sprint_change("32", DURING, "42", ""),
+                    ]),
+                    log(4, vec![sprint_change("41", DURING, "", "42")]),
+                    log(7, vec![sprint_change("71", DURING, "", "420")]),
+                log(8, vec![
+                    sprint_change("81", BEFORE, "", "42"),
+                    sprint_change("82", DURING, "42", ""),
+                ]),
+                ]})),
+            )
+            .mount(server)
+            .await;
+        serve(
+            server,
+            "POST",
+            "/rest/api/3/changelog/bulkfetch",
+            json!({"issueChangeLogs": [
+                log(1, vec![status_change("12", DURING, "1", "10")]),
+                log(4, vec![json!({"id": "42", "created": "2026-01-12T09:00:00.000+0000",
+                    "items": [{"field": "Story Points", "fieldId": "customfield_10016",
+                               "fromString": "8", "toString": "13"}]})]),
+                log(5, vec![status_change("51", "2026-01-11T09:00:00.000+0000", "1", "10")]),
+                // After its removal: not what became of it in the sprint.
+                log(3, vec![
+                    status_change("33", "2026-01-12T09:00:00.000+0000", "1", "10"),
+                    json!({"id": "34", "created": "2026-01-12T09:00:00.000+0000",
+                        "items": [{"field": "Story Points", "fieldId": "customfield_10016",
+                                   "fromString": "2", "toString": "20"}]}),
+                ]),
+                // After the sprint closed: changes nothing in the report.
+                log(2, vec![status_change("23", "2026-02-01T09:00:00.000+0000", "1", "10")]),
+            ]}),
+        )
+        .await;
+        serve(
+            server,
+            "POST",
+            "/rest/api/3/issue/bulkfetch",
+            json!({"issues": [
+                envelope(1, ("10", "Done"), Some(3.0), &[42]),
+                envelope(2, ("10", "Done"), Some(5.0), &[42, 43]),
+                envelope(3, ("10", "Done"), Some(20.0), &[]),
+                envelope(4, ("1", "To Do"), Some(13.0), &[42]),
+                envelope(5, ("10", "Done"), Some(1.0), &[42]),
+                envelope(6, ("1", "To Do"), None, &[42]),
+                envelope(8, ("1", "To Do"), None, &[]),
+            ]}),
+        )
+        .await;
+    }
+
+    /// The whole site.
+    pub(crate) async fn site() -> MockServer {
+        let server = MockServer::start().await;
+        serve(
+            &server,
+            "GET",
+            "/rest/agile/1.0/sprint/42",
+            sprint("closed"),
+        )
+        .await;
+        mount_setup(&server).await;
+        mount_issues(&server).await;
+        server
+    }
+}
+
 /// A scrum board (ID 3) with an active sprint 1, "One", and a future sprint 2,
 /// "Two", for the sprint close and swap tests. Its done column holds status 5;
 /// status 1 is open.

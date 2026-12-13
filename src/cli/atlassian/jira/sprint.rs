@@ -17,6 +17,7 @@ use crate::cli::atlassian::format::{
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::jira::rank::{parse_issue_list, report_issue_results};
 use crate::cli::atlassian::jira::search::{issue_listing, resolve_selected_fields, selected_ids};
+use crate::cli::atlassian::jira::sprint_report::ReportCommand;
 use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
 use crate::utils::terminal::{self, safe_println, safe_writeln};
@@ -62,6 +63,21 @@ pub enum SprintSubcommands {
     /// Each sprint keeps its name, dates and issues. A closed sprint cannot be
     /// swapped.
     Swap(SwapCommand),
+    /// Reports what a sprint committed to, completed and carried over
+    /// (mirrors the `jira_sprint_report` MCP tool).
+    ///
+    /// For an active or closed sprint: the issues committed to (in it at its
+    /// start and not already done then) and how many of those were completed,
+    /// the issues added and removed after the start, those not completed
+    /// (carried over, for a closed sprint), and estimates by status category,
+    /// with each issue's detail. The done column and estimation field are
+    /// those of the board the sprint was created on.
+    ///
+    /// Jira publishes no report endpoint, so this is rebuilt from the issues'
+    /// histories, changing nothing. The report says what it cannot know, and
+    /// says `complete: false` (`INCOMPLETE` in a table) when it is known to be
+    /// short of something. Jira Cloud only.
+    Report(ReportCommand),
 }
 
 impl SprintCommand {
@@ -77,6 +93,7 @@ impl SprintCommand {
             SprintSubcommands::Delete(cmd) => cmd.execute().await,
             SprintSubcommands::Close(cmd) => cmd.execute().await,
             SprintSubcommands::Swap(cmd) => cmd.execute().await,
+            SprintSubcommands::Report(cmd) => cmd.execute().await,
         }
     }
 }
@@ -148,7 +165,7 @@ pub struct SprintChoice {
 impl SprintChoice {
     /// The ID of the chosen sprint, reading the board's sprints when it was
     /// not named by ID.
-    async fn resolve(&self, client: &AtlassianClient) -> Result<u64> {
+    pub(super) async fn resolve(&self, client: &AtlassianClient) -> Result<u64> {
         if let Some(id) = self.sprint_id {
             return Ok(id);
         }
