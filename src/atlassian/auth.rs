@@ -1219,13 +1219,13 @@ pub fn save_credentials(credentials: &AtlassianCredentials) -> Result<()> {
 /// Tests inject a tempdir path and an explicit profile instead of mutating
 /// `HOME` / `JIRAIYA_PROFILE` (issue #1030).
 ///
-/// Returns `true` if the credentials replaced an OAuth login in that map, which
-/// this does not revoke at Atlassian.
+/// If the credentials replaced an OAuth login in that map, returns the
+/// settings as they were. This does not revoke that login at Atlassian.
 pub(crate) fn save_credentials_to(
     settings_path: &std::path::Path,
     profile: Option<&str>,
     credentials: &AtlassianCredentials,
-) -> Result<bool> {
+) -> Result<Option<Settings>> {
     credentials.auth.validate()?;
     if credentials.instance_url.trim().is_empty() {
         anyhow::bail!("Instance URL is required");

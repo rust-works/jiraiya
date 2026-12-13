@@ -253,7 +253,8 @@ would end it anyway (Ctrl-Break there does the same). On Windows this applies in
 PowerShell, `cmd`); Git Bash under mintty does not present a console, so the
 token is still shown there. Piped input is read as it is, on every platform.
 Login writes to the active profile's `env` map (the base `env` map without a
-profile), creating the file if needed, and does not contact the site.
+profile), creating the file if needed, and does not contact the site. When it
+replaces an OAuth login, it asks Atlassian to revoke that one.
 
 - It saves `ATLASSIAN_INSTANCE_URL` with `ATLASSIAN_EMAIL` and
   `ATLASSIAN_API_TOKEN`, or with `ATLASSIAN_PAT`.
@@ -266,9 +267,9 @@ profile), creating the file if needed, and does not contact the site.
   four forms, is set in the process environment.
 
 Either login also removes an OAuth login's keys from the map, and `jiraiya login`
-removes the API token's and the PAT's (see [oauth.md](oauth.md)). Neither revokes
-the OAuth login it replaces: both say so, and
-[how to end it](oauth.md#replacing-a-login).
+removes the API token's and the PAT's (see [oauth.md](oauth.md)). Both then revoke
+the OAuth login they replaced, and [say when they could
+not](oauth.md#replacing-a-login).
 
 `auth logout` (also `jiraiya logout`) removes `ATLASSIAN_INSTANCE_URL`,
 `ATLASSIAN_EMAIL`, `ATLASSIAN_API_TOKEN` and `ATLASSIAN_PAT`, and an OAuth

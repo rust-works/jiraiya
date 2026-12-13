@@ -26,7 +26,7 @@ use crate::atlassian::oauth::{
     format_expiry, now_unix, scopes, store, Endpoints, CLOUD_ID_VAR, DEFAULT_REDIRECT_PORT,
     REDIRECT_PORT_VAR,
 };
-use crate::cli::atlassian::auth::{report_replaced_login, Replacement};
+use crate::cli::atlassian::auth::{revoke_replaced_login, Replacement, REVOKE_TIMEOUT};
 use crate::cli::atlassian::web::{self, Opener, Os, SystemOpener};
 use crate::utils::env::{EnvSource, SystemEnv};
 use crate::utils::secret_env::secret_vars_set;
@@ -249,17 +249,26 @@ pub(crate) async fn run_login(
         options, setup, raw, &server, &requested, &mut grant, input, err,
     )
     .await;
-    let (signed, site) = match finished {
+    let (signed, site, before) = match finished {
         Ok(done) => done,
         Err(error) => {
             revoke_unused(&server, &app, &grant, err).await;
             return Err(error);
         }
     };
-    // Before anything goes to `out`: if that fails, a later login cannot say
-    // this again, the replaced tokens being gone.
-    if signed.replaced {
-        report_replaced_login(Replacement::OAuthLogin, err)?;
+    // Now that the new login is saved, and before anything goes to `out`: if
+    // that fails, a later login cannot do this, the replaced tokens being gone.
+    if let Some(before) = before {
+        revoke_replaced_login(
+            Replacement::OAuthLogin,
+            &before,
+            setup.profile,
+            || Ok(app.clone()),
+            &setup.endpoints,
+            REVOKE_TIMEOUT,
+            err,
+        )
+        .await?;
     }
     report(&signed, &site, &grant, setup.profile, out)?;
     if !store::app_is_in_settings(&settings, setup.profile) {
@@ -274,7 +283,8 @@ pub(crate) async fn run_login(
 }
 
 /// What happens after the code is exchanged: the site is found and chosen, the
-/// checks that need it are made, and the login is saved.
+/// checks that need it are made, and the login is saved. The settings as they
+/// were come back too when the login replaced an OAuth login.
 #[allow(clippy::too_many_arguments)]
 async fn finish(
     options: &Options,
@@ -285,7 +295,7 @@ async fn finish(
     grant: &mut TokenGrant,
     input: Option<&mut (dyn BufRead + Send)>,
     err: &mut (dyn Write + Send),
-) -> Result<(Signed, Resource)> {
+) -> Result<(Signed, Resource, Option<Settings>)> {
     let sites = server.accessible_resources(&grant.access_token).await?;
     let site = choose_site(&sites, options.site.as_deref(), input, err)?;
     let site_url = auth::check_instance_url_to_save(setup.settings_path, setup.profile, &site.url)?;
@@ -295,15 +305,15 @@ async fn finish(
     }
     warn_of_missing_scopes(requested, grant, err)?;
 
-    let replaced = save(setup, grant, &site_url, &site.id)?;
+    let before = save(setup, grant, &site_url, &site.id)?;
     let signed = Signed {
         site_url,
         cloud_id: site.id.clone(),
         scopes: grant.scopes.clone().unwrap_or_default(),
         refreshable: grant.refresh_token.is_some(),
-        replaced,
+        replaced: before.is_some(),
     };
-    Ok((signed, site))
+    Ok((signed, site, before))
 }
 
 /// Revokes tokens that were issued and not saved, as far as Atlassian allows,
@@ -566,9 +576,14 @@ fn warn_of_missing_scopes(
 
 /// Saves the login to `settings.json` under its lock: the site, the cloud ID
 /// and the tokens, replacing an API token, a PAT or an earlier OAuth login, and
-/// says whether it replaced the last. The OAuth app's client ID and secret are
-/// the user's own and are neither written nor removed.
-fn save(setup: &Setup<'_>, grant: &TokenGrant, site_url: &str, cloud_id: &str) -> Result<bool> {
+/// returns the settings as they were if it replaced the last. The OAuth app's
+/// client ID and secret are the user's own and are neither written nor removed.
+fn save(
+    setup: &Setup<'_>,
+    grant: &TokenGrant,
+    site_url: &str,
+    cloud_id: &str,
+) -> Result<Option<Settings>> {
     let mut vars: Vec<(String, String)> = vec![
         (
             auth::ATLASSIAN_INSTANCE_URL.to_string(),
@@ -943,9 +958,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_login_over_an_earlier_one_says_it_was_not_revoked_and_asks_nothing_of_it() {
+    async fn a_login_over_an_earlier_one_revokes_the_replaced_refresh_token() {
         let fx = Fixture::new().await;
         fx.write_settings(&an_earlier_login());
+        mount_revoke(&fx, 200).await;
         let signed = fx
             .login(
                 &fx.options(),
@@ -959,9 +975,44 @@ mod tests {
 
         assert!(signed.replaced);
         assert_eq!(fx.stored()["env"]["ATLASSIAN_OAUTH_REFRESH_TOKEN"], REFRESH);
+        let revoked = requests_to(&fx, "/oauth/revoke").await;
+        assert_eq!(revoked.len(), 1);
+        let body: serde_json::Value = serde_json::from_slice(&revoked[0].body).unwrap();
+        assert_eq!(body["token"], "earlier-refresh-token");
+        let err = fx.err.text();
+        assert!(
+            err.contains("Revoked the OAuth login that was replaced."),
+            "{err}"
+        );
+        assert!(!err.contains("manage-profile"), "{err}");
+        let shown = format!("{}{err}", fx.out.text());
+        assert!(!shown.contains("earlier-"), "{shown}");
+        fx.assert_no_secrets_shown();
+    }
+
+    #[tokio::test]
+    async fn a_login_whose_predecessor_is_not_revoked_is_still_saved_and_says_so() {
+        let fx = Fixture::new().await;
+        fx.write_settings(&an_earlier_login());
+        mount_revoke(&fx, 403).await;
+        let signed = fx
+            .login(
+                &fx.options(),
+                &MapEnv::new(),
+                None,
+                &Browser::new(Visit::Approve),
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert!(signed.replaced);
+        assert_eq!(fx.stored()["env"]["ATLASSIAN_OAUTH_REFRESH_TOKEN"], REFRESH);
+        assert!(fx.out.text().contains("Signed in to Example"));
         let err = fx.err.text();
         for expected in [
-            "jiraiya did not revoke the OAuth login that was replaced",
+            "jiraiya could not revoke the OAuth login that was replaced",
+            "refused the revocation (HTTP 403)",
             "Unless you have removed the app's access since that login was made",
             "https://id.atlassian.com/manage-profile/apps",
             "every login that account made with that app",
@@ -969,8 +1020,6 @@ mod tests {
         ] {
             assert!(err.contains(expected), "{err}");
         }
-        // Revoking the earlier tokens might end the new login with them.
-        assert!(requests_to(&fx, "/oauth/revoke").await.is_empty());
         let shown = format!("{}{err}", fx.out.text());
         assert!(!shown.contains("earlier-"), "{shown}");
         fx.assert_no_secrets_shown();
@@ -980,6 +1029,7 @@ mod tests {
     async fn the_note_of_a_replaced_login_does_not_depend_on_standard_output() {
         let fx = Fixture::new().await;
         fx.write_settings(&an_earlier_login());
+        mount_revoke(&fx, 403).await;
         let env = MapEnv::new();
         // A standard output that takes nothing, as a closed pipe does.
         let mut closed: &mut [u8] = &mut [];
@@ -1048,6 +1098,11 @@ mod tests {
         assert_eq!(fx.stored(), an_earlier_login());
         let err = fx.err.text();
         assert!(!err.contains("that was replaced"), "{err}");
+        // Only the tokens just received are revoked, never the saved ones.
+        for request in requests_to(&fx, "/oauth/revoke").await {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            assert_eq!(body["token"], REFRESH);
+        }
     }
 
     #[tokio::test]
