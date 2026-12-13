@@ -84,8 +84,11 @@ Thank you for your interest in contributing to jiraiya.
    tests remove them from their own process, all but `JIRAIYA_TEST_*`. A unit
    test injects its client or environment (a `run_*` seam, `MapEnv`; see
    STYLE-0028 in `docs/STYLE_GUIDE.md`). Where it cannot, it holds
-   `AUTH_ENV_MUTEX`, and one that reads an `ATLASSIAN_*` variable without it
-   fails.
+   `AUTH_ENV_MUTEX`. A test that reads an `ATLASSIAN_*` variable without it
+   fails. When the read is in a spawned task, such as the one an MCP server
+   handles a request in, the whole test run aborts instead, naming the thread:
+   a panic there would leave the test waiting for a reply. On a Tokio worker
+   thread the check asks only that some test holds the lock.
 
 4. If you changed the CLI surface (a subcommand, flag or help text), review
    the golden snapshot of `jiraiya help-all` in

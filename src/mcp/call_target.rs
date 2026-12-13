@@ -229,7 +229,7 @@ mod tests {
             "task::spawn(",
             ".spawn(async",
         ];
-        const CHECKED: [&str; 14] = [
+        const CHECKED: [&str; 15] = [
             "src/atlassian/adf_schema/drift.rs",
             "src/atlassian/oauth/listener.rs",
             "src/atlassian/oauth/session.rs",
@@ -240,6 +240,7 @@ mod tests {
             "src/mcp/cancel.rs",
             "src/mcp/catalogue_cache.rs",
             "src/mcp/runtime.rs",
+            "src/utils/env.rs",
             "src/utils/fs.rs",
             "src/utils/http.rs",
             "src/utils/secret_env/command.rs",

@@ -2015,24 +2015,38 @@ pub(crate) async fn mount_project_priorities(
 /// A Tokio worker thread never holds the lock, though the test that started it
 /// may: there the lock need only be held by someone.
 ///
+/// In a spawned task, such as the one an MCP server handles a request in, a
+/// panic ends the task and not the test, which then waits for a reply that
+/// never comes. There the process is aborted instead, ending the whole test
+/// run, after the reason is written to standard error itself, which the test
+/// harness does not capture.
+///
 /// # Panics
 ///
-/// On such a read.
+/// On such a read outside a spawned task.
 pub(crate) fn check_env_read(key: &str) {
     remove_developer_vars();
     if !key.starts_with("ATLASSIAN_") || holds_env_lock() {
         return;
     }
-    let on_worker = std::thread::current()
-        .name()
-        .is_some_and(|name| name.starts_with("tokio-"));
-    assert!(
-        on_worker && HOME_ENV_MUTEX.is_locked(),
+    use std::io::Write as _;
+    let thread = std::thread::current();
+    let thread = thread.name().unwrap_or("unnamed");
+    if thread.starts_with("tokio-") && HOME_ENV_MUTEX.is_locked() {
+        return;
+    }
+    let message = format!(
         "a test read {key} from the process environment without holding the env lock, \
          so it can use the developer's credentials or another test's: inject the client \
          or the environment (a `run_*` seam, `dispatch`, `MapEnv`; STYLE-0028), or, \
          where neither can be, hold `AUTH_ENV_MUTEX` (`EnvGuard::take`)"
     );
+    if tokio::task::try_id().is_some() {
+        // Not `eprintln!`, which the test harness captures and an abort loses.
+        let _ = writeln!(std::io::stderr(), "thread '{thread}': {message}"); // patchcov: coverage ignore-line reason="runs only in the child process of a test, which aborts before writing its coverage"
+        std::process::abort(); // patchcov: coverage ignore-line reason="runs only in the child process of a test, which aborts before writing its coverage"
+    }
+    panic!("{message}");
 }
 
 /// `home` when it is one a test could have made, in the temporary directory or
@@ -2123,6 +2137,8 @@ fn remove_developer_vars() {
 /// Whether `name` is a variable that chooses credentials, a site or how
 /// jiraiya behaves. `JIRAIYA_TEST_*` are for the tests themselves.
 pub(crate) fn is_developer_var(name: &str) -> bool {
+    // In any case, as Windows reads them.
+    let name = name.to_ascii_uppercase();
     (name.starts_with("ATLASSIAN_") || name.starts_with("JIRAIYA_"))
         && !name.starts_with("JIRAIYA_TEST_")
 }

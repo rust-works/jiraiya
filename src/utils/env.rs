@@ -213,9 +213,42 @@ mod tests {
         assert_eq!(read.unwrap(), None);
     }
 
+    /// In a spawned task a panic would leave the test waiting on it, so the
+    /// process stops instead. The test runs itself in a child process to see
+    /// that.
+    #[tokio::test]
+    async fn an_unlocked_read_in_a_spawned_task_ends_the_test_process() {
+        const CHILD: &str = "JIRAIYA_TEST_UNLOCKED_READ_IN_TASK";
+        if std::env::var_os(CHILD).is_some() {
+            let _ = tokio::spawn(async { SystemEnv.var("ATLASSIAN_API_TOKEN") }).await;
+            return;
+        }
+
+        // A test's thread is named for it.
+        let name = std::thread::current().name().unwrap().to_string();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{stderr}");
+        assert!(stderr.contains("without holding the env lock"), "{stderr}");
+    }
+
+    /// `build.rs` gives the test process `JIRAIYA_GIT_SHA`, which stands here
+    /// for a variable the developer exports.
+    #[test]
+    fn a_test_process_keeps_none_of_the_developers_variables() {
+        let _lock = HOME_ENV_MUTEX
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(std::env::var_os("JIRAIYA_GIT_SHA"), None);
+    }
+
     #[test]
     fn the_variables_removed_from_a_test_process_are_the_developers() {
-        for name in ["ATLASSIAN_PAT", "JIRAIYA_INSTANCE", "JIRAIYA_PROFILE"] {
+        for name in ["ATLASSIAN_PAT", "Atlassian_Email", "JIRAIYA_PROFILE"] {
             assert!(is_developer_var(name), "{name}");
         }
         for name in ["HOME", "PATH", "JIRAIYA_TEST_TIMEOUT_SCALE"] {
