@@ -54,6 +54,9 @@ schemars = "1.2"
 similar = "3.1"
 tokio-util = { version = "0.7", features = ["codec", "io"] }
 mime_guess = "2"
+# Already in the tree via reqwest; holds the content of a checked file, which a
+# multipart upload takes without copying (rust-works/jiraiya#930).
+bytes = "1"
 flate2 = "1"
 tar = "0.4"
 sha2 = "0.11"
@@ -70,10 +73,15 @@ shlex = "2.0"
 nix = { version = "0.32", default-features = false, features = ["fs", "hostname", "resource", "signal", "term", "user"] }
 
 # Turns off console echo at the `auth login` secret prompt on Windows
-# (rust-works/jiraiya#240, ADR-0011). Already in the tree for Windows targets
-# via tokio; the console-mode calls are the crate's only `unsafe`.
+# (rust-works/jiraiya#240), and asks where an open file is before uploading it
+# (rust-works/jiraiya#930). Already in the tree for Windows targets via tokio;
+# those calls are the crate's only `unsafe` (ADR-0011).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_System_Console"] }
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+] }
 
 [features]
 mcp = ["dep:rmcp"]

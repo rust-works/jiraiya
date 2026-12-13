@@ -10,7 +10,6 @@ use std::path::Path;
 use std::pin::Pin;
 
 use anyhow::{Context, Result};
-use tokio_util::io::ReaderStream;
 use tracing::debug;
 
 use crate::atlassian::adf::AdfDocument;
@@ -19,7 +18,7 @@ use crate::atlassian::adf_schema;
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::api::{AtlassianApi, ContentItem, ContentMetadata};
 use crate::atlassian::blog_date;
-use crate::atlassian::client::{AtlassianClient, AuthService};
+use crate::atlassian::client::{AtlassianClient, AuthService, UploadSource};
 use crate::atlassian::confluence_deployment::ConfluenceServerDcGap as Gap;
 use crate::atlassian::confluence_media::{
     check_unknown_media, splice_rebuilt_media, BodyWrite, OnUnknownMedia, RebuiltMedia,
@@ -144,6 +143,7 @@ use crate::atlassian::request_url::{
 };
 use crate::atlassian::unconfirmed_create::Create;
 use crate::atlassian::warnings;
+use crate::utils::checked_file::CheckedFile;
 use crate::utils::path::display_path;
 
 mod access;
@@ -7609,6 +7609,34 @@ impl ConfluenceApi {
         comment: Option<&str>,
         minor_edit: bool,
     ) -> Result<ConfluenceAttachment> {
+        let source = UploadSource::on_disk(file_path);
+        self.upload_attachment_from(page_id, source, filename, comment, minor_edit)
+            .await
+    }
+
+    /// [`Self::upload_attachment`], sending what was read from the file when
+    /// it was checked.
+    pub(crate) async fn upload_checked_attachment(
+        &self,
+        page_id: &str,
+        file: &CheckedFile,
+        filename: Option<&str>,
+        comment: Option<&str>,
+        minor_edit: bool,
+    ) -> Result<ConfluenceAttachment> {
+        let source = UploadSource::checked(file);
+        self.upload_attachment_from(page_id, source, filename, comment, minor_edit)
+            .await
+    }
+
+    async fn upload_attachment_from(
+        &self,
+        page_id: &str,
+        source: UploadSource<'_>,
+        filename: Option<&str>,
+        comment: Option<&str>,
+        minor_edit: bool,
+    ) -> Result<ConfluenceAttachment> {
         // Attachment creation is v1-only: the v2 API has no
         // attachment-creation endpoint, and POSTing to
         // `/wiki/api/v2/pages/{id}/attachments` returns HTTP 405.
@@ -7616,10 +7644,10 @@ impl ConfluenceApi {
 
         let requested = match filename {
             Some(name) => name.to_string(),
-            None => local_file_name(file_path)?,
+            None => local_file_name(source.path)?,
         };
         let name = storable_attachment_name(&requested)?;
-        let form = || attachment_form(file_path, &name, comment, minor_edit);
+        let form = || attachment_form(source, &name, comment, minor_edit);
         // Opened once before the check, so an unreadable file is reported
         // without a request.
         form().await?;
@@ -7712,6 +7740,50 @@ impl ConfluenceApi {
         comment: Option<&str>,
         minor_edit: bool,
     ) -> Result<ConfluenceAttachment> {
+        let source = UploadSource::on_disk(file_path);
+        self.update_attachment_from(
+            page_id,
+            attachment_id,
+            source,
+            filename,
+            comment,
+            minor_edit,
+        )
+        .await
+    }
+
+    /// [`Self::update_attachment`], sending what was read from the file when
+    /// it was checked.
+    pub(crate) async fn update_checked_attachment(
+        &self,
+        page_id: &str,
+        attachment_id: &str,
+        file: &CheckedFile,
+        filename: Option<&str>,
+        comment: Option<&str>,
+        minor_edit: bool,
+    ) -> Result<ConfluenceAttachment> {
+        let source = UploadSource::checked(file);
+        self.update_attachment_from(
+            page_id,
+            attachment_id,
+            source,
+            filename,
+            comment,
+            minor_edit,
+        )
+        .await
+    }
+
+    async fn update_attachment_from(
+        &self,
+        page_id: &str,
+        attachment_id: &str,
+        source: UploadSource<'_>,
+        filename: Option<&str>,
+        comment: Option<&str>,
+        minor_edit: bool,
+    ) -> Result<ConfluenceAttachment> {
         let url = format!(
             "{}/child/attachment/{}/data",
             self.content_url(page_id)?,
@@ -7752,7 +7824,7 @@ impl ConfluenceApi {
         )
         .await?;
 
-        let form = || attachment_form(file_path, &name, comment, minor_edit);
+        let form = || attachment_form(source, &name, comment, minor_edit);
         let create = Create::new(
             format!(
                 "A new version of attachment {attachment_id} on content {page_id} may have been \
@@ -9356,32 +9428,18 @@ pub(crate) fn storable_attachment_name(requested: &str) -> Result<String> {
     Ok(name.to_string())
 }
 
-/// Builds the multipart form that uploads `file_path` as an attachment called
-/// `name`, streaming the file.
+/// Builds the multipart form that uploads `source` as an attachment called
+/// `name`.
 async fn attachment_form(
-    file_path: &Path,
+    source: UploadSource<'_>,
     name: &str,
     comment: Option<&str>,
     minor_edit: bool,
 ) -> Result<reqwest::multipart::Form> {
-    let metadata = tokio::fs::metadata(file_path).await.with_context(|| {
-        format!(
-            "Failed to read file metadata for {}",
-            display_path(file_path)
-        )
-    })?;
-    if metadata.is_dir() {
-        anyhow::bail!(
-            "Cannot upload {}: it is a directory",
-            display_path(file_path)
-        );
-    }
-    let file = tokio::fs::File::open(file_path)
-        .await
-        .with_context(|| format!("Failed to open {}", display_path(file_path)))?;
+    let file_path = source.path;
+    let (size, body) = source.body().await?;
     let mime = mime_guess::from_path(file_path).first_or_octet_stream();
-    let body = reqwest::Body::wrap_stream(ReaderStream::new(file));
-    let part = reqwest::multipart::Part::stream_with_length(body, metadata.len())
+    let part = reqwest::multipart::Part::stream_with_length(body, size)
         .mime_str(mime.essence_str())
         .with_context(|| format!("Invalid MIME type for {}", display_path(file_path)))?;
 

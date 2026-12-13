@@ -39,6 +39,7 @@ use crate::atlassian::confluence_types::{ConfluenceAttachment, ConfluenceContent
 use crate::atlassian::fence::{classify_lines, FenceLine};
 use crate::atlassian::jira_types::JiraAttachment;
 use crate::atlassian::warnings;
+use crate::utils::checked_file::{read_resolved, CheckedFile};
 use crate::utils::path::display_path;
 
 /// The prefix of an image target that names an attachment of the issue or
@@ -399,7 +400,7 @@ pub trait AttachmentStore: Sync {
     /// Uploads `files` as new attachments, returned in the order of `files`.
     fn upload(
         &self,
-        files: &[PathBuf],
+        files: &[CheckedFile],
     ) -> impl Future<Output = Result<Vec<EmbedAttachment>>> + Send;
     /// Reads the media reference that embeds `attachment`.
     fn media_ref(
@@ -435,10 +436,10 @@ impl AttachmentStore for JiraAttachmentStore<'_> {
         Ok(attachments.into_iter().map(EmbedAttachment::from).collect())
     }
 
-    async fn upload(&self, files: &[PathBuf]) -> Result<Vec<EmbedAttachment>> {
+    async fn upload(&self, files: &[CheckedFile]) -> Result<Vec<EmbedAttachment>> {
         let created = self
             .client
-            .upload_attachments(self.issue_key, files)
+            .upload_checked_attachments(self.issue_key, files)
             .await?;
         Ok(created.into_iter().map(EmbedAttachment::from).collect())
     }
@@ -554,30 +555,31 @@ impl AttachmentStore for ConfluenceAttachmentStore<'_> {
             .collect())
     }
 
-    async fn upload(&self, files: &[PathBuf]) -> Result<Vec<EmbedAttachment>> {
+    async fn upload(&self, files: &[CheckedFile]) -> Result<Vec<EmbedAttachment>> {
         let mut created = Vec::with_capacity(files.len());
         for file in files {
-            let attachment = match self
-                .api
-                .upload_attachment(self.page_id, file, None, None, true)
-                .await
-            {
-                Ok(attachment) => attachment,
-                Err(error) if created.is_empty() => return Err(error),
-                // The files before this one are on the page, and the caller
-                // gets none of them back to report.
-                Err(error) => {
-                    return Err(error.context(format!(
+            let attachment =
+                match self
+                    .api
+                    .upload_checked_attachment(self.page_id, file, None, None, true)
+                    .await
+                {
+                    Ok(attachment) => attachment,
+                    Err(error) if created.is_empty() => return Err(error),
+                    // The files before this one are on the page, and the caller
+                    // gets none of them back to report.
+                    Err(error) => {
+                        return Err(error.context(format!(
                         "Uploading {} failed. {} of {} image(s) had already been uploaded to {} \
                          and stay there: {}",
-                        file.file_name().unwrap_or_default().to_string_lossy(),
+                        file.path().file_name().unwrap_or_default().to_string_lossy(),
                         created.len(),
                         files.len(),
                         self.container(),
                         names_and_ids(&created)
                     )))
-                }
-            };
+                    }
+                };
             created.push(confluence_embed_attachment(attachment, self.page_id));
         }
         Ok(created)
@@ -838,7 +840,16 @@ pub async fn embed_images<S: AttachmentStore>(
     markdown: &str,
     options: EmbedOptions<'_>,
 ) -> Result<EmbedOutcome> {
-    embed_images_as(store, markdown, options, false).await
+    let root = resolve_base_dir(options.base_dir);
+    embed_images_as(store, markdown, options, root.as_deref(), false).await
+}
+
+/// The directory the local images of a body must stay inside, resolved once
+/// for a whole call, before any request: resolved again for each image, one
+/// since replaced by a link would be followed out. `None` when there is none,
+/// or it cannot be resolved, and no local image is accepted then.
+fn resolve_base_dir(base_dir: Option<&Path>) -> Option<PathBuf> {
+    base_dir.and_then(|dir| std::fs::canonicalize(dir).ok())
 }
 
 /// [`embed_images`], or with `preflight` the same checks and rewriting without
@@ -848,6 +859,7 @@ async fn embed_images_as<S: AttachmentStore>(
     store: &S,
     markdown: &str,
     options: EmbedOptions<'_>,
+    root: Option<&Path>,
     preflight: bool,
 ) -> Result<EmbedOutcome> {
     let images = find_image_refs(markdown);
@@ -883,10 +895,10 @@ async fn embed_images_as<S: AttachmentStore>(
     if options.upload_images {
         let local = upload_local_images(
             store,
-            &container,
             &images,
             &attachments,
             options,
+            root,
             preflight.then_some(&mut pending),
             &mut warnings,
         )
@@ -987,6 +999,8 @@ where
         });
     }
     let base_dir = body_base_dir(body_path);
+    let root = resolve_base_dir(base_dir.as_deref());
+    let root = root.as_deref();
     let options = EmbedOptions {
         upload_images,
         base_dir: base_dir.as_deref(),
@@ -995,7 +1009,7 @@ where
     };
     let mut outcome = None;
     if upload_images && !dry_run {
-        let preflight = embed_images_as(store, &body, options, true).await?;
+        let preflight = embed_images_as(store, &body, options, root, true).await?;
         if preflight.pending.is_empty() {
             // Nothing to upload, so this is the body to write.
             outcome = Some(preflight);
@@ -1005,7 +1019,7 @@ where
     }
     let outcome = match outcome {
         Some(outcome) => outcome,
-        None => embed_images(store, &body, options).await?,
+        None => embed_images_as(store, &body, options, root, false).await?,
     };
     for warning in outcome.warnings {
         warnings::report(warning);
@@ -1030,25 +1044,42 @@ struct LocalImage {
 /// of their images to a stand-in.
 async fn upload_local_images<S: AttachmentStore>(
     store: &S,
-    container: &str,
     images: &[ImageRef<'_>],
     attachments: &[EmbedAttachment],
     options: EmbedOptions<'_>,
+    root: Option<&Path>,
     preflight: Option<&mut Vec<PathBuf>>,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<(usize, EmbedAttachment)>> {
+    let container = &store.container();
     let mut resolved = Vec::new();
     let mut by_path: HashMap<PathBuf, EmbedAttachment> = HashMap::new();
     let mut pending: Vec<(usize, LocalImage)> = Vec::new();
+    // What to upload, by its path. A pass that uploads reads each file as soon
+    // as it is checked, before anyone is asked about it, and sends what it
+    // read: the file system is not looked at again.
+    let sending = preflight.is_none() && !options.dry_run;
+    let mut contents: HashMap<PathBuf, CheckedFile> = HashMap::new();
 
     for (index, image) in images.iter().enumerate() {
         let ImageTarget::LocalPath(raw) = classify_target(image.target) else {
             continue;
         };
-        let local = local_image(raw, options.base_dir)?;
+        let mut local = local_image(raw, options.base_dir, root)?;
         if let Some(existing) = by_path.get(&local.path) {
             resolved.push((index, existing.clone()));
             continue;
+        }
+        if contents.contains_key(&local.path) {
+            pending.push((index, local));
+            continue;
+        }
+        let read = sending.then(|| read_image_file(&local.path));
+        // The size of what was read, so that reuse is decided by the same
+        // bytes. A file that cannot be read can still be reused, as nothing of
+        // it is sent.
+        if let Some(Ok(file)) = &read {
+            local.size = file.content().len() as u64;
         }
         let reusable = newest_attachment(
             attachments
@@ -1059,6 +1090,9 @@ async fn upload_local_images<S: AttachmentStore>(
             by_path.insert(local.path.clone(), existing.clone());
             resolved.push((index, existing.clone()));
         } else {
+            if let Some(read) = read {
+                contents.insert(local.path.clone(), read?);
+            }
             pending.push((index, local));
         }
     }
@@ -1114,7 +1148,15 @@ async fn upload_local_images<S: AttachmentStore>(
             );
         }
     }
-    let created = store.upload(&files).await?;
+    let checked = files
+        .iter()
+        .map(|path| {
+            contents
+                .remove(path)
+                .ok_or_else(|| anyhow!("Image {} was not read", display_path(path)))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let created = store.upload(&checked).await?;
     // Said at once: the files stay uploaded whatever fails from here on.
     if !created.is_empty() {
         warnings::note(format!(
@@ -1144,7 +1186,9 @@ async fn upload_local_images<S: AttachmentStore>(
 
 /// Resolves a local image path against `base_dir` and reads its metadata
 /// ([`resolve_image_file`], with `base_dir` as the directory to stay inside).
-fn local_image(raw: &str, base_dir: Option<&Path>) -> Result<LocalImage> {
+/// The file must also be inside `root`, `base_dir` as [`resolve_base_dir`]
+/// found it when the call began.
+fn local_image(raw: &str, base_dir: Option<&Path>, root: Option<&Path>) -> Result<LocalImage> {
     const BODY_DIR: &str = "the body file's directory";
     let Some(base) = base_dir else {
         // Nothing to look up: this only refuses a rooted path, encoded or not.
@@ -1164,6 +1208,9 @@ fn local_image(raw: &str, base_dir: Option<&Path>) -> Result<LocalImage> {
             root_name: BODY_DIR,
         },
     )?;
+    if !root.is_some_and(|root| file.path.starts_with(root)) {
+        bail!("Refusing the local image `{raw}`: {BODY_DIR} was replaced while the command ran");
+    }
     let filename = file
         .path
         .file_name()
@@ -1279,7 +1326,9 @@ fn image_path_meant(written: &str, mut names_a_file: impl FnMut(&str) -> bool) -
 /// The extension is a check of the name, not of the content.
 ///
 /// Every command that uploads a file because a document names it must take the
-/// path, as the document has it, through here.
+/// path, as the document has it, through here, and send what
+/// [`read_image_file`] reads from [`ImageFile::path`]: the path may lead
+/// elsewhere by the time the upload is made.
 ///
 /// # Errors
 ///
@@ -1347,6 +1396,26 @@ pub(crate) fn resolve_image_file(written: &str, dir: &ImageDir<'_>) -> Result<Im
         path: canonical,
         size: metadata.len(),
     })
+}
+
+/// Reads the image at `path`, an [`ImageFile::path`], from the file that was
+/// checked and no other ([`read_resolved`]).
+///
+/// # Errors
+///
+/// When it cannot be read, no longer is where it was checked, or has grown past
+/// [`MAX_LOCAL_IMAGE_BYTES`].
+pub(crate) fn read_image_file(path: &Path) -> Result<CheckedFile> {
+    let content = read_resolved(path, MAX_LOCAL_IMAGE_BYTES)
+        .with_context(|| format!("Failed to read image file {}", display_path(path)))?
+        .ok_or_else(|| {
+            anyhow!(
+                "Refusing to upload {}: it is more than the {} MiB a local image may have",
+                display_path(path),
+                MAX_LOCAL_IMAGE_BYTES / (1024 * 1024)
+            )
+        })?;
+    Ok(CheckedFile::new(path.to_path_buf(), content))
 }
 
 /// Whether `path` ends in one of [`IMAGE_EXTENSIONS`], case ignored.
@@ -2933,6 +3002,7 @@ mod tests {
         }
         let api = confluence_api(&server);
         let store = ConfluenceAttachmentStore::new(&api, "12345");
+        let files = files.map(|path| CheckedFile::new(path, b"png".to_vec()));
 
         let err = format!("{:#}", store.upload(&files).await.unwrap_err());
         assert!(err.contains("new.png (id att2)"), "{err}");
@@ -2942,6 +3012,257 @@ mod tests {
         // With nothing uploaded before it, there is nothing to name.
         let err = format!("{:#}", store.upload(&files[1..]).await.unwrap_err());
         assert!(!err.contains("new.png"), "{err}");
+    }
+
+    // ── What is uploaded is what was checked (issue #930) ────────────
+
+    /// A body's directory holding `img/x.png`, and another directory beside it
+    /// holding an `x.png` that must not be uploaded.
+    fn body_and_outside_dirs() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let body_dir = dir.path().join("body");
+        std::fs::create_dir_all(body_dir.join("img")).unwrap();
+        std::fs::create_dir(dir.path().join("outside")).unwrap();
+        std::fs::write(body_dir.join("img/x.png"), b"png").unwrap();
+        std::fs::write(dir.path().join("outside/x.png"), b"SECRET").unwrap();
+        (dir, body_dir)
+    }
+
+    /// The bodies of the POST requests `server` got, as text.
+    async fn posted(server: &MockServer) -> String {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method == wiremock::http::Method::POST)
+            .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+            .collect()
+    }
+
+    /// Uploads `img/x.png` to a Jira issue, changing the files with `change`
+    /// when asked to approve the upload, and checks that what was sent is what
+    /// the file held before.
+    async fn assert_sends_what_was_checked(change: impl Fn(&Path) + Sync) {
+        let server = MockServer::start().await;
+        mount_attachments(&server, serde_json::json!([])).await;
+        mount_upload_of_x(&server).await;
+        mount_media_redirect(&server, "300", MEDIA_ID).await;
+        let (dir, body_dir) = body_and_outside_dirs();
+        let approve = |_: &str, _: &[PathBuf]| {
+            change(dir.path());
+            Ok(true)
+        };
+        let client = client(&server);
+        embed_images(
+            &JiraAttachmentStore::new(&client, "PROJ-1"),
+            "![x](img/x.png)\n",
+            EmbedOptions {
+                approve_uploads: Some(&approve),
+                ..with_upload(&body_dir, false)
+            },
+        )
+        .await
+        .unwrap();
+
+        let sent = posted(&server).await;
+        assert!(sent.contains("filename=\"x.png\""), "{sent}");
+        assert!(sent.contains("\r\n\r\npng\r\n"), "{sent}");
+        assert!(!sent.contains("SECRET"), "{sent}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_image_replaced_by_a_link_leading_out_after_approval_is_not_followed() {
+        assert_sends_what_was_checked(|dir| {
+            let image = dir.join("body/img/x.png");
+            std::fs::remove_file(&image).unwrap();
+            std::os::unix::fs::symlink(dir.join("outside/x.png"), &image).unwrap();
+            assert_eq!(std::fs::read(&image).unwrap(), b"SECRET");
+        })
+        .await;
+    }
+
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn a_directory_replaced_by_a_link_leading_out_after_approval_is_not_followed() {
+        assert_sends_what_was_checked(|dir| {
+            let (link, target) = (dir.join("body").join("img"), dir.join("outside"));
+            std::fs::rename(&link, dir.join("moved")).unwrap();
+            link_dir(&target, &link);
+            assert_eq!(std::fs::read(link.join("x.png")).unwrap(), b"SECRET");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_image_rewritten_past_the_limit_after_approval_is_sent_as_it_was() {
+        assert_sends_what_was_checked(|dir| {
+            let image = dir.join("body/img/x.png");
+            std::fs::write(&image, b"SECRET").unwrap();
+            let grown = std::fs::OpenOptions::new().write(true).open(&image);
+            grown.unwrap().set_len(MAX_LOCAL_IMAGE_BYTES + 1).unwrap();
+        })
+        .await;
+    }
+
+    /// Puts a link to the directory `target` at `link`; on Windows a
+    /// junction, which needs no privilege to make.
+    #[cfg(any(unix, windows))]
+    fn link_dir(target: &Path, link: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        #[cfg(windows)]
+        {
+            let made = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .args([link, target])
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "{made:?}");
+        }
+    }
+
+    /// The preflight check makes requests, so the body's directory can be
+    /// replaced during it, before the pass that reads and uploads.
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn a_body_directory_replaced_by_a_link_during_the_check_is_not_followed() {
+        let server = MockServer::start().await;
+        mount_attachments(&server, serde_json::json!([])).await;
+        refuse_uploads(&server).await;
+        let (dir, body_dir) = body_and_outside_dirs();
+        std::fs::create_dir(dir.path().join("outside/img")).unwrap();
+        std::fs::write(dir.path().join("outside/img/x.png"), b"SECRET").unwrap();
+        let approve = |_: &str, _: &[PathBuf]| -> Result<bool> { panic!("asked") };
+
+        let client = client(&server);
+        let err = embed_body(
+            &JiraAttachmentStore::new(&client, "PROJ-1"),
+            "![x](img/x.png)\n".to_string(),
+            Some(&body_dir.join("body.md")),
+            true,
+            false,
+            Some(&approve),
+            |_| async {
+                std::fs::rename(&body_dir, dir.path().join("moved")).unwrap();
+                link_dir(&dir.path().join("outside"), &body_dir);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("the body file's directory was replaced"),
+            "{err:#}"
+        );
+        assert_eq!(posted(&server).await, "");
+    }
+
+    #[tokio::test]
+    async fn a_confluence_upload_sends_what_the_image_held_when_approved() {
+        let server = confluence_page(serde_json::json!([])).await;
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("new.png");
+        std::fs::write(&image, b"png").unwrap();
+        let approve = |_: &str, _: &[PathBuf]| {
+            std::fs::write(&image, b"SECRET").unwrap();
+            Ok(true)
+        };
+        let api = confluence_api(&server);
+        embed_images(
+            &ConfluenceAttachmentStore::new(&api, "12345"),
+            "![x](new.png)\n",
+            EmbedOptions {
+                approve_uploads: Some(&approve),
+                ..with_upload(dir.path(), false)
+            },
+        )
+        .await
+        .unwrap();
+
+        let sent = posted(&server).await;
+        assert!(sent.contains("\r\n\r\npng\r\n"), "{sent}");
+        assert!(!sent.contains("SECRET"), "{sent}");
+    }
+
+    /// A file named twice is read once, however it is named.
+    #[tokio::test]
+    async fn an_image_named_twice_is_read_and_uploaded_once() {
+        let server = MockServer::start().await;
+        mount_attachments(&server, serde_json::json!([])).await;
+        mount_upload_of_x(&server).await;
+        mount_media_redirect(&server, "300", MEDIA_ID).await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("x.png"), b"png").unwrap();
+        let client = client(&server);
+        let outcome = embed_images(
+            &JiraAttachmentStore::new(&client, "PROJ-1"),
+            "![a](x.png) ![b](./x.png)\n",
+            with_upload(dir.path(), false),
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.markdown.matches(MEDIA_ID).count(), 2);
+        assert_eq!(uploaded_names(&server).await, ["x.png"]);
+    }
+
+    #[test]
+    fn an_image_that_grew_past_the_limit_is_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("x.png");
+        std::fs::File::create(&image)
+            .unwrap()
+            .set_len(MAX_LOCAL_IMAGE_BYTES + 1)
+            .unwrap();
+        let err = read_image_file(&std::fs::canonicalize(&image).unwrap()).unwrap_err();
+        assert!(err.to_string().contains("more than the 25 MiB"), "{err:#}");
+    }
+
+    /// Reusing an attachment sends nothing of the file, so it needs no read;
+    /// uploading one does, and fails before anyone is asked.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unreadable_image_can_be_reused_but_not_uploaded() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let server = MockServer::start().await;
+        mount_attachments(
+            &server,
+            serde_json::json!([
+                {"id": "7", "filename": "x.png", "mimeType": "image/png", "size": 3, "content": "https://x/7"}
+            ]),
+        )
+        .await;
+        mount_media_redirect(&server, "7", MEDIA_ID).await;
+        refuse_uploads(&server).await;
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["x.png", "y.png"] {
+            let file = dir.path().join(name);
+            std::fs::write(&file, b"png").unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        let approve = |_: &str, _: &[PathBuf]| -> Result<bool> { panic!("asked") };
+        let client = client(&server);
+        let store = JiraAttachmentStore::new(&client, "PROJ-1");
+        let options = EmbedOptions {
+            approve_uploads: Some(&approve),
+            ..with_upload(dir.path(), false)
+        };
+
+        let outcome = embed_images(&store, "![x](x.png)\n", options)
+            .await
+            .unwrap();
+        assert!(outcome.markdown.contains(MEDIA_ID));
+        let err = embed_images(&store, "![y](y.png)\n", options)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("Failed to read image file"),
+            "{err:#}"
+        );
     }
 
     #[test]

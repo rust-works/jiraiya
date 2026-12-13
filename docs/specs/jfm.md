@@ -3454,9 +3454,23 @@ is sent as
   before uploading them, unless `--force`; their question before the write then
   says how many images were uploaded and will stay if the answer is no.
   Without the flag, local paths are sent as they are.
+- What is uploaded is what was checked. Each image is read from a file opened
+  where its path was checked to lead: a link put at the path, or in place of
+  one of its directories, since then is refused, not followed. The body file's
+  directory is resolved once, when the command comes to the images, so it too is
+  not followed if a link replaces it after that. Each image is read before
+  anyone is asked to approve the upload, and what was read is what is sent; all
+  the new images of the body are held in memory until then. This does not tell
+  apart a hard link to a file outside the directory, a file system mounted
+  inside it, or a directory moved into the place of another, which are all
+  files of the directory to these rules; it does not stop a write into an image
+  before it is read; and it does not notice the body file's directory having
+  been replaced between reading the body and coming to its images.
 - `confluence push` uploads the local images of a folder under the same rules,
   without a flag: an image resolves against the directory of its Markdown file
-  and must stay inside the pushed directory.
+  and must stay inside the pushed directory. It hashes each image as it checks
+  it, reads it again to upload it, and refuses one that no longer holds the
+  same bytes.
 - Nothing is uploaded for a write that is refused for a reason known without
   the upload: a body that does not parse or validate, a document for another
   issue or page, a stale `version`, an anchor that is not on the page, a comment

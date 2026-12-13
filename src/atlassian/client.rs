@@ -6,10 +6,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use base64::Engine;
+use bytes::Bytes;
 use reqwest::{header::HeaderValue, Client, Method, RequestBuilder};
 
 use tokio_util::io::ReaderStream;
@@ -81,6 +82,7 @@ use crate::atlassian::unconfirmed_create::{Create, UnreadBody};
 use crate::atlassian::warnings;
 use crate::atlassian::worklog_started::WorklogStarted;
 use crate::request_log;
+use crate::utils::checked_file::CheckedFile;
 use crate::utils::http::{
     connect_timeout, read_timeout, send_with_retry_rebuilt, Attempt, Capture, RetryError, SentBody,
 };
@@ -574,17 +576,65 @@ pub struct AtlassianClient {
     principal: String,
 }
 
-/// The multipart form uploading `files` as JIRA attachments, streaming each.
-/// A file given a name is attached under it, and any other under its own.
-async fn attachments_form(files: &[(PathBuf, Option<String>)]) -> Result<reqwest::multipart::Form> {
-    let mut form = reqwest::multipart::Form::new();
-    for (file, name) in files {
-        let metadata = tokio::fs::metadata(file)
+/// The file one part of an upload sends.
+#[derive(Clone, Copy)]
+pub(crate) struct UploadSource<'a> {
+    /// Names the file, and gives its type.
+    pub path: &'a Path,
+    /// What to send, when it has been read already; else the file at `path`
+    /// is streamed.
+    content: Option<&'a Bytes>,
+}
+
+impl<'a> UploadSource<'a> {
+    /// The file at `path`, as it is when the request is sent: for a file the
+    /// user names.
+    pub fn on_disk(path: &'a Path) -> Self {
+        Self {
+            path,
+            content: None,
+        }
+    }
+
+    /// The content read from a file that was checked: for a file a document
+    /// names.
+    pub fn checked(file: &'a CheckedFile) -> Self {
+        Self {
+            path: file.path(),
+            content: Some(file.content()),
+        }
+    }
+
+    /// The length of the part, and its body.
+    pub async fn body(self) -> Result<(u64, reqwest::Body)> {
+        let path = self.path;
+        if let Some(content) = self.content {
+            return Ok((content.len() as u64, content.clone().into()));
+        }
+        let metadata = tokio::fs::metadata(path)
             .await
-            .with_context(|| format!("Failed to read file metadata for {}", display_path(file)))?;
-        let size = metadata.len();
-        // Both checks come before the open: Windows refuses to open a
-        // directory, which would hide the reason behind "Failed to open".
+            .with_context(|| format!("Failed to read file metadata for {}", display_path(path)))?;
+        // Before the open: Windows refuses to open a directory, which would
+        // hide the reason behind "Failed to open".
+        if metadata.is_dir() {
+            anyhow::bail!("Cannot upload {}: it is a directory", display_path(path));
+        }
+        let handle = tokio::fs::File::open(path)
+            .await
+            .with_context(|| format!("Failed to open {}", display_path(path)))?;
+        let body = reqwest::Body::wrap_stream(ReaderStream::new(handle));
+        Ok((metadata.len(), body))
+    }
+}
+
+/// The multipart form uploading `files` as JIRA attachments.
+/// A file given a name is attached under it, and any other under its own.
+async fn attachments_form(
+    files: &[(UploadSource<'_>, Option<String>)],
+) -> Result<reqwest::multipart::Form> {
+    let mut form = reqwest::multipart::Form::new();
+    for (source, name) in files {
+        let file = source.path;
         let filename = name
             .clone()
             .or_else(|| file.file_name().map(|s| s.to_string_lossy().into_owned()))
@@ -594,15 +644,8 @@ async fn attachments_form(files: &[(PathBuf, Option<String>)]) -> Result<reqwest
                     display_path(file)
                 )
             })?;
-        if metadata.is_dir() {
-            anyhow::bail!("Cannot upload {}: it is a directory", display_path(file));
-        }
-        let handle = tokio::fs::File::open(file)
-            .await
-            .with_context(|| format!("Failed to open {}", display_path(file)))?;
-
+        let (size, body) = source.body().await?;
         let mime = mime_guess::from_path(&filename).first_or_octet_stream();
-        let body = reqwest::Body::wrap_stream(ReaderStream::new(handle));
         let part = reqwest::multipart::Part::stream_with_length(body, size)
             .file_name(filename)
             .mime_str(mime.essence_str())
@@ -21593,7 +21636,24 @@ impl AtlassianClient {
         key: &str,
         files: &[PathBuf],
     ) -> Result<Vec<JiraAttachment>> {
-        let files: Vec<_> = files.iter().map(|file| (file.clone(), None)).collect();
+        let files: Vec<_> = files
+            .iter()
+            .map(|file| (UploadSource::on_disk(file), None))
+            .collect();
+        self.upload_attachment_files(key, &files).await
+    }
+
+    /// [`Self::upload_attachments`], sending what was read from each file
+    /// when it was checked.
+    pub(crate) async fn upload_checked_attachments(
+        &self,
+        key: &str,
+        files: &[CheckedFile],
+    ) -> Result<Vec<JiraAttachment>> {
+        let files: Vec<_> = files
+            .iter()
+            .map(|file| (UploadSource::checked(file), None))
+            .collect();
         self.upload_attachment_files(key, &files).await
     }
 
@@ -21606,7 +21666,7 @@ impl AtlassianClient {
     ) -> Result<Vec<JiraAttachment>> {
         let files: Vec<_> = files
             .iter()
-            .map(|(file, name)| (file.clone(), Some(name.clone())))
+            .map(|(file, name)| (UploadSource::on_disk(file), Some(name.clone())))
             .collect();
         self.upload_attachment_files(key, &files).await
     }
@@ -21615,7 +21675,7 @@ impl AtlassianClient {
     async fn upload_attachment_files(
         &self,
         key: &str,
-        files: &[(PathBuf, Option<String>)],
+        files: &[(UploadSource<'_>, Option<String>)],
     ) -> Result<Vec<JiraAttachment>> {
         let url = format!("{}/attachments", self.issue_url(key)?);
 
@@ -21625,8 +21685,9 @@ impl AtlassianClient {
                 Some(name) => format!("{name:?}"),
                 None => format!(
                     "{:?}",
-                    file.file_name()
-                        .unwrap_or(file.as_os_str())
+                    file.path
+                        .file_name()
+                        .unwrap_or(file.path.as_os_str())
                         .to_string_lossy()
                 ),
             })

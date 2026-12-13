@@ -43,7 +43,10 @@ use crate::atlassian::document::{split_frontmatter, strip_bom, ConfluenceFrontma
 use crate::atlassian::editor_draft::{check_write_draft, OnEditorDraft};
 use crate::atlassian::inline_comment::{check_write_anchors, OnDetach};
 use crate::atlassian::interrupt::{self, Cancelled};
-use crate::atlassian::media_embed::{percent_decode, resolve_image_file, ImageDir};
+use crate::atlassian::media_embed::{
+    percent_decode, read_image_file, resolve_image_file, ImageDir,
+};
+use crate::utils::checked_file::CheckedFile;
 use crate::utils::download::replace_file;
 use crate::utils::path::display_path;
 
@@ -883,10 +886,22 @@ fn is_remote_url(url: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
 }
 
-fn sha256_file(path: &Path) -> Result<String> {
-    let bytes =
-        std::fs::read(path).with_context(|| format!("Failed to read {}", display_path(path)))?;
-    Ok(format!("sha256:{}", hex_encode(&Sha256::digest(&bytes))))
+/// `sha256:<hex>` of `content`, as the manifest records an attachment.
+fn content_sha256(content: &[u8]) -> String {
+    format!("sha256:{}", hex_encode(&Sha256::digest(content)))
+}
+
+/// The content of `image` to upload, read from the file that was checked, if
+/// that still holds what was hashed to plan the upload.
+fn read_planned_image(image: &LocalImage) -> Result<CheckedFile> {
+    let file = read_image_file(&image.local_path)?;
+    if content_sha256(file.content()) != image.sha256 {
+        bail!(
+            "{} changed after it was checked, so it was not uploaded; run the push again",
+            display_path(&image.local_path)
+        );
+    }
+    Ok(file)
 }
 
 /// The local image `raw_url`, named by the page `rel_md`, to be attached.
@@ -914,6 +929,14 @@ fn resolve_local_image(
         },
     )
     .map_err(|err| anyhow::anyhow!("{rel_md}: {err:#}"))?;
+    // `canonical_root` was resolved when the push began. The resolver resolves
+    // it again, and so would follow a link put there since.
+    if !file.path.starts_with(canonical_root) {
+        bail!(
+            "{rel_md}: Refusing the local image `{clean}`: the pushed directory is no longer {}",
+            display_path(canonical_root)
+        );
+    }
     let filename = file
         .written
         .file_name()
@@ -921,7 +944,11 @@ fn resolve_local_image(
         .filter(|s| !s.trim().is_empty())
         .with_context(|| format!("{rel_md}: local image {raw_url:?} has no valid filename"))?
         .to_string();
-    let sha256 = sha256_file(&file.path)?;
+    // Read again for the upload, one image at a time: a folder's worth is not
+    // held in memory, nor open.
+    let checked =
+        read_image_file(&file.path).map_err(|err| anyhow::anyhow!("{rel_md}: {err:#}"))?;
+    let sha256 = content_sha256(checked.content());
     Ok(LocalImage {
         key_lower: filename.to_lowercase(),
         filename,
@@ -2785,29 +2812,32 @@ where
                         ))
                         .into());
                     }
-                    let att_res = match &img.plan {
-                        ImagePlan::Upload => {
-                            api.upload_attachment(
+                    // A file that is no longer what was checked fails here,
+                    // before anything of it is sent.
+                    let att_res = match (&img.plan, read_planned_image(&img.image)) {
+                        (_, Err(err)) => Err(err),
+                        (ImagePlan::Upload, Ok(file)) => {
+                            api.upload_checked_attachment(
                                 &page_id,
-                                &img.image.local_path,
+                                &file,
                                 Some(&img.image.filename),
                                 None,
                                 false,
                             )
                             .await
                         }
-                        ImagePlan::Update { attachment_id, .. } => {
-                            api.update_attachment(
+                        (ImagePlan::Update { attachment_id }, Ok(file)) => {
+                            api.update_checked_attachment(
                                 &page_id,
                                 attachment_id,
-                                &img.image.local_path,
+                                &file,
                                 None,
                                 None,
                                 false,
                             )
                             .await
                         }
-                        ImagePlan::Unchanged { .. } => unreachable!(),
+                        (ImagePlan::Unchanged { .. }, _) => unreachable!(),
                     };
                     let att = match att_res {
                         Ok(att) => att,
@@ -3050,6 +3080,11 @@ mod tests {
     use crate::atlassian::auth::{AtlassianAuth, AtlassianCredentials};
     use crate::atlassian::client::AtlassianClient;
     use crate::atlassian::interrupt::test_support::cancelled;
+
+    /// The digest of the fixture file at `path`, as the manifest records it.
+    fn sha256_file(path: &Path) -> Result<String> {
+        Ok(content_sha256(&fs::read(path)?))
+    }
 
     /// Minimal valid 1x1 PNG binary for attachment upload tests.
     const TINY_PNG: &[u8] = &[
@@ -3476,6 +3511,99 @@ mod tests {
     }
 
     // ── Which files a page may name as an image ─────────────────────────────
+
+    /// Plans the push of a page naming `img/x.png`, changes the files with
+    /// `change`, applies the plan, and returns the error, having checked that
+    /// no attachment was sent.
+    async fn refused_after_planning(change: impl Fn(&Path)) -> String {
+        let server = MockServer::start().await;
+        mount_space(&server, "ENG", "100").await;
+        mount_free_titles(&server, "100").await;
+        Mock::given(method("POST"))
+            .and(path("/wiki/api/v2/pages"))
+            .respond_with(SequentialPageCreator {
+                counter: Arc::new(AtomicUsize::new(0)),
+                space_id: "100".to_string(),
+            })
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/wiki/rest/api/content/1001/child/attachment"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let dir = TempDir::new().unwrap();
+        write_file_in(dir.path(), "pushed/img/x.png", "png");
+        write_file_in(dir.path(), "outside/x.png", "SECRET");
+        write_file_in(
+            dir.path(),
+            "pushed/page.md",
+            "---\ntype: confluence\ninstance: https://site.test\ntitle: Page\nspace_key: ENG\n\
+             ---\n\n![x](img/x.png)\n",
+        );
+        let api = test_api(&server);
+        let plan = plan_push(Some(&api), default_options(&dir.path().join("pushed")))
+            .await
+            .unwrap();
+        change(dir.path());
+        format!("{:#}", apply_push(&api, plan, |_| {}).await.unwrap_err())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn push_refuses_an_image_once_the_pushed_directory_is_replaced_by_a_link() {
+        let dir = TempDir::new().unwrap();
+        write_file_in(dir.path(), "pushed/x.png", "png");
+        write_file_in(dir.path(), "outside/x.png", "SECRET");
+        let pushed = dir.path().join("pushed");
+        let canonical_root = fs::canonicalize(&pushed).unwrap();
+        fs::rename(&pushed, dir.path().join("moved")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("outside"), &pushed).unwrap();
+
+        let err = resolve_local_image("page.md", &canonical_root, &canonical_root, "x.png")
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains("the pushed directory is no longer"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn push_does_not_upload_an_image_rewritten_after_planning() {
+        let err = refused_after_planning(|dir| {
+            fs::write(dir.join("pushed/img/x.png"), b"SECRET").unwrap();
+        })
+        .await;
+        assert!(err.contains("changed after it was checked"), "{err}");
+        assert!(err.contains("run the push again"), "{err}");
+        assert!(!err.contains(r"\\?\"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn push_does_not_follow_a_link_put_in_place_of_an_image_after_planning() {
+        // Holding what the image held, so only the link tells them apart.
+        let err = refused_after_planning(|dir| {
+            fs::write(dir.join("outside/x.png"), b"png").unwrap();
+            let image = dir.join("pushed/img/x.png");
+            fs::remove_file(&image).unwrap();
+            std::os::unix::fs::symlink(dir.join("outside/x.png"), image).unwrap();
+        })
+        .await;
+        assert!(err.contains("a link, or something other than"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn push_does_not_follow_a_link_put_in_place_of_a_directory_after_planning() {
+        let err = refused_after_planning(|dir| {
+            fs::rename(dir.join("pushed/img"), dir.join("moved")).unwrap();
+            std::os::unix::fs::symlink(dir.join("outside"), dir.join("pushed/img")).unwrap();
+        })
+        .await;
+        assert!(err.contains("a link, or something other than"), "{err}");
+    }
 
     /// The error `plan_push` gives for a root page whose body is `image`,
     /// checking that the site was asked nothing.
@@ -3942,9 +4070,12 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let gone = fs::canonicalize(dir.path()).unwrap().join("gone.png");
 
-        let err = sha256_file(&gone).unwrap_err().to_string();
+        let err = read_image_file(&gone).unwrap_err().to_string();
 
-        assert_eq!(err, format!("Failed to read {}", display_path(&gone)));
+        assert_eq!(
+            err,
+            format!("Failed to read image file {}", display_path(&gone))
+        );
         assert!(!err.contains(r"\\?\"), "{err}");
     }
 
