@@ -365,6 +365,7 @@ These commands ask for confirmation:
 | `jira filter delete`       |                                 |
 | `jira filter share remove` |                                 |
 | `jira project delete`      |                                 |
+| `jira board delete`        |                                 |
 
 ```text
 Delete PROJ-123 (Fix login)? [y/N]
@@ -436,6 +437,7 @@ Delete PROJ-123 (Fix login)? [y/N]
   | `jira version merge`        | either version's name, description or dates, or whether it is released or archived            |
   | `jira version delete`       | the name, description or dates, or whether it is released or archived                         |
   | `jira component delete`     | the name, description, lead or default assignee                                               |
+  | `jira board delete`         | the name or type, or the sprints created on it, their names or states                         |
   | `jira sprint delete`        | the name, state, goal or dates                                                                |
   | `jira sprint close`         | the name, where the open issues would go, or which issues are open, completed or sub-tasks    |
   | `jira project delete`       | the key, name, description, lead, or whether it is in the trash                               |
@@ -2051,6 +2053,11 @@ jiraiya jira board issues --board-id 1 --jql 'status = "To Do"'
 jiraiya jira board issues --board-id 1 --fields "Story Points,Sprint"
 jiraiya jira board config --board-id 1          # columns, filter, estimation, rank field
 jiraiya jira board epics --board-id 1 --done false  # epics not yet done
+jiraiya jira board quick-filters --board-id 1
+jiraiya jira board versions --board-id 1 --released false
+jiraiya jira board projects --board-id 1
+jiraiya jira board create --name "Web shop" --type scrum --filter-id 10040 --project PROJ
+jiraiya jira board delete --board-id 1          # asks first
 
 jiraiya jira sprint list --board-id 1 --state active
 jiraiya jira sprint read --sprint-id 10
@@ -2080,6 +2087,37 @@ name, so the table shows their summary.
 `board list --name TEXT` keeps the boards whose name contains the text, and
 combines with `--project` and `--type`. Jira does the matching (Jira Cloud
 ignores case, and spaces count); a blank value filters nothing.
+
+`board quick-filters` lists a board's quick filters with their JQL. `board
+versions` lists the versions of the board's projects (`--released true` or
+`false` keeps only those), and `board projects` the projects the board's filter
+refers to, and those with an issue on it.
+
+#### Creating and deleting boards
+
+A board shows the issues of a saved filter, so create the filter first
+(`jira filter create`), with `ORDER BY Rank` in its JQL so that issues can be
+reordered on the board:
+
+```bash
+jiraiya jira filter create --name "Web shop" --jql 'project = PROJ ORDER BY Rank'
+jiraiya jira board create --name "Web shop" --type kanban --filter-id 10040 \
+  --project PROJ --dry-run
+```
+
+`--type` is `scrum` or `kanban`. `--project KEY` (the key in Jira's case, or the
+project's ID) or `--user` says where the board is located; without either it has
+no location. Jira allows two boards of one name, so running a create again makes
+a second one: the dry run warns of a board that already has the name, and a
+create whose response was lost says that the board may exist.
+
+`board delete` cannot be undone. The board's columns, quick filters and other
+settings go with it. Its filter and issues are kept, **and so are the sprints
+created on it**, in whatever state they were in: they still name the deleted
+board as their origin, a board whose filter covers their issues goes on listing
+them, and an empty one can then be reached only by its ID. The prompt and
+`--dry-run` name them, so close or delete the ones that should not outlive the
+board first. Jira does not delete the board of a team-managed project.
 
 `sprint add` moves the issues into the sprint, out of any other active or
 future sprint. Like the backlog commands below, it sends at most 50 issues per

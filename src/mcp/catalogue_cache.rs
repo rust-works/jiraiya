@@ -180,6 +180,12 @@ impl CatalogueCache {
         Ok(value)
     }
 
+    /// Drops the cached board lists, so that the next [`Self::boards`] sees a
+    /// board that was created or deleted.
+    pub async fn forget_boards(&self) {
+        self.boards.write().await.clear();
+    }
+
     /// Drops the cached editmeta of an issue, so that the next
     /// [`Self::editmeta`] reads the edit screen as it is now.
     pub async fn forget_editmeta(&self, key: &str) {
@@ -371,6 +377,8 @@ mod tests {
 
         let _ = cache.boards(&client).await.unwrap();
         let second = cache.boards(&client).await.unwrap();
+        cache.forget_boards().await;
+        assert!(cache.boards.read().await.is_empty());
         assert_eq!(second.boards[0].name, "B");
     }
 

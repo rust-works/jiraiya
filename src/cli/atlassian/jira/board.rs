@@ -6,8 +6,13 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 use crate::atlassian::client::AtlassianClient;
+use crate::atlassian::jira_board::{
+    AgileBoardSummary, AgileBoardVersionList, AgileQuickFilterList, BoardCreatePlan, BoardLocation,
+    BoardType, NewBoard,
+};
 use crate::atlassian::jira_types::{
-    AgileBoardColumnStatus, AgileBoardConfig, AgileBoardList, AgileEpicList, RankPosition,
+    AgileBoardColumnStatus, AgileBoardConfig, AgileBoardList, AgileEpicList, JiraProjectList,
+    RankPosition,
 };
 use crate::cli::atlassian::format::{
     print_listing, write_listing, Cell, Column, Listing, OutputFormat, Table,
@@ -16,7 +21,8 @@ use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::jira::rank::{parse_issue_list, report_issue_results, RankArgs};
 use crate::cli::atlassian::jira::search::{issue_listing, resolve_selected_fields, selected_ids};
 use crate::cli::atlassian::pasted_url;
-use crate::utils::terminal;
+use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
+use crate::utils::terminal::{self, safe_eprintln, safe_writeln};
 
 /// Manages JIRA agile boards.
 #[derive(Parser)]
@@ -41,6 +47,25 @@ pub enum BoardSubcommands {
     Epics(EpicsCommand),
     /// Moves issues from a board's backlog onto the board (mirrors the `jira_board_add` MCP tool).
     Add(AddCommand),
+    /// Creates a board over a saved filter (mirrors the `jira_board_create` MCP tool).
+    ///
+    /// Jira allows two boards of one name, so running this again makes a
+    /// second. The board shows the issues of the filter; without `ORDER BY
+    /// Rank` in its JQL they cannot be reordered on the board.
+    Create(CreateCommand),
+    /// Deletes a board, which cannot be undone (mirrors the `jira_board_delete` MCP tool).
+    ///
+    /// The board's columns, quick filters and other settings go with it. Its
+    /// filter and issues are kept, and so are the sprints created on it, which
+    /// then name a board that no longer exists. Jira does not delete the board
+    /// of a team-managed project.
+    Delete(DeleteCommand),
+    /// Lists a board's quick filters (mirrors the `jira_board_quick_filters` MCP tool).
+    QuickFilters(QuickFiltersCommand),
+    /// Lists the versions of a board's projects (mirrors the `jira_board_versions` MCP tool).
+    Versions(VersionsCommand),
+    /// Lists a board's projects (mirrors the `jira_board_projects` MCP tool).
+    Projects(ProjectsCommand),
 }
 
 impl BoardCommand {
@@ -53,6 +78,11 @@ impl BoardCommand {
             BoardSubcommands::Config(cmd) => cmd.execute().await,
             BoardSubcommands::Epics(cmd) => cmd.execute().await,
             BoardSubcommands::Add(cmd) => cmd.execute().await,
+            BoardSubcommands::Create(cmd) => cmd.execute().await,
+            BoardSubcommands::Delete(cmd) => cmd.execute().await,
+            BoardSubcommands::QuickFilters(cmd) => cmd.execute().await,
+            BoardSubcommands::Versions(cmd) => cmd.execute().await,
+            BoardSubcommands::Projects(cmd) => cmd.execute().await,
         }
     }
 }
@@ -274,6 +304,299 @@ impl AddCommand {
     }
 }
 
+/// Creates a board.
+#[derive(Parser)]
+pub struct CreateCommand {
+    /// Board name, at most 255 characters.
+    #[arg(long)]
+    pub name: String,
+
+    /// Board type.
+    #[arg(long, value_enum)]
+    pub r#type: BoardType,
+
+    /// ID of the saved filter whose issues the board shows (from `filter
+    /// list` or `filter create`). Also takes the filter's URL.
+    #[arg(long, value_parser = pasted_url::filter_id)]
+    pub filter_id: String,
+
+    /// Puts the board in this project, by key (in Jira's case) or ID. Without
+    /// this or `--user` the board has no location. Also takes the project's
+    /// URL.
+    #[arg(long, value_parser = pasted_url::project_key, conflicts_with = "user")]
+    pub project: Option<String>,
+
+    /// Puts the board among your own boards instead of in a project.
+    #[arg(long)]
+    pub user: bool,
+
+    /// Prints the board that would be created without creating it. Reads Jira
+    /// to check the name, the filter and the project, and says what could not
+    /// be checked.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Output format for the created board.
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table)]
+    pub output: OutputFormat,
+}
+
+impl CreateCommand {
+    /// Creates the board.
+    pub async fn execute(self) -> Result<()> {
+        let (client, _instance_url) = create_client()?;
+        self.execute_with(&client, &mut std::io::stdout()).await
+    }
+
+    /// Inner form taking explicit client and output handles, for unit tests.
+    async fn execute_with(
+        self,
+        client: &AtlassianClient,
+        out: &mut (dyn Write + Send),
+    ) -> Result<()> {
+        let new = self.new_board();
+        if self.dry_run {
+            let plan = client.plan_board_create(&new).await?;
+            for warning in &plan.warnings {
+                safe_eprintln!("warning: {}", terminal::line(warning));
+            }
+            return print_create_plan(&new, &plan, out);
+        }
+        let board = client.create_board(&new).await?;
+        write_listing(&board, &self.output, out, || created_board_listing(&board))
+    }
+
+    /// The board the flags ask for.
+    fn new_board(&self) -> NewBoard {
+        let location = match &self.project {
+            Some(project) => Some(BoardLocation::Project(project.clone())),
+            None => self.user.then_some(BoardLocation::User),
+        };
+        NewBoard {
+            name: self.name.clone(),
+            board_type: self.r#type,
+            filter_id: self.filter_id.clone(),
+            location,
+        }
+    }
+}
+
+/// Prints what a dry run of a create found: the board, then what was not
+/// checked.
+fn print_create_plan(new: &NewBoard, plan: &BoardCreatePlan, out: &mut dyn Write) -> Result<()> {
+    safe_writeln!(out, "Would create board {}.", terminal::line(&new.name))?;
+    safe_writeln!(out, "Type:        {}", new.board_type.as_str())?;
+    safe_writeln!(out, "Filter:      {}", terminal::line(&new.filter_id))?;
+    let location = match &new.location {
+        Some(BoardLocation::Project(project)) => format!("project {}", terminal::line(project)),
+        Some(BoardLocation::User) => "your own boards".to_string(),
+        None => "none".to_string(),
+    };
+    safe_writeln!(out, "Location:    {location}")?;
+    for what in &plan.not_checked {
+        safe_writeln!(out, "Not checked: {}", terminal::indented(what, 13))?;
+    }
+    Ok(())
+}
+
+/// The created board as a listing of one.
+fn created_board_listing(board: &AgileBoardSummary) -> Listing {
+    let row = vec![
+        Cell::new(board.id.to_string()),
+        Cell::new(&board.board_type),
+        Cell::new(&board.name),
+    ];
+    Listing::new(Table::new(["ID", "TYPE", "NAME"]).rows([row]))
+}
+
+/// Deletes a board.
+#[derive(Parser)]
+pub struct DeleteCommand {
+    /// Board ID. Also takes the board's URL.
+    #[arg(long, value_parser = pasted_url::board_id)]
+    pub board_id: u64,
+
+    /// Skips the confirmation prompt.
+    #[arg(long)]
+    pub force: bool,
+
+    /// Prints what would be deleted and kept without deleting. Reads the
+    /// board, and a scrum board's sprints.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+impl DeleteCommand {
+    /// Executes the delete command.
+    pub async fn execute(self) -> Result<()> {
+        let (client, _instance_url) = create_client()?;
+        let mut reader = std::io::BufReader::new(std::io::stdin());
+        let mut writer = std::io::stdout();
+        self.execute_with_io(&client, &mut reader, &mut writer)
+            .await
+    }
+
+    /// Inner form taking explicit client and IO handles, for unit tests.
+    async fn execute_with_io(
+        self,
+        client: &AtlassianClient,
+        reader: &mut (dyn std::io::BufRead + Send),
+        writer: &mut (dyn Write + Send),
+    ) -> Result<()> {
+        if !self.force || self.dry_run {
+            let (target, consequences) = client.board_delete_target(self.board_id).await?;
+            if !self.dry_run {
+                safe_writeln!(writer, "{consequences}")?;
+            }
+            let prompt = format!("Delete {target}? This cannot be undone. [y/N] ");
+            let dry_run_message = format!("Would delete {target}.\n{consequences}");
+            let outcome = guard_destructive_with_io(
+                &GuardOptions {
+                    prompt: &prompt,
+                    dry_run_message: &dry_run_message,
+                    force: self.force,
+                    dry_run: self.dry_run,
+                },
+                reader,
+                writer,
+            )?;
+            match outcome {
+                GuardOutcome::Cancelled | GuardOutcome::DryRun => return Ok(()),
+                GuardOutcome::Proceed => {}
+            }
+            // Nothing is deleted if it changed while the question waited.
+            target.recheck(
+                client
+                    .board_delete_target(self.board_id)
+                    .await
+                    .map(|(target, _)| target),
+            )?;
+        }
+
+        client.delete_board(self.board_id).await?;
+        safe_writeln!(writer, "Deleted board {}.", self.board_id)?;
+        Ok(())
+    }
+}
+
+/// Lists a board's quick filters.
+#[derive(Parser)]
+pub struct QuickFiltersCommand {
+    /// Board ID. Also takes the board's URL.
+    #[arg(long, value_parser = pasted_url::board_id)]
+    pub board_id: u64,
+
+    /// Maximum number of results, 0 for unlimited (default: 50).
+    #[arg(long, default_value_t = 50)]
+    pub limit: u32,
+
+    /// Output format.
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table)]
+    pub output: OutputFormat,
+}
+
+impl QuickFiltersCommand {
+    /// Fetches and displays the quick filters.
+    pub async fn execute(self) -> Result<()> {
+        let (client, _instance_url) = create_client()?;
+        self.execute_with(&client, &mut std::io::stdout()).await
+    }
+
+    /// Inner form taking explicit client and output handles, for unit tests.
+    async fn execute_with(
+        self,
+        client: &AtlassianClient,
+        out: &mut (dyn Write + Send),
+    ) -> Result<()> {
+        let result = client
+            .get_board_quick_filters(self.board_id, self.limit)
+            .await?;
+        write_listing(&result, &self.output, out, || {
+            quick_filters_listing(&result)
+        })
+    }
+}
+
+/// Lists the versions of a board's projects.
+#[derive(Parser)]
+pub struct VersionsCommand {
+    /// Board ID. Also takes the board's URL.
+    #[arg(long, value_parser = pasted_url::board_id)]
+    pub board_id: u64,
+
+    /// List only the versions that are released (`true`) or unreleased
+    /// (`false`); omit for all.
+    #[arg(long, value_name = "BOOL")]
+    pub released: Option<bool>,
+
+    /// Maximum number of results, 0 for unlimited (default: 50).
+    #[arg(long, default_value_t = 50)]
+    pub limit: u32,
+
+    /// Output format.
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table)]
+    pub output: OutputFormat,
+}
+
+impl VersionsCommand {
+    /// Fetches and displays the versions.
+    pub async fn execute(self) -> Result<()> {
+        let (client, _instance_url) = create_client()?;
+        self.execute_with(&client, &mut std::io::stdout()).await
+    }
+
+    /// Inner form taking explicit client and output handles, for unit tests.
+    async fn execute_with(
+        self,
+        client: &AtlassianClient,
+        out: &mut (dyn Write + Send),
+    ) -> Result<()> {
+        let result = client
+            .get_board_versions(self.board_id, self.released, self.limit)
+            .await?;
+        write_listing(&result, &self.output, out, || {
+            board_versions_listing(&result)
+        })
+    }
+}
+
+/// Lists a board's projects: those its filter refers to and those with an
+/// issue on it.
+#[derive(Parser)]
+pub struct ProjectsCommand {
+    /// Board ID. Also takes the board's URL.
+    #[arg(long, value_parser = pasted_url::board_id)]
+    pub board_id: u64,
+
+    /// Maximum number of results, 0 for unlimited (default: 50).
+    #[arg(long, default_value_t = 50)]
+    pub limit: u32,
+
+    /// Output format.
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table)]
+    pub output: OutputFormat,
+}
+
+impl ProjectsCommand {
+    /// Fetches and displays the projects.
+    pub async fn execute(self) -> Result<()> {
+        let (client, _instance_url) = create_client()?;
+        self.execute_with(&client, &mut std::io::stdout()).await
+    }
+
+    /// Inner form taking explicit client and output handles, for unit tests.
+    async fn execute_with(
+        self,
+        client: &AtlassianClient,
+        out: &mut (dyn Write + Send),
+    ) -> Result<()> {
+        let result = client.get_board_projects(self.board_id, self.limit).await?;
+        write_listing(&result, &self.output, out, || {
+            board_projects_listing(&result)
+        })
+    }
+}
+
 /// Fetches and displays boards.
 async fn run_list_boards(
     client: &AtlassianClient,
@@ -450,6 +773,61 @@ fn epics_listing(epics: &AgileEpicList) -> Listing {
     Listing::new(Table::new(["ID", "KEY", "DONE", "TITLE"]).rows(rows))
         .empty_text("No epics found.")
         .maybe_note(epics.truncation_note())
+}
+
+/// A board's quick filters as a listing.
+fn quick_filters_listing(result: &AgileQuickFilterList) -> Listing {
+    let rows = result.quick_filters.iter().map(|filter| {
+        vec![
+            Cell::new(filter.id.to_string()),
+            Cell::new(&filter.name),
+            Cell::new(&filter.jql),
+        ]
+    });
+    Listing::new(Table::new(["ID", "NAME", "JQL"]).rows(rows))
+        .empty_text("No quick filters found.")
+        .maybe_note(result.truncation_note())
+}
+
+/// A board's versions as a listing.
+fn board_versions_listing(result: &AgileBoardVersionList) -> Listing {
+    let columns = [
+        "ID",
+        "PROJECT ID",
+        "RELEASED",
+        "ARCHIVED",
+        "RELEASE DATE",
+        "NAME",
+    ];
+    let yes_no = |value: bool| Cell::new(if value { "yes" } else { "no" });
+    let rows = result.versions.iter().map(|version| {
+        vec![
+            Cell::new(&version.id),
+            Cell::optional(version.project_id.as_deref()),
+            yes_no(version.released),
+            yes_no(version.archived),
+            Cell::optional(version.release_date.as_deref()),
+            Cell::new(&version.name),
+        ]
+    });
+    Listing::new(Table::new(columns).rows(rows))
+        .empty_text("No versions found.")
+        .maybe_note(result.truncation_note())
+}
+
+/// A board's projects as a listing.
+fn board_projects_listing(result: &JiraProjectList) -> Listing {
+    let rows = result.projects.iter().map(|project| {
+        vec![
+            Cell::new(&project.id),
+            Cell::new(&project.key),
+            Cell::optional(project.project_type.as_deref()),
+            Cell::new(&project.name),
+        ]
+    });
+    Listing::new(Table::new(["ID", "KEY", "TYPE", "NAME"]).rows(rows))
+        .empty_text("No projects found.")
+        .maybe_note(result.truncation_note())
 }
 
 /// The boards as a listing.
@@ -1346,6 +1724,345 @@ mod tests {
             board_config_listing(&config).table_view(),
             "Board 5: Bare\nSub-query:  a = 1\n            Rank field: none\n\
              Estimation: field customfield_1 (Points Limits: none)\n"
+        );
+    }
+
+    // ── create, delete and the board's listings ─────────────────────
+
+    async fn mock_get(server: &wiremock::MockServer, at: &str, body: serde_json::Value) {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(at))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(body))
+            .mount(server)
+            .await;
+    }
+
+    async fn mock_delete(server: &wiremock::MockServer, times: u64) {
+        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+            .and(wiremock::matchers::path("/rest/agile/1.0/board/7"))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(times)
+            .mount(server)
+            .await;
+    }
+
+    /// Board 7, a scrum board with one open and one closed sprint of its own
+    /// and one of another board.
+    async fn scrum_board(server: &wiremock::MockServer) {
+        mock_get(
+            server,
+            "/rest/agile/1.0/board/7",
+            serde_json::json!({"id": 7, "name": "Team", "type": "scrum"}),
+        )
+        .await;
+        mock_get(
+            server,
+            "/rest/agile/1.0/board/7/sprint",
+            serde_json::json!({"values": [
+                {"id": 1, "name": "Done", "state": "closed", "originBoardId": 7},
+                {"id": 2, "name": "Now", "state": "active", "originBoardId": 7},
+                {"id": 3, "name": "Theirs", "state": "future", "originBoardId": 8},
+            ], "isLast": true}),
+        )
+        .await;
+    }
+
+    async fn delete(
+        server: &wiremock::MockServer,
+        force: bool,
+        dry_run: bool,
+        answer: &str,
+    ) -> (Result<()>, String) {
+        let command = DeleteCommand {
+            board_id: 7,
+            force,
+            dry_run,
+        };
+        let mut reader = std::io::Cursor::new(answer.as_bytes().to_vec());
+        let mut writer = Vec::new();
+        let result = command
+            .execute_with_io(&mock_client(&server.uri()), &mut reader, &mut writer)
+            .await;
+        (result, String::from_utf8(writer).unwrap())
+    }
+
+    #[tokio::test]
+    async fn delete_dry_run_names_the_sprints_it_keeps_and_deletes_nothing() {
+        let server = wiremock::MockServer::start().await;
+        scrum_board(&server).await;
+        mock_delete(&server, 0).await;
+        let (result, out) = delete(&server, true, true, "").await;
+        result.unwrap();
+        assert!(
+            out.starts_with("Would delete board 7 (Team, scrum).\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("sprint 2 (Now, active), 1 closed sprint."),
+            "{out}"
+        );
+        assert!(!out.contains("Theirs"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn delete_confirmed_deletes() {
+        let server = wiremock::MockServer::start().await;
+        scrum_board(&server).await;
+        mock_delete(&server, 1).await;
+        let (result, out) = delete(&server, false, false, "y\n").await;
+        result.unwrap();
+        assert!(out.contains("sprint 2 (Now, active)"), "{out}");
+        assert!(out.contains("This cannot be undone. [y/N] "), "{out}");
+        assert!(out.ends_with("Deleted board 7.\n"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn delete_declined_or_unanswered_deletes_nothing() {
+        let server = wiremock::MockServer::start().await;
+        scrum_board(&server).await;
+        mock_delete(&server, 0).await;
+        let (result, out) = delete(&server, false, false, "n\n").await;
+        result.unwrap();
+        assert!(out.ends_with("Cancelled.\n"), "{out}");
+        let (result, _) = delete(&server, false, false, "").await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn delete_forced_reads_nothing() {
+        let server = wiremock::MockServer::start().await;
+        mock_delete(&server, 1).await;
+        let (result, out) = delete(&server, true, false, "").await;
+        result.unwrap();
+        assert_eq!(out, "Deleted board 7.\n");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn delete_refuses_a_board_that_changed_while_asked() {
+        let server = wiremock::MockServer::start().await;
+        mock_get(
+            &server,
+            "/rest/agile/1.0/board/7",
+            serde_json::json!({"id": 7, "name": "Team", "type": "scrum"}),
+        )
+        .await;
+        for sprints in [
+            serde_json::json!([]),
+            serde_json::json!([{"id": 4, "name": "New", "state": "future", "originBoardId": 7}]),
+        ] {
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path("/rest/agile/1.0/board/7/sprint"))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"values": sprints, "isLast": true})),
+                )
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+        }
+        mock_delete(&server, 0).await;
+        let (result, _) = delete(&server, false, false, "y\n").await;
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("the sprints created on it changed"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn delete_reads_no_sprints_of_a_kanban_board() {
+        let server = wiremock::MockServer::start().await;
+        mock_get(
+            &server,
+            "/rest/agile/1.0/board/7",
+            serde_json::json!({"id": 7, "name": "Flow", "type": "kanban"}),
+        )
+        .await;
+        let (result, out) = delete(&server, false, true, "").await;
+        result.unwrap();
+        assert!(!out.contains("sprint"), "{out}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn delete_refuses_what_it_cannot_or_should_not_delete() {
+        for (status, body, why) in [
+            (
+                200,
+                serde_json::json!({"id": 7, "name": "T", "type": "simple"}),
+                "team-managed project",
+            ),
+            (
+                200,
+                serde_json::json!({"id": 8, "name": "T", "type": "kanban"}),
+                "with board 8",
+            ),
+            (
+                404,
+                serde_json::json!({}),
+                "does not exist, or you cannot see it",
+            ),
+            // A scrum board whose sprints cannot be read: the mock has none.
+            (
+                200,
+                serde_json::json!({"id": 7, "name": "T", "type": "scrum"}),
+                "Could not read the sprints of board 7",
+            ),
+        ] {
+            let server = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path("/rest/agile/1.0/board/7"))
+                .respond_with(wiremock::ResponseTemplate::new(status).set_body_json(body))
+                .mount(&server)
+                .await;
+            mock_delete(&server, 0).await;
+            let (result, _) = delete(&server, false, false, "y\n").await;
+            let err = format!("{:#}", result.unwrap_err());
+            assert!(err.contains(why), "{err}");
+        }
+    }
+
+    fn create_command(dry_run: bool) -> CreateCommand {
+        CreateCommand {
+            name: "Team".to_string(),
+            r#type: BoardType::Kanban,
+            filter_id: "5".to_string(),
+            project: Some("PROJ".to_string()),
+            user: false,
+            dry_run,
+            output: OutputFormat::Table,
+        }
+    }
+
+    #[tokio::test]
+    async fn create_prints_the_board() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/agile/1.0/board"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(201)
+                    .set_body_json(serde_json::json!({"id": 9, "name": "Team", "type": "kanban"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut out = Vec::new();
+        create_command(false)
+            .execute_with(&mock_client(&server.uri()), &mut out)
+            .await
+            .unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("kanban") && out.contains("Team"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn create_dry_run_prints_the_board_and_posts_nothing() {
+        let server = wiremock::MockServer::start().await;
+        mock_get(
+            &server,
+            "/rest/api/3/filter/5",
+            serde_json::json!({"id": "5", "name": "f", "jql": ""}),
+        )
+        .await;
+        mock_get(
+            &server,
+            "/rest/api/3/project/PROJ",
+            serde_json::json!({"id": "1", "key": "PROJ"}),
+        )
+        .await;
+        let mut out = Vec::new();
+        // The board listing has no mock, so the name goes unchecked.
+        create_command(true)
+            .execute_with(&mock_client(&server.uri()), &mut out)
+            .await
+            .unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.starts_with("Would create board Team.\n"), "{out}");
+        assert!(out.contains("Location:    project PROJ\n"), "{out}");
+        assert!(
+            out.contains("Not checked: whether a board has this name"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn create_takes_one_location_and_only_the_types_jira_creates() {
+        let parse = |extra: &[&str]| {
+            let mut argv = vec!["create", "--name", "n", "--filter-id", "5"];
+            argv.extend(extra);
+            CreateCommand::try_parse_from(argv)
+        };
+        assert_eq!(
+            parse(&["--type", "scrum", "--user"])
+                .unwrap()
+                .new_board()
+                .location,
+            Some(BoardLocation::User)
+        );
+        assert_eq!(
+            parse(&["--type", "kanban"]).unwrap().new_board().location,
+            None
+        );
+        assert!(parse(&["--type", "simple"]).is_err());
+        assert!(parse(&[]).is_err());
+        assert!(parse(&["--type", "scrum", "--user", "--project", "P"]).is_err());
+    }
+
+    #[tokio::test]
+    async fn the_board_listings_print_their_rows() {
+        let server = wiremock::MockServer::start().await;
+        mock_get(
+            &server,
+            "/rest/agile/1.0/board/7/quickfilter",
+            serde_json::json!({"values": [{"id": 1, "name": "Mine", "jql": "a = b"}],
+                               "isLast": true}),
+        )
+        .await;
+        mock_get(
+            &server,
+            "/rest/agile/1.0/board/7/version",
+            serde_json::json!({"values": [{"id": 2, "projectId": 3, "name": "1.0",
+                               "released": true}], "isLast": true}),
+        )
+        .await;
+        mock_get(
+            &server,
+            "/rest/agile/1.0/board/7/project",
+            serde_json::json!({"values": [{"id": "3", "key": "P", "name": "Proj"}],
+                               "isLast": true}),
+        )
+        .await;
+        let client = mock_client(&server.uri());
+
+        let mut out = Vec::new();
+        QuickFiltersCommand {
+            board_id: 7,
+            limit: 50,
+            output: OutputFormat::Csv,
+        }
+        .execute_with(&client, &mut out)
+        .await
+        .unwrap();
+        VersionsCommand {
+            board_id: 7,
+            released: None,
+            limit: 50,
+            output: OutputFormat::Csv,
+        }
+        .execute_with(&client, &mut out)
+        .await
+        .unwrap();
+        ProjectsCommand {
+            board_id: 7,
+            limit: 50,
+            output: OutputFormat::Csv,
+        }
+        .execute_with(&client, &mut out)
+        .await
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "\"ID\",NAME,JQL\r\n1,Mine,a = b\r\n\
+             \"ID\",PROJECT ID,RELEASED,ARCHIVED,RELEASE DATE,NAME\r\n2,3,yes,no,,1.0\r\n\
+             \"ID\",KEY,TYPE,NAME\r\n3,P,,Proj\r\n"
         );
     }
 }

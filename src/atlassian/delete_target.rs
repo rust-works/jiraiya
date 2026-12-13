@@ -24,7 +24,9 @@ use serde_json::{json, Value};
 use crate::atlassian::adf_compare::same_document;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::error::AtlassianError;
-use crate::atlassian::jira_types::{JiraIssueSubtasks, WorklogEstimate, WorklogWriteOptions};
+use crate::atlassian::jira_types::{
+    AgileSprint, JiraIssueSubtasks, WorklogEstimate, WorklogWriteOptions,
+};
 use crate::atlassian::request_url::path_segment;
 use crate::utils::terminal;
 
@@ -174,6 +176,48 @@ fn compared(value: &Value, fields: &[(&'static str, &str)]) -> Vec<(&'static str
             (*label, found)
         })
         .collect()
+}
+
+/// How many of a board's open sprints a delete names before it counts the
+/// rest.
+const NAMED_SPRINTS: usize = 10;
+
+/// What deleting board `board_id` takes and keeps, given the `sprints`
+/// created on it. Jira Cloud was seen to keep them as they were, naming the
+/// deleted board as their origin.
+fn board_delete_consequences(board_id: u64, sprints: &[AgileSprint]) -> String {
+    let mut text = "Its columns, quick filters and other settings go with it. Its filter and \
+                    issues are kept."
+        .to_string();
+    if sprints.is_empty() {
+        return text;
+    }
+    let (closed, open): (Vec<_>, Vec<_>) = sprints.iter().partition(|s| s.state == "closed");
+    let mut named: Vec<String> = open
+        .iter()
+        .take(NAMED_SPRINTS)
+        .map(|s| {
+            let name = terminal::line(&s.name);
+            format!("sprint {} ({name}, {})", s.id, s.state)
+        })
+        .collect();
+    if open.len() > NAMED_SPRINTS {
+        named.push(format!("{} more", open.len() - NAMED_SPRINTS));
+    }
+    if !closed.is_empty() {
+        let s = if closed.len() == 1 { "" } else { "s" };
+        named.push(format!("{} closed sprint{s}", closed.len()));
+    }
+    text.push_str(&format!(
+        " So are the sprints created on it: {}. They keep their issues and still name board \
+         {board_id} as their origin, and one with no issue on another board can then be reached \
+         only by its ID.",
+        named.join(", ")
+    ));
+    if !open.is_empty() {
+        text.push_str(" Close or delete those first if they should not outlive the board.");
+    }
+    text
 }
 
 /// An issue as read before its delete.
@@ -656,6 +700,64 @@ impl AtlassianClient {
         ];
         let details = [sprint.name, sprint.state];
         Ok(DeleteTarget::new(target, "sprint", &details, held))
+    }
+
+    /// Names board `board_id` (`board 7 (Team, scrum)`), and says what a
+    /// delete of it keeps: among them the sprints created on it, which Jira
+    /// does not delete with it.
+    ///
+    /// A team-managed project's board, which Jira does not delete, fails.
+    ///
+    /// `GET /rest/agile/1.0/board/{boardId}`, and for a scrum board its
+    /// sprints.
+    pub async fn board_delete_target(&self, board_id: u64) -> Result<(DeleteTarget, String)> {
+        let target = format!("board {board_id}");
+        let board = self
+            .get_board(board_id)
+            .await
+            .map_err(|err| missing_target(err, &target))?;
+        if board.id != board_id {
+            anyhow::bail!(
+                "Jira answered a lookup of board {board_id} with board {}, so nothing was deleted",
+                board.id
+            );
+        }
+        if board.board_type == "simple" {
+            anyhow::bail!(
+                "Board {board_id} is the board of a team-managed project, which Jira cannot \
+                 delete, so nothing was deleted"
+            );
+        }
+        // Only a scrum board has sprints: Jira refuses to list another's.
+        let sprints: Vec<AgileSprint> = if board.board_type == "scrum" {
+            self.get_sprints(board_id, None, 0)
+                .await
+                .with_context(|| {
+                    format!("Could not read the sprints of board {board_id}, so nothing was deleted")
+                })?
+                .sprints
+                .into_iter()
+                // A board also lists other boards' sprints that hold its issues.
+                .filter(|sprint| sprint.origin_board_id == Some(board_id))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let consequences = board_delete_consequences(board_id, &sprints);
+        let held = vec![
+            ("its name", json!(board.name)),
+            ("its type", json!(board.board_type)),
+            (
+                "the sprints created on it",
+                json!(sprints
+                    .iter()
+                    .map(|s| (s.id, &s.name, &s.state))
+                    .collect::<Vec<_>>()),
+            ),
+        ];
+        let details = [board.name, board.board_type];
+        let target = DeleteTarget::new(target, "board", &details, held);
+        Ok((target, consequences))
     }
 
     /// Reads the watchers of issue `key` to name the watcher `user` that a
