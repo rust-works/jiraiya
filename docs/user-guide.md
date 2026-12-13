@@ -224,13 +224,14 @@ A filter's URL names the saved filter alone: its other parameters, such as a
 `jql=` edited but not saved, are not read, and `?filter=-4` and the other
 negative numbers are Jira's built-in searches, which are refused. An issue's
 `/browse/PROJ-123` URL is not taken for its project, while a URL with the
-project in its path (`/projects/PROJ/issues/PROJ-123`) names that project. In a
-share target of `jira filter create` or `jira filter update`, the URL stands
-for the key: `--share project:<URL>`, or `--share project:<URL>:ROLE` for one
-role. With a role, the URL cannot have a query or fragment, and the role cannot
-hold `:`, `/`, `?` or `#`; give the key where one does. Keys written in an input
-file, such as a document's frontmatter or a `jira bulk create` file, are not
-read as URLs.
+project in its path (`/projects/PROJ/issues/PROJ-123`) names that project,
+except to [`jira project delete`](#managing-projects), which takes only the
+project's own URL. In a share target of `jira filter create` or `jira filter
+update`, the URL stands for the key: `--share project:<URL>`, or `--share
+project:<URL>:ROLE` for one role. With a role, the URL cannot have a query or
+fragment, and the role cannot hold `:`, `/`, `?` or `#`; give the key where one
+does. Keys written in an input file, such as a document's frontmatter or a `jira
+bulk create` file, are not read as URLs.
 
 The key or ID is read from the URL on your machine. A tiny link is decoded
 rather than followed, and no request goes to the URL's host. The URL must be
@@ -1920,6 +1921,12 @@ an [OAuth login](oauth.md) all four work with the default scopes.
   whether it is in use or already in the trash, and cannot be undone. The
   question and `--dry-run` give the number of issues Jira counts in it, and the
   project is read again after a `y`.
+- `delete` and `restore` take only the project whose own key or ID you give: a
+  blank value is refused, and so is a key the project no longer has. `delete`
+  takes a URL of the project itself (`.../projects/SHOP` or `.../browse/SHOP`),
+  not of a board, an issue or another page inside it.
+- A restore whose answer is lost, or is a 500, 502 or 504, says that the project
+  may have been restored; `jira project read` finds it once it is.
 - Deleting a company-managed project, even permanently, leaves behind the
   schemes, screens and workflows Jira made for it, named after its key. jiraiya
   does not remove them; an administrator can, in Jira's settings.

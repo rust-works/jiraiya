@@ -219,7 +219,8 @@ impl ProjectDeletePlan {
     }
 
     /// What the delete takes with it, and whether it can be taken back.
-    pub fn consequences(&self) -> String {
+    /// `restore` names what brings a project back from the trash, quoted.
+    pub fn consequences(&self, restore: &str) -> String {
         let counted = match self.project.issues {
             Some(1) => "Jira counts 1 issue in it. ".to_string(),
             Some(count) => format!("Jira counts {count} issues in it. "),
@@ -229,9 +230,8 @@ impl ProjectDeletePlan {
             format!("{counted}Everything in it is lost and cannot be restored.")
         } else {
             format!(
-                "{counted}Jira keeps it in the trash for {TRASH_DAYS} days, where `jira project \
-                 restore {}` can bring it back, then deletes it for good.",
-                self.project.key
+                "{counted}Jira keeps it in the trash for {TRASH_DAYS} days, where {restore} can \
+                 bring it back, then deletes it for good."
             )
         }
     }
@@ -370,6 +370,15 @@ struct UpdatedEntry {
     lead: Option<Lead>,
 }
 
+/// Fails for a project argument that is blank, such as an unset shell
+/// variable: Jira ignores an empty `keys=` and lists every project.
+fn require_project(project: &str) -> Result<()> {
+    if project.trim().is_empty() {
+        bail!("The project key or ID is blank, so nothing was changed");
+    }
+    Ok(())
+}
+
 /// Fails for a name that is blank.
 fn require_name(name: &str) -> Result<()> {
     if name.trim().is_empty() {
@@ -378,17 +387,26 @@ fn require_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// What a delete takes.
+const DELETE_PERMISSION: &str = "the Administer Jira permission";
+
+/// What a restore takes.
+const RESTORE_PERMISSION: &str =
+    "the Administer Jira permission, or for a team-managed project its Administer Projects \
+     permission";
+
 /// Explains a delete or restore Jira answered with `404` for a project that
-/// was just read, which it also answers without the permission to do it.
-fn refused_for_permission(error: anyhow::Error, what: &str) -> anyhow::Error {
+/// was just read, which it also answers without the permission to do it,
+/// named by `permission`.
+fn refused_for_permission(error: anyhow::Error, what: &str, permission: &str) -> anyhow::Error {
     let not_found = matches!(
         error.downcast_ref::<AtlassianError>(),
         Some(AtlassianError::ApiRequestFailed { status: 404, .. })
     );
     if not_found {
         error.context(format!(
-            "Jira would not {what}; it answers as for a missing project when you lack the \
-             Administer Jira permission"
+            "Jira would not {what}; it answers as for a missing project when you lack \
+             {permission}"
         ))
     } else {
         error
@@ -602,6 +620,7 @@ impl AtlassianClient {
         edit: &JiraProjectEdit<'_>,
     ) -> Result<ProjectUpdatePlan> {
         self.require_cloud_project_admin("Updating a project")?;
+        require_project(project)?;
         if *edit == JiraProjectEdit::default() {
             bail!("Nothing to update: give a name, description, URL, lead or assignee type");
         }
@@ -661,15 +680,15 @@ impl AtlassianClient {
     }
 
     /// Reads the project `project` names, by key or ID, wherever it is: in
-    /// use, in the trash or archived. `nothing_done` ends the message for one
-    /// that is not found.
+    /// use, in the trash or archived. Only a project whose own key (in any
+    /// case) or ID is `project` is taken, never whatever else the search
+    /// answers with. `nothing_done` ends the message for one that is not
+    /// found.
     async fn find_project(&self, project: &str, nothing_done: &str) -> Result<FoundProject> {
+        require_project(project)?;
         // A key starts with a letter, so digits are an ID.
-        let by = if !project.is_empty() && project.bytes().all(|b| b.is_ascii_digit()) {
-            "id"
-        } else {
-            "keys"
-        };
+        let by_id = project.bytes().all(|b| b.is_ascii_digit());
+        let by = if by_id { "id" } else { "keys" };
         let url = self.jira_api_url(&format!(
             "project/search?{by}={}&status=live&status=archived&status=deleted\
              &expand=description,lead,insight",
@@ -680,12 +699,18 @@ impl AtlassianClient {
             "Failed to parse JIRA project search response",
         )
         .await?;
-        let mut found = page.values.into_iter();
+        let mut found = page.values.into_iter().filter(|entry| {
+            if by_id {
+                entry.id == project
+            } else {
+                entry.key.eq_ignore_ascii_case(project)
+            }
+        });
         match (found.next(), found.next()) {
             (Some(entry), None) => Ok(FoundProject::from(entry)),
             (None, _) => bail!(
-                "Project {project} does not exist, or you cannot see it, so nothing was \
-                 {nothing_done}"
+                "Project {project} does not exist under that key or ID, or you cannot see it, so \
+                 nothing was {nothing_done}"
             ),
             (Some(_), Some(_)) => bail!(
                 "Jira found more than one project for {project}, so nothing was {nothing_done}"
@@ -769,7 +794,9 @@ impl AtlassianClient {
             .map_err(|error| delete.send_failed(error))?;
         Self::ensure_created(response, &delete)
             .await
-            .map_err(|error| refused_for_permission(error, "delete the project"))?;
+            .map_err(|error| {
+                refused_for_permission(error, "delete the project", DELETE_PERMISSION)
+            })?;
         Ok(())
     }
 
@@ -808,13 +835,27 @@ impl AtlassianClient {
     ///
     /// # Errors
     ///
-    /// When the restore fails.
+    /// When the restore fails. A failure that may have restored the project
+    /// all the same says so.
     pub(crate) async fn send_project_restore(&self, plan: &ProjectRestorePlan) -> Result<()> {
         let url = format!("{}{}", self.instance_url(), plan.path);
-        let response = self.post_json(&url, &serde_json::json!({})).await?;
-        Self::ensure_success(response)
+        let key = &plan.project.key;
+        let restore = Create::new(
+            format!("Project {key} may have been restored"),
+            format!(
+                "with `jira project read {key}` (MCP: `jira_project_read`), which finds it only \
+                 once it is out of the trash"
+            ),
+        );
+        let response = self
+            .post_json(&url, &serde_json::json!({}))
             .await
-            .map_err(|error| refused_for_permission(error, "restore the project"))?;
+            .map_err(|error| restore.send_failed(error))?;
+        Self::ensure_created(response, &restore)
+            .await
+            .map_err(|error| {
+                refused_for_permission(error, "restore the project", RESTORE_PERMISSION)
+            })?;
         Ok(())
     }
 }
@@ -1174,7 +1215,7 @@ mod tests {
                 format!("/rest/api/3/project/10005?enableUndo={undo}")
             );
             assert!(plan
-                .consequences()
+                .consequences("`restore`")
                 .starts_with("Jira counts 3 issues in it."));
             client.send_project_delete(&plan).await.unwrap();
         }
@@ -1212,6 +1253,169 @@ mod tests {
             assert!(restore.to_string().contains(why), "{restore}");
         }
         assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_blank_project_is_refused_before_any_request() {
+        let server = MockServer::start().await;
+        let client = client(&server);
+        let edit = JiraProjectEdit {
+            name: Some("x"),
+            ..JiraProjectEdit::default()
+        };
+        for blank in ["", " ", "\t\n"] {
+            for err in [
+                client.plan_project_delete(blank, false).await.unwrap_err(),
+                client.plan_project_delete(blank, true).await.unwrap_err(),
+                client.plan_project_restore(blank).await.unwrap_err(),
+                client.plan_project_update(blank, &edit).await.unwrap_err(),
+            ] {
+                assert!(err.to_string().contains("is blank"), "{blank:?}: {err}");
+            }
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    /// A search Jira answers with another project than the one asked for,
+    /// as it does when it ignores the filter.
+    #[tokio::test]
+    async fn a_project_other_than_the_one_asked_for_is_not_taken() {
+        for extra in [json!({}), json!({"deleted": true})] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/rest/api/3/project/search"))
+                .respond_with(ok(&json!({"values": [entry(&extra)]})))
+                .mount(&server)
+                .await;
+            let client = client(&server);
+            for asked in ["OLD", "NE", "999", "1000", "NEW,OTHER", " NEW"] {
+                for err in [
+                    client.plan_project_delete(asked, true).await.unwrap_err(),
+                    client.plan_project_restore(asked).await.unwrap_err(),
+                ] {
+                    assert!(
+                        err.to_string().contains("does not exist under that key"),
+                        "{asked}: {err}"
+                    );
+                }
+            }
+            assert!(crate::test_support::writes_sent(&server).await.is_empty());
+            // Its own key, in any case, and its ID are taken.
+            for asked in ["NEW", "new", "10005"] {
+                let plan = client.plan_project_delete(asked, true).await.unwrap();
+                assert_eq!(plan.project.key, "NEW", "{asked}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_read_before_a_delete_lists_the_trash_and_the_archive() {
+        let server = MockServer::start().await;
+        mount_found(&server, json!({})).await;
+        client(&server)
+            .plan_project_delete("NEW", false)
+            .await
+            .unwrap();
+        let requests = server.received_requests().await.unwrap();
+        let mut statuses: Vec<String> = requests[0]
+            .url
+            .query_pairs()
+            .filter(|(name, _)| name == "status")
+            .map(|(_, value)| value.into_owned())
+            .collect();
+        statuses.sort();
+        assert_eq!(statuses, ["archived", "deleted", "live"]);
+    }
+
+    #[tokio::test]
+    async fn a_delete_or_restore_with_no_response_says_it_may_have_happened() {
+        for (trashed, permanent, outcome) in [
+            (
+                false,
+                Some(false),
+                "Project NEW may have been moved to the trash",
+            ),
+            (
+                false,
+                Some(true),
+                "Project NEW may have been permanently deleted",
+            ),
+            (true, None, "Project NEW may have been restored"),
+        ] {
+            let server = MockServer::start().await;
+            mount_found(&server, json!({"deleted": trashed})).await;
+            let verb = if permanent.is_some() {
+                "DELETE"
+            } else {
+                "POST"
+            };
+            Mock::given(method(verb))
+                .respond_with_err(|_: &wiremock::Request| {
+                    std::io::Error::from(std::io::ErrorKind::ConnectionReset)
+                })
+                .expect(1)
+                .mount(&server)
+                .await;
+            let client = client(&server);
+            let err = if let Some(permanent) = permanent {
+                let plan = client.plan_project_delete("NEW", permanent).await.unwrap();
+                client.send_project_delete(&plan).await.unwrap_err()
+            } else {
+                let plan = client.plan_project_restore("NEW").await.unwrap();
+                client.send_project_restore(&plan).await.unwrap_err()
+            };
+            let said = err.to_string();
+            assert!(
+                said.starts_with(&format!(
+                    "{outcome}: the request was sent, but no response came back"
+                )),
+                "{said}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_restore_answered_with_a_server_error_says_how_to_check() {
+        for status in [500, 502, 504] {
+            let server = MockServer::start().await;
+            mount_found(&server, json!({"deleted": true})).await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(status))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let client = client(&server);
+            let plan = client.plan_project_restore("NEW").await.unwrap();
+            let said = client
+                .send_project_restore(&plan)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                said.starts_with("Project NEW may have been restored"),
+                "{said}"
+            );
+            assert!(said.contains("jira project read NEW"), "{said}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_404_for_a_restore_names_both_permissions() {
+        let server = MockServer::start().await;
+        mount_found(&server, json!({"deleted": true})).await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        let client = client(&server);
+        let plan = client.plan_project_restore("NEW").await.unwrap();
+        let said = format!(
+            "{:#}",
+            client.send_project_restore(&plan).await.unwrap_err()
+        );
+        assert!(said.contains("Administer Jira"), "{said}");
+        assert!(said.contains("team-managed"), "{said}");
+        assert!(said.contains("Administer Projects"), "{said}");
     }
 
     #[tokio::test]
@@ -1266,6 +1470,27 @@ mod tests {
                 .starts_with("Nothing was deleted: the name, state of project NEW changed"),
             "{err}"
         );
+        for (label, change) in [
+            (
+                "ID",
+                (|project| project.id = "10006".to_string()) as fn(&mut FoundProject),
+            ),
+            ("key", |project| project.key = "OTHER".to_string()),
+            ("name", |project| project.name = "Other".to_string()),
+            ("description", |project| {
+                project.description = Some("d".to_string());
+            }),
+            ("lead", |project| project.lead = None),
+            ("state", |project| project.state = ProjectState::Trashed),
+        ] {
+            let mut now = asked.clone();
+            change(&mut now.project);
+            let err = asked.recheck(Ok(now)).unwrap_err().to_string();
+            assert!(
+                err.starts_with(&format!("Nothing was deleted: the {label} of project NEW")),
+                "{label}: {err}"
+            );
+        }
         let err = asked.recheck(Err(anyhow!("gone"))).unwrap_err();
         assert_eq!(err.to_string(), UNREAD_AFTER_ANSWER);
     }

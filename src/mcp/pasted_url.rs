@@ -107,6 +107,7 @@ pub fn kind_of(tool: &str, param: &str) -> Option<RefKind> {
             "sprint_id" | "with_sprint_id" | "move_to" => Some(RefKind::Sprint),
             "filter_id" => Some(RefKind::Filter),
             "dashboard_id" => Some(RefKind::Dashboard),
+            "project" if tool == "jira_project_delete" => Some(RefKind::OwnProject),
             "project" | "projects" => Some(RefKind::Project),
             "page_id" => Some(RefKind::Page),
             _ => None,
@@ -164,6 +165,9 @@ fn takes_url(kind: RefKind, list: bool) -> &'static str {
         (RefKind::Dashboard, _) => "Also takes the dashboard's URL.",
         (RefKind::Project, false) => "Also takes the project's URL.",
         (RefKind::Project, true) => "Each may be a project URL.",
+        (RefKind::OwnProject, _) => {
+            "Also takes the project's own URL, not one of something inside it."
+        }
     }
 }
 
@@ -326,6 +330,8 @@ mod tests {
             ("jira_filter_get", "filter_id", Some(RefKind::Filter)),
             ("jira_search", "filter_id", Some(RefKind::Filter)),
             ("jira_search", "project", Some(RefKind::Project)),
+            ("jira_project_delete", "project", Some(RefKind::OwnProject)),
+            ("jira_project_restore", "project", Some(RefKind::Project)),
             ("jira_user_assignable", "projects", Some(RefKind::Project)),
             ("jira_attachment_download", "filter", None),
             ("confluence_read", "id", Some(RefKind::Page)),
@@ -373,6 +379,28 @@ mod tests {
         ] {
             assert_eq!(kind_of(tool, param), kind, "{tool} {param}");
         }
+    }
+
+    #[test]
+    fn a_project_delete_takes_only_the_url_of_the_project_itself() {
+        let inside = "https://example.atlassian.net/jira/software/projects/NEW/issues/NEW-1";
+        let mut arguments = object(json!({"project": inside, "confirm": true}));
+        let message = resolve_arguments(
+            "jira_project_delete",
+            &object(json!({})),
+            Some(&mut arguments),
+        )
+        .unwrap_err();
+        assert!(message.contains("not the project's own URL"), "{message}");
+        let mut arguments =
+            object(json!({"project": "https://example.atlassian.net/projects/NEW"}));
+        resolve_arguments(
+            "jira_project_delete",
+            &object(json!({})),
+            Some(&mut arguments),
+        )
+        .unwrap();
+        assert_eq!(arguments["project"], "NEW");
     }
 
     /// Parameter names that hold a key or ID on some tool. Each one a Jira or
