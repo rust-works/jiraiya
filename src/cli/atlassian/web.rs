@@ -1,6 +1,6 @@
 //! Opening Jira and Confluence content in the web browser
-//! (rust-works/jiraiya#446): `jira open`, `confluence open`, and `--web` on
-//! the read and search commands.
+//! (rust-works/jiraiya#446): `jira open`, `jira board open`,
+//! `confluence open`, and `--web` on the read and search commands.
 //!
 //! Each URL is built from the configured instance URL, with the user's key,
 //! ID or query percent-encoded by [`crate::atlassian::request_url`], so it
@@ -83,6 +83,17 @@ pub(crate) fn filter_search_url(instance_url: &str, filter_id: &str) -> Result<S
         "{instance_url}/issues/?filter={}",
         numeric_id("filter ID", filter_id)?
     ))
+}
+
+/// The web address of agile board `board_id`:
+/// `{instance}/secure/RapidBoard.jspa?rapidView={id}`.
+///
+/// Jira redirects it to the board's page, whose path depends on where the
+/// board is: a team-managed project, a company-managed one or a user. So no
+/// request has to find that out, and Server and Data Center serve the board
+/// at this address too.
+pub(crate) fn board_url(instance_url: &str, board_id: u64) -> String {
+    format!("{instance_url}/secure/RapidBoard.jspa?rapidView={board_id}")
 }
 
 /// The web address of Confluence page or blog post `id`. Confluence
@@ -434,6 +445,19 @@ mod tests {
     }
 
     #[test]
+    fn board_urls() {
+        assert_eq!(
+            board_url(SITE, 3),
+            "https://example.atlassian.net/secure/RapidBoard.jspa?rapidView=3"
+        );
+        // A self-hosted context path is kept.
+        assert_eq!(
+            board_url("https://jira.example.com/jira", 42),
+            "https://jira.example.com/jira/secure/RapidBoard.jspa?rapidView=42"
+        );
+    }
+
+    #[test]
     fn content_urls() {
         assert_eq!(
             content_url(SITE, AuthMode::Basic, "123456").unwrap(),
@@ -698,6 +722,7 @@ mod tests {
         for ok in [
             "jira open PROJ-1 --print",
             "jira open PROJ-1 --no-browser",
+            "jira board open 3 --print",
             "confluence open 123456 --print",
             "jira read PROJ-1 PROJ-2 --web --print",
             "jira search --project PROJ --web",
@@ -782,6 +807,7 @@ mod tests {
         let _home = guard.set_credentials(&server.uri());
         for args in [
             "jira open PROJ-1 --print",
+            "jira board open 3 --print",
             "confluence open 123456 --print",
             "jira read PROJ-1 PROJ-2 --web --print",
             "jira search --jql project=PROJ --web --print",

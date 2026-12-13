@@ -3034,6 +3034,7 @@ Usage: board <COMMAND>
 
 Commands:
   list           Lists agile boards (mirrors the `jira_board_list` MCP tool)
+  open           Opens a board in the web browser, or prints its URL
   issues         Lists issues on a board (mirrors the `jira_board_issues` MCP tool)
   backlog        Lists a board's backlog in rank order (mirrors the `jira_board_backlog` MCP tool)
   config         Shows a board's columns, filter, estimation and rank field (mirrors the `jira_board_config` MCP tool)
@@ -3179,6 +3180,22 @@ Options:
       --limit <LIMIT>      Maximum number of results, 0 for unlimited (default: 50) [default: 50]
   -o, --output <OUTPUT>    Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help               Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira board open - Opens a board in the web browser, or prints its URL
+
+Opens a board in the web browser, or prints its URL
+
+Usage: open [OPTIONS] <ID>
+
+Arguments:
+  <ID>  Board ID. Also takes the board's URL
+
+Options:
+      --print  Prints the URL instead of opening it. The URL is also printed when there is no display: an SSH session on macOS or Windows, or neither `DISPLAY` nor `WAYLAND_DISPLAY` set on Linux [alias: --no-browser]
+  -h, --help   Print help (see more with '--help')
 
 
 ================================================================================
