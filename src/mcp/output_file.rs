@@ -15,7 +15,7 @@
 //!   against the server's working directory, which the client chose and the
 //!   assistant cannot see ([`super::local_path`]). The summary therefore
 //!   reports the absolute, canonical path that was written, without the
-//!   `\\?\` prefix Windows puts on it where the shorter form names the same
+//!   `\\?\` prefix Windows puts on it where the shorter form opens the same
 //!   file.
 //! - An existing file is replaced only with `overwrite`, as the download tools
 //!   do, so a name already in use does not destroy what is there. The new
@@ -38,7 +38,7 @@ use crate::utils::path::openable_path;
 #[derive(Debug, Serialize)]
 pub struct WriteFileSummary {
     /// Absolute, canonical path the content was written to. On Windows it has
-    /// no `\\?\` prefix, unless the shorter form would name another file.
+    /// no `\\?\` prefix, unless the shorter form may not open the same file.
     pub path: String,
     /// Number of bytes written.
     pub bytes: usize,

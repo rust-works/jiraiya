@@ -51,19 +51,26 @@ fn starts_with_a_drive(path: &str) -> bool {
     matches!(path.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic())
 }
 
+/// Windows' `MAX_PATH`: the UTF-16 units a path may take, the terminating NUL
+/// among them, without long path support.
+const WINDOWS_MAX_PATH: usize = 260;
+
 /// `path` as a result reports it to a caller that may open it: as
-/// [`display_path`] shows it, or in full if Windows would read that short form
-/// as another file or a device. Windows takes a `\\?\` path as it is, and
-/// drops a dot or a space from the end of a name in any other.
+/// [`display_path`] shows it, or in full where that short form may not open the
+/// same file. Windows takes a `\\?\` path as it is. In any other it drops a
+/// dot or a space from the end of a name and reads a device's name as the
+/// device, and a program without long path support cannot open one of
+/// [`WINDOWS_MAX_PATH`] UTF-16 units or more.
 // Only the MCP server's results report such a path so far.
 #[cfg_attr(not(feature = "mcp"), allow(dead_code))]
 pub(crate) fn openable_path(path: &Path) -> String {
     let shown = display_path(path);
     // Without the prefix to drop, both forms are the same.
-    let as_written = shown
-        .split('\\')
-        .all(|name| !name.ends_with([' ', '.']) && !names_a_windows_device(name));
-    if as_written {
+    let opens_the_same_file = shown.encode_utf16().count() < WINDOWS_MAX_PATH
+        && shown
+            .split('\\')
+            .all(|name| !name.ends_with([' ', '.']) && !names_a_windows_device(name));
+    if opens_the_same_file {
         shown
     } else {
         path.display().to_string()
@@ -311,6 +318,38 @@ mod tests {
             r"\\?\C:\com1\out.md",
         ] {
             assert_eq!(openable_path(Path::new(path)), path);
+        }
+    }
+
+    #[test]
+    fn openable_path_keeps_the_full_form_of_a_path_too_long_for_windows_without_it() {
+        // A path under `root` of `units` UTF-16 units, mostly of `letter`.
+        let path_of = |root: &str, letter: &str, units: usize| {
+            let mut path = format!(r"{root}\dir\");
+            while path.encode_utf16().count() + letter.encode_utf16().count() <= units {
+                path.push_str(letter);
+            }
+            while path.encode_utf16().count() < units {
+                path.push('a');
+            }
+            assert_eq!(path.encode_utf16().count(), units);
+            path
+        };
+        // One byte and one unit, two bytes and one unit, four bytes and two.
+        for letter in ["a", "\u{e9}", "\u{1f600}"] {
+            for (root, verbatim_root) in [
+                (r"C:", r"\\?\C:"),
+                (r"\\server\share", r"\\?\UNC\server\share"),
+            ] {
+                // 259 units and the NUL fill `MAX_PATH`.
+                let short = path_of(root, letter, 259);
+                let verbatim = short.replacen(root, verbatim_root, 1);
+                assert_eq!(openable_path(Path::new(&verbatim)), short);
+
+                let short = path_of(root, letter, 260);
+                let verbatim = short.replacen(root, verbatim_root, 1);
+                assert_eq!(openable_path(Path::new(&verbatim)), verbatim);
+            }
         }
     }
 
