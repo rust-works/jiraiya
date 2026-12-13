@@ -831,9 +831,9 @@ request, however many pages of a listing were left:
 - any call with `dry_run: true`;
 - a [resource](#resources) read.
 
-The request in flight when the cancel arrives is abandoned. The
-[request log](log.md#abandoned-requests) lists the requests answered before the
-cancel, then that one as abandoned, and none after it.
+Requests in flight when the cancel arrives, of which there can be several, are
+abandoned. The [request log](log.md#abandoned-requests) lists the requests
+answered before the cancel, then those as abandoned, and none after it.
 
 Other long-running tools stop at the next safe point:
 
