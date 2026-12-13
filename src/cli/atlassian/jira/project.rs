@@ -1,5 +1,6 @@
 //! CLI commands for JIRA projects: listing them, and reading one project's
-//! details, issue types, statuses and create screen.
+//! details, issue types, statuses and create screen. The commands that change
+//! a project are in [`super::project_admin`].
 
 use std::io::{self, Write};
 
@@ -18,6 +19,9 @@ use crate::cli::atlassian::format::{
     JsonlSerialize, Listing, OutputFormat, Table,
 };
 use crate::cli::atlassian::helpers::create_client;
+use crate::cli::atlassian::jira::project_admin::{
+    CreateCommand, DeleteCommand, RestoreCommand, UpdateCommand,
+};
 use crate::cli::atlassian::pasted_url;
 use crate::utils::terminal;
 
@@ -58,6 +62,30 @@ pub enum ProjectSubcommands {
     /// Lists the user and group actors assigned to the role in that project.
     /// Jira Cloud only.
     Role(RoleCommand),
+    /// Creates a project (mirrors the `jira_project_create` MCP tool).
+    ///
+    /// The type, or a template, says what kind of project it is; without a
+    /// template Jira picks the type's default, which for `software` is
+    /// company-managed. The lead is you unless `--lead` says otherwise.
+    /// Requires the Administer Jira global permission. Jira Cloud only.
+    Create(CreateCommand),
+    /// Updates a project's name, description, URL, lead or default assignee (mirrors the `jira_project_update` MCP tool).
+    ///
+    /// Only what you pass is changed. Requires the Administer Projects
+    /// permission in the project. Jira Cloud only.
+    Update(UpdateCommand),
+    /// Moves a project to the trash, or deletes it for good (mirrors the `jira_project_delete` MCP tool).
+    ///
+    /// The trash keeps a project for 60 days, during which `jira project
+    /// restore` brings it back; `--permanent` deletes it and everything in it
+    /// at once, which cannot be undone. Asks first unless `--force`. An
+    /// archived project is refused. Requires the Administer Jira global
+    /// permission. Jira Cloud only.
+    Delete(DeleteCommand),
+    /// Restores a project from the trash (mirrors the `jira_project_restore` MCP tool).
+    ///
+    /// Archived projects are not restored by this command. Jira Cloud only.
+    Restore(RestoreCommand),
 }
 
 impl ProjectCommand {
@@ -71,6 +99,10 @@ impl ProjectCommand {
             ProjectSubcommands::CreateMeta(cmd) => cmd.execute().await,
             ProjectSubcommands::Roles(cmd) => cmd.execute().await,
             ProjectSubcommands::Role(cmd) => cmd.execute().await,
+            ProjectSubcommands::Create(cmd) => cmd.execute().await,
+            ProjectSubcommands::Update(cmd) => cmd.execute().await,
+            ProjectSubcommands::Delete(cmd) => cmd.execute().await,
+            ProjectSubcommands::Restore(cmd) => cmd.execute().await,
         }
     }
 }

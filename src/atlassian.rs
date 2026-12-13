@@ -74,6 +74,7 @@ pub(crate) mod jira_named_ids;
 pub mod jira_notify;
 pub mod jira_permissions;
 pub mod jira_picker;
+pub mod jira_project;
 pub mod jira_property;
 pub mod jira_release_notes;
 pub mod jira_sprint;
