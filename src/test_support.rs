@@ -2341,6 +2341,122 @@ pub(crate) fn capture_at(level: tracing::Level, f: impl FnOnce()) -> String {
     logs
 }
 
+/// A scrum board (ID 3) with an active sprint 1, "One", and a future sprint 2,
+/// "Two", for the sprint close and swap tests. Its done column holds status 5;
+/// status 1 is open.
+pub(crate) mod sprint {
+    use serde_json::{json, Value};
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// A sprint of board 3 as Jira answers it.
+    pub(crate) fn sprint(id: u64, name: &str, state: &str) -> Value {
+        json!({"id": id, "name": name, "state": state, "originBoardId": 3})
+    }
+
+    /// A sprint issue listing of `issues`, each a key and a status ID.
+    pub(crate) fn issues(issues: &[(&str, &str)]) -> Value {
+        let issues: Vec<Value> = issues
+            .iter()
+            .map(|(key, status)| {
+                json!({"key": key, "fields": {
+                    "status": {"id": status},
+                    "issuetype": {"subtask": false}
+                }})
+            })
+            .collect();
+        json!({"issues": issues, "isLast": true})
+    }
+
+    async fn serve(server: &MockServer, at: &str, body: Value) {
+        Mock::given(method("GET"))
+            .and(path(at))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(server)
+            .await;
+    }
+
+    /// Serves sprint 1's issues as `listed` to the next read alone, when
+    /// mounted before [`mount_closing_site`].
+    pub(crate) async fn mount_issues_once(server: &MockServer, listed: &[(&str, &str)]) {
+        Mock::given(method("GET"))
+            .and(path("/rest/software/1.0/sprint/1/issue"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(issues(listed)))
+            .up_to_n_times(1)
+            .mount(server)
+            .await;
+    }
+
+    /// The configuration of board `board`, whose last column with statuses
+    /// holds status 5.
+    pub(crate) fn board_config(board: u64) -> Value {
+        json!({"id": board, "name": "B", "columnConfig": {"columns": [
+            {"name": "To Do", "statuses": [{"id": "1"}]},
+            {"name": "Done", "statuses": [{"id": "5"}]},
+            {"name": "Empty", "statuses": []}
+        ]}})
+    }
+
+    /// Mounts the reads of the site: the sprints, the board's configuration,
+    /// and P-1 (open) and P-2 (done) in sprint 1.
+    pub(crate) async fn mount_closing_site(server: &MockServer) {
+        serve(
+            server,
+            "/rest/agile/1.0/sprint/1",
+            sprint(1, "One", "active"),
+        )
+        .await;
+        serve(
+            server,
+            "/rest/agile/1.0/sprint/2",
+            sprint(2, "Two", "future"),
+        )
+        .await;
+        serve(
+            server,
+            "/rest/agile/1.0/board/3/configuration",
+            board_config(3),
+        )
+        .await;
+        serve(
+            server,
+            "/rest/software/1.0/sprint/1/issue",
+            issues(&[("P-1", "1"), ("P-2", "5")]),
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/agile/1.0/board/3/sprint"))
+            .and(query_param("state", "future"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"values": [sprint(2, "Two", "future")], "isLast": true})),
+            )
+            .mount(server)
+            .await;
+    }
+
+    /// [`mount_closing_site`] on a new server.
+    pub(crate) async fn closing_site() -> MockServer {
+        let server = MockServer::start().await;
+        mount_closing_site(&server).await;
+        server
+    }
+
+    /// Has the close of sprint 1 and an add to sprint 2 succeed.
+    pub(crate) async fn accept_writes(server: &MockServer) {
+        Mock::given(method("POST"))
+            .and(path("/rest/agile/1.0/sprint/1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(sprint(1, "One", "closed")))
+            .mount(server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/agile/1.0/sprint/2/issue"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(server)
+            .await;
+    }
+}
+
 pub(crate) mod failing_io {
     //! Writer fixture that always returns `ErrorKind::Other` from
     //! `write` and `flush`. Used to drive `?`-propagation Err branches

@@ -46,6 +46,7 @@ use crate::atlassian::jira_marks::check_marks;
 use crate::atlassian::jira_notify::{JiraNotification, NotifyRecipients, NotifyRole, NotifySent};
 use crate::atlassian::jira_picker::IssuePickerOptions;
 use crate::atlassian::jira_release_notes::{ReleaseNotesGroupBy, ReleaseNotesOptions};
+use crate::atlassian::jira_sprint::{SprintClosePlan, SprintDestination, SprintPosition};
 use crate::atlassian::jira_types::{
     AgileBoard, AgileIssueResults, JiraAttachment, JiraComponentAssigneeType, JiraComponentEdit,
     JiraComponentLeadChange, JiraNewComponent, JiraProject, JiraRemoteIssueLinkApplication,
@@ -671,8 +672,36 @@ pub struct SprintListParams {
 /// Parameters for the `jira_sprint_read` tool.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct SprintReadParams {
-    /// Sprint ID.
-    pub sprint_id: u64,
+    /// Sprint ID. Give this, or `board_id` and `position`.
+    #[serde(default)]
+    pub sprint_id: Option<u64>,
+    /// Board whose current, previous or next sprint to read (with
+    /// `position`, in place of `sprint_id`).
+    #[serde(default)]
+    pub board_id: Option<u64>,
+    /// Which of the board's sprints: `current` (the active one), `previous`
+    /// (the one closed last) or `next` (the first future one in backlog
+    /// order).
+    #[serde(default)]
+    pub position: Option<SprintPosition>,
+}
+
+/// The ID of the sprint a call names, by itself or as a board's `position`.
+async fn chosen_sprint(
+    client: &AtlassianClient,
+    sprint_id: Option<u64>,
+    board_id: Option<u64>,
+    position: Option<SprintPosition>,
+) -> Result<u64> {
+    match (sprint_id, board_id, position) {
+        (Some(id), None, None) => Ok(id),
+        (None, Some(board_id), Some(position)) => {
+            Ok(client.select_sprint(board_id, position).await?.id)
+        }
+        _ => Err(anyhow!(
+            "Give `sprint_id` alone, or `board_id` and `position` together."
+        )),
+    }
 }
 
 pub(crate) async fn sprint_read_yaml(client: &AtlassianClient, sprint_id: u64) -> Result<String> {
@@ -683,8 +712,17 @@ pub(crate) async fn sprint_read_yaml(client: &AtlassianClient, sprint_id: u64) -
 /// Parameters for the `jira_sprint_issues` tool.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct SprintIssuesParams {
-    /// Sprint ID.
-    pub sprint_id: u64,
+    /// Sprint ID. Give this, or `board_id` and `position`.
+    #[serde(default)]
+    pub sprint_id: Option<u64>,
+    /// Board whose current, previous or next sprint to list (with
+    /// `position`, in place of `sprint_id`).
+    #[serde(default)]
+    pub board_id: Option<u64>,
+    /// Which of the board's sprints: `current`, `previous` or `next`, as for
+    /// `jira_sprint_read`.
+    #[serde(default)]
+    pub position: Option<SprintPosition>,
     /// Optional JQL to further filter issues.
     #[serde(default)]
     pub jql: Option<String>,
@@ -827,6 +865,94 @@ pub(crate) async fn sprint_update_yaml(
         .update_sprint(sprint_id, name, state, start_date, end_date, goal)
         .await?;
     serde_norway::to_string(&STATUS_OK).context("Failed to serialize status as YAML")
+}
+
+/// Parameters for the `jira_sprint_close` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SprintCloseParams {
+    /// ID of the active sprint to close.
+    pub sprint_id: u64,
+    /// Where the open issues go: `next` (the board's first future sprint, the
+    /// default), `backlog`, or the ID of an active or future sprint, as a
+    /// string.
+    #[serde(default)]
+    pub move_to: Option<String>,
+    /// Board whose last column says which issues are done, and whose next
+    /// sprint is used (default: the board the sprint was created on).
+    #[serde(default)]
+    pub board_id: Option<u64>,
+    /// Must be `true` to authorise the irreversible close; the tool refuses
+    /// (without calling the API) when `false`. Not needed with `dry_run`.
+    #[serde(default)]
+    pub confirm: bool,
+    /// When true, read the sprint, the board and the issues and return what
+    /// would be closed and moved, without changing anything.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Parameters for the `jira_sprint_swap` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SprintSwapParams {
+    /// Sprint ID.
+    pub sprint_id: u64,
+    /// The sprint to swap it with.
+    pub with_sprint_id: u64,
+}
+
+/// A dry run of a close, as YAML.
+#[derive(Serialize)]
+struct SprintCloseDryRun<'a> {
+    dry_run: bool,
+    #[serde(flatten)]
+    plan: &'a SprintClosePlan,
+}
+
+pub(crate) async fn sprint_close_yaml(
+    client: &AtlassianClient,
+    params: &SprintCloseParams,
+) -> Result<String> {
+    let destination = match params.move_to.as_deref() {
+        Some(value) => value
+            .parse::<SprintDestination>()
+            .map_err(|e| anyhow!("invalid parameter \"move_to\": {e}"))?,
+        None => SprintDestination::default(),
+    };
+    if !params.confirm && !params.dry_run {
+        return Err(anyhow!(
+            "Refusing to close sprint {}: pass `confirm: true` to authorise this irreversible \
+             operation.",
+            params.sprint_id
+        ));
+    }
+    let plan = client
+        .plan_sprint_close(params.sprint_id, params.board_id, destination)
+        .await?;
+    if params.dry_run {
+        return serde_norway::to_string(&SprintCloseDryRun {
+            dry_run: true,
+            plan: &plan,
+        })
+        .context("Failed to serialize the planned close as YAML");
+    }
+    let result = client.close_sprint(&plan).await?;
+    // Noted for the record of a cancelled call (rust-works/jiraiya#582).
+    TaskCall::current().record(format!(
+        "Closed sprint {}; {} of {} open issues moved",
+        plan.sprint_id,
+        result.moved.len(),
+        plan.open_issues.len()
+    ));
+    serde_norway::to_string(&result).context("Failed to serialize the close as YAML")
+}
+
+pub(crate) async fn sprint_swap_yaml(
+    client: &AtlassianClient,
+    sprint_id: u64,
+    with_sprint_id: u64,
+) -> Result<String> {
+    let swap = client.swap_sprints(sprint_id, with_sprint_id).await?;
+    serde_norway::to_string(&swap).context("Failed to serialize the swap as YAML")
 }
 
 /// Parameters for the `jira_sprint_delete` tool.
@@ -3632,7 +3758,9 @@ impl JiraiyaServer {
     ) -> Result<CallToolResult, McpError> {
         let yaml = (async {
             let (client, _) = create_client()?;
-            sprint_read_yaml(&client, params.sprint_id).await
+            let sprint_id =
+                chosen_sprint(&client, params.sprint_id, params.board_id, params.position).await?;
+            sprint_read_yaml(&client, sprint_id).await
         })
         .await
         .map_err(tool_error)?;
@@ -3694,9 +3822,11 @@ impl JiraiyaServer {
     ) -> Result<CallToolResult, McpError> {
         let yaml = (async {
             let (client, _) = create_client()?;
+            let sprint_id =
+                chosen_sprint(&client, params.sprint_id, params.board_id, params.position).await?;
             sprint_issues_yaml(
                 &client,
-                params.sprint_id,
+                sprint_id,
                 params.jql.as_deref(),
                 params.limit,
                 params.fields.as_deref().unwrap_or_default(),
@@ -3773,7 +3903,8 @@ impl JiraiyaServer {
         description = "Update sprint name, state (`future`/`active`/`closed`), dates, or goal. \
                        Only the supplied fields change; at least one is required. Jira changes \
                        only the name and goal of a closed sprint, so a state or date change to a \
-                       closed sprint is refused without sending anything. Returns YAML \
+                       closed sprint is refused without sending anything. To close a sprint \
+                       and move its open issues on, use `jira_sprint_close`. Returns YAML \
                        `{status: ok}`. Mirrors `jiraiya jira sprint update`.",
         annotations(
             title = "Update Jira sprint",
@@ -3832,6 +3963,66 @@ impl JiraiyaServer {
         .await
         .map_err(tool_error)?;
         Ok(write_result(params.dry_run, yaml))
+    }
+
+    /// Tool: close a sprint and move its open issues on.
+    #[tool(
+        description = "Close an active JIRA sprint and move its open issues on: to the board's \
+                       next sprint (its first future sprint; the default), to the sprint ID in \
+                       `move_to`, or with `move_to: backlog` leave them in the backlog. An issue \
+                       is open when its status is not in the board's last column; sub-tasks go \
+                       where their parents go. Irreversible: pass `confirm: true`, and use \
+                       `dry_run: true` (no `confirm` needed) first to see the destination and \
+                       which issues would move. The sprint is closed first, then the issues are \
+                       added at most 50 per request; if that fails, the error says how to move \
+                       them. Returns YAML with `open_issues`, `moved` and `not_moved`; check \
+                       `not_moved`. Mirrors `jiraiya jira sprint close`.",
+        annotations(
+            title = "Close Jira sprint",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    pub async fn jira_sprint_close(
+        &self,
+        Parameters(params): Parameters<SprintCloseParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let yaml = (async {
+            let (client, _) = create_client()?;
+            sprint_close_yaml(&client, &params).await
+        })
+        .await
+        .map_err(tool_error_or_cancelled)?;
+        Ok(write_result(params.dry_run, yaml))
+    }
+
+    /// Tool: swap two sprints.
+    #[tool(
+        description = "Swap the places of two JIRA sprints in the backlog order (`sprint_id` and \
+                       `with_sprint_id`); each keeps its name, dates and issues. A closed sprint \
+                       is refused. Swapping again puts them back. Returns YAML with the two \
+                       sprints. Mirrors `jiraiya jira sprint swap`.",
+        annotations(
+            title = "Swap Jira sprints",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    pub async fn jira_sprint_swap(
+        &self,
+        Parameters(params): Parameters<SprintSwapParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let yaml = (async {
+            let (client, _) = create_client()?;
+            sprint_swap_yaml(&client, params.sprint_id, params.with_sprint_id).await
+        })
+        .await
+        .map_err(tool_error)?;
+        Ok(write_result(false, yaml))
     }
 
     // ── project versions ───────────────────────────────────────────
@@ -6817,6 +7008,113 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("404"), "{err}");
+    }
+
+    fn close_params(confirm: bool, dry_run: bool) -> SprintCloseParams {
+        SprintCloseParams {
+            sprint_id: 1,
+            move_to: None,
+            board_id: None,
+            confirm,
+            dry_run,
+        }
+    }
+
+    #[tokio::test]
+    async fn sprint_close_without_confirm_makes_no_request() {
+        let server = MockServer::start().await;
+        let err = sprint_close_yaml(&mock_client(&server.uri()), &close_params(false, false))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("confirm: true"), "{err}");
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn sprint_close_dry_run_reports_the_plan_and_writes_nothing() {
+        let server = crate::test_support::sprint::closing_site().await;
+        let yaml = sprint_close_yaml(&mock_client(&server.uri()), &close_params(false, true))
+            .await
+            .unwrap();
+        assert!(yaml.starts_with("dry_run: true\nsprint_id: 1\n"), "{yaml}");
+        assert!(
+            yaml.contains("move_to:\n  sprint_id: 2\n  name: Two\n"),
+            "{yaml}"
+        );
+        assert!(yaml.contains("open_issues:\n- P-1\n"), "{yaml}");
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn sprint_close_closes_and_moves() {
+        let server = crate::test_support::sprint::closing_site().await;
+        crate::test_support::sprint::accept_writes(&server).await;
+        let yaml = sprint_close_yaml(&mock_client(&server.uri()), &close_params(true, false))
+            .await
+            .unwrap();
+        assert!(yaml.starts_with("not_moved: []\n"), "{yaml}");
+        assert!(yaml.contains("moved:\n- P-1\n"), "{yaml}");
+        assert_eq!(
+            crate::test_support::writes_sent(&server).await,
+            [
+                "POST /rest/agile/1.0/sprint/1",
+                "POST /rest/agile/1.0/sprint/2/issue"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn sprint_close_refuses_an_unknown_destination() {
+        let server = MockServer::start().await;
+        let params = SprintCloseParams {
+            move_to: Some("later".to_string()),
+            ..close_params(true, false)
+        };
+        let err = sprint_close_yaml(&mock_client(&server.uri()), &params)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("\"move_to\""), "{err}");
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn sprint_swap_returns_both_sprints() {
+        let server = crate::test_support::sprint::closing_site().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/agile/1.0/sprint/1/swap"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        let yaml = sprint_swap_yaml(&mock_client(&server.uri()), 1, 2)
+            .await
+            .unwrap();
+        assert!(
+            yaml.contains("name: One") && yaml.contains("name: Two"),
+            "{yaml}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_call_names_its_sprint_by_id_or_by_board_position() {
+        let server = crate::test_support::sprint::closing_site().await;
+        let client = mock_client(&server.uri());
+        let chosen = |id, board, position| chosen_sprint(&client, id, board, position);
+        assert_eq!(chosen(Some(9), None, None).await.unwrap(), 9);
+        let next = Some(SprintPosition::Next);
+        assert_eq!(chosen(None, Some(3), next).await.unwrap(), 2);
+        for (id, board, position) in [
+            (None, None, None),
+            (Some(9), Some(3), next),
+            (Some(9), None, next),
+            (None, Some(3), None),
+            (None, None, next),
+        ] {
+            let err = chosen(id, board, position).await.unwrap_err();
+            assert!(
+                err.to_string().starts_with("Give `sprint_id` alone"),
+                "{err}"
+            );
+        }
     }
 
     #[tokio::test]

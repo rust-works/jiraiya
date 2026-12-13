@@ -98,7 +98,9 @@ pub fn kind_of(tool: &str, param: &str) -> Option<RefKind> {
             "key" | "keys" | "issue" | "issue_keys" | "current_issue_key" | "parent" | "child"
             | "inward" | "outward" | "before" | "after" => Some(RefKind::Issue),
             "board_id" => Some(RefKind::Board),
-            "sprint_id" => Some(RefKind::Sprint),
+            // `move_to` also takes `next` and `backlog`, which are no URLs
+            // and so are left as they are.
+            "sprint_id" | "with_sprint_id" | "move_to" => Some(RefKind::Sprint),
             "filter_id" => Some(RefKind::Filter),
             "dashboard_id" => Some(RefKind::Dashboard),
             "project" | "projects" => Some(RefKind::Project),
@@ -314,6 +316,8 @@ mod tests {
             ("jira_epic_progress", "project", Some(RefKind::Project)),
             ("jira_epic_progress", "board_id", Some(RefKind::Board)),
             ("jira_sprint_read", "sprint_id", Some(RefKind::Sprint)),
+            ("jira_sprint_swap", "with_sprint_id", Some(RefKind::Sprint)),
+            ("jira_sprint_close", "move_to", Some(RefKind::Sprint)),
             ("jira_comment_edit", "comment_id", None),
             ("jira_filter_get", "filter_id", Some(RefKind::Filter)),
             ("jira_search", "filter_id", Some(RefKind::Filter)),

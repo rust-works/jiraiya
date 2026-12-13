@@ -1160,6 +1160,13 @@ pub struct AgileSprint {
     pub end_date: Option<String>,
     /// Sprint goal.
     pub goal: Option<String>,
+    /// When the sprint was closed (ISO 8601).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub complete_date: Option<String>,
+    /// The board the sprint was created on. A board also lists the sprints of
+    /// other boards that hold its issues.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin_board_id: Option<u64>,
 }
 
 /// Paginated wrapper around [`AgileSprint`] hits from
@@ -2972,6 +2979,25 @@ pub(crate) struct AgileSprintEntry {
     #[serde(rename = "endDate")]
     pub(crate) end_date: Option<String>,
     pub(crate) goal: Option<String>,
+    #[serde(rename = "completeDate", default)]
+    pub(crate) complete_date: Option<String>,
+    #[serde(rename = "originBoardId", default)]
+    pub(crate) origin_board_id: Option<u64>,
+}
+
+impl From<AgileSprintEntry> for AgileSprint {
+    fn from(entry: AgileSprintEntry) -> Self {
+        Self {
+            id: entry.id,
+            name: entry.name,
+            state: entry.state,
+            start_date: entry.start_date,
+            end_date: entry.end_date,
+            goal: entry.goal,
+            complete_date: entry.complete_date,
+            origin_board_id: entry.origin_board_id,
+        }
+    }
 }
 
 /// One page of a Jira Software API issue listing

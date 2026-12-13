@@ -321,7 +321,7 @@ Every tool is in at least one toolset.
 | `jira-jql`                | 4     | Check JQL queries and look up their fields, functions and values                                                       |
 | `jira-properties`         | 4     | Entity properties on issues, projects, comments and users                                                              |
 | `jira-users`              | 5     | Find Jira users, groups and who can be assigned                                                                        |
-| `jira-agile`              | 16    | Boards, epics, sprints, the backlog and ranking                                                                        |
+| `jira-agile`              | 18    | Boards, epics, sprints, the backlog and ranking                                                                        |
 | `jira-links`              | 9     | Issue links, remote links and parents                                                                                  |
 | `jira-attachments`        | 5     | Issue attachments                                                                                                      |
 | `jira-worklogs`           | 5     | Work logged on issues                                                                                                  |
@@ -397,7 +397,7 @@ the query with Jira's JQL parser first, so a query that names an unknown field,
 project or value is an error with Jira's message (`Jira rejected the JQL query:
 ...`), not an empty result. See [Searching](user-guide.md#searching).
 
-### Jira: everything else (113 tools)
+### Jira: everything else (115 tools)
 
 | Family      | Tools                                                                                                                                                                                                                                                                                                                                                              |
 |-------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -413,7 +413,7 @@ project or value is an error with Jira's message (`Jira rejected the JQL query:
 | Properties  | `jira_property_list`, `jira_property_get`, `jira_property_set` (`dry_run`), `jira_property_delete` (`confirm`, `dry_run`) on `issue`, `project`, `comment` and `user` (`me` on Cloud). See [Entity properties](user-guide.md#entity-properties)                                                                                                                    |
 | Boards      | `jira_board_list` (`total`, `has_more`), `jira_board_issues` (`fields` adds issue fields), `jira_board_backlog` (rank order), `jira_board_config` (columns, filter, estimation, rank field), `jira_board_epics`, `jira_board_add` (backlog to board)                                                                                                               |
 | Epics       | `jira_epic_progress` (children, status-category and story-point progress, optional `include_subtasks`, and cross-project issue-link dependencies; select by `keys`, `project`, or `board_id` with optional `done`; Jira Cloud only)                                                                                                                                |
-| Sprints     | `jira_sprint_list` (`total`, `has_more`), `jira_sprint_read`, `jira_sprint_issues` (`fields` as for boards), `jira_sprint_add`, `jira_sprint_create`, `jira_sprint_update`, `jira_sprint_delete`                                                                                                                                                                   |
+| Sprints     | `jira_sprint_list` (`total`, `has_more`), `jira_sprint_read`, `jira_sprint_issues` (`fields` as for boards; both take `sprint_id`, or `board_id` and `position`), `jira_sprint_add`, `jira_sprint_create`, `jira_sprint_update`, `jira_sprint_delete`, `jira_sprint_close`, `jira_sprint_swap`                                                                     |
 | Backlog     | `jira_backlog_add` (out of sprints, or to a board's backlog), `jira_issue_rank` (before or after an issue)                                                                                                                                                                                                                                                         |
 | Links       | `jira_link_list`, `jira_link_types`, `jira_link_create`, `jira_link_parent`, `jira_link_remove`, `jira_link_remote_list`, `jira_link_remote_create`, `jira_link_remote_delete`, `jira_link_confluence`                                                                                                                                                             |
 | Labels      | `jira_label_list` (site labels on Jira Cloud, optional `search`, `limit`, `total`, `has_more`), `jira_label_add`, `jira_label_remove` (incremental; report what changed and what was already so)                                                                                                                                                                   |
@@ -870,6 +870,10 @@ which it waits for, so that what it did is known:
 | `confluence_attachment_delete` with `purge: true`                          | the move to the trash and the purge |
 | `confluence_push`                                                          | pages and attachment uploads        |
 
+`jira_sprint_close` is not among them: a call cancelled before the sprint is
+closed changes nothing, and one cancelled after it still moves every open issue,
+rather than leave them half moved.
+
 Nothing is undone: what was made before the cancel stays, so a cancelled clone
 can lack some of its links, the `Cloners` one among them. Check the request log
 before retrying, or the retry may create issues a second time. A `jira_clone`
@@ -1002,7 +1006,7 @@ Every parameter that holds a Jira issue key, project key, or filter, board or
 sprint ID, or a Confluence page, folder, blog post or space, also takes the
 address a browser shows for it: `key`, `keys`, `issue_keys`, `parent`, `child`,
 `inward`, `outward`, `before`, `after`, `board_id`, `sprint_id`, `filter_id`,
-`project` and `projects` on the `jira_*` tools; `id`, `page_id`, `parent_id`,
+`project`, `projects`, `with_sprint_id` and `move_to` on the `jira_*` tools; `id`, `page_id`, `parent_id`,
 `page_ids`, `target_id`, `homepage_id`, `content_id`, `blog_post_id`, `space`,
 `space_key` (and `keys` on `confluence_space_list`) on the `confluence_*`
 tools. So do the
@@ -1432,8 +1436,8 @@ These tools accept `dry_run`, mirroring the CLI's `--dry-run`: `jira_create`,
 `jira_link_create`, `jira_link_parent`, `jira_link_remove`,
 `jira_link_remote_create`, `jira_link_remote_delete`, `jira_link_confluence`, `jira_delete`,
 `jira_comment` (add), `jira_comment_delete`, `jira_attachment_delete`,
-`jira_sprint_delete`, `jira_version_release`, `jira_version_merge`,
-`jira_version_delete`, `jira_component_delete`,
+`jira_sprint_delete`, `jira_sprint_close`, `jira_version_release`,
+`jira_version_merge`, `jira_version_delete`, `jira_component_delete`,
 `jira_filter_create`, `jira_filter_delete`, `jira_filter_share_remove`, `jira_label_remove`,
 `jira_worklog_delete`, `jira_watcher_remove`, `jira_vote_remove`, `jira_move`,
 `jira_bulk_transition`, `jira_bulk_edit`, `jira_bulk_delete`, `jira_bulk_watch`,
@@ -1462,6 +1466,9 @@ whose dry run returns a report of every match rather than a request. The
 `*_patch` tools return the change as a diff rather than the request (see
 [Section edits](#section-edits-_patch-tools)), and `confluence_push` returns the
 planned `counts` and per-page `pages` (with unified JFM diffs for updates).
+`jira_sprint_close` returns what it would do instead: the `board_id`, where the
+issues would go (`move_to`), `open_issues`, `completed_issues` and the
+sub-tasks moving or staying.
 
 A dry run does all local resolution and ADF validation (so malformed JFM or
 ADF still errors) but changes nothing, returning the request it would have sent
@@ -1659,8 +1666,8 @@ caller passes `confirm: true`, and each accepts [`dry_run: true`](#dry_run-true)
 which needs none:
 
 - Jira: `jira_delete`, `jira_comment_delete`, `jira_attachment_delete`,
-  `jira_sprint_delete`, `jira_version_merge`, `jira_version_delete`,
-  `jira_component_delete`,
+  `jira_sprint_delete`, `jira_sprint_close`, `jira_version_merge`,
+  `jira_version_delete`, `jira_component_delete`,
   `jira_filter_delete`, `jira_filter_share_remove`, `jira_watcher_remove`,
   `jira_vote_remove`, `jira_label_remove`, `jira_link_remove`,
   `jira_link_remote_delete`, `jira_worklog_delete`

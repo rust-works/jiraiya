@@ -76,6 +76,7 @@ pub mod jira_permissions;
 pub mod jira_picker;
 pub mod jira_property;
 pub mod jira_release_notes;
+pub mod jira_sprint;
 pub mod jira_time_in_status;
 pub mod jira_timesheet;
 pub mod jira_types;
