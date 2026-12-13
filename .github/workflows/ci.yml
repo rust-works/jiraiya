@@ -38,6 +38,7 @@ jobs:
   gate:
     name: Gate
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       code: ${{ steps.decide.outputs.code }}
     steps:
@@ -88,6 +89,7 @@ jobs:
     name: Test
     needs: gate
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     strategy:
       # A single flaky/failing leg must not cancel the others: one red leg would
       # otherwise hide whether the rest are healthy.
@@ -124,6 +126,7 @@ jobs:
     needs: gate
     if: needs.gate.outputs.code == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
     - uses: actions/checkout@v7
     - uses: dtolnay/rust-toolchain@stable
@@ -136,6 +139,7 @@ jobs:
     needs: gate
     if: needs.gate.outputs.code == 'true'
     runs-on: windows-latest
+    timeout-minutes: 60
     # Mirrors the release.yml win-msvc binary build so platform-portability
     # regressions are caught on every PR rather than only when a release tag is
     # pushed.
@@ -169,6 +173,7 @@ jobs:
     needs: gate
     if: needs.gate.outputs.code == 'true'
     runs-on: windows-latest
+    timeout-minutes: 60
     steps:
     - uses: actions/checkout@v7
     - uses: dtolnay/rust-toolchain@stable
@@ -180,6 +185,7 @@ jobs:
     name: Rustfmt
     needs: gate
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
     - uses: actions/checkout@v7
       if: needs.gate.outputs.code == 'true'
@@ -195,6 +201,7 @@ jobs:
     name: Clippy
     needs: gate
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       matrix:
         features:
@@ -222,6 +229,7 @@ jobs:
     name: Docs
     needs: gate
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     # Deny rustdoc warnings (broken or private intra-doc links, redundant link
     # targets) so new ones fail the job instead of accumulating.
     env:
@@ -245,6 +253,7 @@ jobs:
     # comment) and main pushes (baseline publish).
     if: needs.gate.outputs.code == 'true' && github.ref_type != 'tag'
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     permissions:
       contents: read
       pull-requests: write        # required to post the coverage comment
@@ -265,6 +274,7 @@ jobs:
     needs: gate
     if: needs.gate.outputs.code == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
     - uses: actions/checkout@v7
     # Pull a prebuilt cargo-audit binary instead of `cargo install` (which
@@ -281,6 +291,7 @@ jobs:
     needs: gate
     if: needs.gate.outputs.code == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
     - uses: actions/checkout@v7
     - uses: EmbarkStudios/cargo-deny-action@v2.1.5
@@ -290,6 +301,7 @@ jobs:
   secrets:
     name: Secret Scanning
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
     - uses: actions/checkout@v7
       with:
