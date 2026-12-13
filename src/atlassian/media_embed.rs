@@ -1136,7 +1136,7 @@ async fn upload_local_images<S: AttachmentStore>(
     for (index, local) in pending {
         let attachment = by_path
             .get(&local.path)
-            .ok_or_else(|| anyhow!("Uploaded image {} is missing", local.path.display()))?;
+            .ok_or_else(|| anyhow!("Uploaded image {} is missing", display_path(&local.path)))?;
         resolved.push((index, attachment.clone()));
     }
     Ok(resolved)
@@ -1319,7 +1319,7 @@ pub(crate) fn resolve_image_file(written: &str, dir: &ImageDir<'_>) -> Result<Im
         bail!("Image path {} is not a regular file", path.display());
     }
     let root = std::fs::canonicalize(dir.root)
-        .with_context(|| format!("Failed to resolve directory {}", dir.root.display()))?;
+        .with_context(|| format!("Failed to resolve directory {}", display_path(dir.root)))?;
     let canonical = std::fs::canonicalize(&path)
         .with_context(|| format!("Failed to resolve image file {}", path.display()))?;
     if !canonical.starts_with(&root) {
