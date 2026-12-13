@@ -20,6 +20,7 @@ use super::server_dc::next_cursor;
 use super::{check_labels_can_be_added, label_names, page_limit, ConfluenceApi, Gap};
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
+use crate::atlassian::attachment_refs::AttachmentRefs;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_links::{check_body, LinkWrite};
 use crate::atlassian::confluence_template::{
@@ -64,7 +65,8 @@ impl NewTemplate {
     /// # Errors
     ///
     /// Fails when `name` is empty, `space_key` is blank, any label cannot be
-    /// added to Confluence, or `body` cannot be
+    /// added to Confluence, `body` holds an `attachment:` image, or `body`
+    /// cannot be
     /// [prepared](TemplateBodyInput::prepared), which is done here so that
     /// a body built by hand is sent as one from [`TemplateBodyInput::parse`]
     /// is.
@@ -91,6 +93,7 @@ impl NewTemplate {
         };
         let labels = validate_template_labels(labels)?;
         let body = body.prepared()?;
+        body.attachment_refs().check(&AttachmentRefs::default())?;
         Ok(Self {
             name: name.to_string(),
             description: description.map(str::to_string),
@@ -588,10 +591,18 @@ impl ConfluenceApi {
         self.require_cloud("Updating a Confluence template", gap)?;
         input.validate()?;
         let (current, body) = if let Some(new_body) = &input.body {
-            (
-                self.get_template_metadata(id).await?,
-                new_body.clone().prepared()?,
-            )
+            let new_body = new_body.clone().prepared()?;
+            // An `attachment:` image the template holds may be written back.
+            let refs = new_body.attachment_refs();
+            if !refs.is_empty() {
+                let (_, held) = self.get_template(id, new_body.representation).await?;
+                let held = TemplateBodyInput {
+                    representation: new_body.representation,
+                    value: held,
+                };
+                refs.check(&held.attachment_refs())?;
+            }
+            (self.get_template_metadata(id).await?, new_body)
         } else {
             let (template, storage) = self.get_template(id, TemplateBody::Storage).await?;
             (template, TemplateBodyInput::storage(storage).prepared()?)
@@ -2000,5 +2011,69 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("Failed to delete Confluence template 77"));
+    }
+
+    /// Issue rust-works/jiraiya#915.
+    #[tokio::test]
+    async fn a_template_adds_no_attachment_image_but_keeps_the_one_held() {
+        const IMAGE: &str = "<ac:image><ri:url ri:value=\"attachment:a.png\" /></ac:image>";
+        let adf = crate::test_support::broken_image_body().to_string();
+        for (format, raw) in [
+            (TemplateFormat::Storage, IMAGE),
+            (TemplateFormat::Jfm, "![a](attachment:a.png)\n"),
+            (TemplateFormat::Adf, adf.as_str()),
+        ] {
+            let body = TemplateBodyInput::parse(format, raw).unwrap();
+            let err = NewTemplate::new("T", None, None, &[], body).unwrap_err();
+            assert!(format!("{err:#}").contains("`attachment:a.png`"), "{err:#}");
+        }
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/rest/api/template/77"))
+            .and(query_param("expand", "body.storage"))
+            .respond_with(ResponseTemplate::new(200).set_body_json({
+                let mut template = entry("77", None);
+                template["body"] = json!({"storage": {
+                    "value": IMAGE, "representation": "storage"
+                }});
+                template
+            }))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/rest/api/template/77"))
+            .and(query_param_is_missing("expand"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(entry("77", None)))
+            .mount(&server)
+            .await;
+        let update = |value: String| TemplateUpdateInput {
+            body: Some(TemplateBodyInput {
+                representation: TemplateBody::Storage,
+                value,
+            }),
+            ..TemplateUpdateInput::default()
+        };
+
+        let err = cloud(&server)
+            .plan_template_update("77", &update(format!("{IMAGE}{IMAGE}")))
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("`attachment:a.png`"), "{err:#}");
+        let plan = cloud(&server)
+            .plan_template_update("77", &update(format!("{IMAGE}<p>More</p>")))
+            .await
+            .unwrap();
+        assert!(plan.body.value.contains("attachment:a.png"));
+        // A change of metadata alone writes the body back as it is.
+        let renamed = TemplateUpdateInput {
+            name: Some("Renamed".to_string()),
+            ..TemplateUpdateInput::default()
+        };
+        let plan = cloud(&server)
+            .plan_template_update("77", &renamed)
+            .await
+            .unwrap();
+        assert!(plan.body.value.contains("attachment:a.png"));
     }
 }

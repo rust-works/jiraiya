@@ -185,10 +185,19 @@ pub(crate) enum ImageTarget<'a> {
     Other,
 }
 
+/// What follows [`ATTACHMENT_SCHEME`] in `target`, when it starts with it. A
+/// URL scheme ignores case.
+pub(crate) fn attachment_spec(target: &str) -> Option<&str> {
+    let (scheme, spec) = target.split_at_checked(ATTACHMENT_SCHEME.len())?;
+    scheme
+        .eq_ignore_ascii_case(ATTACHMENT_SCHEME)
+        .then_some(spec)
+}
+
 /// Classifies an image target.
 pub(crate) fn classify_target(target: &str) -> ImageTarget<'_> {
     let target = target.trim();
-    if let Some(spec) = target.strip_prefix(ATTACHMENT_SCHEME) {
+    if let Some(spec) = attachment_spec(target) {
         return ImageTarget::Attachment(spec.trim());
     }
     if target.is_empty() || target.starts_with('#') || has_url_scheme(target) {
@@ -2933,5 +2942,19 @@ mod tests {
         // With nothing uploaded before it, there is nothing to name.
         let err = format!("{:#}", store.upload(&files[1..]).await.unwrap_err());
         assert!(!err.contains("new.png"), "{err}");
+    }
+
+    #[test]
+    fn the_attachment_scheme_ignores_case() {
+        for target in ["attachment:a.png", "Attachment: a.png", "ATTACHMENT:a.png"] {
+            assert!(
+                matches!(classify_target(target), ImageTarget::Attachment("a.png")),
+                "{target}"
+            );
+        }
+        assert!(matches!(
+            classify_target("https://e.com/attachment:a"),
+            ImageTarget::Other
+        ));
     }
 }

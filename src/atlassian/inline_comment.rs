@@ -3663,4 +3663,51 @@ mod tests {
         );
         assert_eq!(name_some(&items[..2]), "1; 2");
     }
+
+    #[tokio::test]
+    async fn reanchor_writes_back_the_attachment_image_the_page_holds() {
+        // Issue rust-works/jiraiya#915.
+        let server = wiremock::MockServer::start().await;
+        let mut page = doc(vec![vec![
+            annotated("old", "aaa"),
+            AdfNode::text(" and 200ms here."),
+        ]]);
+        let broken: AdfDocument =
+            serde_json::from_value(crate::test_support::broken_image_body()).unwrap();
+        page.content.push(broken.content[0].clone());
+        mount_page(&server, "12345", &page).await;
+        mount_inline_comments(
+            &server,
+            "12345",
+            serde_json::json!({
+                "results": [
+                    {"id": "ic1", "version": {"authorId": "a", "createdAt": "t"},
+                     "properties": {"inlineMarkerRef": "aaa", "inlineOriginalSelection": "old"}}
+                ]
+            }),
+        )
+        .await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        reanchor_inline_comment(
+            &mock_api(&server),
+            ConfluenceContentType::Page,
+            "12345",
+            "ic1",
+            "200ms",
+            None,
+            OnEditorDraft::Refuse(None),
+            false,
+        )
+        .await
+        .unwrap();
+        let sent = crate::test_support::put_bodies(&server).await;
+        let body = sent[0]["body"]["value"].as_str().unwrap();
+        assert!(body.contains("attachment:a.png"), "{body}");
+    }
 }

@@ -3409,13 +3409,22 @@ is sent as
   `type`, `id` and `collection` are replaced.
 - Images in fenced code blocks and inline code are left alone.
 - Every other write (`create`, `patch`, `confluence push`, an interactive
-  `edit`, an ADF body, a raw field value, a template) embeds no `attachment:`
-  reference and refuses one before writing anything, naming it: sent as it is,
-  it would be a broken external image. So is a `jira clone` of an issue whose
-  description or rich-text field holds one. The exception is one the content
-  being written over holds already, left there by an earlier write: it may be
-  written back, as many times as it is held, so that an edit elsewhere in such
-  a page or issue still goes through and the image can be removed or replaced.
+  `edit`, an ADF body, a field value, a template body in any format) embeds no
+  `attachment:` reference and refuses one before writing anything, naming it:
+  sent as it is, it would be a broken external image. So is a `jira clone` of
+  an issue whose description or rich-text field holds one. The scheme is
+  matched without regard to case.
+- One such image that the content holds already, left there by an earlier
+  write, may be written back, as many times as it is held and no more, by: a
+  section edit (`patch`), an interactive `edit`, a `confluence push` of a page
+  already pushed, an ADF body (of a description, page, blog post or comment
+  being edited), a field value given to `jira write --set-field`, `jira_edit`
+  or `jira_write` `fields`, a template update, and an inline comment
+  re-anchor. So the rest of such content can still be edited, and the image
+  removed or replaced. A bulk edit, a transition's fields and anything that
+  creates content (a `create`, a new comment or reply, a page from a template,
+  a clone) refuse it all the same. A JFM body given to a `write` or comment
+  command has its references resolved as above, held or not.
 - With `upload_images` (MCP) or `--upload-images` (CLI), an image whose target
   is a local path, `![shot](img/shot.png)`, is uploaded as an attachment and
   embedded the same way. The path is relative to the directory of the body

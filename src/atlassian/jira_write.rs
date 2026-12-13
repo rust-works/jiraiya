@@ -24,13 +24,14 @@ use serde::Serialize;
 use crate::atlassian::account_id::{is_account_id, ACCOUNT_ID_FORMS};
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_compare::same_document;
+use crate::atlassian::attachment_refs::AttachmentRefs;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_write::same_site;
 use crate::atlassian::convert::{adf_to_markdown, markdown_to_adf};
 use crate::atlassian::custom_fields::{
     accepts_document_value, clears, extract_sprint_id, flow_collection, is_namesake,
     is_other_sites_id, list_items, local_section, mapping_text, name_or_id_text, number_from_text,
-    on_edit_screen, parse_cascading_input, parse_timetracking_mapping, resolve_custom_fields,
+    on_edit_screen, parse_cascading_input, parse_timetracking_mapping, resolve_custom_fields_over,
     resolve_section_field, site_fields, user_list_elements, user_without_account_id_warning,
     FieldClaims, FieldSource, OptionSelector, UserWithoutAccountId, TIMETRACKING_READ_ONLY_KEYS,
 };
@@ -477,6 +478,39 @@ fn is_rich_text_value(value: &serde_json::Value) -> bool {
     value.is_null() || is_adf_document(value)
 }
 
+/// Refuses `fields`, which a write of issue `key` is about to send, when one
+/// adds an `attachment:` image to what that field holds. The issue is read only
+/// when one holds such an image.
+///
+/// # Errors
+///
+/// Fails when a field adds one, or the issue cannot be read.
+pub(crate) async fn check_field_refs(
+    client: &AtlassianClient,
+    key: &str,
+    fields: &BTreeMap<String, serde_json::Value>,
+) -> Result<()> {
+    let mut read = None;
+    for (id, value) in fields {
+        let refs = AttachmentRefs::of_value(value);
+        if refs.is_empty() {
+            continue;
+        }
+        let issue = match &mut read {
+            Some(issue) => issue,
+            none => none.insert(
+                client
+                    .get_issue_with_fields(key, FieldSelection::All)
+                    .await?,
+            ),
+        };
+        let held = current_values(issue, id);
+        refs.check(&AttachmentRefs::of_stored(held.first()))
+            .with_context(|| format!("The field `{id}` cannot be sent"))?;
+    }
+    Ok(())
+}
+
 /// Compares `document` with `current`, the issue as it stands, and returns the
 /// fields to send.
 ///
@@ -533,6 +567,8 @@ pub async fn plan_document_fields(
         let from = preview_current(current, id);
         plan.set(id, id, value.clone(), from, preview_json(value));
     }
+
+    check_field_refs(client, key, &plan.fields).await?;
 
     Ok(plan)
 }
@@ -1301,7 +1337,7 @@ async fn plan_custom_fields(
         let (id, payload) = {
             let one = BTreeMap::from([(name.clone(), value.clone())]);
             let (resolved, warned) =
-                warnings::observe(|| resolve_custom_fields(&one, &[], editmeta));
+                warnings::observe(|| resolve_custom_fields_over(&one, &[], editmeta));
             // An archived version the issue holds can be named too, though
             // the screen leaves it out.
             let mut wider = None;
@@ -1310,7 +1346,7 @@ async fn plan_custom_fields(
                     .first()
                     .and_then(|id| offering_held(editmeta, id, &current_values(current, id)));
                 match &wider {
-                    Some(wider) => resolve_custom_fields(&one, &[], wider),
+                    Some(wider) => resolve_custom_fields_over(&one, &[], wider),
                     None => Err(refused),
                 }
             });
@@ -1381,7 +1417,7 @@ async fn plan_custom_fields(
         }
         let one = std::slice::from_ref(section);
         let (resolved, warned) =
-            warnings::observe(|| resolve_custom_fields(&BTreeMap::new(), one, editmeta));
+            warnings::observe(|| resolve_custom_fields_over(&BTreeMap::new(), one, editmeta));
         let (id, payload) = single(resolved.map_err(on_edit_screen)?, &section.name)?;
         if id == "description" {
             bail!(
@@ -6233,5 +6269,56 @@ mod tests {
                 ("customfield_10020".to_string(), serde_json::Value::Null),
             ])
         );
+    }
+
+    #[tokio::test]
+    async fn a_changed_field_keeps_the_attachment_image_it_holds_and_adds_none() {
+        // Issue rust-works/jiraiya#915.
+        const IMAGE: &str = "![a](attachment:a.png)";
+        let server = MockServer::start().await;
+        mount_editmeta(&server).await;
+        let held = serde_json::to_value(markdown_to_adf(IMAGE).unwrap()).unwrap();
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "key": "PROJ-1",
+                "fields": {"summary": "Old summary", "customfield_3": held},
+                "names": {"customfield_3": "Notes"},
+                "schema": {"customfield_3": {"type": "string"}}
+            })))
+            .mount(&server)
+            .await;
+        let kept = format!("{IMAGE}\n\nNew text.");
+        let added = format!("{IMAGE}\n\n{IMAGE}");
+        for (markdown, sent) in [(&kept, true), (&added, false)] {
+            for (frontmatter, sections) in [
+                (String::new(), notes_section(markdown)),
+                (notes_entry(&serde_json::json!(markdown)), String::new()),
+            ] {
+                let doc = document(
+                    &format!("summary: Old summary\n{frontmatter}"),
+                    &format!("Body\n{sections}"),
+                );
+                let planned = plan_document_fields(
+                    &client(&server.uri()),
+                    "PROJ-1",
+                    &on_site(&doc, &server),
+                    &issue_with_notes(Some(held.clone())),
+                    &BTreeMap::new(),
+                    &mut None,
+                )
+                .await;
+                match planned {
+                    Ok(plan) => {
+                        assert!(sent, "{:?}", plan.fields);
+                        assert!(plan.fields.contains_key("customfield_3"));
+                    }
+                    Err(err) => {
+                        assert!(!sent, "{err:#}");
+                        assert!(format!("{err:#}").contains("`attachment:a.png`"), "{err:#}");
+                    }
+                }
+            }
+        }
     }
 }

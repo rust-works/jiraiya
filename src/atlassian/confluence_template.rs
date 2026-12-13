@@ -34,6 +34,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::atlassian::adf::{AdfDocument, AdfNode};
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
+use crate::atlassian::attachment_refs::AttachmentRefs;
 use crate::atlassian::convert::{adf_to_markdown, markdown_to_adf};
 use crate::atlassian::document::strip_bom;
 use crate::atlassian::warnings;
@@ -164,7 +165,10 @@ impl TemplateBodyInput {
                 let source = strip_bom(raw);
                 let doc = markdown_to_adf(source)
                     .context("Failed to convert the template's JFM body to ADF")?;
-                let adf = ValidatedAdfDocument::try_new_with_source(doc, Some(source))
+                // `attachment:` references are checked where the template is
+                // created or updated.
+                let refs = AttachmentRefs::of_doc(&doc);
+                let adf = ValidatedAdfDocument::try_new_over(doc, Some(source), &refs)
                     .context("Failed to convert the template's JFM body to ADF")?;
                 let value =
                     serde_json::to_string(&*adf).context("Failed to serialize the template ADF")?;
@@ -176,7 +180,8 @@ impl TemplateBodyInput {
             TemplateFormat::Adf => {
                 let doc = AdfDocument::from_json_str(raw)
                     .context("Failed to parse the template's ADF body")?;
-                let adf = ValidatedAdfDocument::try_new(doc)
+                let refs = AttachmentRefs::of_doc(&doc);
+                let adf = ValidatedAdfDocument::try_new_over(doc, None, &refs)
                     .context("The template's body is not valid ADF")?;
                 let value =
                     serde_json::to_string(&*adf).context("Failed to serialize the template ADF")?;
@@ -188,6 +193,15 @@ impl TemplateBodyInput {
             TemplateFormat::Storage => Self::storage(raw.to_string()),
         };
         body.prepared()
+    }
+
+    /// The `attachment:` images the body holds, which the template is sent
+    /// with only where it holds them already.
+    pub(crate) fn attachment_refs(&self) -> AttachmentRefs {
+        match self.representation {
+            TemplateBody::Storage => AttachmentRefs::of_storage(&self.value),
+            TemplateBody::Adf => AttachmentRefs::of_json(&self.value),
+        }
     }
 
     /// Wraps Confluence storage XHTML as it is, used when preserving an

@@ -54,7 +54,8 @@ use crate::atlassian::jira_types::{
     JiraVisibility, JiraVisibilityChange, JiraVisibilityType,
 };
 use crate::atlassian::jira_write::{
-    compare_description_field, plan_document_fields, DescriptionEffect, FieldPlan, JiraDocument,
+    check_field_refs, compare_description_field, plan_document_fields, DescriptionEffect,
+    FieldPlan, JiraDocument,
 };
 use crate::atlassian::media_embed::{embed_body, has_embeddable_images, JiraAttachmentStore};
 use crate::atlassian::section_view::{section_document, section_document_for, JiraSectionTarget};
@@ -1438,6 +1439,7 @@ async fn run_jira_edit(
     if resolved.is_empty() {
         return report(Vec::new(), unchanged_fields);
     }
+    check_field_refs(client, key, &resolved).await?;
 
     if dry_run {
         check_new_parent(client, key, &resolved).await?;
@@ -1547,40 +1549,6 @@ async fn description_over(
         Some(markdown),
         &stored,
     )?)
-}
-
-/// Refuses `fields`, which are passed through as given, when one adds an
-/// `attachment:` media URL to what that field of issue `key` holds. The issue
-/// is read only when one holds a URL.
-async fn check_field_refs(
-    client: &AtlassianClient,
-    key: &str,
-    fields: &std::collections::BTreeMap<String, serde_json::Value>,
-) -> Result<()> {
-    let mut read = None;
-    for (id, value) in fields {
-        let refs = AttachmentRefs::of_value(value);
-        if refs.is_empty() {
-            continue;
-        }
-        let issue = match &mut read {
-            Some(issue) => issue,
-            none => none.insert(
-                client
-                    .get_issue_with_fields(key, FieldSelection::All)
-                    .await?,
-            ),
-        };
-        let stored = if id == "description" {
-            issue.description_adf.as_ref()
-        } else {
-            let field = issue.custom_fields.iter().find(|field| field.id == *id);
-            field.map(|field| &field.value)
-        };
-        refs.check(&AttachmentRefs::of_stored(stored))
-            .with_context(|| format!("The field `{id}` cannot be sent"))?;
-    }
-    Ok(())
 }
 
 /// Updates a JIRA issue. Any combination of description (`content`),
@@ -13613,15 +13581,32 @@ mod tests {
 
     // ── an `attachment:` image nothing embeds (rust-works/jiraiya#915) ──
 
-    #[tokio::test]
-    async fn run_jira_write_adds_no_attachment_image_but_keeps_the_one_held() {
+    /// An issue whose description and Environment hold an `attachment:` image,
+    /// with an edit screen that has both, and the JFM a read gives for them.
+    async fn mount_broken_issue() -> (MockServer, serde_json::Value, String) {
         let server = MockServer::start().await;
         let stored = crate::test_support::broken_image_body();
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/editmeta"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"fields": {
+                    "summary": {"name": "Summary",
+                        "schema": {"type": "string", "system": "summary"}},
+                    "description": {"name": "Description",
+                        "schema": {"type": "string", "system": "description"}},
+                    "environment": {"name": "Environment",
+                        "schema": {"type": "string", "system": "environment"}}
+                }})),
+            )
+            .mount(&server)
+            .await;
         Mock::given(method("GET"))
             .and(path("/rest/api/3/issue/PROJ-1"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "key": "PROJ-1",
-                "fields": {"summary": "T", "description": stored, "customfield_2": stored}
+                "fields": {"summary": "T", "description": stored, "environment": stored},
+                "names": {"environment": "Environment"},
+                "schema": {"environment": {"type": "string", "system": "environment"}}
             })))
             .mount(&server)
             .await;
@@ -13630,65 +13615,120 @@ mod tests {
             .respond_with(ResponseTemplate::new(204))
             .mount(&server)
             .await;
-        let uri = server.uri();
-        let write =
-            |content: Option<String>, format: ReadFormat, fields: Option<serde_json::Value>| {
-                let client = mock_client(&uri);
-                async move {
-                    let fields = fields.map(|fields| serde_json::from_value(fields).unwrap());
-                    run_jira_write(
-                        &client,
-                        &mock_cache(),
-                        "PROJ-1",
-                        content.as_deref(),
-                        format,
-                        None,
-                        None,
-                        fields.as_ref(),
-                        false,
-                    )
-                    .await
-                }
-            };
-        let added = "![a](attachment:a.png)\n\n![b](attachment:b.png)\n";
+        let document: AdfDocument = serde_json::from_value(stored.clone()).unwrap();
+        let jfm = adf_to_markdown(&document).unwrap();
+        assert!(jfm.contains("![a](attachment:a.png)"), "{jfm}");
+        (server, stored, jfm)
+    }
+
+    /// The `fields` of each PUT the server got.
+    async fn sent_fields(server: &MockServer) -> Vec<serde_json::Value> {
+        crate::test_support::put_bodies(server)
+            .await
+            .into_iter()
+            .map(|mut body| body["fields"].take())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn run_jira_edit_keeps_the_attachment_image_a_field_holds_and_adds_none() {
+        let (server, stored, jfm) = mount_broken_issue().await;
+        let client = mock_client(&server.uri());
+        let edit = |fields: serde_json::Value| {
+            let client = &client;
+            async move {
+                let fields = serde_json::from_value(fields).unwrap();
+                run_jira_edit(client, &mock_cache(), "PROJ-1", &fields, false).await
+            }
+        };
+        // A description as the issue holds it is left out, as before.
+        for description in [stored.clone(), serde_json::json!(jfm)] {
+            edit(serde_json::json!({"description": description, "summary": "S"}))
+                .await
+                .unwrap();
+        }
+        // A changed field that holds the image once is sent.
+        let changed = jfm.replace("Call it.", "Call it again.");
+        assert_ne!(changed, jfm);
+        edit(serde_json::json!({"environment": changed}))
+            .await
+            .unwrap();
+        let sent = sent_fields(&server).await;
+        assert_eq!(sent.len(), 3);
+        assert_eq!(sent[0], serde_json::json!({"summary": "S"}));
+        assert_eq!(sent[1], serde_json::json!({"summary": "S"}));
+        assert!(sent[2]["environment"]
+            .to_string()
+            .contains("attachment:a.png"));
+
+        for field in ["description", "environment"] {
+            let twice = format!("{jfm}\n\n![a](attachment:a.png)\n");
+            let err = edit(serde_json::json!({ field: twice })).await.unwrap_err();
+            assert!(format!("{err:#}").contains("`attachment:a.png`"), "{err:#}");
+        }
+        assert_eq!(sent_fields(&server).await.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn run_jira_write_keeps_the_attachment_image_the_issue_holds_and_adds_none() {
+        let (server, stored, jfm) = mount_broken_issue().await;
+        let client = mock_client(&server.uri());
+        // What the tool passes on: an ADF body, and `fields`. A JFM body has
+        // its references resolved before it gets here.
+        let write = |content: Option<String>, fields: Option<serde_json::Value>| {
+            let client = &client;
+            async move {
+                let fields = fields.map(|fields| serde_json::from_value(fields).unwrap());
+                run_jira_write(
+                    client,
+                    &mock_cache(),
+                    "PROJ-1",
+                    content.as_deref(),
+                    ReadFormat::Adf,
+                    None,
+                    None,
+                    fields.as_ref(),
+                    false,
+                )
+                .await
+            }
+        };
         let mut twice = stored.clone();
         let image = twice["content"][0].clone();
         twice["content"].as_array_mut().unwrap().push(image);
+        let added = format!("{jfm}\n\n![a](attachment:a.png)\n");
 
-        for (content, format, fields) in [
-            (Some(added.to_string()), ReadFormat::Jfm, None),
-            (Some(twice.to_string()), ReadFormat::Adf, None),
-            (
-                None,
-                ReadFormat::Jfm,
-                Some(serde_json::json!({"customfield_2": twice})),
-            ),
+        for (content, fields) in [
+            (Some(twice.to_string()), None),
+            (None, Some(serde_json::json!({"description": added}))),
+            (None, Some(serde_json::json!({"environment": twice}))),
         ] {
-            let err = write(content, format, fields).await.unwrap_err();
-            assert!(format!("{err:#}").contains("`attachment:"), "{err:#}");
+            let err = write(content, fields).await.unwrap_err();
+            assert!(format!("{err:#}").contains("`attachment:a.png`"), "{err:#}");
         }
-        assert!(crate::test_support::put_bodies(&server).await.is_empty());
+        assert!(sent_fields(&server).await.is_empty());
 
         let mut changed = stored.clone();
         changed["content"][2]["content"][0]["text"] = serde_json::json!("Changed.");
-        write(Some(changed.to_string()), ReadFormat::Adf, None)
-            .await
-            .unwrap();
+        write(Some(changed.to_string()), None).await.unwrap();
         write(
-            Some("![a](attachment:a.png)\n".to_string()),
-            ReadFormat::Jfm,
             None,
+            Some(serde_json::json!({"description": jfm, "summary": "S"})),
         )
         .await
         .unwrap();
         write(
             None,
-            ReadFormat::Jfm,
-            Some(serde_json::json!({"customfield_2": changed})),
+            Some(serde_json::json!({"environment": jfm.replace("Call it.", "Call it again.")})),
         )
         .await
         .unwrap();
-        assert_eq!(crate::test_support::put_bodies(&server).await.len(), 3);
+        let sent = sent_fields(&server).await;
+        assert_eq!(sent.len(), 3);
+        assert_eq!(sent[1], serde_json::json!({"summary": "S"}));
+        assert!(sent[2]["environment"]
+            .to_string()
+            .contains("Call it again."));
     }
 
     #[tokio::test]
