@@ -5078,6 +5078,12 @@ Both hand-authored folders and `confluence download` directories work:
   hard link inside `DIR` to a file outside it, a file system mounted inside
   `DIR`, or a directory moved into the place of another, is not told apart from
   the other files there.
+- The `.md` files and `manifest.json` are read the same way, from where `push`
+  found them: one that a link stands in the way of by the time it is read ends
+  the push before anything is sent. `push` also does not write `manifest.json`
+  once `DIR` has become a link to somewhere else, or lies below one; what it
+  wrote on Confluence is then not recorded. A link put there in the instant
+  between that check and the write is still followed.
 - `manifest.json` in `DIR` records each page's ID, path (`/`-separated),
   `parent_id`, `space_key`, `version` and attachment SHA-256 digests, preserving
   any `root` entry written by `confluence download`. Re-pushing an unchanged
