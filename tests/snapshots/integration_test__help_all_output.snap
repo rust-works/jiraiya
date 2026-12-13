@@ -3033,13 +3033,18 @@ Manages JIRA agile boards
 Usage: board <COMMAND>
 
 Commands:
-  list     Lists agile boards (mirrors the `jira_board_list` MCP tool)
-  issues   Lists issues on a board (mirrors the `jira_board_issues` MCP tool)
-  backlog  Lists a board's backlog in rank order (mirrors the `jira_board_backlog` MCP tool)
-  config   Shows a board's columns, filter, estimation and rank field (mirrors the `jira_board_config` MCP tool)
-  epics    Lists the epics on a board (mirrors the `jira_board_epics` MCP tool)
-  add      Moves issues from a board's backlog onto the board (mirrors the `jira_board_add` MCP tool)
-  help     Print this message or the help of the given subcommand(s)
+  list           Lists agile boards (mirrors the `jira_board_list` MCP tool)
+  issues         Lists issues on a board (mirrors the `jira_board_issues` MCP tool)
+  backlog        Lists a board's backlog in rank order (mirrors the `jira_board_backlog` MCP tool)
+  config         Shows a board's columns, filter, estimation and rank field (mirrors the `jira_board_config` MCP tool)
+  epics          Lists the epics on a board (mirrors the `jira_board_epics` MCP tool)
+  add            Moves issues from a board's backlog onto the board (mirrors the `jira_board_add` MCP tool)
+  create         Creates a board over a saved filter (mirrors the `jira_board_create` MCP tool)
+  delete         Deletes a board, which cannot be undone (mirrors the `jira_board_delete` MCP tool)
+  quick-filters  Lists a board's quick filters (mirrors the `jira_board_quick_filters` MCP tool)
+  versions       Lists the versions of a board's projects (mirrors the `jira_board_versions` MCP tool)
+  projects       Lists a board's projects (mirrors the `jira_board_projects` MCP tool)
+  help           Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help  Print help
@@ -3094,6 +3099,40 @@ Options:
 
 ================================================================================
 
+jiraiya jira board create - Creates a board over a saved filter (mirrors the `jira_board_create` MCP tool)
+
+Creates a board over a saved filter (mirrors the `jira_board_create` MCP tool)
+
+Usage: create [OPTIONS] --name <NAME> --type <TYPE> --filter-id <FILTER_ID>
+
+Options:
+      --name <NAME>            Board name, at most 255 characters
+      --type <TYPE>            Board type [possible values: scrum, kanban]
+      --filter-id <FILTER_ID>  ID of the saved filter whose issues the board shows (from `filter list` or `filter create`). Also takes the filter's URL
+      --project <PROJECT>      Puts the board in this project, by key (in Jira's case) or ID. Without this or `--user` the board has no location. Also takes the project's URL
+      --user                   Puts the board among your own boards instead of in a project
+      --dry-run                Prints the board that would be created without creating it. Reads Jira to check the name, the filter and the project, and says what could not be checked
+  -o, --output <OUTPUT>        Output format for the created board [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help                   Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira board delete - Deletes a board, which cannot be undone (mirrors the `jira_board_delete` MCP tool)
+
+Deletes a board, which cannot be undone (mirrors the `jira_board_delete` MCP tool)
+
+Usage: delete [OPTIONS] --board-id <BOARD_ID>
+
+Options:
+      --board-id <BOARD_ID>  Board ID. Also takes the board's URL
+      --force                Skips the confirmation prompt
+      --dry-run              Prints what would be deleted and kept without deleting. Reads the board, and a scrum board's sprints
+  -h, --help                 Print help (see more with '--help')
+
+
+================================================================================
+
 jiraiya jira board epics - Lists the epics on a board (mirrors the `jira_board_epics` MCP tool)
 
 Lists the epics on a board (mirrors the `jira_board_epics` MCP tool)
@@ -3140,6 +3179,52 @@ Options:
       --limit <LIMIT>      Maximum number of results, 0 for unlimited (default: 50) [default: 50]
   -o, --output <OUTPUT>    Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help               Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira board projects - Lists a board's projects (mirrors the `jira_board_projects` MCP tool)
+
+Lists a board's projects (mirrors the `jira_board_projects` MCP tool)
+
+Usage: projects [OPTIONS] --board-id <BOARD_ID>
+
+Options:
+      --board-id <BOARD_ID>  Board ID. Also takes the board's URL
+      --limit <LIMIT>        Maximum number of results, 0 for unlimited (default: 50) [default: 50]
+  -o, --output <OUTPUT>      Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help                 Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira board quick-filters - Lists a board's quick filters (mirrors the `jira_board_quick_filters` MCP tool)
+
+Lists a board's quick filters (mirrors the `jira_board_quick_filters` MCP tool)
+
+Usage: quick-filters [OPTIONS] --board-id <BOARD_ID>
+
+Options:
+      --board-id <BOARD_ID>  Board ID. Also takes the board's URL
+      --limit <LIMIT>        Maximum number of results, 0 for unlimited (default: 50) [default: 50]
+  -o, --output <OUTPUT>      Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help                 Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira board versions - Lists the versions of a board's projects (mirrors the `jira_board_versions` MCP tool)
+
+Lists the versions of a board's projects (mirrors the `jira_board_versions` MCP tool)
+
+Usage: versions [OPTIONS] --board-id <BOARD_ID>
+
+Options:
+      --board-id <BOARD_ID>  Board ID. Also takes the board's URL
+      --released <BOOL>      List only the versions that are released (`true`) or unreleased (`false`); omit for all [possible values: true, false]
+      --limit <LIMIT>        Maximum number of results, 0 for unlimited (default: 50) [default: 50]
+  -o, --output <OUTPUT>      Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help                 Print help (see more with '--help')
 
 
 ================================================================================

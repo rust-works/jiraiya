@@ -24,6 +24,7 @@ pub mod confluence_tools;
 pub mod content_input;
 pub mod dry_run;
 pub mod error;
+pub mod jira_board_tools;
 pub mod jira_bulk_tools;
 pub mod jira_clone_tools;
 pub mod jira_core_tools;

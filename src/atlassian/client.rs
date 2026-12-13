@@ -229,7 +229,7 @@ pub struct AuthIdentity {
 
 /// Internal page size for auto-pagination. Individual API calls request
 /// this many items per page; the `limit` parameter controls the total.
-const PAGE_SIZE: u32 = 100;
+pub(crate) const PAGE_SIZE: u32 = 100;
 
 /// The most pages an offset-paged listing follows, so that a server that
 /// ignores `startAt` cannot keep one going for ever.
@@ -327,7 +327,11 @@ fn listed_project(p: JiraProjectEntry) -> JiraProject {
 /// or `returned` when Jira sent none. A listing read to its last page
 /// returned everything there is, so its `total` is `returned` even if Jira
 /// counted more (items it then left out of the pages).
-fn listing_count(returned: usize, reached_limit: bool, reported: Option<u32>) -> (u32, bool) {
+pub(crate) fn listing_count(
+    returned: usize,
+    reached_limit: bool,
+    reported: Option<u32>,
+) -> (u32, bool) {
     let returned = u32::try_from(returned).unwrap_or(u32::MAX);
     if !reached_limit {
         return (returned, false);

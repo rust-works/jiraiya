@@ -152,12 +152,18 @@ jira-platform	GET	/rest/dev-status/1.0/issue/summary	read:jira-work	assumed: not
 jira-software	POST	/rest/agile/1.0/backlog/issue	write:board-scope:jira-software	spec
 jira-software	POST	/rest/agile/1.0/backlog/{boardId}/issue	write:board-scope:jira-software	spec
 jira-software	GET	/rest/agile/1.0/board	read:board-scope:jira-software read:project:jira	spec
+jira-software	POST	/rest/agile/1.0/board	write:board-scope:jira-software	spec
+jira-software	DELETE	/rest/agile/1.0/board/{boardId}	write:board-scope:jira-software	spec
+jira-software	GET	/rest/agile/1.0/board/{boardId}	read:board-scope:jira-software read:issue-details:jira	spec
 jira-software	GET	/rest/agile/1.0/board/{boardId}/backlog	read:board-scope:jira-software read:issue-details:jira	spec
 jira-software	GET	/rest/agile/1.0/board/{boardId}/configuration	read:board-scope.admin:jira-software read:project:jira	spec
 jira-software	GET	/rest/agile/1.0/board/{boardId}/epic	read:epic:jira-software	spec
 jira-software	GET	/rest/agile/1.0/board/{boardId}/issue	read:board-scope:jira-software read:issue-details:jira	spec
 jira-software	POST	/rest/agile/1.0/board/{boardId}/issue	write:board-scope:jira-software	spec
+jira-software	GET	/rest/agile/1.0/board/{boardId}/project	read:board-scope.admin:jira-software read:project:jira	spec
+jira-software	GET	/rest/agile/1.0/board/{boardId}/quickfilter	read:board-scope.admin:jira-software read:jql:jira	spec
 jira-software	GET	/rest/agile/1.0/board/{boardId}/sprint	read:sprint:jira-software	spec
+jira-software	GET	/rest/agile/1.0/board/{boardId}/version	read:board-scope:jira-software	spec
 jira-software	PUT	/rest/agile/1.0/issue/rank	write:issue:jira-software	spec
 jira-software	POST	/rest/agile/1.0/sprint	write:sprint:jira-software	spec
 jira-software	GET	/rest/agile/1.0/sprint/{sprintId}	read:sprint:jira-software	spec

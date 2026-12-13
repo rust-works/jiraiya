@@ -53,6 +53,7 @@ impl JiraiyaServer {
     pub fn new() -> Self {
         let mut tool_router = Self::jira_tool_router()
             + Self::jira_core_tool_router()
+            + Self::jira_board_tool_router()
             + Self::jira_bulk_tool_router()
             + Self::jira_clone_tool_router()
             + Self::jira_dashboard_tool_router()
@@ -1264,6 +1265,11 @@ mod tests {
             "jira_board_config",
             "jira_board_epics",
             "jira_board_add",
+            "jira_board_create",
+            "jira_board_delete",
+            "jira_board_quick_filters",
+            "jira_board_versions",
+            "jira_board_projects",
             "jira_backlog_add",
             "jira_issue_rank",
             "jira_sprint_read",

@@ -321,7 +321,7 @@ Every tool is in at least one toolset.
 | `jira-jql`                | 4     | Check JQL queries and look up their fields, functions and values                                                       |
 | `jira-properties`         | 4     | Entity properties on issues, projects, comments and users                                                              |
 | `jira-users`              | 5     | Find Jira users, groups and who can be assigned                                                                        |
-| `jira-agile`              | 18    | Boards, epics, sprints, the backlog and ranking                                                                        |
+| `jira-agile`              | 23    | Boards, epics, sprints, the backlog and ranking                                                                        |
 | `jira-links`              | 9     | Issue links, remote links and parents                                                                                  |
 | `jira-attachments`        | 5     | Issue attachments                                                                                                      |
 | `jira-worklogs`           | 5     | Work logged on issues                                                                                                  |
@@ -397,7 +397,7 @@ the query with Jira's JQL parser first, so a query that names an unknown field,
 project or value is an error with Jira's message (`Jira rejected the JQL query:
 ...`), not an empty result. See [Searching](user-guide.md#searching).
 
-### Jira: everything else (119 tools)
+### Jira: everything else (124 tools)
 
 | Family      | Tools                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 |-------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -411,7 +411,7 @@ project or value is an error with Jira's message (`Jira rejected the JQL query:
 | Screens     | `jira_screen_list` (`query`, `scope`, `limit`; Administer Jira; Cloud only), `jira_screen_get` (`screen_id`, optional `project` and `tab`; tabs and ordered fields; Cloud only)                                                                                                                                                                                                                                                                                                     |
 | JQL         | `jira_jql_check` (`valid`, `errors`, `warnings`), `jira_jql_fields` (`search`; `total`, `has_more`), `jira_jql_functions`, `jira_jql_suggest`. See [Writing JQL](user-guide.md#writing-jql)                                                                                                                                                                                                                                                                                         |
 | Properties  | `jira_property_list`, `jira_property_get`, `jira_property_set` (`dry_run`), `jira_property_delete` (`confirm`, `dry_run`) on `issue`, `project`, `comment` and `user` (`me` on Cloud). See [Entity properties](user-guide.md#entity-properties)                                                                                                                                                                                                                                     |
-| Boards      | `jira_board_list` (`total`, `has_more`), `jira_board_issues` (`fields` adds issue fields), `jira_board_backlog` (rank order), `jira_board_config` (columns, filter, estimation, rank field), `jira_board_epics`, `jira_board_add` (backlog to board)                                                                                                                                                                                                                                |
+| Boards      | `jira_board_list` (`total`, `has_more`), `jira_board_issues` (`fields` adds issue fields), `jira_board_backlog` (rank order), `jira_board_config` (columns, filter, estimation, rank field), `jira_board_epics`, `jira_board_add` (backlog to board), `jira_board_create`, `jira_board_delete`, `jira_board_quick_filters`, `jira_board_versions`, `jira_board_projects`                                                                                                            |
 | Epics       | `jira_epic_progress` (children, status-category and story-point progress, optional `include_subtasks`, and cross-project issue-link dependencies; select by `keys`, `project`, or `board_id` with optional `done`; Jira Cloud only)                                                                                                                                                                                                                                                 |
 | Sprints     | `jira_sprint_list` (`total`, `has_more`), `jira_sprint_read`, `jira_sprint_issues` (`fields` as for boards; both take `sprint_id`, or `board_id` and `position`), `jira_sprint_add`, `jira_sprint_create`, `jira_sprint_update`, `jira_sprint_delete`, `jira_sprint_close`, `jira_sprint_swap`                                                                                                                                                                                      |
 | Backlog     | `jira_backlog_add` (out of sprints, or to a board's backlog), `jira_issue_rank` (before or after an issue)                                                                                                                                                                                                                                                                                                                                                                          |
@@ -448,6 +448,12 @@ naming them from Jira's status list; `category` is Jira's status category key
 hold, or every status if the list cannot be read, has its `id` alone. `jira_board_epics` lists a board's epics with `done` on each, and takes
 `done: true` or `false` to keep only those; a team-managed project's epics have
 no `name`, so their title is the `summary`.
+
+`jira_board_create` takes a `name`, a `board_type` (`scrum` or `kanban`), the
+`filter_id` whose issues it shows, and `project` or `user: true` as its
+location, as [`jiraiya jira board create`](user-guide.md#creating-and-deleting-boards)
+does. It is not safe to repeat. `jira_board_delete` keeps the board's filter,
+issues and sprints; its `dry_run` names the sprints that will be left.
 
 `jira_epic_progress` reads epic children, status-category issue counts and story
 points (auto-detected unless `points_field` is set), optional sub-tasks
@@ -1441,6 +1447,7 @@ These tools accept `dry_run`, mirroring the CLI's `--dry-run`: `jira_create`,
 `jira_link_create`, `jira_link_parent`, `jira_link_remove`,
 `jira_link_remote_create`, `jira_link_remote_delete`, `jira_link_confluence`, `jira_delete`,
 `jira_comment` (add), `jira_comment_delete`, `jira_attachment_delete`,
+`jira_board_create`, `jira_board_delete`,
 `jira_sprint_delete`, `jira_sprint_close`, `jira_version_release`,
 `jira_version_merge`, `jira_version_delete`, `jira_component_delete`,
 `jira_project_create`, `jira_project_update`, `jira_project_delete`,
@@ -1516,8 +1523,8 @@ the dry run fails with `Deleting page 12345 would be refused` and the reason.
 
 The dry runs of the other deletes and removals read their target too. Those of
 `jira_delete`, `jira_comment_delete`, `jira_attachment_delete`,
-`jira_sprint_delete`, `jira_version_merge`, `jira_version_delete`,
-`jira_component_delete`, `jira_filter_delete`, `jira_filter_share_remove`,
+`jira_board_delete`, `jira_sprint_delete`, `jira_version_merge`,
+`jira_version_delete`, `jira_component_delete`, `jira_filter_delete`, `jira_filter_share_remove`,
 `jira_worklog_delete` and `confluence_comment_delete` return the request with
 an `outcome` that names the target, and fail when it does not exist:
 
@@ -1612,6 +1619,8 @@ where that call would fail before writing. These read from the site:
 | `jira_delete`                   | the issue and its sub-tasks                                                                                                                                                                                       |
 | `jira_comment_delete`           | the comment                                                                                                                                                                                                       |
 | `jira_attachment_delete`        | the attachment                                                                                                                                                                                                    |
+| `jira_board_create`             | the filter, the project and the boards of that name                                                                                                                                                               |
+| `jira_board_delete`             | the board, and a scrum board's sprints                                                                                                                                                                            |
 | `jira_sprint_delete`            | the sprint                                                                                                                                                                                                        |
 | `jira_sprint_close`             | the sprint, the board's columns and the sprint's issues; the future sprints, or the `move_to` sprint; with `board_id`, that board's active sprints                                                                |
 | `jira_version_release`          | the version, any `move_unfixed_issues_to` target, and the unresolved issue count                                                                                                                                  |
@@ -1690,8 +1699,9 @@ caller passes `confirm: true`, and each accepts [`dry_run: true`](#dry_run-true)
 which needs none:
 
 - Jira: `jira_delete`, `jira_comment_delete`, `jira_attachment_delete`,
-  `jira_sprint_delete`, `jira_sprint_close`, `jira_version_merge`,
-  `jira_version_delete`, `jira_component_delete`, `jira_project_delete`,
+  `jira_board_delete`, `jira_sprint_delete`, `jira_sprint_close`,
+  `jira_version_merge`, `jira_version_delete`, `jira_component_delete`,
+  `jira_project_delete`,
   `jira_filter_delete`, `jira_filter_share_remove`, `jira_watcher_remove`,
   `jira_vote_remove`, `jira_label_remove`, `jira_link_remove`,
   `jira_link_remote_delete`, `jira_worklog_delete`

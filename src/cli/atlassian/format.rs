@@ -52,6 +52,9 @@ use crate::atlassian::confluence_types::{
     ConfluenceSearchResults, ConfluenceUserGetResults, ConfluenceUserSearchResults,
     ConfluenceWatcherList,
 };
+use crate::atlassian::jira_board::{
+    AgileBoardSummary, AgileBoardVersionList, AgileQuickFilterList,
+};
 use crate::atlassian::jira_label::JiraLabelList;
 use crate::atlassian::jira_permissions::JiraPermissionsCheck;
 use crate::atlassian::jira_picker::IssuePickerResult;
@@ -634,6 +637,24 @@ impl JsonlSerialize for SavedSpace {
 impl JsonlSerialize for AgileBoardList {
     fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
         write_items_jsonl(self.boards.iter(), out)
+    }
+}
+
+impl JsonlSerialize for AgileBoardSummary {
+    fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
+        write_scalar_jsonl(self, out)
+    }
+}
+
+impl JsonlSerialize for AgileQuickFilterList {
+    fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
+        write_items_jsonl(self.quick_filters.iter(), out)
+    }
+}
+
+impl JsonlSerialize for AgileBoardVersionList {
+    fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
+        write_items_jsonl(self.versions.iter(), out)
     }
 }
 
