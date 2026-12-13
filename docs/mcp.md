@@ -1100,9 +1100,10 @@ A relative `output_file` resolves against the MCP server's working directory,
 which the client chooses, and a leading `~` against the home directory. The
 summary's `path` is the absolute, canonical path that was written, so pass an
 absolute path or read the file back from `path`. On Windows it is given without
-the `\\?\` prefix, except where the shorter form would name another file or a
-device (a name ending in a dot or a space, or `NUL`, `CON` and the like). An
-existing file is refused,
+the `\\?\` prefix, except where the shorter form may not open the file written:
+a name ending in a dot or a space, a device's name (`NUL`, `CON` and the like),
+or a path that is 260 UTF-16 units or more without the prefix, which a program
+without long path support cannot open. An existing file is refused,
 before the issue or page is fetched, unless `overwrite` is `true`; with it the
 file is replaced whole, and a symbolic link there is replaced rather than
 written through. Reading the same document again into the same file therefore
