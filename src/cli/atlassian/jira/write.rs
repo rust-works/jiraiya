@@ -27,10 +27,11 @@ use crate::cli::atlassian::helpers::{
     apply_prompt, ask_on_terminal, confirm_uploads, create_client, embed_input_images,
     prepare_write, print_jira_document_dry_run, print_jira_fields_dry_run,
     print_jira_offline_dry_run, read_input, run_write_jira_document_asking,
-    run_write_jira_with_resolved_fields, FieldPreview, UPLOAD_IMAGES_HELP,
+    run_write_jira_with_resolved_fields, FieldPreview, NO_NOTIFY_HELP, NO_NOTIFY_LINE,
+    UPLOAD_IMAGES_HELP,
 };
 use crate::cli::atlassian::pasted_url;
-use crate::utils::terminal::safe_eprintln;
+use crate::utils::terminal::{safe_eprintln, safe_println};
 
 /// `--set-field` values keyed by the field name or ID they were given for.
 type Scalars = std::collections::BTreeMap<String, serde_norway::Value>;
@@ -116,6 +117,9 @@ pub struct WriteCommand {
 
     #[arg(long, help = UPLOAD_IMAGES_HELP)]
     pub upload_images: bool,
+
+    #[arg(long, help = NO_NOTIFY_HELP)]
+    pub no_notify: bool,
 }
 
 impl WriteCommand {
@@ -126,7 +130,9 @@ impl WriteCommand {
     pub async fn execute(self) -> Result<()> {
         // Real-run paths fetch a client from settings; tests substitute a
         // wiremock-backed one via `execute_with_client`.
-        self.dispatch(|| create_client().map(|(c, _)| c)).await
+        let notify_users = !self.no_notify;
+        self.dispatch(|| create_client().map(|(c, _)| c.with_edit_notifications(notify_users)))
+            .await
     }
 
     /// Dispatches the write, fetching a client lazily via `make_client` only
@@ -225,9 +231,10 @@ impl WriteCommand {
         };
 
         if self.dry_run {
-            return self
-                .dry_run_without_document(body_adf.as_ref(), &scalars, make_client)
-                .await;
+            self.dry_run_without_document(body_adf.as_ref(), &scalars, make_client)
+                .await?;
+            self.print_no_notify_preview();
+            return Ok(());
         }
 
         let client = make_client()?;
@@ -244,6 +251,14 @@ impl WriteCommand {
             &client,
         )
         .await
+    }
+
+    /// Ends a dry run of a `--no-notify` write by saying what that asks of
+    /// Jira. Taken from the flag, since an offline dry run has no client.
+    fn print_no_notify_preview(&self) {
+        if self.no_notify {
+            safe_println!("\n{NO_NOTIFY_LINE}");
+        }
     }
 
     /// Shows a write that carries no document. A body is compared with the
@@ -455,14 +470,16 @@ impl WriteCommand {
                         "warning: the current issue was not read ({err:#}); showing the \
                          document's values rather than the changes"
                     );
-                    return print_jira_offline_dry_run(
+                    print_jira_offline_dry_run(
                         &self.key,
                         &adf,
                         document,
                         self.assignee.as_deref(),
                         self.reporter.as_deref(),
                         scalars,
-                    );
+                    )?;
+                    self.print_no_notify_preview();
+                    return Ok(());
                 }
             }
         } else {
@@ -475,7 +492,9 @@ impl WriteCommand {
 
         if self.dry_run {
             check_new_parent(&client, &current.key, &plan.fields).await?;
-            return print_jira_document_dry_run(&self.key, &plan, &adf, &document.body);
+            print_jira_document_dry_run(&self.key, &plan, &adf, &document.body)?;
+            self.print_no_notify_preview();
+            return Ok(());
         }
 
         let validated = ValidatedAdfDocument::try_new_with_source(adf, Some(&document.body))?;
@@ -555,6 +574,7 @@ mod tests {
             force: true,
             dry_run: false,
             upload_images: false,
+            no_notify: false,
         }
     }
 

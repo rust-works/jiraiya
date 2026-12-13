@@ -561,6 +561,9 @@ pub struct AtlassianClient {
     /// The deployment the credentials are for: Basic is Cloud and Bearer is
     /// Server or Data Center, and an OAuth login is Cloud, so Basic.
     auth_mode: AuthMode,
+    /// Whether issue and comment edits ask Jira not to email people
+    /// ([`Self::with_edit_notifications`]).
+    suppress_edit_notifications: bool,
     /// Who the credentials are, never the secret: the email for Basic auth,
     /// `pat` for a bearer token. Recorded as the request log's
     /// `auth_principal`.
@@ -2750,6 +2753,104 @@ mod tests {
             .update_issue("PROJ-42", &adf, Some("New title"))
             .await;
         assert!(result.is_ok());
+    }
+
+    /// Every PUT `client` sends for an issue edit and a comment edit, as
+    /// `path?query`, against a server that accepts both.
+    async fn edit_requests(notify_users: Option<bool>) -> Vec<String> {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/rest/api/3/issue/PROJ-1"))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::path(
+            "/rest/api/3/issue/PROJ-1/comment/100",
+        ))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "100",
+                "author": {"displayName": "Me"},
+                "created": "2026-04-01T10:00:00.000+0000"
+            })),
+        )
+        .mount(&server)
+        .await;
+        let mut client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        if let Some(notify_users) = notify_users {
+            client = client.with_edit_notifications(notify_users);
+        }
+        let adf = ValidatedAdfDocument::empty();
+        client.update_issue("PROJ-1", &adf, None).await.unwrap();
+        client
+            .update_comment("PROJ-1", "100", &adf, None)
+            .await
+            .unwrap();
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| match r.url.query() {
+                Some(query) => format!("{}?{query}", r.url.path()),
+                None => r.url.path().to_string(),
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn issue_and_comment_edits_say_nothing_of_notifications_unless_asked() {
+        for notify_users in [None, Some(true)] {
+            assert_eq!(
+                edit_requests(notify_users).await,
+                [
+                    "/rest/api/3/issue/PROJ-1",
+                    "/rest/api/3/issue/PROJ-1/comment/100"
+                ]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn issue_and_comment_edits_ask_for_no_notification() {
+        assert_eq!(
+            edit_requests(Some(false)).await,
+            [
+                "/rest/api/3/issue/PROJ-1?notifyUsers=false",
+                "/rest/api/3/issue/PROJ-1/comment/100?notifyUsers=false"
+            ]
+        );
+    }
+
+    /// What users report Jira answering someone who is not an administrator:
+    /// its own words reach the caller, and nothing is sent again without the
+    /// flag.
+    #[tokio::test]
+    async fn a_refusal_to_withhold_notifications_is_shown_and_not_retried() {
+        const REFUSAL: &str = "To discard the user notification either admin or project admin \
+                               permissions are required.";
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(403)
+                    .set_body_json(serde_json::json!({"errorMessages": [REFUSAL], "errors": {}})),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token")
+            .unwrap()
+            .with_edit_notifications(false);
+        let adf = ValidatedAdfDocument::empty();
+        let issue = client.update_issue("PROJ-1", &adf, None).await.unwrap_err();
+        let comment = client
+            .update_comment("PROJ-1", "100", &adf, None)
+            .await
+            .unwrap_err();
+        for err in [issue, comment] {
+            let message = err.to_string();
+            assert!(message.contains("HTTP 403"), "{message}");
+            assert!(message.contains(REFUSAL), "{message}");
+        }
     }
 
     #[tokio::test]
@@ -16117,8 +16218,40 @@ impl AtlassianClient {
             auth_header,
             oauth,
             auth_mode: auth.mode().deployment(),
+            suppress_edit_notifications: false,
             principal,
         })
+    }
+
+    /// The same client, whose edits of an issue
+    /// ([`Self::update_issue_with_custom_fields`]) and of a comment
+    /// ([`Self::update_comment`]) ask Jira not to email people about them
+    /// (`notifyUsers=false`) when `notify_users` is `false`. No other request
+    /// is affected.
+    ///
+    /// This is a request, not a guarantee. Atlassian documents that an issue
+    /// edit is only silenced for a Jira or project administrator and that
+    /// the flag is otherwise ignored, and users report Jira refusing such an
+    /// edit with a 403 instead.
+    #[must_use]
+    pub fn with_edit_notifications(mut self, notify_users: bool) -> Self {
+        self.suppress_edit_notifications = !notify_users;
+        self
+    }
+
+    /// Whether [`Self::with_edit_notifications`] asked for none.
+    pub(crate) const fn suppresses_edit_notifications(&self) -> bool {
+        self.suppress_edit_notifications
+    }
+
+    /// `url`, an issue or comment to be edited, with the query that edit
+    /// takes. `url` must have none of its own.
+    fn edit_url(&self, url: String) -> String {
+        if self.suppress_edit_notifications {
+            format!("{url}?notifyUsers=false")
+        } else {
+            url
+        }
     }
 
     /// Creates a client from stored credentials.
@@ -16590,6 +16723,11 @@ impl AtlassianClient {
             .map_err(|error| create.response_unread(error))
     }
 
+    /// The URL [`Self::update_issue_with_custom_fields`] sends to.
+    pub(crate) fn issue_edit_url(&self, key: &str) -> Result<String> {
+        Ok(self.edit_url(self.issue_url(key)?))
+    }
+
     /// `{instance}/rest/api/{3,2}/issue/{key}` (see [`Self::jira_api_url`]),
     /// with the key encoded as one path segment.
     fn issue_url(&self, key: &str) -> Result<String> {
@@ -16805,7 +16943,7 @@ impl AtlassianClient {
                  once"
             );
         }
-        let url = self.issue_url(key)?;
+        let url = self.issue_edit_url(key)?;
 
         let mut fields = serde_json::Map::new();
         if let Some(adf) = description_adf {
@@ -17591,7 +17729,7 @@ impl AtlassianClient {
         visibility: Option<&JiraVisibilityChange>,
     ) -> Result<JiraComment> {
         self.require_jira_cloud("Editing a Jira comment", ServerDcGap::RichText)?;
-        let url = self.issue_comment_url(key, comment_id)?;
+        let url = self.edit_url(self.issue_comment_url(key, comment_id)?);
 
         let body = comment_body(body_adf, visibility)?;
 
