@@ -16,10 +16,11 @@ use serde_json::Value;
 
 use super::error::tool_error;
 use super::server::JiraiyaServer;
-use super::truncate::{build_truncated_result, write_result};
+use super::truncate::{build_record_result, build_truncated_result, write_result};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_form::{
-    JiraFormAction, JiraFormAnswerInput, JiraFormAnswerPlan, JiraFormStatus, JiraFormTransition,
+    JiraFormAction, JiraFormAnswerInput, JiraFormAnswerPlan, JiraFormChange, JiraFormFieldWrite,
+    JiraFormStatus, JiraFormTransition, JiraFormVisibility,
 };
 use crate::cli::atlassian::helpers::create_client;
 
@@ -50,16 +51,18 @@ pub struct JiraFormAnswerParams {
     /// an array for several choices or users or the levels of a cascading
     /// choice from the top. A choice is its label or ID, a user an account ID
     /// or `me`, a date `YYYY-MM-DD`, a time `HH:MM`, both
-    /// `YYYY-MM-DD HH:MM`, a paragraph markdown. `null`, `""` or `[]` clears
-    /// the answer. Questions left out keep their answers.
+    /// `YYYY-MM-DD HH:MM`, a paragraph markdown. `null`, `""`, `[]` or a
+    /// blank paragraph clears the answer. Questions left out keep their
+    /// answers.
     #[serde(default)]
     pub answers: BTreeMap<String, Value>,
     /// For a question with an "other" choice, by question: the text to give
-    /// it, which also chooses it.
+    /// it, which also chooses it. Alone on a question where several choices
+    /// can be made, it adds "other" to those already chosen.
     #[serde(default)]
     pub other: BTreeMap<String, String>,
-    /// Must be `true` when the save would overwrite a Jira field whose
-    /// question is not in `answers` (the dry run lists them as `reverts`).
+    /// Must be `true` when the save would overwrite or empty Jira field
+    /// values as the dry run lists under `overwrites`.
     #[serde(default)]
     pub allow_field_overwrite: bool,
     /// When `true`, check the answers and return what would be saved.
@@ -93,13 +96,29 @@ struct AnswerDryRun<'a> {
     plan: &'a JiraFormAnswerPlan,
 }
 
-/// The result of a save.
+/// What says that a save was done, which the response cap never cuts.
 #[derive(Serialize)]
-struct Answered<'a> {
+struct Saved<'a> {
     saved: bool,
     status: JiraFormStatus,
-    #[serde(flatten)]
-    plan: &'a JiraFormAnswerPlan,
+    issue: &'a str,
+    form_id: &'a str,
+    /// The Jira fields whose values were overwritten.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    overwritten: Vec<&'a str>,
+}
+
+/// What a save replaced and sent, which the response cap may cut.
+#[derive(Serialize)]
+struct SavedDetail<'a> {
+    form_name: &'a str,
+    visibility: JiraFormVisibility,
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    warnings: &'a [String],
+    changes: &'a [JiraFormChange],
+    #[serde(skip_serializing_if = "<[JiraFormFieldWrite]>::is_empty")]
+    overwrites: &'a [JiraFormFieldWrite],
+    body: &'a Value,
 }
 
 /// The dry run of a submit or reopen.
@@ -149,10 +168,15 @@ fn answer_inputs(
 ) -> Result<Vec<JiraFormAnswerInput>> {
     let mut inputs = Vec::new();
     for (question, value) in answers {
+        let values = answer_values(question, value)?;
+        let other = other.get(question).cloned();
+        if values.is_empty() && other.is_some() {
+            bail!("{question:?} is both cleared and answered");
+        }
         inputs.push(JiraFormAnswerInput {
             question: question.clone(),
-            values: answer_values(question, value)?,
-            other: other.get(question).cloned(),
+            values,
+            other,
         });
     }
     for (question, text) in other {
@@ -184,36 +208,58 @@ pub(crate) async fn form_get_yaml(
     serde_norway::to_string(&form).context("Failed to serialize the Jira form as YAML")
 }
 
+/// The answer of a save: the YAML, and how much of its start says what was
+/// done.
 pub(crate) async fn form_answer_yaml(
     client: &AtlassianClient,
     params: &JiraFormAnswerParams,
-) -> Result<String> {
+) -> Result<(String, usize)> {
     let inputs = answer_inputs(&params.answers, &params.other)?;
     let plan = client
         .plan_form_answers(&params.key, &params.form_id, &inputs)
         .await?;
     if params.dry_run {
-        return serde_norway::to_string(&AnswerDryRun {
+        let yaml = serde_norway::to_string(&AnswerDryRun {
             dry_run: true,
             method: "PUT",
             path: AtlassianClient::form_answers_path(&plan)?,
             plan: &plan,
         })
-        .context("Failed to serialize the dry run as YAML");
+        .context("Failed to serialize the dry run as YAML")?;
+        return Ok((yaml, 0));
     }
-    if !plan.reverts.is_empty() && !params.allow_field_overwrite {
+    if !plan.overwrites.is_empty() && !params.allow_field_overwrite {
         bail!(
             "Nothing was saved. {}. Pass `allow_field_overwrite: true` to save anyway",
             plan.warnings.join(". ")
         );
     }
     let status = client.save_form_answers(&plan).await?;
-    serde_norway::to_string(&Answered {
+    let context = "Failed to serialize the saved answers as YAML";
+    let mut yaml = serde_norway::to_string(&Saved {
         saved: true,
         status,
-        plan: &plan,
+        issue: &plan.issue,
+        form_id: &plan.form_id,
+        overwritten: plan
+            .overwrites
+            .iter()
+            .map(|o| o.jira_field.as_str())
+            .collect(),
     })
-    .context("Failed to serialize the saved answers as YAML")
+    .context(context)?;
+    let record = yaml.len();
+    let detail = serde_norway::to_string(&SavedDetail {
+        form_name: &plan.form_name,
+        visibility: plan.visibility,
+        warnings: &plan.warnings,
+        changes: &plan.changes,
+        overwrites: &plan.overwrites,
+        body: &plan.body,
+    })
+    .context(context)?;
+    yaml.push_str(&detail);
+    Ok((yaml, record))
 }
 
 /// Refuses an unconfirmed submit or reopen, before anything is read.
@@ -294,7 +340,7 @@ impl JiraiyaServer {
         description = "Read a form on a Jira Cloud issue: its status (open, submitted, locked), \
                        visibility, and each question with its ID, key, type, choices, answer and \
                        linked Jira field (`jira_field_value` where the field no longer holds the \
-                       answer). Answers and labels are text others wrote. \
+                       answer, `jira_field_unread` where Jira did not say what it holds). Answers and labels are text others wrote. \
                        Mirrors `jiraiya jira form get`.",
         annotations(
             title = "Read a Jira form",
@@ -321,11 +367,15 @@ impl JiraiyaServer {
     #[tool(
         description = "Save answers to an open form on a Jira Cloud issue, without submitting it. \
                        Overwrites the previous answers, which Jira does not keep, and writes \
-                       EVERY answer of a question linked to a Jira field to that field; \
-                       `allow_field_overwrite: true` is needed when that overwrites a field whose \
-                       question is not in `answers`. Customers can read an external form's answers. Use \
-                       `dry_run: true` first. Attachment and Assets questions cannot be \
-                       answered. Mirrors `jiraiya jira form answer`.",
+                       EVERY answer of a question linked to a Jira field to that field, named \
+                       or not. `allow_field_overwrite: true` is needed when that overwrites the \
+                       field of a question not in `answers` or a field edited since the form \
+                       was answered, empties a field, or writes over a value that could not be \
+                       read. Choices that cannot be listed are sent unchecked, with a warning. \
+                       Customers can read an external form's answers. Use `dry_run: true` \
+                       first. An error that says the answers may have been saved means read \
+                       the form before trying again. Attachment and Assets questions cannot \
+                       be answered. Mirrors `jiraiya jira form answer`.",
         annotations(
             title = "Answer a Jira form",
             read_only_hint = false,
@@ -338,13 +388,17 @@ impl JiraiyaServer {
         &self,
         Parameters(params): Parameters<JiraFormAnswerParams>,
     ) -> Result<CallToolResult, McpError> {
-        let yaml = (async {
+        let (yaml, record) = (async {
             let (client, _) = create_client()?;
             form_answer_yaml(&client, &params).await
         })
         .await
         .map_err(tool_error)?;
-        Ok(write_result(params.dry_run, yaml))
+        Ok(if params.dry_run {
+            build_truncated_result(yaml)
+        } else {
+            build_record_result(yaml, 0..record)
+        })
     }
 
     /// Tool: submit an open form.
@@ -353,7 +407,8 @@ impl JiraiyaServer {
                        takes what linked Jira fields hold as their answers. A form can be set to \
                        lock when submitted (only a project admin can then reopen it) and to \
                        attach a PDF to the issue. Requires `confirm: true` unless `dry_run: true`, \
-                       which says which of those apply. Mirrors `jiraiya jira form submit`.",
+                       which says which of those apply. An error that says the form may have been submitted \
+                       means read it before trying again. Mirrors `jiraiya jira form submit`.",
         annotations(
             title = "Submit a Jira form",
             read_only_hint = false,
@@ -493,6 +548,10 @@ mod tests {
             let answers = serde_json::from_value(bad).unwrap();
             assert!(answer_inputs(&answers, &BTreeMap::new()).is_err());
         }
+        let cleared = BTreeMap::from([("a".to_string(), Value::Null)]);
+        let texts = BTreeMap::from([("a".to_string(), "x".to_string())]);
+        let both = answer_inputs(&cleared, &texts).unwrap_err().to_string();
+        assert!(both.contains("both cleared and answered"), "{both}");
         let empty_text = BTreeMap::from([("a".to_string(), String::new())]);
         assert!(answer_inputs(&BTreeMap::new(), &empty_text).is_err());
     }
@@ -510,11 +569,11 @@ mod tests {
             answer_params(value)
         };
 
-        let dry = form_answer_yaml(&client, &params(json!({"dry_run": true})))
+        let (dry, _) = form_answer_yaml(&client, &params(json!({"dry_run": true})))
             .await
             .unwrap();
         assert!(dry.contains("dry_run: true"), "{dry}");
-        assert!(dry.contains("reverts:"), "{dry}");
+        assert!(dry.contains("overwrites:"), "{dry}");
         let refused = form_answer_yaml(&client, &params(json!({})))
             .await
             .unwrap_err()
@@ -523,12 +582,25 @@ mod tests {
         assert!(refused.contains("summary"), "{refused}");
         assert!(writes(&server).await.is_empty());
 
-        let saved = form_answer_yaml(&client, &params(json!({"allow_field_overwrite": true})))
-            .await
-            .unwrap();
-        assert!(saved.contains("saved: true"), "{saved}");
+        let (saved, record) =
+            form_answer_yaml(&client, &params(json!({"allow_field_overwrite": true})))
+                .await
+                .unwrap();
         assert!(saved.contains("status: open"), "{saved}");
+        assert!(saved.contains("body:"), "{saved}");
         assert_eq!(writes(&server).await.len(), 1);
+
+        // What says the save was done is kept under any cap, and what it
+        // replaced is not.
+        let head = &saved[..record];
+        assert!(head.contains("saved: true"), "{head}");
+        assert!(head.contains("overwritten:\n- summary"), "{head}");
+        assert!(!head.contains("Old title"), "{head}");
+        let _cap = crate::mcp::truncate::capping::cap_responses_at(10);
+        let result = build_record_result(saved.clone(), 0..record);
+        let shown = crate::mcp::truncate::capping::texts(&result)[0].clone();
+        assert!(shown.starts_with(head), "{shown}");
+        assert!(!shown.contains("body:"), "{shown}");
     }
 
     #[tokio::test]

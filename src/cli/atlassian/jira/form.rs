@@ -45,10 +45,16 @@ pub enum FormSubcommands {
     /// value clears the answer. Attachment and Assets questions are answered
     /// in Jira.
     ///
+    /// `--other` alone, on a question where several choices can be made, adds
+    /// "other" to those already chosen. Where a question's choices cannot be
+    /// listed, its values are sent unchecked, with a warning.
+    ///
     /// Saving overwrites the previous answers, which Jira does not keep. It
     /// also writes every answer of a question linked to a Jira field to that
-    /// field; where that would overwrite an edit made to a field whose
-    /// question you did not name, you are asked first.
+    /// field, including questions you did not name. You are asked first where
+    /// that overwrites the field of a question you did not name or a field
+    /// edited since the form was answered, empties a field, or writes over a
+    /// value that could not be read.
     Answer(AnswerCommand),
     /// Submits an open form (mirrors the `jira_form_submit` MCP tool).
     ///
@@ -146,8 +152,8 @@ pub struct AnswerCommand {
     #[arg(long, value_name = "QUESTION=TEXT")]
     pub other: Vec<String>,
 
-    /// Skips the confirmation asked before overwriting a Jira field edited
-    /// since the form was answered.
+    /// Skips the confirmation asked before a save that overwrites or empties a
+    /// Jira field.
     #[arg(long)]
     pub force: bool,
 
@@ -333,10 +339,11 @@ fn choice_labels(choices: &[JiraFormChoice]) -> String {
 /// One form as a table of its questions.
 fn form_listing(form: &JiraForm) -> Listing {
     let rows = form.questions.iter().map(|q| {
-        let field_now =
-            q.jira_field_value
-                .as_deref()
-                .map(|value| if value.is_empty() { "(empty)" } else { value });
+        let field_now = match q.jira_field_value.as_deref() {
+            _ if q.jira_field_unread => Some("(could not be read)"),
+            Some("") => Some("(empty)"),
+            value => value,
+        };
         vec![
             Cell::new(&q.id),
             q.key.as_deref().map_or_else(Cell::default, Cell::new),
@@ -419,7 +426,18 @@ fn write_changes(plan: &JiraFormAnswerPlan, writer: &mut dyn Write) -> Result<()
         let field = change
             .jira_field
             .as_deref()
-            .map(|field| format!("  [writes Jira field {}]", terminal::line(field)))
+            .map(|field| {
+                let was = match change.jira_field_value.as_deref() {
+                    _ if change.jira_field_unread => "(could not be read)".to_string(),
+                    Some("") => "(empty)".to_string(),
+                    Some(value) => terminal::line(value),
+                    None => "(not reported)".to_string(),
+                };
+                format!(
+                    "  [writes Jira field {}, was: {was}]",
+                    terminal::line(field)
+                )
+            })
             .unwrap_or_default();
         safe_writeln!(
             writer,
@@ -464,11 +482,10 @@ async fn run_answer_form(
         return Ok(());
     }
     write_warnings(&plan.warnings, writer)?;
-    // Only an overwrite the answers did not name is worth a question.
-    if !plan.reverts.is_empty() {
+    if !plan.overwrites.is_empty() {
         let outcome = guard_destructive_with_io(
             &GuardOptions {
-                prompt: "Save anyway, overwriting the Jira field(s) above? [y/N] ",
+                prompt: "Save, overwriting the Jira field(s) above? [y/N] ",
                 dry_run_message: "",
                 force,
                 dry_run: false,
@@ -483,7 +500,7 @@ async fn run_answer_form(
         // question waited, and Jira saves to a submitted form all the same.
         if !force {
             let again = client.plan_form_answers(key, form_id, inputs).await?;
-            if again.reverts != plan.reverts || again.changes != plan.changes {
+            if again != plan {
                 bail!(
                     "The form or its Jira fields changed while the question waited, so nothing \
                      was saved: run the command again to be asked about them as they are"
@@ -572,6 +589,17 @@ async fn run_transition_form(
     )?;
     if outcome != GuardOutcome::Proceed {
         return Ok(());
+    }
+    // The form or a linked field may have changed while the question waited,
+    // and submitting takes what the fields hold.
+    if !force {
+        let again = client.plan_form_transition(key, form_id, action).await?;
+        if again != transition {
+            bail!(
+                "The form or its Jira fields changed while the question waited, so nothing was \
+                 sent: run the command again to be asked about them as they are"
+            );
+        }
     }
     let status = client.transition_form(&transition).await?;
     safe_writeln!(writer, "The {target} is now {}.", status.name())?;
@@ -821,7 +849,7 @@ mod tests {
         for part in [
             "Would save to form \"Intake\"",
             "1 Short text: (none) -> x",
-            "[writes Jira field summary]",
+            "[writes Jira field summary, was: Title]",
             "Warning: Saving also writes",
             "\"answers\"",
         ] {
@@ -851,10 +879,11 @@ mod tests {
         assert!(agreed.contains("Saved 1 answer(s)"), "{agreed}");
         let forced = answer(&server, &["short=x"], true, false, "").await;
         assert!(!forced.contains("[y/N]"), "{forced}");
-        // Naming the question is consent enough.
-        let named = answer(&server, &["summary=x"], false, false, "").await;
-        assert!(!named.contains("[y/N]"), "{named}");
-        assert_eq!(writes(&server).await.len(), 3);
+        // Naming the question does not allow writing over the edit unasked.
+        let named = answer(&server, &["summary=x"], false, false, "n\n").await;
+        assert!(named.contains("[y/N]"), "{named}");
+        assert!(named.contains("Edited title becomes x"), "{named}");
+        assert_eq!(writes(&server).await.len(), 2);
     }
 
     #[tokio::test]
@@ -933,6 +962,46 @@ mod tests {
         .unwrap_err();
 
         assert!(error.to_string().contains("nothing was saved"), "{error}");
+        assert!(writes(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_field_edited_while_a_submit_waited_stops_it() {
+        let server = MockServer::start().await;
+        mount_tenant(&server).await;
+        mount_get(
+            &server,
+            &form_path(""),
+            form_body("o", "i", json!({"14": {"text": "Old title"}})),
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path(form_path("/externaldata")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(external_body("Old title")))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        mount_get(
+            &server,
+            &form_path("/externaldata"),
+            external_body("Edited"),
+        )
+        .await;
+
+        let error = run_transition_form(
+            &client(&server),
+            ISSUE,
+            FORM,
+            JiraFormAction::Submit,
+            false,
+            false,
+            &mut Cursor::new(b"y\n".to_vec()),
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(error.to_string().contains("nothing was sent"), "{error}");
         assert!(writes(&server).await.is_empty());
     }
 

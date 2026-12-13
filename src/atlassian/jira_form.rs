@@ -31,9 +31,9 @@ use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::markdown_to_validated_adf;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::convert::adf_to_markdown;
-use crate::atlassian::error::AtlassianError;
 use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::request_url::path_segment;
+use crate::atlassian::unconfirmed_create::{is_unconfirmed, Create, UnreadBody};
 
 /// What a Forms call is, for [`AtlassianClient::require_jira_cloud`].
 const WHAT: &str = "Jira Forms";
@@ -174,7 +174,7 @@ struct FormFile {
 
 /// The answer to one question, as the API holds it. An empty one clears the
 /// answer when saved.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Answer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     text: Option<String>,
@@ -198,6 +198,25 @@ fn adf_text(adf: &Value) -> String {
         .ok()
         .and_then(|doc| adf_to_markdown(&doc).ok())
         .map_or_else(|| adf.to_string(), |text| text.trim_end().to_string())
+}
+
+/// Whether an ADF document holds nothing: no blocks, or only empty
+/// paragraphs, which Jira stores for a cleared or never filled field.
+fn is_blank_adf(adf: &Value) -> bool {
+    fn empty(node: &Value) -> bool {
+        node.get("content")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty)
+    }
+    adf.get("type").and_then(Value::as_str) == Some("doc")
+        && adf
+            .get("content")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .all(|block| {
+                block.get("type").and_then(Value::as_str) == Some("paragraph") && empty(block)
+            })
 }
 
 /// `HH:MM` of a time, which the API gives with seconds.
@@ -224,6 +243,14 @@ fn choice_path<'a>(choices: &'a [JiraFormChoice], id: &str) -> Option<Vec<&'a st
 }
 
 impl Answer {
+    /// What its rich text says, `None` for none or a blank document.
+    fn rich_text(&self) -> Option<String> {
+        self.adf
+            .as_ref()
+            .filter(|adf| !is_blank_adf(adf))
+            .map(adf_text)
+    }
+
     /// Whether it says nothing.
     fn is_empty(&self) -> bool {
         self.text.as_deref().unwrap_or_default().is_empty()
@@ -231,7 +258,7 @@ impl Answer {
             && self.users.as_ref().is_none_or(Vec::is_empty)
             && self.date.is_none()
             && self.time.is_none()
-            && self.adf.is_none()
+            && self.rich_text().is_none()
             && self.files.as_ref().is_none_or(Vec::is_empty)
     }
 
@@ -261,8 +288,8 @@ impl Answer {
         if let Some(time) = &self.time {
             parts.push(clock(time).to_string());
         }
-        if let Some(adf) = &self.adf {
-            parts.push(adf_text(adf));
+        if let Some(text) = self.rich_text() {
+            parts.push(text);
         }
         if let Some(files) = self.files.as_deref().filter(|files| !files.is_empty()) {
             let names: Vec<&str> = files.iter().map(|f| f.name.as_str()).collect();
@@ -272,8 +299,9 @@ impl Answer {
     }
 
     /// Whether writing this answer to a field that holds `field` would leave
-    /// the field as it is.
-    fn same_as(&self, field: &Self) -> bool {
+    /// the field as it is. Only a `number` is the same however it is written:
+    /// the text `1.10` is not `1.1`.
+    fn same_as(&self, field: &Self, number: bool) -> bool {
         fn sorted<'a>(items: impl Iterator<Item = &'a String>) -> BTreeSet<&'a str> {
             items.map(String::as_str).collect()
         }
@@ -281,10 +309,11 @@ impl Answer {
             answer.text.as_deref().unwrap_or_default()
         }
         let same_text = text(self) == text(field)
-            || matches!(
-                (text(self).parse::<f64>(), text(field).parse::<f64>()),
-                (Ok(a), Ok(b)) if a.to_bits() == b.to_bits()
-            )
+            || (number
+                && matches!(
+                    (text(self).parse::<f64>(), text(field).parse::<f64>()),
+                    (Ok(a), Ok(b)) if a.to_bits() == b.to_bits()
+                ))
             // A choice's "other" text is not part of the field.
             || self.choices.as_ref().is_some_and(|c| !c.is_empty());
         same_text
@@ -293,7 +322,16 @@ impl Answer {
                 == sorted(field.users.iter().flatten().map(|u| &u.id))
             && self.date == field.date
             && self.time.as_deref().map(clock) == field.time.as_deref().map(clock)
-            && self.adf.as_ref().map(adf_text) == field.adf.as_ref().map(adf_text)
+            && self.rich_text() == field.rich_text()
+    }
+}
+
+/// `value` as a warning quotes it: whole when short, else its start.
+fn excerpt(value: &str) -> String {
+    const MAX_CHARS: usize = 200;
+    match value.char_indices().nth(MAX_CHARS) {
+        Some((end, _)) => format!("{}...", &value[..end]),
+        None => value.to_string(),
     }
 }
 
@@ -332,6 +370,27 @@ struct Question {
     data_connection: Option<String>,
     #[serde(default)]
     validation: Validation,
+}
+
+impl Question {
+    fn is_number(&self) -> bool {
+        self.kind == "no"
+    }
+
+    /// Whether its answer is choices.
+    fn takes_choices(&self) -> bool {
+        matches!(self.kind.as_str(), "cc" | "cd" | "cl" | "cm" | "cs")
+    }
+}
+
+/// What the Jira field linked to a question holds.
+enum FieldNow {
+    /// No field to overwrite: the question is not linked, or it takes files
+    /// or objects, whose field Jira does not report.
+    Unlinked,
+    Holds(Answer),
+    /// The question is linked, and Jira did not say what the field holds.
+    Unread,
 }
 
 /// The part of a question's validation that is reported.
@@ -545,11 +604,22 @@ impl LoadedForm {
         question
     }
 
-    /// The value the Jira field linked to question `id` holds.
-    fn field_value(&self, id: &str) -> Option<Answer> {
-        self.raw.design.questions.get(id)?.jira_field.as_ref()?;
-        let field = self.external.fields.get(id)?;
-        field.answer.as_ref().map(ExternalAnswer::answer)
+    /// What the Jira field linked to question `id` holds.
+    fn field_now(&self, id: &str) -> FieldNow {
+        let linked = self
+            .raw
+            .design
+            .questions
+            .get(id)
+            .is_some_and(|q| q.jira_field.is_some() && !matches!(q.kind.as_str(), "at" | "ob"));
+        if !linked {
+            return FieldNow::Unlinked;
+        }
+        self.external
+            .fields
+            .get(id)
+            .and_then(|field| field.answer.as_ref())
+            .map_or(FieldNow::Unread, |answer| FieldNow::Holds(answer.answer()))
     }
 
     /// Whether question `id` is linked to a field that takes any value.
@@ -571,14 +641,16 @@ impl LoadedForm {
                 let question = self.question(&id);
                 let answer = raw.state.answers.get(&id).filter(|a| !a.is_empty());
                 // The field's value is only worth saying where it differs.
-                let jira_field_value = self
-                    .field_value(&id)
-                    .filter(|field| {
-                        !answer
-                            .map_or_else(Answer::default, Clone::clone)
-                            .same_as(field)
-                    })
-                    .map(|field| field.display(&question).unwrap_or_default());
+                let (jira_field_value, jira_field_unread) = match self.field_now(&id) {
+                    FieldNow::Holds(field) => {
+                        let answer = answer.cloned().unwrap_or_default();
+                        let differs = !answer.same_as(&field, question.is_number());
+                        let shown = field.display(&question).unwrap_or_default();
+                        (differs.then_some(shown), false)
+                    }
+                    FieldNow::Unread => (None, true),
+                    FieldNow::Unlinked => (None, false),
+                };
                 JiraFormQuestion {
                     key: question.key.clone(),
                     label: question.label.clone(),
@@ -589,6 +661,7 @@ impl LoadedForm {
                     answer: answer.and_then(|a| a.display(&question)),
                     value: answer.and_then(|a| serde_json::to_value(a).ok()),
                     jira_field_value,
+                    jira_field_unread,
                     choices: question.choices,
                     id,
                 }
@@ -666,6 +739,9 @@ pub struct JiraFormQuestion {
     /// for a field with no value.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub jira_field_value: Option<String>,
+    /// Whether it is linked to a field whose value Jira did not say.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub jira_field_unread: bool,
 }
 
 /// The answer to give one question, as the user writes it.
@@ -694,19 +770,72 @@ pub struct JiraFormChange {
     /// The Jira field the question is linked to, which is written too.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub jira_field: Option<String>,
+    /// What that field holds before the save: empty for no value.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jira_field_value: Option<String>,
+    /// Whether Jira did not say what that field holds.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub jira_field_unread: bool,
 }
 
-/// A Jira field a save writes.
+/// A Jira field whose value a save overwrites, which has to be allowed.
+///
+/// The question was not named, the answer empties the field, the field was
+/// edited since the form was answered, or its value could not be read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct JiraFormFieldWrite {
     /// The field.
     pub jira_field: String,
     /// The linked question.
     pub question: String,
-    /// What the field holds now.
+    /// What the field holds now, `None` for nothing.
     pub from: Option<String>,
     /// What it will hold, `None` for nothing.
     pub to: Option<String>,
+    /// Whether the save names the question; else Jira writes the answer the
+    /// form already holds.
+    pub named: bool,
+    /// Whether Jira did not say what the field holds, so `from` is not known.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unread: bool,
+}
+
+impl JiraFormFieldWrite {
+    /// What the save does to the field, for a person to judge.
+    fn warning(&self) -> String {
+        let Self {
+            jira_field,
+            question,
+            ..
+        } = self;
+        let shown = |value: &Option<String>| {
+            value
+                .as_deref()
+                .map_or_else(|| "(empty)".to_string(), excerpt)
+        };
+        let (from, to) = (shown(&self.from), shown(&self.to));
+        match (self.named, self.unread) {
+            (false, false) => format!(
+                "Saving overwrites Jira field {jira_field} with the stored answer to \
+                 {question:?}, which you did not name: {from} becomes {to}"
+            ),
+            (false, true) => format!(
+                "Saving writes the stored answer to {question:?}, which you did not name, to \
+                 Jira field {jira_field} ({to}) over a value jiraiya could not read"
+            ),
+            (true, true) => format!(
+                "Saving writes {to} to Jira field {jira_field} (question {question:?}) over a \
+                 value jiraiya could not read"
+            ),
+            (true, false) if self.to.is_none() => format!(
+                "Saving empties Jira field {jira_field} (question {question:?}), which holds {from}"
+            ),
+            (true, false) => format!(
+                "Saving overwrites Jira field {jira_field}, edited since the form was answered: \
+                 {from} becomes {to} (question {question:?})"
+            ),
+        }
+    }
 }
 
 /// A save of answers, checked and ready to send.
@@ -720,17 +849,20 @@ pub struct JiraFormAnswerPlan {
     pub form_name: String,
     /// Who can see it.
     pub visibility: JiraFormVisibility,
-    /// The answers it changes.
-    pub changes: Vec<JiraFormChange>,
-    /// Fields it overwrites although their questions were not named: the
-    /// form holds an answer that is no longer the field's value.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub reverts: Vec<JiraFormFieldWrite>,
-    /// The request body.
-    pub body: Value,
     /// What to know before sending it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// Field values it overwrites that have to be allowed first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub overwrites: Vec<JiraFormFieldWrite>,
+    /// The answers it changes.
+    pub changes: Vec<JiraFormChange>,
+    /// The request body.
+    pub body: Value,
+    /// Whether Jira may write a linked field: an answer to a linked question
+    /// is sent, or held by the form.
+    #[serde(skip)]
+    writes_fields: bool,
 }
 
 /// A change of a form's status.
@@ -770,12 +902,49 @@ pub struct JiraFormTransition {
     /// Whether the form is already where `action` would put it, so that
     /// nothing is to be sent.
     pub unchanged: bool,
+    /// Whether submitting this form locks it.
+    pub locks_on_submit: bool,
+    /// Whether submitting this form attaches a PDF of it to the issue.
+    pub pdf_on_submit: bool,
     /// Required questions the form holds no answer for.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unanswered_required: Vec<String>,
     /// What to know before sending it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// Each question's answer and field value as they were read, so that a
+    /// second reading shows whether anything changed.
+    #[serde(skip)]
+    read: Vec<(String, Option<Answer>, Option<Answer>)>,
+}
+
+/// A write to a form, for what is said when its outcome is not known.
+struct FormWrite {
+    /// For a failure that leaves open whether Jira did it.
+    unknown: Create,
+    /// For a success whose response could not be read.
+    done: Create,
+}
+
+impl FormWrite {
+    fn new(may_have: String, has: String, check: &str) -> Self {
+        Self {
+            unknown: Create::new(may_have, check),
+            done: Create::new(has, check),
+        }
+    }
+
+    /// `error`, from sending the write.
+    fn send_failed(&self, error: anyhow::Error) -> anyhow::Error {
+        let succeeded = error
+            .downcast_ref::<UnreadBody>()
+            .is_some_and(|unread| (200..300).contains(&unread.status));
+        if succeeded {
+            self.done.response_unread(error)
+        } else {
+            self.unknown.send_failed(error)
+        }
+    }
 }
 
 /// The answer of a submit or reopen.
@@ -1069,32 +1238,58 @@ impl AtlassianClient {
         }
 
         let mut changes = Vec::new();
-        let mut reverts = Vec::new();
+        let mut overwrites = Vec::new();
+        let mut writes_fields = false;
         for id in form.raw.question_ids() {
             let question = form.question(&id);
-            let current = form.raw.state.answers.get(&id);
-            if let Some(answer) = new.get(&id) {
+            let stored = form.raw.state.answers.get(&id);
+            let named = new.get(&id);
+            let field = form.field_now(&id);
+            if let Some(answer) = named {
                 changes.push(JiraFormChange {
+                    id: id.clone(),
                     question: question.label.clone(),
-                    from: current.and_then(|a| a.display(&question)),
+                    from: stored.and_then(|a| a.display(&question)),
                     to: answer.display(&question),
                     jira_field: question.jira_field.clone(),
-                    id,
+                    jira_field_value: match &field {
+                        FieldNow::Holds(field) => {
+                            Some(field.display(&question).unwrap_or_default())
+                        }
+                        _ => None,
+                    },
+                    jira_field_unread: matches!(field, FieldNow::Unread),
                 });
-            } else if let (Some(answer), Some(field), Some(jira_field)) = (
-                current.filter(|a| !a.is_empty()),
-                form.field_value(&id),
-                question.jira_field.as_ref(),
-            ) {
-                if !answer.same_as(&field) {
-                    reverts.push(JiraFormFieldWrite {
-                        jira_field: jira_field.clone(),
-                        question: question.label.clone(),
-                        from: field.display(&question),
-                        to: answer.display(&question),
-                    });
-                }
             }
+            // Jira writes what is sent and what the form holds, even an empty
+            // answer; a question never answered has nothing to write.
+            let (Some(written), Some(jira_field)) = (named.or(stored), &question.jira_field) else {
+                continue;
+            };
+            let (from, unread) = match field {
+                FieldNow::Unlinked => continue,
+                FieldNow::Unread => (None, true),
+                FieldNow::Holds(field) => {
+                    let number = question.is_number();
+                    let allowed_anyway = named.is_some()
+                        && !written.is_empty()
+                        && stored.is_none_or(|stored| stored.same_as(&field, number));
+                    if written.same_as(&field, number) || allowed_anyway {
+                        writes_fields = true;
+                        continue;
+                    }
+                    (field.display(&question), false)
+                }
+            };
+            writes_fields = true;
+            overwrites.push(JiraFormFieldWrite {
+                jira_field: jira_field.clone(),
+                question: question.label.clone(),
+                from,
+                to: written.display(&question),
+                named: named.is_some(),
+                unread,
+            });
         }
 
         if form.raw.state.visibility == JiraFormVisibility::External {
@@ -1111,16 +1306,7 @@ impl AtlassianClient {
                 linked.join(", ")
             ));
         }
-        for revert in &reverts {
-            warnings.push(format!(
-                "Saving overwrites Jira field {}, edited since the form was answered: {} becomes \
-                 {} (question {:?}, which you did not name)",
-                revert.jira_field,
-                revert.from.as_deref().unwrap_or("(empty)"),
-                revert.to.as_deref().unwrap_or("(empty)"),
-                revert.question,
-            ));
-        }
+        warnings.extend(overwrites.iter().map(JiraFormFieldWrite::warning));
 
         Ok(JiraFormAnswerPlan {
             issue: key.to_string(),
@@ -1128,9 +1314,10 @@ impl AtlassianClient {
             form_name: form.raw.design.settings.name.clone(),
             visibility: form.raw.state.visibility,
             changes,
-            reverts,
+            overwrites,
             body: serde_json::json!({ "answers": new }),
             warnings,
+            writes_fields,
         })
     }
 
@@ -1152,12 +1339,19 @@ impl AtlassianClient {
                 type_name(kind)
             );
         }
-        if values.is_empty() && other.is_none() {
-            return Ok(Answer::default());
-        }
-        let choice_kind = matches!(kind, "cc" | "cd" | "cl" | "cm" | "cs");
+        let choice_kind = question.takes_choices();
         if other.is_some() && !choice_kind {
             bail!("A question of type {} takes no other text", type_name(kind));
+        }
+        let blank_paragraph =
+            matches!(kind, "rt" | "pg") && matches!(values, [value] if value.trim().is_empty());
+        if other.is_none() && (values.is_empty() || blank_paragraph) {
+            // Jira leaves a linked field as it is when its choices are only
+            // left out, and empties it for an empty list of them.
+            return Ok(Answer {
+                choices: (choice_kind && question.jira_field.is_some()).then(Vec::new),
+                ..Answer::default()
+            });
         }
         let mut answer = Answer::default();
         match kind {
@@ -1197,14 +1391,26 @@ impl AtlassianClient {
                 answer.users = Some(users);
             }
             _ if choice_kind => {
-                answer.choices = Some(chosen(
-                    question,
-                    form.takes_any_value(id),
-                    values,
-                    other,
-                    warnings,
-                )?);
-                answer.text = other.map(ToString::to_string);
+                let mut ids = chosen(question, form.takes_any_value(id), values, other, warnings)?;
+                let held = form.raw.state.answers.get(id);
+                let held_ids = held.and_then(|a| a.choices.as_deref()).unwrap_or_default();
+                // `other` alone, where several can be chosen, adds to them.
+                if values.is_empty() && matches!(kind, "cl" | "cm") {
+                    let mut kept = held_ids.to_vec();
+                    ids.retain(|id| !kept.contains(id));
+                    kept.append(&mut ids);
+                    ids = kept;
+                }
+                // Choosing "other" again keeps the text it had.
+                let other_still_chosen = question
+                    .choices
+                    .iter()
+                    .any(|c| c.other && ids.contains(&c.id) && held_ids.contains(&c.id));
+                answer.text = other.map(ToString::to_string).or_else(|| {
+                    held.filter(|_| other_still_chosen)
+                        .and_then(|a| a.text.clone())
+                });
+                answer.choices = Some(ids);
             }
             _ => bail!("jiraiya cannot answer a question of type {kind:?}: answer it in Jira"),
         }
@@ -1251,26 +1457,70 @@ impl AtlassianClient {
     ///
     /// # Errors
     ///
-    /// When Jira refuses it. Where a linked field refuses, the form may have
-    /// kept the answers all the same, which the error says.
+    /// When Jira refuses it, where a linked field may have kept the answers
+    /// all the same, or when no answer shows whether it was saved. The error
+    /// says which.
     pub async fn save_form_answers(&self, plan: &JiraFormAnswerPlan) -> Result<JiraFormStatus> {
         let url = self.forms_url(&Self::form_answers_path(plan)?).await?;
-        let response = self.put_json(&url, &plan.body).await?;
-        let writes_fields =
-            !plan.reverts.is_empty() || plan.changes.iter().any(|c| c.jira_field.is_some());
-        let response = Self::ensure_success(response).await.map_err(|error| {
-            if writes_fields {
-                error.context(format!(
-                    "Jira refused the save, but a form can keep answers whose Jira field refused \
-                     them: check with `jiraiya jira form get {} {}` (MCP `jira_form_get`)",
-                    plan.issue, plan.form_id
-                ))
-            } else {
-                error
-            }
-        })?;
-        let raw: RawForm = Self::parse_json(response, "Failed to parse the saved form").await?;
+        let (issue, form_id) = (&plan.issue, &plan.form_id);
+        let fields = if plan.writes_fields {
+            " and the issue's linked Jira fields"
+        } else {
+            ""
+        };
+        let write = FormWrite::new(
+            format!("The answers may have been saved to form {form_id} on {issue}"),
+            format!("The answers were saved to form {form_id} on {issue}"),
+            &format!(
+                "the form with `jiraiya jira form get {issue} {form_id}` (MCP: \
+                 `jira_form_get`){fields}"
+            ),
+        );
+        let response = self.put_json(&url, &plan.body).await;
+        let raw: RawForm = Self::form_written(
+            response,
+            &write,
+            "Failed to parse the saved form",
+            |status, error| {
+                if plan.writes_fields && status != 401 {
+                    error.context(format!(
+                        "Jira refused the save, but a form can keep answers whose Jira field \
+                         refused them: check with `jiraiya jira form get {issue} {form_id}` (MCP: \
+                         `jira_form_get`)"
+                    ))
+                } else {
+                    error
+                }
+            },
+        )
+        .await?;
         Ok(raw.state.status)
+    }
+
+    /// What answered a write to a form, or what is known of its outcome.
+    /// `refused` adds to the error of an answer that shows it was not done.
+    async fn form_written<T: serde::de::DeserializeOwned>(
+        response: Result<reqwest::Response>,
+        write: &FormWrite,
+        parse_context: &'static str,
+        refused: impl FnOnce(u16, anyhow::Error) -> anyhow::Error + Send,
+    ) -> Result<T> {
+        let response = response.map_err(|error| write.send_failed(error))?;
+        let status = response.status().as_u16();
+        let response = match Self::ensure_success(response).await {
+            Ok(response) => response,
+            Err(error) => {
+                let error = write.unknown.answered(status, error);
+                return Err(if is_unconfirmed(&error) {
+                    error
+                } else {
+                    refused(status, error)
+                });
+            }
+        };
+        Self::parse_json(response, parse_context)
+            .await
+            .map_err(|error| write.done.response_unread(error))
     }
 
     /// Reads the form and works out what `action` would do. Only reads.
@@ -1293,32 +1543,54 @@ impl AtlassianClient {
             JiraFormAction::Submit => status != JiraFormStatus::Open,
             JiraFormAction::Reopen => status == JiraFormStatus::Open,
         };
+        let mut read = Vec::new();
+        for id in form.raw.question_ids() {
+            let field = match form.field_now(&id) {
+                FieldNow::Holds(field) => Some(field),
+                _ => None,
+            };
+            read.push((id.clone(), form.raw.state.answers.get(&id).cloned(), field));
+        }
         if !unchanged {
             match action {
                 JiraFormAction::Submit => {
                     for id in form.raw.question_ids() {
                         let question = form.question(&id);
                         let answer = form.raw.state.answers.get(&id).filter(|a| !a.is_empty());
+                        let jira_field = question.jira_field.as_deref().unwrap_or_default();
                         // Submitting takes the field's value as the answer of
                         // a linked question.
-                        let field = form.field_value(&id);
-                        let after = field.as_ref().or(answer).filter(|a| !a.is_empty());
-                        if question.validation.rq && after.is_none() {
-                            unanswered_required.push(describe_question(&id, &question));
-                        }
-                        if let (Some(answer), Some(field)) = (answer, field.as_ref()) {
-                            if !answer.same_as(field) {
+                        let answered = match form.field_now(&id) {
+                            FieldNow::Unlinked => answer.is_some(),
+                            FieldNow::Unread => {
                                 warnings.push(format!(
-                                    "Submitting replaces the answer to {:?} ({}) with what its \
-                                     Jira field {} holds now ({})",
-                                    question.label,
-                                    answer.display(&question).unwrap_or_default(),
-                                    question.jira_field.as_deref().unwrap_or_default(),
-                                    field
-                                        .display(&question)
-                                        .unwrap_or_else(|| "nothing".to_string()),
+                                    "jiraiya could not read what Jira field {jira_field} holds, \
+                                     which submitting takes as the answer to {:?}",
+                                    question.label
                                 ));
+                                // Not known to be unanswered.
+                                true
                             }
+                            FieldNow::Holds(field) => {
+                                let replaced = answer
+                                    .filter(|answer| !answer.same_as(&field, question.is_number()));
+                                if let Some(answer) = replaced {
+                                    warnings.push(format!(
+                                        "Submitting replaces the answer to {:?} ({}) with what \
+                                         its Jira field {jira_field} holds now ({})",
+                                        question.label,
+                                        excerpt(&answer.display(&question).unwrap_or_default()),
+                                        field.display(&question).map_or_else(
+                                            || "nothing".to_string(),
+                                            |value| excerpt(&value)
+                                        ),
+                                    ));
+                                }
+                                !field.is_empty()
+                            }
+                        };
+                        if question.validation.rq && !answered {
+                            unanswered_required.push(describe_question(&id, &question));
                         }
                     }
                     if !unanswered_required.is_empty() {
@@ -1363,8 +1635,11 @@ impl AtlassianClient {
             action,
             status,
             unchanged,
+            locks_on_submit: settings.submit.lock,
+            pdf_on_submit: settings.submit.pdf,
             unanswered_required,
             warnings,
+            read,
         })
     }
 
@@ -1386,8 +1661,9 @@ impl AtlassianClient {
     ///
     /// # Errors
     ///
-    /// When Jira refuses it: an answer that fails the form's validation, or a
-    /// locked form reopened without the permission to.
+    /// When Jira refuses it (an answer that fails the form's validation, or a
+    /// locked form reopened without the permission to), or when no answer
+    /// shows whether it was done. The error says which.
     pub async fn transition_form(&self, transition: &JiraFormTransition) -> Result<JiraFormStatus> {
         if transition.unchanged {
             return Ok(transition.status);
@@ -1395,24 +1671,49 @@ impl AtlassianClient {
         let url = self
             .forms_url(&Self::form_transition_path(transition)?)
             .await?;
-        let response = self.put_empty(&url).await?;
-        let response = Self::ensure_success(response).await.map_err(|error| {
-            let refused = matches!(
-                error.downcast_ref::<AtlassianError>(),
-                Some(AtlassianError::ApiRequestFailed { status: 422, .. })
-            );
-            if refused {
-                error.context(format!(
+        let (issue, form_id) = (&transition.issue, &transition.form_id);
+        let submit = transition.action == JiraFormAction::Submit;
+        let done = if submit { "submitted" } else { "reopened" };
+        let mut effects = Vec::new();
+        if submit && transition.locks_on_submit {
+            effects.push("locked");
+        }
+        if submit && transition.pdf_on_submit {
+            effects.push("given a PDF on the issue");
+        }
+        let effects = if effects.is_empty() {
+            String::new()
+        } else {
+            format!(" (and so {})", effects.join(" and "))
+        };
+        let attachments = if submit && transition.pdf_on_submit {
+            " and the issue's attachments"
+        } else {
+            ""
+        };
+        let write = FormWrite::new(
+            format!("Form {form_id} on {issue} may have been {done}{effects}"),
+            format!("Form {form_id} on {issue} was {done}{effects}"),
+            &format!(
+                "the form with `jiraiya jira form get {issue} {form_id}` (MCP: \
+                 `jira_form_get`){attachments}"
+            ),
+        );
+        let response = self.put_empty(&url).await;
+        let answer: StatusResponse = Self::form_written(
+            response,
+            &write,
+            "Failed to parse the form's status",
+            |status, error| match status {
+                422 if submit => error.context(format!(
                     "The form was not submitted: an answer fails its validation. `jiraiya jira \
-                     form get {} {}` lists the questions by ID",
-                    transition.issue, transition.form_id
-                ))
-            } else {
-                error
-            }
-        })?;
-        let answer: StatusResponse =
-            Self::parse_json(response, "Failed to parse the form's status").await?;
+                     form get {issue} {form_id}` lists the questions by ID"
+                )),
+                422 => error.context("Jira refused to reopen the form"),
+                _ => error,
+            },
+        )
+        .await?;
         Ok(answer.status)
     }
 }
@@ -1882,7 +2183,7 @@ mod tests {
         assert_eq!(change("1").to.as_deref(), Some("after"));
         assert_eq!(change("9").to.as_deref(), Some("Other: mine"));
         assert_eq!(change("14").jira_field.as_deref(), Some("summary"));
-        assert!(plan.reverts.is_empty());
+        assert!(plan.overwrites.is_empty(), "{:?}", plan.overwrites);
         assert_eq!(plan.warnings.len(), 1, "{:?}", plan.warnings);
         assert!(plan.warnings[0].contains("summary, priority, labels"));
     }
@@ -1893,6 +2194,60 @@ mod tests {
         let plan = plan(&server, &[input("short", &[])]).await.unwrap();
         assert_eq!(plan.body, json!({"answers": {"1": {}}}));
         assert_eq!(plan.changes[0].to, None);
+    }
+
+    #[tokio::test]
+    async fn a_cleared_linked_choice_is_sent_as_an_empty_list_and_a_blank_paragraph_clears() {
+        let server = open_form(json!({})).await;
+        let plan = plan(
+            &server,
+            &[
+                input("drop", &[]),
+                input("labels", &[]),
+                input("para", &[" \n  "]),
+            ],
+        )
+        .await
+        .unwrap();
+        // Jira empties a linked field only for an empty list of choices.
+        assert_eq!(
+            plan.body,
+            json!({"answers": {"3": {}, "7": {}, "16": {"choices": []}}})
+        );
+        assert!(plan.changes.iter().all(|change| change.to.is_none()));
+    }
+
+    #[tokio::test]
+    async fn other_alone_adds_to_several_choices_and_keeps_its_text() {
+        let server = open_form(json!({
+            "8": {"choices": ["1", "5"], "text": "kept"},
+            "9": {"choices": ["1"]},
+        }))
+        .await;
+        let choices = |plan: &JiraFormAnswerPlan, id: &str| plan.body["answers"][id].clone();
+
+        let added = plan(&server, &[other("multi", "new"), other("radio", "mine")])
+            .await
+            .unwrap();
+        assert_eq!(
+            choices(&added, "8"),
+            json!({"choices": ["1", "5"], "text": "new"})
+        );
+        // Where one is chosen, it replaces.
+        assert_eq!(
+            choices(&added, "9"),
+            json!({"choices": ["5"], "text": "mine"})
+        );
+
+        let again = plan(&server, &[input("multi", &["Beta", "Other"])])
+            .await
+            .unwrap();
+        assert_eq!(
+            choices(&again, "8"),
+            json!({"choices": ["2", "5"], "text": "kept"})
+        );
+        let without = plan(&server, &[input("multi", &["Beta"])]).await.unwrap();
+        assert_eq!(choices(&without, "8"), json!({"choices": ["2"]}));
     }
 
     #[tokio::test]
@@ -1993,12 +2348,14 @@ mod tests {
         let plan = plan(&server, &[input("short", &["x"])]).await.unwrap();
 
         assert_eq!(
-            plan.reverts,
+            plan.overwrites,
             [JiraFormFieldWrite {
                 jira_field: "summary".to_string(),
                 question: "Summary".to_string(),
                 from: Some("Edited title".to_string()),
                 to: Some("Old title".to_string()),
+                named: false,
+                unread: false,
             }]
         );
         assert!(
@@ -2011,12 +2368,212 @@ mod tests {
             "{:?}",
             plan.warnings
         );
-        // Naming the question makes it a change, not a surprise.
-        let named = client(&server)
-            .plan_form_answers(ISSUE, FORM, &[input("summary", &["x"])])
-            .await
-            .unwrap();
-        assert!(named.reverts.is_empty());
+    }
+
+    /// A form with a short text linked to the summary, a paragraph linked to
+    /// the description, a number linked to a field and a file question linked
+    /// to the attachments.
+    async fn linked_form(answers: Value, fields: Value) -> MockServer {
+        let server = MockServer::start().await;
+        mount_tenant(&server).await;
+        let question = |kind: &str, label: &str, field: &str| json!({"type": kind, "label": label, "jiraField": field});
+        mount_get(
+            &server,
+            &form_path(""),
+            json!({"id": FORM, "design": {"settings": {"name": "L"}, "questions": {
+                "1": question("ts", "Title", "summary"),
+                "2": question("rt", "Story", "description"),
+                "3": question("no", "Points", "customfield_1"),
+                "4": question("at", "Files", "attachment"),
+                "5": {"type": "ts", "label": "Plain"},
+            }}, "state": {"status": "o", "visibility": "i", "answers": answers}}),
+        )
+        .await;
+        mount_get(
+            &server,
+            &form_path("/externaldata"),
+            json!({ "fields": fields }),
+        )
+        .await;
+        server
+    }
+
+    fn doc(text: &str) -> Value {
+        json!({"type": "doc", "version": 1, "content": [{"type": "paragraph",
+            "content": [{"type": "text", "text": text}]}]})
+    }
+
+    fn holds(answer: Value) -> Value {
+        json!({ "answer": answer })
+    }
+
+    /// The fields a save of `inputs` would need to be allowed to overwrite.
+    async fn gated(
+        answers: Value,
+        fields: Value,
+        inputs: &[JiraFormAnswerInput],
+    ) -> (Vec<String>, JiraFormAnswerPlan) {
+        let server = linked_form(answers, fields).await;
+        let plan = plan(&server, inputs).await.unwrap();
+        let gated = plan
+            .overwrites
+            .iter()
+            .map(|o| o.jira_field.clone())
+            .collect();
+        (gated, plan)
+    }
+
+    #[tokio::test]
+    async fn clearing_a_field_that_holds_something_has_to_be_allowed() {
+        let empty = json!({"type": "doc", "version": 1, "content": []});
+        let fields = json!({"1": holds(json!({"text": "Real"})),
+            "2": holds(json!({ "adf": empty })), "3": holds(json!({}))});
+        let (gate, plan) = gated(json!({}), fields, &[input("Title", &[])]).await;
+        assert_eq!(gate, ["summary"]);
+        assert_eq!(plan.changes[0].from, None);
+        assert_eq!(plan.changes[0].jira_field_value.as_deref(), Some("Real"));
+        assert!(
+            plan.warnings
+                .iter()
+                .any(|w| w.contains("empties Jira field summary") && w.contains("holds Real")),
+            "{:?}",
+            plan.warnings
+        );
+
+        // Nothing to lose.
+        let fields = json!({"1": holds(json!({"text": ""})),
+            "2": holds(json!({ "adf": empty })), "3": holds(json!({}))});
+        let (gate, plan) =
+            gated(json!({"2": {"adf": empty}}), fields, &[input("Story", &[])]).await;
+        assert!(gate.is_empty(), "{gate:?}");
+        assert_eq!(plan.changes[0].jira_field_value.as_deref(), Some(""));
+    }
+
+    #[tokio::test]
+    async fn an_answer_over_a_field_edited_since_has_to_be_allowed() {
+        let answers = json!({"1": {"text": "Old"}, "2": {"adf": doc("old")}});
+        let edited = json!({"1": holds(json!({"text": "Edited"})),
+            "2": holds(json!({"adf": doc("edited")})), "3": holds(json!({}))});
+        // Sending the stored answer again reverts the edit.
+        for inputs in [
+            [input("Title", &["Old"]), input("Story", &["old"])],
+            [input("Title", &["New"]), input("Story", &["new"])],
+        ] {
+            let (gate, plan) = gated(answers.clone(), edited.clone(), &inputs).await;
+            assert_eq!(gate, ["summary", "description"]);
+            assert!(plan.overwrites.iter().all(|o| o.named));
+            assert!(
+                plan.warnings[1].contains("edited since the form was answered: Edited"),
+                "{:?}",
+                plan.warnings
+            );
+        }
+        // What the field already holds replaces nothing.
+        let (gate, _) = gated(
+            answers.clone(),
+            edited,
+            &[input("Title", &["Edited"]), input("Story", &["edited"])],
+        )
+        .await;
+        assert!(gate.is_empty(), "{gate:?}");
+
+        // A field not edited since is changed without asking.
+        let unedited = json!({"1": holds(json!({"text": "Old"})),
+            "2": holds(json!({"adf": doc("old")})), "3": holds(json!({}))});
+        let (gate, plan) = gated(answers, unedited, &[input("Title", &["New"])]).await;
+        assert!(gate.is_empty(), "{gate:?}");
+        assert_eq!(plan.changes[0].jira_field_value.as_deref(), Some("Old"));
+    }
+
+    #[tokio::test]
+    async fn a_first_answer_says_what_it_replaces() {
+        let fields = json!({"1": holds(json!({"text": "Written elsewhere"})),
+            "2": holds(json!({})), "3": holds(json!({}))});
+        let (gate, plan) = gated(json!({}), fields, &[input("Title", &["First"])]).await;
+        assert!(gate.is_empty(), "{gate:?}");
+        assert_eq!(
+            plan.changes[0].jira_field_value.as_deref(),
+            Some("Written elsewhere")
+        );
+    }
+
+    #[tokio::test]
+    async fn an_empty_answer_the_form_holds_is_written_back_over_a_filled_field() {
+        let empty = json!({"type": "doc", "version": 1, "content": []});
+        let fields = json!({"1": holds(json!({"text": "Kept"})),
+            "2": holds(json!({"adf": doc("filled since")})), "3": holds(json!({}))});
+        // Jira stores this for a paragraph whose field was empty at submit,
+        // and writes it back on the next save.
+        let (gate, plan) = gated(
+            json!({"2": {"adf": empty}}),
+            fields.clone(),
+            &[input("Plain", &["x"])],
+        )
+        .await;
+        assert_eq!(gate, ["description"]);
+        assert_eq!(plan.overwrites[0].to, None);
+        assert_eq!(plan.overwrites[0].from.as_deref(), Some("filled since"));
+        // A question never answered has nothing to write back.
+        let (gate, _) = gated(json!({}), fields, &[input("Plain", &["x"])]).await;
+        assert!(gate.is_empty(), "{gate:?}");
+    }
+
+    #[tokio::test]
+    async fn only_a_number_is_the_same_however_it_is_written() {
+        let answers = json!({"1": {"text": "1.10"}, "3": {"text": "1000"}});
+        let fields = json!({"1": holds(json!({"text": "1.1"})), "2": holds(json!({})),
+            "3": holds(json!({"text": "1e3"}))});
+        let (gate, _) = gated(answers, fields, &[input("Plain", &["x"])]).await;
+        assert_eq!(gate, ["summary"]);
+    }
+
+    #[tokio::test]
+    async fn a_field_jira_does_not_report_is_not_overwritten_unasked() {
+        // No answer for the summary, and no entry for the description.
+        let fields = json!({"1": {"jiraField": {"id": "summary"}}, "3": holds(json!({}))});
+        let answers = json!({"1": {"text": "Old"}, "4": {"files": [{"name": "a"}]}});
+        let (gate, plan) = gated(answers.clone(), fields.clone(), &[input("Story", &["x"])]).await;
+        assert_eq!(gate, ["summary", "description"]);
+        assert!(plan.overwrites.iter().all(|o| o.unread && o.from.is_none()));
+        assert!(plan.changes[0].jira_field_unread);
+        assert_eq!(plan.changes[0].jira_field_value, None);
+        assert!(
+            plan.warnings[1..]
+                .iter()
+                .all(|w| w.contains("could not read")),
+            "{:?}",
+            plan.warnings
+        );
+
+        let server = linked_form(answers, fields).await;
+        let form = client(&server).get_issue_form(ISSUE, FORM).await.unwrap();
+        let unread: Vec<&str> = form
+            .questions
+            .iter()
+            .filter(|q| q.jira_field_unread)
+            .map(|q| q.id.as_str())
+            .collect();
+        assert_eq!(unread, ["1", "2"]);
+        let submit = transition(&server, JiraFormAction::Submit).await;
+        assert!(
+            submit.warnings.join("\n").contains("could not read"),
+            "{:?}",
+            submit.warnings
+        );
+    }
+
+    #[tokio::test]
+    async fn a_warning_quotes_only_the_start_of_a_long_value() {
+        let long = "é".repeat(5000);
+        let fields = json!({"1": holds(json!({ "text": long })), "2": holds(json!({})),
+            "3": holds(json!({}))});
+        let (_, plan) = gated(json!({}), fields, &[input("Title", &[])]).await;
+        assert!(plan.warnings[1].len() < 600, "{}", plan.warnings[1].len());
+        assert!(plan.warnings[1].ends_with("..."), "{}", plan.warnings[1]);
+        assert_eq!(
+            plan.changes[0].jira_field_value.as_deref(),
+            Some(long.as_str())
+        );
     }
 
     #[tokio::test]
@@ -2059,6 +2616,101 @@ mod tests {
             serde_json::from_str::<Value>(body).unwrap(),
             json!({"answers": {"14": {"text": "x"}}})
         );
+    }
+
+    /// Answers the `PUT` of `at` with `status` and `body`, or drops the
+    /// connection for no status.
+    async fn answer_put(server: &MockServer, at: &str, status: Option<u16>, body: &str) {
+        let mock = Mock::given(method("PUT")).and(path(at));
+        match status {
+            Some(status) => mock.respond_with(ResponseTemplate::new(status).set_body_string(body)),
+            None => mock.respond_with_err(|_: &wiremock::Request| {
+                std::io::Error::from(std::io::ErrorKind::ConnectionReset)
+            }),
+        }
+        .expect(1)
+        .mount(server)
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_save_whose_outcome_is_not_known_is_not_called_refused() {
+        for (status, said) in [
+            (None, "may have been saved"),
+            (Some(500), "may have been saved"),
+            (Some(502), "may have been saved"),
+            (Some(504), "may have been saved"),
+            (Some(200), "were saved"),
+        ] {
+            let server = open_form(json!({})).await;
+            answer_put(&server, &form_path(""), status, "<html>").await;
+            let client = client(&server);
+            let plan = client
+                .plan_form_answers(ISSUE, FORM, &[input("summary", &["x"])])
+                .await
+                .unwrap();
+            let error = format!("{:#}", client.save_form_answers(&plan).await.unwrap_err());
+            for part in [said, "jiraiya jira form get", "linked Jira fields"] {
+                assert!(error.contains(part), "{status:?} {part}: {error}");
+            }
+            assert!(!error.contains("refused"), "{status:?}: {error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_submit_or_reopen_whose_outcome_is_not_known_says_so() {
+        for (action, from, may, did) in [
+            (
+                JiraFormAction::Submit,
+                "o",
+                "may have been submitted (and so locked and given a PDF on the issue)",
+                "was submitted",
+            ),
+            (
+                JiraFormAction::Reopen,
+                "s",
+                "may have been reopened",
+                "was reopened",
+            ),
+        ] {
+            for (status, said) in [
+                (None, may),
+                (Some(500), may),
+                (Some(502), may),
+                (Some(504), may),
+                (Some(200), did),
+            ] {
+                let server = MockServer::start().await;
+                mount_tenant(&server).await;
+                let mut form = form_body(from, "i", json!({}));
+                form["design"]["settings"]["submit"] = json!({"lock": true, "pdf": true});
+                mount_get(&server, &form_path(""), form).await;
+                mount_get(&server, &form_path("/externaldata"), external_body("T")).await;
+                let at = form_path(&format!("/action/{}", action.name()));
+                answer_put(&server, &at, status, "<html>").await;
+                let plan = transition(&server, action).await;
+                let error = format!(
+                    "{:#}",
+                    client(&server).transition_form(&plan).await.unwrap_err()
+                );
+                assert!(error.contains(said), "{status:?}: {error}");
+                assert!(error.contains("jiraiya jira form get"), "{error}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_reopen_is_not_said_to_be_a_refused_submit() {
+        let server = MockServer::start().await;
+        mount_form(&server, "s", "i", json!({}), "Title").await;
+        answer_put(&server, &form_path("/action/reopen"), Some(422), "no").await;
+        let plan = transition(&server, JiraFormAction::Reopen).await;
+        let error = format!(
+            "{:#}",
+            client(&server).transition_form(&plan).await.unwrap_err()
+        );
+        assert!(error.contains("refused to reopen"), "{error}");
+        assert!(!error.contains("submitted"), "{error}");
     }
 
     async fn transition(server: &MockServer, action: JiraFormAction) -> JiraFormTransition {
@@ -2183,8 +2835,10 @@ mod tests {
     #[test]
     fn a_field_holds_an_answer_however_it_is_written() {
         let answer = |value: Value| serde_json::from_value::<Answer>(value).unwrap();
+        let empty_doc = json!({"type": "doc", "version": 1, "content": []});
+        let empty_paragraph =
+            json!({"type": "doc", "version": 1, "content": [{"type": "paragraph"}]});
         for (a, b) in [
-            (json!({"text": "42.50"}), json!({"text": "42.5"})),
             (
                 json!({"choices": ["2", "1"]}),
                 json!({"choices": ["1", "2"]}),
@@ -2199,20 +2853,41 @@ mod tests {
                 json!({"users": [{"id": "a", "name": "y"}]}),
             ),
             (json!({}), json!({"choices": [], "text": ""})),
+            (json!({"adf": doc("same")}), json!({"adf": doc("same")})),
+            (json!({ "adf": empty_doc }), json!({})),
+            (
+                json!({ "adf": empty_paragraph }),
+                json!({ "adf": empty_doc }),
+            ),
         ] {
-            assert!(answer(a.clone()).same_as(&answer(b.clone())), "{a} {b}");
+            assert!(
+                answer(a.clone()).same_as(&answer(b.clone()), false),
+                "{a} {b}"
+            );
         }
         for (a, b) in [
             (json!({"text": "a"}), json!({"text": "b"})),
             (json!({"text": "a"}), json!({})),
             (json!({"choices": ["1"]}), json!({"choices": ["2"]})),
             (json!({"date": "2026-01-01"}), json!({})),
+            (json!({"time": "09:30"}), json!({"time": "09:31"})),
+            (json!({"time": "09:30"}), json!({})),
+            (json!({"adf": doc("a")}), json!({"adf": doc("b")})),
+            (json!({"adf": doc("a")}), json!({})),
             (
                 json!({"users": [{"id": "a"}]}),
                 json!({"users": [{"id": "b"}]}),
             ),
         ] {
-            assert!(!answer(a.clone()).same_as(&answer(b.clone())), "{a} {b}");
+            assert!(
+                !answer(a.clone()).same_as(&answer(b.clone()), false),
+                "{a} {b}"
+            );
+        }
+        for (a, b) in [("42.50", "42.5"), ("7", "007"), ("1000", "1e3")] {
+            let (a, b) = (answer(json!({ "text": a })), answer(json!({ "text": b })));
+            assert!(a.same_as(&b, true), "{a:?} {b:?}");
+            assert!(!a.same_as(&b, false), "{a:?} {b:?}");
         }
         assert_eq!(adf_text(&json!({"nonsense": 1})), r#"{"nonsense":1}"#);
         assert_eq!(clock("10:00:30"), "10:00:30");

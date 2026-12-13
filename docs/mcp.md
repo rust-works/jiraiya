@@ -1730,8 +1730,9 @@ that account or an administrator can change its owner back.
 
 `jira_form_submit` and `jira_form_reopen` require it too, except for a dry run.
 `jira_form_answer` takes no `confirm`; it needs `allow_field_overwrite: true`
-when saving would [overwrite a Jira field](user-guide.md#forms-and-jira-fields)
-the answers do not name.
+when saving would [overwrite or empty a Jira
+field](user-guide.md#forms-and-jira-fields), which its dry run lists under
+`overwrites`.
 
 The bulk changes `jira_move`, `jira_bulk_transition`, `jira_bulk_edit` and
 `jira_bulk_delete`, which act on up to 1,000 issues, require it too, except for

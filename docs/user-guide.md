@@ -378,8 +378,8 @@ These commands ask for confirmation:
 | `jira form submit`         |                                 |
 | `jira form reopen`         |                                 |
 
-`jira form answer` asks only when saving would [overwrite a Jira
-field](#forms-and-jira-fields) edited since the form was answered.
+`jira form answer` asks only when saving would [overwrite or empty a Jira
+field](#forms-and-jira-fields).
 
 ```text
 Delete PROJ-123 (Fix login)? [y/N]
@@ -972,14 +972,21 @@ Jira. The MCP tools are `jira_form_list`, `jira_form_get`, `jira_form_answer`,
 | A choice with an "other" option | `--other QUESTION=TEXT`                                         |
 | Attachment, Assets object       | Not supported: answer in Jira                                   |
 
-An empty value (`--answer date=`) clears an answer. Questions you do not name
-keep their answers. In the MCP tool, `answers` is an object from question to a
-string, number or array, and `other` an object from question to text.
+An empty value (`--answer date=`) or a blank paragraph clears an answer.
+Questions you do not name keep their answers. In the MCP tool, `answers` is an
+object from question to a string, number or array, and `other` an object from
+question to text.
+
+`--other` alone on a multiselect or checkboxes adds "other" to the choices
+already made. On a dropdown or radio buttons it replaces the choice. Choosing
+the "other" choice again with `--answer` keeps the text it had.
 
 The checks are jiraiya's own, because Jira saves a choice the question does not
 have, two choices for a single-choice question and an account ID nobody has
 without complaint, and lets the answers of a submitted or locked form be
 changed. jiraiya refuses all of these, so reopen a form before changing it.
+Where a question's choices cannot be listed, its values are sent unchecked,
+with a warning.
 
 #### Forms and Jira fields
 
@@ -987,12 +994,21 @@ A question can be linked to a Jira field, which `get` names, along with what
 the field holds where that differs from the answer. Know this before answering:
 
 - Saving **any** answer writes **every** answer the form holds for a linked
-  question to its field, including over an edit made to the field since. Where
-  that would overwrite a field whose question you did not name, `answer` asks
-  first (`--force` skips the question; the MCP tool needs
-  `allow_field_overwrite: true`).
+  question to its field, including over an edit made to the field since, and
+  including an empty answer left by a submit or by clearing. A question never
+  answered is not written.
 - Saving an answer to a linked question changes the issue at once, before the
   form is submitted, and clearing it empties the field.
+- `answer` shows what each field it writes holds before the save. It asks first
+  (`--force` skips the question; the MCP tool needs
+  `allow_field_overwrite: true`) where the save would:
+  - overwrite the field of a question you did not name;
+  - empty a field that holds something;
+  - change a field edited since the form was answered, whether you send the old
+    answer again or a new one;
+  - write to a field whose value Jira did not say.
+- A first answer to a question replaces what its field holds without asking.
+  The preview and the result show what that was.
 - Submitting takes what each linked field holds then as the question's answer.
 - When a linked field refuses a value, Jira reports an error but can keep the
   answer in the form; read the form back with `get`.
@@ -1004,7 +1020,13 @@ the field holds where that differs from the answer. Know this before answering:
 set to **lock** on submit, after which only a project admin can reopen it, and
 to attach a **PDF** of itself to the issue, which reopening does not remove.
 The dry run says which of these apply. Saving answers cannot be undone: Jira
-keeps no earlier answers.
+keeps no earlier answers. If the form or a linked field changes while `answer`,
+`submit` or `reopen` waits at its question, nothing is sent.
+
+When a save, submit or reopen gets no response, or HTTP 500, 502 or 504, the
+error says that it **may** have been done; after a success whose response
+cannot be read, it says that it was. Read the form back with `get` before
+trying again.
 
 In a Service Management project a form can be **external**, so that customers
 read it in the portal; `get` shows this and `answer` and `submit` warn of it.

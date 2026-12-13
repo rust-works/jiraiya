@@ -4321,7 +4321,7 @@ Arguments:
 Options:
       --answer <QUESTION=VALUE>  An answer, as `QUESTION=VALUE`; an empty value clears it. Repeatable
       --other <QUESTION=TEXT>    Chooses the question's "other" choice with this text, as `QUESTION=TEXT`. Repeatable
-      --force                    Skips the confirmation asked before overwriting a Jira field edited since the form was answered
+      --force                    Skips the confirmation asked before a save that overwrites or empties a Jira field
       --dry-run                  Checks the answers and prints what would be saved, without saving
   -h, --help                     Print help (see more with '--help')
 
