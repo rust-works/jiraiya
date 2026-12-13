@@ -71,8 +71,8 @@ impl From<ProjectAssigneeType> for JiraProjectAssigneeType {
 /// Parameters for the `jira_project_create` tool.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ProjectCreateParams {
-    /// Key of the new project: an uppercase letter followed by uppercase
-    /// letters or digits, 10 characters at most.
+    /// Key of the new project, 2 to 10 characters: an uppercase letter, then
+    /// uppercase letters or digits.
     pub key: String,
     /// Name of the new project.
     pub name: String,
@@ -287,7 +287,7 @@ pub(crate) async fn project_delete_yaml(
             format!(
                 "{}. {}",
                 capitalised(&format!("would {}", plan.action())),
-                plan.consequences()
+                plan.consequences("`jira_project_restore`")
             ),
             "DELETE",
             plan.path,
@@ -432,7 +432,8 @@ impl JiraiyaServer {
     #[tool(
         description = "Restore a JIRA project from the trash, by key or ID. A project that is \
                        not in the trash is refused; archived projects are not restored by this \
-                       tool. Returns YAML `{status, key, name, id}`. Set `dry_run: true` to \
+                       tool. Requires the Administer Jira permission, or for a team-managed \
+                       project its Administer Projects permission. Returns YAML `{status, key, name, id}`. Set `dry_run: true` to \
                        read the project and return the request without restoring it. Jira \
                        Cloud only. Mirrors `jiraiya jira project restore` (and `--dry-run`).",
         annotations(
@@ -462,7 +463,7 @@ impl JiraiyaServer {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use serde_json::{json, Value};
-    use wiremock::matchers::{method, path};
+    use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
@@ -631,6 +632,7 @@ mod tests {
             preview.contains("Would move project NEW (New thing) to the trash."),
             "{preview}"
         );
+        assert!(preview.contains("jira_project_restore"), "{preview}");
         assert!(writes_sent(&server).await.is_empty());
         let deleted = project_delete_yaml(
             &client,
@@ -643,6 +645,56 @@ mod tests {
             "status: ok\nkey: NEW\nname: New thing\nid: '10005'\npermanent: false\n"
         );
         assert_eq!(writes_sent(&server).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_permanent_delete_is_sent_as_one() {
+        let server = server_with_project(false).await;
+        Mock::given(method("DELETE"))
+            .and(path("/rest/api/3/project/10005"))
+            .and(query_param("enableUndo", "false"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = client(&server);
+        let preview = project_delete_yaml(
+            &client,
+            &delete_params(json!({"project": "NEW", "permanent": true, "dry_run": true})),
+        )
+        .await
+        .unwrap();
+        assert!(
+            preview.contains("Would permanently delete project NEW"),
+            "{preview}"
+        );
+        assert!(preview.contains("enableUndo=false"), "{preview}");
+        let deleted = project_delete_yaml(
+            &client,
+            &delete_params(json!({"project": "NEW", "permanent": true, "confirm": true})),
+        )
+        .await
+        .unwrap();
+        assert!(deleted.ends_with("permanent: true\n"), "{deleted}");
+    }
+
+    #[tokio::test]
+    async fn delete_and_restore_refuse_a_blank_project_without_a_request() {
+        let server = server_with_project(false).await;
+        let client = client(&server);
+        for blank in ["", "  "] {
+            let params =
+                delete_params(json!({"project": blank, "permanent": true, "confirm": true}));
+            let err = project_delete_yaml(&client, &params).await.unwrap_err();
+            assert!(err.to_string().contains("is blank"), "{err}");
+            let params = ProjectRestoreParams {
+                project: blank.to_string(),
+                dry_run: false,
+            };
+            let err = project_restore_yaml(&client, &params).await.unwrap_err();
+            assert!(err.to_string().contains("is blank"), "{err}");
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]

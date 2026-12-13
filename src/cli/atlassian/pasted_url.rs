@@ -235,6 +235,16 @@ pub fn project_key(input: &str) -> Result<String, String> {
     parse(RefKind::Project, input)
 }
 
+/// A Jira project key or ID, or the URL of the project itself, for a command
+/// that deletes the project.
+///
+/// # Errors
+///
+/// A URL that names no project, or names something inside one.
+pub fn own_project_key(input: &str) -> Result<String, String> {
+    parse(RefKind::OwnProject, input)
+}
+
 /// A filter share target ([`FilterShareSpec`]), whose project may be a URL in
 /// it: `project:<URL>` or `project:<URL>:ROLE`.
 ///

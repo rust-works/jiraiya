@@ -4786,7 +4786,7 @@ Creates a project (mirrors the `jira_project_create` MCP tool)
 Usage: create [OPTIONS] --key <KEY> --name <NAME>
 
 Options:
-      --key <KEY>                      Key of the new project: an uppercase letter followed by uppercase letters or digits, 10 characters at most
+      --key <KEY>                      Key of the new project, 2 to 10 characters: an uppercase letter, then uppercase letters or digits
       --name <NAME>                    Name of the new project
       --type <PROJECT_TYPE>            Project type. May be left out when --template is given [possible values: business, software, service-desk, customer-service]
       --template <TEMPLATE_KEY>        Template key, such as `com.pyxis.greenhopper.jira:gh-simplified-agility-scrum`. Without one, Jira picks the default of the type
@@ -4822,7 +4822,7 @@ Moves a project to the trash, or deletes it for good (mirrors the `jira_project_
 Usage: delete [OPTIONS] <PROJECT>
 
 Arguments:
-  <PROJECT>  Project key (e.g., "PROJ") or ID. Also takes the project's URL
+  <PROJECT>  Project key (e.g., "PROJ") or ID. Also takes the project's own URL, not one of something inside it
 
 Options:
       --permanent  Deletes the project for good instead of moving it to the trash, also one already there. This cannot be undone

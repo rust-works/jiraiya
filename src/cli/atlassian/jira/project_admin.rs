@@ -65,8 +65,8 @@ impl From<CliProjectAssigneeType> for JiraProjectAssigneeType {
 /// Creates a JIRA project.
 #[derive(Parser)]
 pub struct CreateCommand {
-    /// Key of the new project: an uppercase letter followed by uppercase
-    /// letters or digits, 10 characters at most.
+    /// Key of the new project, 2 to 10 characters: an uppercase letter, then
+    /// uppercase letters or digits.
     #[arg(long)]
     pub key: String,
 
@@ -238,8 +238,8 @@ impl UpdateCommand {
 #[derive(Parser)]
 pub struct DeleteCommand {
     /// Project key (e.g., "PROJ") or ID.
-    /// Also takes the project's URL.
-    #[arg(value_parser = pasted_url::project_key)]
+    /// Also takes the project's own URL, not one of something inside it.
+    #[arg(value_parser = pasted_url::own_project_key)]
     pub project: String,
 
     /// Deletes the project for good instead of moving it to the trash, also
@@ -276,7 +276,8 @@ impl DeleteCommand {
             .plan_project_delete(&self.project, self.permanent)
             .await?;
         let action = plan.action();
-        let consequences = plan.consequences();
+        let restore = format!("`jira project restore {}`", plan.project.key);
+        let consequences = plan.consequences(&restore);
         let prompt = format!("{}? {consequences} [y/N] ", capitalised(&action));
         let dry_run_message = format!("Would {action}. {consequences}\n\nDELETE {}", plan.path);
         let outcome = guard_destructive_with_io(
@@ -356,7 +357,7 @@ mod tests {
     use std::io::Cursor;
 
     use serde_json::{json, Value};
-    use wiremock::matchers::{method, path};
+    use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
@@ -599,6 +600,66 @@ mod tests {
             "{err}"
         );
         assert!(writes_sent(&server).await.is_empty());
+    }
+
+    /// The read after the `y` is by the ID the first one found, so a key
+    /// that has moved on cannot stand in for the project that was named.
+    #[tokio::test]
+    async fn delete_reads_the_project_again_by_its_id() {
+        let server = MockServer::start().await;
+        for (name, value) in [("keys", "NEW"), ("id", "10005")] {
+            Mock::given(method("GET"))
+                .and(path("/rest/api/3/project/search"))
+                .and(query_param(name, value))
+                .respond_with(ResponseTemplate::new(200).set_body_json(
+                    json!({"values": [{"id": "10005", "key": "NEW", "name": "New thing"}]}),
+                ))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        mount(
+            &server,
+            "DELETE",
+            "/rest/api/3/project/10005",
+            204,
+            json!(null),
+        )
+        .await;
+        let (result, _) = delete(&server, &["NEW"], b"y\n").await;
+        result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn delete_and_restore_refuse_a_blank_project_without_a_request() {
+        let server = server_with_project(false).await;
+        for blank in ["", "  "] {
+            let (result, _) = delete(&server, &[blank, "--permanent", "--force"], b"").await;
+            assert!(result.unwrap_err().to_string().contains("is blank"));
+            let err = parse::<RestoreCommand>(&[blank])
+                .run(&client(&server), &mut Vec::<u8>::new())
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("is blank"), "{err}");
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn delete_takes_only_the_url_of_the_project_itself() {
+        for inside in [
+            "https://example.atlassian.net/jira/software/projects/NEW/issues/NEW-1",
+            "https://example.atlassian.net/jira/software/projects/NEW/boards/1?selectedIssue=NEW-1",
+        ] {
+            let err = DeleteCommand::try_parse_from(["cmd", inside])
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(err.contains("not the project's own URL"), "{err}");
+        }
+        let command = parse::<DeleteCommand>(&["https://example.atlassian.net/browse/NEW"]);
+        assert_eq!(command.project, "NEW");
+        pasted_url::take_parsed_urls();
     }
 
     #[tokio::test]

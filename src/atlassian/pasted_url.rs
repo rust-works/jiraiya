@@ -53,6 +53,9 @@ pub enum RefKind {
     Dashboard,
     /// A Jira project key.
     Project,
+    /// A Jira project key, for a command that deletes the project: only the
+    /// project's own URL names it, not one of something inside it.
+    OwnProject,
 }
 
 impl RefKind {
@@ -68,7 +71,7 @@ impl RefKind {
             Self::Sprint => "sprint ID",
             Self::Filter => "filter ID",
             Self::Dashboard => "dashboard ID",
-            Self::Project => "project key",
+            Self::Project | Self::OwnProject => "project key",
         }
     }
 
@@ -103,6 +106,7 @@ impl RefKind {
                 "https://<site>/jira/software/projects/PROJ/boards/42, \
                  https://<site>/browse/PROJ or https://<site>/projects/PROJ"
             }
+            Self::OwnProject => "https://<site>/browse/PROJ or https://<site>/projects/PROJ",
         }
     }
 }
@@ -158,6 +162,7 @@ pub fn resolve(kind: RefKind, input: &str) -> Result<Resolved> {
         RefKind::Filter => filter_id(&url),
         RefKind::Dashboard => dashboard_id(&url),
         RefKind::Project => project_key(&url),
+        RefKind::OwnProject => own_project_key(&url),
     };
     match found {
         Ok(value) => Ok(Resolved {
@@ -491,6 +496,32 @@ fn project_key(url: &Url) -> Result<String, Unfound> {
     }
 }
 
+/// The project key in the URL of a project itself: one that
+/// [`project_key`] reads, whose path ends at the key (or at its `summary`
+/// page), with no query or fragment.
+///
+/// A URL of a board, an issue or any other thing in a project is refused, so
+/// that pasting one does not delete the whole project.
+fn own_project_key(url: &Url) -> Result<String, Unfound> {
+    let key = project_key(url)?;
+    let segments = segments(url);
+    let path: Vec<&str> = segments.iter().map(String::as_str).collect();
+    let ends_at_it = matches!(
+        path.as_slice(),
+        [.., "browse" | "projects" | "project-config", last] if *last == key
+    ) || matches!(
+        path.as_slice(),
+        [.., "projects" | "project-config", named, "summary"] if *named == key
+    );
+    if ends_at_it && url.query().is_none() && url.fragment().is_none() {
+        Ok(key)
+    } else {
+        Err(Unfound(Some(
+            "it is not the project's own URL, and only that deletes a project",
+        )))
+    }
+}
+
 /// The site part of `url` for messages: `<scheme>://host[:port]`.
 struct Origin<'a>(&'a Url);
 
@@ -677,6 +708,7 @@ mod tests {
             RefKind::Sprint,
             RefKind::Filter,
             RefKind::Project,
+            RefKind::OwnProject,
         ] {
             for input in [
                 "PROJ-123",
@@ -991,6 +1023,49 @@ mod tests {
             ),
             "AB_2"
         );
+    }
+
+    #[test]
+    fn a_url_of_the_project_itself_names_it() {
+        for url in [
+            "https://example.atlassian.net/browse/PROJ",
+            "https://example.atlassian.net/browse/PROJ/",
+            "https://example.atlassian.net/projects/PROJ",
+            "https://example.atlassian.net/projects/PROJ/summary",
+            "https://example.atlassian.net/jira/software/c/projects/PROJ",
+            "https://example.atlassian.net/jira/software/projects/PROJ/summary",
+            "https://example.atlassian.net/plugins/servlet/project-config/PROJ",
+            "https://example.atlassian.net/plugins/servlet/project-config/PROJ/summary",
+            "https://jira.example.com/jira/projects/PROJ",
+        ] {
+            assert_eq!(value(RefKind::OwnProject, url), "PROJ", "{url}");
+        }
+    }
+
+    #[test]
+    fn a_url_of_something_in_a_project_does_not_name_it_for_a_delete() {
+        for url in [
+            "https://example.atlassian.net/projects/PROJ/issues/PROJ-1",
+            "https://example.atlassian.net/jira/software/projects/PROJ/issues",
+            "https://example.atlassian.net/jira/software/projects/PROJ/boards/42",
+            "https://example.atlassian.net/jira/software/projects/PROJ/boards/1?selectedIssue=PROJ-1",
+            "https://example.atlassian.net/jira/servicedesk/projects/PROJ/queues/custom/3",
+            "https://example.atlassian.net/plugins/servlet/project-config/PROJ/roles",
+            "https://example.atlassian.net/browse/PROJ?selectedIssue=PROJ-1",
+            "https://example.atlassian.net/projects/PROJ#issues",
+            "https://jira.example.com/secure/RapidBoard.jspa?rapidView=42&projectKey=PROJ",
+        ] {
+            let message = error(RefKind::OwnProject, url);
+            assert!(
+                message.contains("not the project's own URL"),
+                "{url}: {message}"
+            );
+        }
+        let message = error(
+            RefKind::OwnProject,
+            "https://example.atlassian.net/browse/PROJ-123",
+        );
+        assert!(message.contains("it is an issue URL"), "{message}");
     }
 
     #[test]
