@@ -55,6 +55,12 @@ pub enum CommentSubcommands {
     ///
     /// The table names each comment's author; JSON and YAML output give the
     /// display name (`author`) and the account ID (`author_account_id`).
+    ///
+    /// Each comment also has Jira's `jsdPublic` (`jsd_public` in JSON and
+    /// YAML), where Jira gives it. It is `false` on an internal comment of a
+    /// Service Management request. `true` does not mean that a customer can
+    /// see the comment: Jira also gives it for a restricted comment, for an
+    /// issue that is not a customer request and in other kinds of project.
     List(ListCommand),
     /// Reads a comment on a JIRA issue as JFM markdown or ADF JSON (mirrors the `jira_comment_read` MCP tool).
     ///
@@ -714,7 +720,15 @@ async fn run_edit_comment(
 /// The comments as a listing: `table` shows a block for each; `csv` and
 /// `plain` show a row for each, with the whole body.
 fn comments_listing(comments: &[JiraComment]) -> Listing {
-    let columns = ["ID", "AUTHOR", "CREATED", "RESTRICTED TO", "BODY"];
+    // `JSD PUBLIC` is last, so that the columns before it keep their places.
+    let columns = [
+        "ID",
+        "AUTHOR",
+        "CREATED",
+        "RESTRICTED TO",
+        "BODY",
+        "JSD PUBLIC",
+    ];
     let rows = comments.iter().map(|comment| {
         let restriction = comment.visibility.as_ref().map(ToString::to_string);
         vec![
@@ -723,6 +737,12 @@ fn comments_listing(comments: &[JiraComment]) -> Listing {
             Cell::new(&comment.created),
             Cell::new(restriction.unwrap_or_default()),
             Cell::new(format_comment_body(&comment.body_adf)),
+            Cell::new(
+                comment
+                    .jsd_public
+                    .map(|public| public.to_string())
+                    .unwrap_or_default(),
+            ),
         ]
     });
     Listing::new(Table::new(columns).rows(rows)).text(render_comments(comments))
@@ -743,8 +763,14 @@ fn render_comments(comments: &[JiraComment]) -> String {
                 .as_ref()
                 .map(|v| format!(" | restricted to {v}"))
                 .unwrap_or_default();
+            // Jira's own name for it: `true` does not say that customers
+            // can see the comment.
+            let jsd_public = comment
+                .jsd_public
+                .map(|public| format!(" | jsdPublic: {public}"))
+                .unwrap_or_default();
             let header = format!(
-                "ID {} | {} | {}{restriction}",
+                "ID {} | {} | {}{restriction}{jsd_public}",
                 comment.id,
                 comment.author,
                 format_timestamp(&comment.created),
@@ -795,6 +821,7 @@ mod tests {
             created: "2026-04-01T10:30:00.000+0000".to_string(),
             updated: None,
             visibility: None,
+            jsd_public: None,
         }
     }
 
@@ -823,7 +850,7 @@ mod tests {
         assert_eq!(listing.table_view(), "No comments.\n");
         assert_eq!(
             listing.csv_view(),
-            "\"ID\",AUTHOR,CREATED,RESTRICTED TO,BODY\r\n"
+            "\"ID\",AUTHOR,CREATED,RESTRICTED TO,BODY,JSD PUBLIC\r\n"
         );
     }
 
@@ -837,7 +864,7 @@ mod tests {
         let comments = vec![sample_comment("1", "Alice", Some(adf))];
         assert_eq!(
             comments_listing(&comments).plain_view(),
-            "1\tAlice\t2026-04-01T10:30:00.000+0000\t\tHello world\n"
+            "1\tAlice\t2026-04-01T10:30:00.000+0000\t\tHello world\t\n"
         );
     }
 
@@ -853,7 +880,7 @@ mod tests {
         let comments = vec![sample_comment("1", "Carol", Some(invalid))];
         assert!(comments_listing(&comments)
             .csv_view()
-            .ends_with(",[ADF content]\r\n"));
+            .ends_with(",[ADF content],\r\n"));
     }
 
     #[test]
@@ -873,9 +900,9 @@ mod tests {
         let listing = comments_listing(&comments);
         assert_eq!(
             listing.csv_view(),
-            "\"ID\",AUTHOR,CREATED,RESTRICTED TO,BODY\r\n\
-             1,Alice,2026-04-01T10:30:00.000+0000,,\"First, \"\"quoted\"\"\n\nSecond\"\r\n\
-             2,Bob,2026-04-01T10:30:00.000+0000,,[empty]\r\n"
+            "\"ID\",AUTHOR,CREATED,RESTRICTED TO,BODY,JSD PUBLIC\r\n\
+             1,Alice,2026-04-01T10:30:00.000+0000,,\"First, \"\"quoted\"\"\n\nSecond\",\r\n\
+             2,Bob,2026-04-01T10:30:00.000+0000,,[empty],\r\n"
         );
         // A body's line breaks do not break a plain row.
         assert_eq!(listing.plain_view().lines().count(), 2);
@@ -893,6 +920,35 @@ mod tests {
              --- ID 10002 | Bob | 2026-04-01T10:30:00 ---\n[empty]\n"
         );
         assert_eq!(render_comments(&[]), "No comments.\n");
+    }
+
+    /// Jira's `jsdPublic` is shown under its own name, after the restriction
+    /// that it does not reflect (rust-works/jiraiya#780).
+    #[test]
+    fn comments_listing_shows_jsd_public() {
+        let mut restricted = sample_comment("1", "Alice", None);
+        restricted.jsd_public = Some(true);
+        restricted.visibility = Some(JiraReportedVisibility {
+            ty: "role".to_string(),
+            value: Some("Administrators".to_string()),
+            identifier: None,
+        });
+        let mut internal = sample_comment("2", "Bob", None);
+        internal.jsd_public = Some(false);
+        let comments = [restricted, internal];
+
+        assert_eq!(
+            render_comments(&comments),
+            "--- ID 1 | Alice | 2026-04-01T10:30:00 | restricted to role Administrators | \
+             jsdPublic: true ---\n[empty]\n\n\
+             --- ID 2 | Bob | 2026-04-01T10:30:00 | jsdPublic: false ---\n[empty]\n"
+        );
+        assert_eq!(
+            comments_listing(&comments).csv_view(),
+            "\"ID\",AUTHOR,CREATED,RESTRICTED TO,BODY,JSD PUBLIC\r\n\
+             1,Alice,2026-04-01T10:30:00.000+0000,role Administrators,[empty],true\r\n\
+             2,Bob,2026-04-01T10:30:00.000+0000,,[empty],false\r\n"
+        );
     }
 
     #[test]

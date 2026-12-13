@@ -947,6 +947,7 @@ fn comment_from_entry(entry: JiraCommentEntry) -> JiraComment {
         created: entry.created.unwrap_or_default(),
         updated: entry.updated,
         visibility: entry.visibility,
+        jsd_public: entry.jsd_public,
     }
 }
 
@@ -4349,6 +4350,34 @@ mod tests {
             Some("role Administrators".to_string())
         );
         assert!(comments[1].visibility.is_none());
+    }
+
+    /// Jira's `jsdPublic` is read as given, and left out where it is not
+    /// (rust-works/jiraiya#780).
+    #[tokio::test]
+    async fn get_comments_reads_jsd_public() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1/comment"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "comments": [
+                        {"id": "1", "jsdPublic": true},
+                        {"id": "2", "jsdPublic": false},
+                        {"id": "3"}
+                    ],
+                    "total": 3
+                })),
+            )
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let comments = client.get_comments("PROJ-1", 0).await.unwrap();
+        let read: Vec<_> = comments.iter().map(|c| c.jsd_public).collect();
+        assert_eq!(read, [Some(true), Some(false), None]);
+        let yaml = serde_norway::to_string(&comments[2]).unwrap();
+        assert!(!yaml.contains("jsd_public"), "{yaml}");
     }
 
     #[tokio::test]
@@ -17669,9 +17698,7 @@ impl AtlassianClient {
         visibility: Option<&JiraVisibility>,
     ) -> Result<JiraComment> {
         self.require_jira_cloud("Adding a Jira comment", ServerDcGap::RichText)?;
-        let url = format!("{}/comment", self.issue_url(key)?);
-
-        let body = comment_body(body_adf, visibility)?;
+        let (url, body) = self.add_comment_request(key, body_adf, visibility)?;
 
         let create = Create::new(
             format!("The comment may have been added to {key}"),
@@ -17687,6 +17714,19 @@ impl AtlassianClient {
         .await?;
 
         Ok(comment_from_entry(entry))
+    }
+
+    /// The URL and body of the `POST` that [`Self::add_comment`] sends.
+    pub(crate) fn add_comment_request(
+        &self,
+        key: &str,
+        body_adf: &ValidatedAdfDocument,
+        visibility: Option<&JiraVisibility>,
+    ) -> Result<(String, serde_json::Value)> {
+        Ok((
+            format!("{}/comment", self.issue_url(key)?),
+            comment_body(body_adf, visibility)?,
+        ))
     }
 
     /// The URL of one comment on an issue.
@@ -18300,6 +18340,26 @@ impl AtlassianClient {
         comment: Option<&ValidatedAdfDocument>,
         comment_visibility: Option<&JiraVisibility>,
     ) -> Result<()> {
+        let (url, body) =
+            self.transition_request(key, transition_id, fields, comment, comment_visibility)?;
+
+        let response = self.post_json(&url, &body).await?;
+
+        Self::ensure_success(response).await?;
+
+        Ok(())
+    }
+
+    /// The URL and body of the `POST` that
+    /// [`Self::do_transition_with_fields`] sends, refused as it refuses them.
+    pub(crate) fn transition_request(
+        &self,
+        key: &str,
+        transition_id: &str,
+        fields: &std::collections::BTreeMap<String, serde_json::Value>,
+        comment: Option<&ValidatedAdfDocument>,
+        comment_visibility: Option<&JiraVisibility>,
+    ) -> Result<(String, serde_json::Value)> {
         if comment.is_some() || fields.values().any(contains_adf) {
             self.require_jira_cloud(
                 "A transition comment or rich-text field",
@@ -18325,11 +18385,7 @@ impl AtlassianClient {
             });
         }
 
-        let response = self.post_json(&url, &body).await?;
-
-        Self::ensure_success(response).await?;
-
-        Ok(())
+        Ok((url, body))
     }
 
     /// Searches JIRA issues using JQL with auto-pagination.

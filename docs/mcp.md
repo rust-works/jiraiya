@@ -380,9 +380,9 @@ corresponding CLI subcommand's `--help` names its tool, following
 | `jira_edit_meta`       | List the fields an issue's edit screen accepts, required-first: `field_id`, `name`, `required`, `schema_type`, `operations`, `allowed_values` (with IDs and cascading `children`) and `default_value`; optional `search` filters by field name or ID.                                                         |
 | `jira_permissions`     | Check the authenticated user's Jira permissions globally, on a `project`, or on an `issue` (keys, IDs, or URLs). Optional `permissions` tests specific keys (omitting it checks a curated standard set for the scope); returns `all_allowed` and per-permission `have_permission`. Jira Cloud only.           |
 | `jira_assign`          | Assign an issue (`user`: a display name or email, looked up among the users who can be assigned it; an account ID; `me`; `none` to unassign; `default`). An ambiguous name is refused with the candidates listed. `dry_run`.                                                                                  |
-| `jira_transition`      | Transition, with optional `resolution`, `custom_fields`, `comment` ([public on a service project](#comments-on-a-service-management-project)) and its `visibility`, checked against the screen. `list: true` lists transitions instead.                                                                       |
+| `jira_transition`      | Transition, with optional `resolution`, `custom_fields`, `comment` ([public on a service project](#comments-on-a-service-management-project)) and its `visibility`, checked against the screen. `dry_run` previews it. `list: true` lists transitions instead.                                                |
 | `jira_transition_list` | List the transitions available from the issue's current status. Pass `include_fields: true` to include each transition's screen fields (`field_id`, `name`, `required`, `schema_type`, `operations`, `allowed_values`, `default_value`), sorted required-first.                                                 |
-| `jira_comment`         | List (`action: list`, with `author_account_id`, JFM `body` by default or raw `body_adf` with `format: "adf"`) or add (`add`) comments. `add` takes `visibility` (`{type: "role"\|"group", value}` or `identifier`), `internal` ([service projects](#comments-on-a-service-management-project)) and `dry_run`. |
+| `jira_comment`         | List (`action: list`, with `author_account_id` and `jsd_public`; `body` in JFM, or `body_adf` with `format: "adf"`) or add (`add`) comments. `add` takes `visibility` (`{type, value}` or `identifier`), `internal` ([service projects](#comments-on-a-service-management-project)) and `dry_run`.            |
 | `jira_comment_read`    | Read one comment as JFM or ADF, or one `section` of it as a marked `jira-section` view with a `digest`.                                                                                                                                                                                                       |
 | `jira_comment_edit`    | Edit a comment, and optionally its `visibility` restriction (same shape), or remove the restriction with `clear_visibility: true`. Fails if Jira does not apply that change. Takes `notify_users`.                                                                                                            |
 | `jira_comment_patch`   | Edit one part of a comment body in place (`section` or `find`/`replace`), keeping the rest of its ADF and its visibility restriction as they are. See [Section edits](#section-edits-_patch-tools).                                                                                                           |
@@ -1568,6 +1568,12 @@ issue that does not exist fails the dry run. When Jira lists only some of an
 issue's watchers, the read cannot tell whether the user is one, and the dry run
 previews the removal.
 
+A transition with a comment can send two requests, so the dry run of
+`jira_transition` returns `dry_run: true`, an `outcome`, the `requests` it would
+send, in order (each a `method`, `path` and `body`), and what was `not_checked`:
+whether Jira accepts the transition and the comment. It needs a `transition`,
+and is refused with `list: true`.
+
 A clone creates several issues and links, so the dry run of `jira_clone`
 returns `dry_run: true` and a list of `clones` instead: each issue it would
 create, with its `original`, the `create` request (`method`, `path` and
@@ -1588,6 +1594,7 @@ where that call would fail before writing. These read from the site:
 | `jira_bulk_transition`          | the issues `keys` names, or `jql` matches; the transitions available to the issues                                                                                                                                |
 | `jira_bulk_edit`                | the issues `keys` names, or `jql` matches; the fields they can be bulk edited in, for the `*_fields` maps; the project's components or versions, for names; the versions they hold; for comments, their projects  |
 | `jira_comment` (add)            | the issue's project, to warn of a comment customers can see, or to refuse an `internal` one                                                                                                                       |
+| `jira_transition`               | the issue's transitions and their screen fields; the values a field names by ID; for a `comment`, the issue's project (when restricted on a screen, also the current user and newest comment)                     |
 | `jira_link_parent`              | the issue and the new parent (and both projects, for another project's epic); with `remove`, the issue alone                                                                                                      |
 | `jira_link_remove`              | the link, to name it                                                                                                                                                                                              |
 | `jira_link_remote_delete`       | the remote link, to name it                                                                                                                                                                                       |
@@ -1721,10 +1728,17 @@ selected issue; of both linked issues). On a
 service project the result carries a [warning](#warnings) that customers can
 see the comment; a project type jiraiya does not recognise is warned of too;
 and when the type cannot be read, nothing is sent. A `visibility` restriction
-does not silence the warning. `jira_transition` has no dry run, so its warning
-comes with the call that adds the comment. Who sees a comment or a file was
+does not silence the warning. With `dry_run: true`, `jira_comment`,
+`jira_transition`, `jira_link_create` and `jira_bulk_edit` read the same and warn
+the same, and send no write. Who sees a comment or a file was
 checked on a service project by what Jira's APIs report, **not by what a
 signed-in customer sees** in the portal.
+
+`jira_comment` (`action: "list"`) gives each comment Jira's `jsdPublic` as
+`jsd_public`, where Jira gives it. `false` is what Jira reports for an internal
+comment. **`true` does not mean that a customer can see the comment**: Jira also
+gives it for a comment restricted to a group or role, for a comment on an issue
+that is not a customer request, and in projects that are not service projects.
 
 For a note to the team only, call `jira_comment` with `action: "add"` and
 `internal: true`. It uses the Service Management API's create request comment

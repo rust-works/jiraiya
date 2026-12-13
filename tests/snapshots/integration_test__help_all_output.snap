@@ -5368,6 +5368,8 @@ Options:
           Group or project role name. Pair with `--visibility-type`
       --visibility-id <VISIBILITY_ID>
           Group ID, instead of a name (Atlassian prefers IDs for groups). Pair with `--visibility-type group`
+      --dry-run
+          Prints the requests that would transition the issue without sending them. Reads Jira as the command does, and warns as it would of a comment that customers may see
   -h, --help
           Print help (see more with '--help')
 
