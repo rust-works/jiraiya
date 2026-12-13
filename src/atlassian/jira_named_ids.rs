@@ -3177,10 +3177,11 @@ mod tests {
         }
     }
 
-    /// Mounts the fields `P-1` can be bulk edited in: `customfield_1`, required
-    /// or not.
+    /// Mounts the fields `P-1` can be bulk edited in that the search for
+    /// `Target` finds: `customfield_1`, required or not, and another that is.
     async fn mount_editable(server: &MockServer, required: bool) {
         let listed = ok(json!({"fields": [
+            {"id": "customfield_9", "name": "Target team", "type": "select", "isRequired": true},
             {"id": "customfield_1", "name": "Target", "type": "version", "isRequired": required}
         ]}));
         mount(server, "/rest/api/3/bulk/issues/fields", listed, 1).await;
@@ -3242,6 +3243,9 @@ mod tests {
     // ── shapes and empty lists Jira refuses (rust-works/jiraiya#789)
 
     /// The refusal of `edits` by a check that reads nothing from `client`.
+    ///
+    /// A table of such cases shares one server. Nothing in it waits on the
+    /// runtime, and a server dropped in a loop like that can hang the test.
     async fn refused_unread(
         client: &AtlassianClient,
         edits: &serde_json::Value,
@@ -3401,6 +3405,8 @@ mod tests {
         for (edits, actions) in [
             (bulk(&[empty("REMOVE_ALL")]), "fixVersions"),
             (component_edit("REMOVE_ALL", json!([])), "components"),
+            // Jira applies nothing for a field the edit does not select.
+            (component_edit("ADD", json!([])), "labels"),
             // `-1` asks for an empty field.
             (
                 bulk(&[version_edit("fixVersions", "REPLACE", &["-1"])]),
