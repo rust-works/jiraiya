@@ -23,6 +23,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use serde::Serialize;
 
+use crate::atlassian::attachment_refs::{refused_by, RefusedBy};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::create::{
     create_planned_jira_issue, plan_create_fields, resolve_jira_create, ResolvedJiraCreate,
@@ -637,6 +638,7 @@ async fn plan_issue(
     };
     let explicit_summary = options.summary.as_deref().filter(|_| is_top);
     let mut create = resolve_jira_create(&text, None, explicit_summary, None, set_fields)
+        .map_err(|err| refused_by(err, RefusedBy::Clone))
         .with_context(|| format!("Failed to clone {key}"))?;
     // Replacing a copied value is asked for, not something to warn of.
     create.warn_overrides = false;
@@ -650,6 +652,7 @@ async fn plan_issue(
         .collect();
     let plan = plan_create_fields(client, &create)
         .await
+        .map_err(|err| refused_by(err, RefusedBy::Clone))
         .with_context(|| format!("Failed to clone {key}"))?;
     warnings.extend(
         create
@@ -3831,25 +3834,40 @@ mod tests {
     #[tokio::test]
     async fn a_clone_of_an_attachment_image_creates_nothing() {
         // Issue rust-works/jiraiya#915: the clone would be a new broken image.
-        let server = MockServer::start().await;
-        let mut fields = original_fields(&server);
-        fields["description"] = crate::test_support::broken_image_body();
-        mount_issue(&server, "PROJ-1", fields, original_edit_screen()).await;
-        mount_screens(&server, "PROJ", &[("Task", "10001", task_screen())]).await;
-        crate::test_support::mount_project_priorities(&server, "PROJ", &["Medium"]).await;
-        Mock::given(method("GET"))
-            .and(path("/rest/api/3/field"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
-            .mount(&server)
-            .await;
+        let textarea = json!({
+            "type": "string",
+            "custom": "com.atlassian.jira.plugin.system.customfieldtypes:textarea"
+        });
+        for field in ["description", "customfield_108"] {
+            let server = MockServer::start().await;
+            let mut fields = original_fields(&server);
+            // The create screen lacks it, which would be refused first.
+            fields.as_object_mut().unwrap().remove("customfield_102");
+            fields[field] = crate::test_support::broken_image_body();
+            let mut edit_screen = original_edit_screen();
+            edit_screen["customfield_108"] = screen_field("Notes", textarea.clone());
+            let mut create_screen = task_screen();
+            create_screen["customfield_108"] = screen_field("Notes", textarea.clone());
+            mount_issue(&server, "PROJ-1", fields, edit_screen).await;
+            mount_screens(&server, "PROJ", &[("Task", "10001", create_screen)]).await;
+            crate::test_support::mount_project_priorities(&server, "PROJ", &["Medium"]).await;
+            Mock::given(method("GET"))
+                .and(path("/rest/api/3/field"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+                .mount(&server)
+                .await;
 
-        let err = plan_clone(&client(&server), "PROJ-1", &CloneOptions::default())
-            .await
-            .unwrap_err();
+            let err = plan_clone(&client(&server), "PROJ-1", &CloneOptions::default())
+                .await
+                .unwrap_err();
 
-        assert!(format!("{err:#}").contains("`attachment:a.png`"), "{err:#}");
-        assert!(requests(&server, "POST", "/rest/api/3/issue")
-            .await
-            .is_empty());
+            let message = format!("{err:#}");
+            assert!(message.contains("`attachment:a.png`"), "{message}");
+            assert!(message.contains("a clone does not embed"), "{message}");
+            assert!(!message.contains("jira write"), "{message}");
+            assert!(requests(&server, "POST", "/rest/api/3/issue")
+                .await
+                .is_empty());
+        }
     }
 }

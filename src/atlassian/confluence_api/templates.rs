@@ -20,7 +20,7 @@ use super::server_dc::next_cursor;
 use super::{check_labels_can_be_added, label_names, page_limit, ConfluenceApi, Gap};
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
-use crate::atlassian::attachment_refs::AttachmentRefs;
+use crate::atlassian::attachment_refs::{refused_by, AttachmentRefs, RefusedBy};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_links::{check_body, LinkWrite};
 use crate::atlassian::confluence_template::{
@@ -93,7 +93,9 @@ impl NewTemplate {
         };
         let labels = validate_template_labels(labels)?;
         let body = body.prepared()?;
-        body.attachment_refs().check(&AttachmentRefs::default())?;
+        body.attachment_refs()
+            .check(&AttachmentRefs::default())
+            .map_err(|err| refused_by(err.into(), RefusedBy::Template))?;
         Ok(Self {
             name: name.to_string(),
             description: description.map(str::to_string),
@@ -600,7 +602,8 @@ impl ConfluenceApi {
                     representation: new_body.representation,
                     value: held,
                 };
-                refs.check(&held.attachment_refs())?;
+                refs.check(&held.attachment_refs())
+                    .map_err(|err| refused_by(err.into(), RefusedBy::Template))?;
             }
             (self.get_template_metadata(id).await?, new_body)
         } else {
@@ -742,6 +745,7 @@ impl ConfluenceApi {
         }
         let filled = fill_variables(doc, values)?;
         let adf = ValidatedAdfDocument::try_new(filled.doc)
+            .map_err(|err| refused_by(err.into(), RefusedBy::Template))
             .with_context(|| format!("The body of template {id} is not valid ADF"))?;
         check_body(&adf, LinkWrite::Create)?;
         let (global, other): (Vec<String>, Vec<String>) = template
@@ -2025,7 +2029,7 @@ mod tests {
         ] {
             let body = TemplateBodyInput::parse(format, raw).unwrap();
             let err = NewTemplate::new("T", None, None, &[], body).unwrap_err();
-            assert!(format!("{err:#}").contains("`attachment:a.png`"), "{err:#}");
+            assert_template_refusal(&err);
         }
 
         let server = MockServer::start().await;
@@ -2059,7 +2063,7 @@ mod tests {
             .plan_template_update("77", &update(format!("{IMAGE}{IMAGE}")))
             .await
             .unwrap_err();
-        assert!(format!("{err:#}").contains("`attachment:a.png`"), "{err:#}");
+        assert_template_refusal(&err);
         let plan = cloud(&server)
             .plan_template_update("77", &update(format!("{IMAGE}<p>More</p>")))
             .await
@@ -2075,5 +2079,22 @@ mod tests {
             .await
             .unwrap();
         assert!(plan.body.value.contains("attachment:a.png"));
+
+        // A page made from a template that holds one.
+        let body = crate::test_support::broken_image_body();
+        mount_template(&server, "88", template_with(&body["content"], json!([]))).await;
+        let err = cloud(&server)
+            .template_page("88", &BTreeMap::new())
+            .await
+            .unwrap_err();
+        assert_template_refusal(&err);
+    }
+
+    /// `err` refuses `attachment:a.png` with a template's advice.
+    fn assert_template_refusal(err: &anyhow::Error) {
+        let message = format!("{err:#}");
+        assert!(message.contains("`attachment:a.png`"), "{message}");
+        assert!(message.contains("a template cannot embed"), "{message}");
+        assert!(!message.contains("jira write"), "{message}");
     }
 }

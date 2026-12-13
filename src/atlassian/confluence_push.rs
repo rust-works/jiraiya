@@ -2431,7 +2431,7 @@ fn plan_offline_existing_page(
              `attachment:` image the page does not hold already",
             page.discovered.rel_path,
             unchecked
-                .0
+                .urls
                 .iter()
                 .map(|url| format!("`{url}`"))
                 .collect::<Vec<_>>()

@@ -2983,6 +2983,48 @@ mod tests {
 
     /// Every argument of `transition execute --dry-run` reaches the body it
     /// previews.
+    /// Issue rust-works/jiraiya#915: a dry run refuses what the call would.
+    #[tokio::test]
+    async fn execute_and_its_dry_run_refuse_an_attachment_image() {
+        const IMAGE: &str = "![a](attachment:a.png)";
+        let notes = format!("Notes={IMAGE}");
+        for args in [["--comment", IMAGE], ["--set-field", notes.as_str()]] {
+            for dry_run in [false, true] {
+                let server = wiremock::MockServer::start().await;
+                mount_expanded_transitions(
+                    &server,
+                    serde_json::json!({"customfield_100": {"name": "Notes", "schema": {
+                        "type": "string",
+                        "custom": "com.atlassian.jira.plugin.system.customfieldtypes:textarea"
+                    }}}),
+                )
+                .await;
+                let client = mock_client(&server.uri());
+                let mut argv = vec!["execute", "PROJ-1", "Resolve"];
+                argv.extend(args);
+                if dry_run {
+                    argv.push("--dry-run");
+                }
+                let cmd = ExecuteCommand::try_parse_from(argv).unwrap();
+                let mut out = Vec::new();
+                let err = cmd
+                    .execute_with_client(&client, &mut out)
+                    .await
+                    .unwrap_err();
+
+                assert!(format!("{err:#}").contains("`attachment:a.png`"), "{err:#}");
+                assert!(out.is_empty());
+                assert!(crate::test_support::writes_sent(&server).await.is_empty());
+                // The comment is refused before any request; a field, once
+                // the screen says it is rich text.
+                if args[0] == "--comment" {
+                    assert!(server.received_requests().await.unwrap().is_empty());
+                    server.reset().await;
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn execute_with_dry_run_previews_every_argument() {
         let server = wiremock::MockServer::start().await;

@@ -13429,6 +13429,60 @@ mod tests {
         assert!(server.received_requests().await.unwrap().is_empty());
     }
 
+    /// Issue rust-works/jiraiya#915: a dry run refuses what the call would.
+    #[tokio::test]
+    async fn run_jira_transition_and_its_dry_run_refuse_an_attachment_image() {
+        const IMAGE: &str = "![a](attachment:a.png)";
+        let fields = std::collections::BTreeMap::from([(
+            "Notes".to_string(),
+            serde_json::Value::String(IMAGE.to_string()),
+        )]);
+        for (comment, custom_fields) in [(Some(IMAGE), None), (None, Some(&fields))] {
+            let server = MockServer::start().await;
+            mount_resolve_transition(
+                &server,
+                true,
+                serde_json::json!({"customfield_100": {"name": "Notes", "schema": {
+                    "type": "string",
+                    "custom": "com.atlassian.jira.plugin.system.customfieldtypes:textarea"
+                }}}),
+            )
+            .await;
+            let client = mock_client(&server.uri());
+            let real = run_jira_transition(
+                &client,
+                "PROJ-1",
+                Some("Resolve"),
+                comment,
+                None,
+                None,
+                custom_fields,
+                false,
+            )
+            .await
+            .unwrap_err();
+            let dry = run_jira_transition_dry_run(
+                &client,
+                "PROJ-1",
+                Some("Resolve"),
+                comment,
+                None,
+                None,
+                custom_fields,
+                false,
+            )
+            .await
+            .unwrap_err();
+
+            assert!(
+                format!("{real:#}").contains("`attachment:a.png`"),
+                "{real:#}"
+            );
+            assert_eq!(format!("{dry:#}"), format!("{real:#}"));
+            assert!(crate::test_support::writes_sent(&server).await.is_empty());
+        }
+    }
+
     /// The tool itself, asked for a dry run, sends no write.
     #[tokio::test(flavor = "current_thread")]
     async fn jira_transition_tool_dry_run_sends_no_write() {

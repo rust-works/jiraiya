@@ -25,6 +25,7 @@ use anyhow::Result;
 use serde_json::Value;
 
 use crate::atlassian::adf::{AdfDocument, AdfNode};
+use crate::atlassian::adf_validated::AdfValidationError;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_media::storage_image_urls;
 use crate::atlassian::media_embed::attachment_spec;
@@ -89,7 +90,10 @@ impl AttachmentRefs {
         if added.is_empty() {
             Ok(())
         } else {
-            Err(UnembeddedAttachments(added))
+            Err(UnembeddedAttachments {
+                urls: added,
+                by: RefusedBy::Write,
+            })
         }
     }
 
@@ -192,23 +196,63 @@ fn is_media(node_type: &str) -> bool {
     matches!(node_type, "media" | "mediaInline")
 }
 
+/// What refused to send the references, which decides what the message advises.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefusedBy {
+    /// A write of an issue, page, blog post or comment.
+    Write,
+    /// A write of a Confluence template, or of a page made from one.
+    Template,
+    /// A `jira clone`.
+    Clone,
+}
+
 /// The `attachment:` references a write would have sent as they are.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UnembeddedAttachments(pub Vec<String>);
+pub struct UnembeddedAttachments {
+    /// The references, as they are written.
+    pub urls: Vec<String>,
+    /// What refused them.
+    pub by: RefusedBy,
+}
+
+/// `err`, with a refusal of `attachment:` images in it advising what `by` can
+/// do about them. Any other error is returned as it is.
+pub(crate) fn refused_by(mut err: anyhow::Error, by: RefusedBy) -> anyhow::Error {
+    if let Some(unembedded) = err.downcast_mut::<UnembeddedAttachments>() {
+        unembedded.by = by;
+    } else if let Some(unembedded) = err
+        .downcast_mut::<AdfValidationError>()
+        .and_then(|invalid| invalid.unembedded.as_mut())
+    {
+        unembedded.by = by;
+    }
+    err
+}
 
 impl std::fmt::Display for UnembeddedAttachments {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let named: Vec<String> = self.0.iter().map(|url| format!("`{url}`")).collect();
-        write!(
-            f,
-            "Refused to send {}: this write does not embed attachments, so it would be a broken \
-             external image. To embed one, upload the file to the issue or page, then give the \
-             JFM body to `jira write`, `jira comment add`, `confluence write`, `confluence blog \
-             write` or `confluence comment add` (MCP: `jira_write`, `jira_comment`, \
-             `confluence_write`, `confluence_blog_write`, `confluence_comment_add`). Otherwise \
-             remove it, or give the image an `https:` URL",
-            named.join(", ")
-        )
+        let named: Vec<String> = self.urls.iter().map(|url| format!("`{url}`")).collect();
+        let advice = match self.by {
+            RefusedBy::Write => {
+                "this write does not embed attachments, so it would be a broken external image. \
+                 To embed one, upload the file to the issue or page, then give the JFM body to \
+                 `jira write`, `jira comment add`, `confluence write`, `confluence blog write` or \
+                 `confluence comment add` (MCP: `jira_write`, `jira_comment`, `confluence_write`, \
+                 `confluence_blog_write`, `confluence_comment_add`). Otherwise remove it, or give \
+                 the image an `https:` URL"
+            }
+            RefusedBy::Template => {
+                "a template cannot embed an attachment, so it would be a broken external image. \
+                 Remove it from the template body, or give the image an `https:` URL"
+            }
+            RefusedBy::Clone => {
+                "a clone does not embed attachments, so it would be a broken external image. \
+                 Remove it from the original issue or the field value that holds it, or give the \
+                 image an `https:` URL there, then clone again"
+            }
+        };
+        write!(f, "Refused to send {}: {advice}", named.join(", "))
     }
 }
 
@@ -277,7 +321,7 @@ mod tests {
         one.check(&one).unwrap();
         one.check(&two).unwrap();
         assert_eq!(
-            two.check(&one).unwrap_err().0,
+            two.check(&one).unwrap_err().urls,
             vec!["attachment:a.png".to_string()]
         );
         assert!(refs("![b](attachment:b.png)\n").check(&one).is_err());
