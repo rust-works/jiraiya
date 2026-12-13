@@ -3574,8 +3574,28 @@ mod tests {
         );
     }
 
-    /// Rooted paths that are not absolute, and shares, which must be refused
-    /// without being looked up.
+    /// A rooted path is refused without being looked up. Looked up, the file
+    /// literally named with `%20` would be found, and the refusal would name
+    /// it; not looked up, the path is decoded first.
+    #[tokio::test]
+    async fn push_does_not_look_up_a_rooted_image_path() {
+        let dir = TempDir::new().unwrap();
+        write_file_in(dir.path(), "my%20shot.png", TINY_PNG);
+        let absolute = dir
+            .path()
+            .join("my%20shot.png")
+            .display()
+            .to_string()
+            .replace('\\', "/");
+        let err = refused_image(dir.path(), &format!("![x]({absolute})")).await;
+        assert!(
+            err.contains("Refusing the absolute image path") && err.contains("my shot.png`"),
+            "{err}"
+        );
+    }
+
+    /// Rooted paths that are not absolute, and shares. That they are not looked
+    /// up is watched by `image_path_meant_never_looks_up_a_rooted_path`.
     #[cfg(windows)]
     #[tokio::test]
     async fn push_refuses_drive_relative_rooted_and_share_paths() {
