@@ -22,11 +22,13 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::atlassian::auth::AuthMode;
+use crate::atlassian::auth::{selected_target, AuthMode};
 use crate::atlassian::client::AtlassianClient;
+use crate::atlassian::error::{profile_flag, AtlassianError};
 use crate::atlassian::interrupt::{self, Cancelled, NOTHING_SUBMITTED};
 use crate::atlassian::jira_types::{AgileIssueResult, AgileSprint};
-use crate::atlassian::unconfirmed_create::Create;
+use crate::atlassian::unconfirmed_create::{is_unconfirmed, Create, UnreadBody};
+use crate::utils::env::SystemEnv;
 
 /// How many issues are asked for in each page of a sprint's issues.
 const PAGE_SIZE: u32 = 100;
@@ -144,6 +146,10 @@ pub struct SprintCloseResult {
     /// The open issues Jira did not add to the sprint, which are in the
     /// backlog. First, so that a long reply cut short still says so.
     pub not_moved: Vec<AgileIssueResult>,
+    /// How to add the issues in `not_moved` to the sprint, once what Jira
+    /// refused is put right.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub move_them_with: Option<String>,
     /// What was planned, all of which was closed.
     #[serde(flatten)]
     pub plan: SprintClosePlan,
@@ -158,6 +164,135 @@ pub struct SprintSwap {
     pub sprint: AgileSprint,
     /// The sprint it was swapped with.
     pub with: AgileSprint,
+}
+
+/// What the commands and tool calls a message suggests need, to reach the
+/// site and use the credentials the failed one did.
+struct Rerun {
+    /// Added to each command, such as ` --profile work`.
+    flags: String,
+    /// Added to each tool call's arguments.
+    args: String,
+}
+
+impl Rerun {
+    fn current() -> Self {
+        let (profile, instance) = selected_target(&SystemEnv);
+        let mut flags = String::new();
+        let mut args = Vec::new();
+        if let Some(instance) = instance {
+            let plain = instance
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || ":/.-_".contains(c));
+            if plain {
+                flags.push_str(&format!(" --instance {instance}"));
+            } else {
+                flags.push_str(&format!(" --instance '{instance}'"));
+            }
+            args.push("`instance`");
+        }
+        if let Some(profile) = profile {
+            flags.push_str(&format!(" {}", profile_flag(&profile)));
+            args.push("`profile`");
+        }
+        let args = if args.is_empty() {
+            String::new()
+        } else {
+            format!(", with the same {}", args.join(" and "))
+        };
+        Self { flags, args }
+    }
+
+    /// The command and tool call that add `keys` to sprint `target`.
+    fn add(&self, target: u64, keys: &[&str]) -> String {
+        let Self { flags, args } = self;
+        format!(
+            "`jira sprint add --sprint-id {target} --issues {}{flags}` (MCP: `jira_sprint_add` \
+             with `sprint_id: {target}` and `issue_keys`{args})",
+            keys.join(",")
+        )
+    }
+}
+
+/// `error`, from adding the open issues of closed sprint `sprint_id` to
+/// sprint `target`: it says that they may have been moved when the answer
+/// does not show what became of the request, and otherwise that they were not
+/// all moved.
+fn move_failed(sprint_id: u64, target: u64, keys: &[&str], error: anyhow::Error) -> anyhow::Error {
+    let rerun = Rerun::current();
+    let add = rerun.add(target, keys);
+    let Rerun { flags, args } = &rerun;
+    let unconfirmed = Create::new(
+        format!(
+            "Sprint {sprint_id} is closed, and some or all of its open issues may have been \
+             moved to sprint {target}"
+        ),
+        format!(
+            "which of them sprint {target} holds, with `jira sprint issues --sprint-id \
+             {target} --limit 0{flags}` (MCP: `jira_sprint_issues` with `sprint_id: {target}` \
+             and `limit: 0`{args}). The others are in the backlog: move them with {add}"
+        ),
+    );
+    let error = match error.downcast_ref::<AtlassianError>() {
+        Some(AtlassianError::ApiRequestFailed { status, .. }) => {
+            let status = *status;
+            unconfirmed.answered(status, error)
+        }
+        // A success whose body does not parse. A body that never arrived is
+        // left to `send_failed`, which goes by its status.
+        _ if error.downcast_ref::<UnreadBody>().is_none()
+            && error
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_decode) =>
+        {
+            unconfirmed.response_unread(error)
+        }
+        _ => unconfirmed.send_failed(error),
+    };
+    if is_unconfirmed(&error) {
+        return error;
+    }
+    error.context(format!(
+        "Sprint {sprint_id} is closed, but its open issues were not all moved to sprint \
+         {target}; those not moved are in the backlog. Move them with {add}"
+    ))
+}
+
+/// The sprint at `position` among `listed`, the sprints of board `board_id`
+/// that are in the position's state. See [`AtlassianClient::select_sprint`].
+fn pick_sprint(
+    board_id: u64,
+    position: SprintPosition,
+    listed: Vec<AgileSprint>,
+) -> Result<AgileSprint> {
+    let state = position.state();
+    let (own, others): (Vec<_>, Vec<_>) = listed
+        .into_iter()
+        .partition(|s| s.origin_board_id.is_none_or(|origin| origin == board_id));
+    if position == SprintPosition::Current && own.len() > 1 {
+        let names: Vec<String> = own.iter().map(named).collect();
+        bail!(
+            "Board {board_id} has {} active sprints: {}. Name one by its sprint ID",
+            own.len(),
+            names.join(", ")
+        );
+    }
+    let picked = match position {
+        SprintPosition::Current | SprintPosition::Next => own.into_iter().next(),
+        SprintPosition::Previous => own.into_iter().max_by_key(closed_at),
+    };
+    picked.ok_or_else(|| {
+        if others.is_empty() {
+            anyhow!("Board {board_id} has no {state} sprint")
+        } else {
+            let names: Vec<String> = others.iter().map(named).collect();
+            anyhow!(
+                "Board {board_id} has no {state} sprint of its own. It also shows {} of \
+                 other boards: name one by its sprint ID if you mean it",
+                names.join(", ")
+            )
+        }
+    })
 }
 
 /// One issue of a sprint, as far as a close needs it.
@@ -214,35 +349,10 @@ impl AtlassianClient {
         board_id: u64,
         position: SprintPosition,
     ) -> Result<AgileSprint> {
-        let state = position.state();
-        let listed = self.get_sprints(board_id, Some(state), 0).await?.sprints;
-        let (own, others): (Vec<_>, Vec<_>) = listed
-            .into_iter()
-            .partition(|s| s.origin_board_id.is_none_or(|origin| origin == board_id));
-        if position == SprintPosition::Current && own.len() > 1 {
-            let names: Vec<String> = own.iter().map(named).collect();
-            bail!(
-                "Board {board_id} has {} active sprints: {}. Name one by its sprint ID",
-                own.len(),
-                names.join(", ")
-            );
-        }
-        let picked = match position {
-            SprintPosition::Current | SprintPosition::Next => own.into_iter().next(),
-            SprintPosition::Previous => own.into_iter().max_by_key(closed_at),
-        };
-        picked.ok_or_else(|| {
-            if others.is_empty() {
-                anyhow!("Board {board_id} has no {state} sprint")
-            } else {
-                let names: Vec<String> = others.iter().map(named).collect();
-                anyhow!(
-                    "Board {board_id} has no {state} sprint of its own. It also shows {} of \
-                     other boards: name one by its sprint ID if you mean it",
-                    names.join(", ")
-                )
-            }
-        })
+        let listed = self
+            .get_sprints(board_id, Some(position.state()), 0)
+            .await?;
+        pick_sprint(board_id, position, listed.sprints)
     }
 
     /// Reads what closing sprint `sprint_id` will do, changing nothing.
@@ -259,26 +369,44 @@ impl AtlassianClient {
     ) -> Result<SprintClosePlan> {
         let sprint = self.get_sprint(sprint_id).await?;
         if sprint.state != "active" {
-            bail!(
+            let mut refusal = format!(
                 "Only an active sprint can be closed, and {} is {}. Nothing was sent",
                 named(&sprint),
                 sprint.state
             );
+            if sprint.state == "closed" {
+                // What a close that did not finish left behind.
+                let Rerun { flags, args } = Rerun::current();
+                refusal.push_str(&format!(
+                    ". To find unfinished issues it left in the backlog, run `jira search \
+                     --jql 'sprint = {sprint_id} AND statusCategory != Done AND sprint not in \
+                     (openSprints(), futureSprints())' --limit 0{flags}` (MCP: `jira_search` \
+                     with `jql`{args}), and add them to a sprint with `jira sprint add` (MCP: \
+                     `jira_sprint_add`)"
+                ));
+            }
+            bail!(refusal);
         }
         let board_id = match board_id {
             Some(board_id) => {
-                if sprint.origin_board_id != Some(board_id)
-                    && !self
+                if sprint.origin_board_id != Some(board_id) {
+                    // A board without sprints refuses the listing.
+                    let shown = self
                         .get_sprints(board_id, Some("active"), 0)
-                        .await?
-                        .sprints
-                        .iter()
-                        .any(|s| s.id == sprint_id)
-                {
-                    bail!(
-                        "Board {board_id} does not show {}. Nothing was sent",
-                        named(&sprint)
-                    );
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "Could not tell whether board {board_id} shows {}. Nothing was \
+                                 sent",
+                                named(&sprint)
+                            )
+                        })?;
+                    if !shown.sprints.iter().any(|s| s.id == sprint_id) {
+                        bail!(
+                            "Board {board_id} does not show {}. Nothing was sent",
+                            named(&sprint)
+                        );
+                    }
                 }
                 board_id
             }
@@ -351,14 +479,23 @@ impl AtlassianClient {
             }
             SprintDestination::Next if open_issues.is_empty() => None,
             SprintDestination::Next => {
-                let next = self
-                    .select_sprint(board_id, SprintPosition::Next)
+                let count = open_issues.len();
+                // A failure to read is not a board without a next sprint:
+                // saying so would lead to closing with the issues elsewhere.
+                let listed = self
+                    .get_sprints(board_id, Some(SprintPosition::Next.state()), 0)
                     .await
                     .with_context(|| {
                         format!(
-                            "There is no next sprint for the {} open issue(s): create one, or \
-                             name `backlog` or a sprint ID as where they go. Nothing was sent",
-                            open_issues.len()
+                            "The future sprints of board {board_id} could not be read, so where \
+                             the {count} open issue(s) would go cannot be told. Nothing was sent"
+                        )
+                    })?;
+                let next = pick_sprint(board_id, SprintPosition::Next, listed.sprints)
+                    .with_context(|| {
+                        format!(
+                            "There is no next sprint for the {count} open issue(s): create one, \
+                             or name `backlog` or a sprint ID as where they go. Nothing was sent"
                         )
                     })?;
                 Some(SprintCloseTarget::Sprint {
@@ -390,18 +527,15 @@ impl AtlassianClient {
     pub async fn close_sprint(&self, plan: &SprintClosePlan) -> Result<SprintCloseResult> {
         let sprint_id = plan.sprint_id;
         let target = plan.sprint_to_move_to();
-        let keys = plan.open_issues.join(",");
-        let add = target.map(|target| {
-            format!(
-                "`jira sprint add --sprint-id {target} --issues {keys}` (MCP: \
-                 `jira_sprint_add` with `sprint_id: {target}` and `issue_keys`)"
-            )
-        });
+        let issues: Vec<&str> = plan.open_issues.iter().map(String::as_str).collect();
+        let rerun = Rerun::current();
+        let add = target.map(|target| rerun.add(target, &issues));
+        let Rerun { flags, args } = &rerun;
 
         let mut outcome = format!("Sprint {sprint_id} may have been closed");
         let mut check = format!(
-            "with `jira sprint read --sprint-id {sprint_id}` (MCP: `jira_sprint_read` with \
-             `sprint_id: {sprint_id}`)"
+            "with `jira sprint read --sprint-id {sprint_id}{flags}` (MCP: `jira_sprint_read` \
+             with `sprint_id: {sprint_id}`{args})"
         );
         if let Some(add) = &add {
             outcome.push_str(", and none of its open issues were moved");
@@ -421,17 +555,11 @@ impl AtlassianClient {
 
         let mut moved = Vec::new();
         let mut not_moved = Vec::new();
-        if let (Some(target), Some(add)) = (target, add) {
-            let issues: Vec<&str> = plan.open_issues.iter().map(String::as_str).collect();
+        let mut move_them_with = None;
+        if let Some(target) = target {
             let results = interrupt::run_to_end(self.add_issues_to_sprint(target, &issues))
                 .await
-                .with_context(|| {
-                    format!(
-                        "Sprint {sprint_id} is closed, but its open issues were not all moved \
-                         to sprint {target}; those not moved are in the backlog. Move them with \
-                         {add}"
-                    )
-                })?;
+                .map_err(|error| move_failed(sprint_id, target, &issues, error))?;
             for result in results.issues {
                 if result.ok {
                     moved.push(result.issue);
@@ -439,10 +567,15 @@ impl AtlassianClient {
                     not_moved.push(result);
                 }
             }
+            if !not_moved.is_empty() {
+                let refused: Vec<&str> = not_moved.iter().map(|r| r.issue.as_str()).collect();
+                move_them_with = Some(rerun.add(target, &refused));
+            }
         }
 
         Ok(SprintCloseResult {
             not_moved,
+            move_them_with,
             plan: plan.clone(),
             moved,
         })
@@ -466,13 +599,14 @@ impl AtlassianClient {
                 named(closed)
             );
         }
+        let Rerun { flags, args } = Rerun::current();
         let list = first.origin_board_id.map_or_else(
             || "with `jira sprint list` for their board".to_string(),
             |board| {
                 format!(
-                    "with `jira sprint list --board-id {board} --state active,future --limit 0` \
-                     (MCP: `jira_sprint_list` with `board_id: {board}`, `state: active,future` \
-                     and `limit: 0`)"
+                    "with `jira sprint list --board-id {board} --state active,future --limit \
+                     0{flags}` (MCP: `jira_sprint_list` with `board_id: {board}`, `state: \
+                     active,future` and `limit: 0`{args})"
                 )
             },
         );
@@ -536,16 +670,23 @@ impl AtlassianClient {
             }
             start_at += issues.len();
             token = page["nextPageToken"].as_str().map(str::to_string);
-            let done = issues.is_empty()
-                || page["isLast"].as_bool() == Some(true)
-                || match self.auth_mode() {
-                    AuthMode::Basic | AuthMode::OAuth => token.is_none(),
+            let more = page["isLast"].as_bool() != Some(true)
+                && match self.auth_mode() {
+                    AuthMode::Basic | AuthMode::OAuth => token.is_some(),
                     AuthMode::Bearer => page["total"]
                         .as_u64()
-                        .is_some_and(|total| start_at as u64 >= total),
+                        .map_or(!issues.is_empty(), |total| (start_at as u64) < total),
                 };
-            if done {
+            if !more {
                 return Ok(members);
+            }
+            // Going on would read the same page again, and stopping would
+            // leave the issues after it unmoved.
+            if issues.is_empty() {
+                bail!(
+                    "Jira answered an empty page of sprint {sprint_id}'s issues and said more \
+                     follow, so not all of them are known. Nothing was sent"
+                );
             }
         }
     }
@@ -559,11 +700,20 @@ mod tests {
     use wiremock::matchers::{body_json, method, path, query_param, query_param_is_missing};
     use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
+    use clap::Parser as _;
+
     use super::*;
+    use crate::atlassian::auth::{with_call_target, CallTarget};
     use crate::test_support::sprint::{
         accept_writes, board_config, closing_site, issues, mount_closing_site,
     };
     use crate::test_support::writes_sent;
+
+    /// Runs `future` as a tool call that selected nothing, so that no
+    /// `JIRAIYA_INSTANCE` another test sets gets into the commands quoted.
+    async fn unselected<F: std::future::Future>(future: F) -> F::Output {
+        with_call_target(CallTarget::default(), future).await
+    }
 
     fn client(server: &MockServer) -> AtlassianClient {
         AtlassianClient::new(&server.uri(), "user@example.com", "token").unwrap()
@@ -671,6 +821,25 @@ mod tests {
             "Board 3 has no future sprint of its own. It also shows sprint 4 (S4) of other \
              boards: name one by its sprint ID if you mean it"
         );
+    }
+
+    #[tokio::test]
+    async fn a_sprint_without_an_origin_board_is_the_boards_own() {
+        let server = board_with(json!([{"id": 7, "name": "S7", "state": "x"}])).await;
+        assert_eq!(select(&server, SprintPosition::Current).await.unwrap(), 7);
+        assert_eq!(select(&server, SprintPosition::Next).await.unwrap(), 7);
+    }
+
+    #[tokio::test]
+    async fn a_sprint_without_a_complete_date_closed_when_it_ended() {
+        let ended = |id: u64, end: &str| json!({"id": id, "name": "S", "state": "closed", "originBoardId": 3, "endDate": end});
+        let server = board_with(json!([
+            ended(1, "2026-02-01T00:00:00.000Z"),
+            ended(2, "2026-03-01T00:00:00.000Z"),
+            of(3, 3, Some("2026-01-01T00:00:00.000Z"))
+        ]))
+        .await;
+        assert_eq!(select(&server, SprintPosition::Previous).await.unwrap(), 2);
     }
 
     #[test]
@@ -782,6 +951,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_software_page_without_a_token_ends_the_listing() {
+        let server = MockServer::start().await;
+        // The software listing says no `isLast`.
+        Mock::given(method("GET"))
+            .and(path("/rest/software/1.0/sprint/1/issue"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"issues": [member("P-1", "1", None)]})),
+            )
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert_eq!(client(&server).sprint_members(1).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_empty_page_that_says_more_follow_is_not_the_end() {
+        let server = MockServer::start().await;
+        serve(
+            &server,
+            "/rest/software/1.0/sprint/1/issue",
+            json!({"issues": [], "nextPageToken": "two"}),
+        )
+        .await;
+        mount_closing_site(&server).await;
+        assert_eq!(
+            message(plan(&server, SprintDestination::Backlog).await),
+            "Jira answered an empty page of sprint 1's issues and said more follow, so not \
+             all of them are known. Nothing was sent"
+        );
+    }
+
+    #[tokio::test]
     async fn only_an_active_sprint_is_closed() {
         let server = closing_site().await;
         assert_eq!(
@@ -814,6 +1017,29 @@ mod tests {
             plan.move_to,
             Some(SprintCloseTarget::Backlog { backlog: true })
         );
+    }
+
+    #[tokio::test]
+    async fn a_listing_that_fails_is_not_a_board_without_a_next_sprint() {
+        for status in [403, 500] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/rest/agile/1.0/board/3/sprint"))
+                .respond_with(ResponseTemplate::new(status))
+                .mount(&server)
+                .await;
+            mount_closing_site(&server).await;
+            let text = message(plan(&server, SprintDestination::Next).await);
+            assert!(
+                text.starts_with(
+                    "The future sprints of board 3 could not be read, so where the 1 open \
+                     issue(s) would go cannot be told. Nothing was sent: "
+                ),
+                "{text}"
+            );
+            assert!(text.contains(&status.to_string()), "{text}");
+            assert!(!text.contains("backlog"), "{text}");
+        }
     }
 
     #[tokio::test]
@@ -883,6 +1109,89 @@ mod tests {
             ),
             "Board 4 does not show sprint 1 (One). Nothing was sent"
         );
+    }
+
+    /// A board without sprints, such as a kanban board, refuses the listing.
+    #[tokio::test]
+    async fn a_board_without_sprint_support_is_named_in_the_refusal() {
+        let server = closing_site().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/agile/1.0/board/9/sprint"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "errorMessages": ["The board does not support sprints"]
+            })))
+            .mount(&server)
+            .await;
+        let text = message(
+            client(&server)
+                .plan_sprint_close(1, Some(9), SprintDestination::Next)
+                .await,
+        );
+        assert!(
+            text.starts_with(
+                "Could not tell whether board 9 shows sprint 1 (One). Nothing was sent: "
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("The board does not support sprints"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn another_board_that_shows_the_sprint_is_the_one_read() {
+        let server = closing_site().await;
+        serve(
+            &server,
+            "/rest/agile/1.0/board/4/sprint",
+            json!({"values": [
+                {"id": 1, "name": "One", "state": "active", "originBoardId": 3},
+                {"id": 8, "name": "Eight", "state": "future", "originBoardId": 4}
+            ], "isLast": true}),
+        )
+        .await;
+        // The other way round from board 3: status 1 is its done column.
+        let mut config = board_config(4);
+        config["columnConfig"]["columns"] = json!([
+            {"name": "To Do", "statuses": [{"id": "5"}]},
+            {"name": "Done", "statuses": [{"id": "1"}]}
+        ]);
+        serve(&server, "/rest/agile/1.0/board/4/configuration", config).await;
+        let plan = client(&server)
+            .plan_sprint_close(1, Some(4), SprintDestination::Next)
+            .await
+            .unwrap();
+        assert_eq!(plan.board_id, 4);
+        assert_eq!(plan.open_issues, ["P-2"]);
+        assert_eq!(plan.completed_issues, ["P-1"]);
+        assert_eq!(plan.sprint_to_move_to(), Some(8));
+    }
+
+    #[tokio::test]
+    async fn a_closed_sprint_says_how_to_find_what_was_left() {
+        let server = MockServer::start().await;
+        serve(
+            &server,
+            "/rest/agile/1.0/sprint/9",
+            json!({"id": 9, "name": "Nine", "state": "closed"}),
+        )
+        .await;
+        let text = message(
+            unselected(client(&server).plan_sprint_close(9, None, SprintDestination::Next)).await,
+        );
+        assert_eq!(
+            text,
+            "Only an active sprint can be closed, and sprint 9 (Nine) is closed. Nothing was \
+             sent. To find unfinished issues it left in the backlog, run `jira search --jql \
+             'sprint = 9 AND statusCategory != Done AND sprint not in (openSprints(), \
+             futureSprints())' --limit 0` (MCP: `jira_search` with `jql`), and add them to a \
+             sprint with `jira sprint add` (MCP: `jira_sprint_add`)"
+        );
+        let command = text.split('`').nth(1).unwrap();
+        let mut argv = vec!["jiraiya".to_string()];
+        argv.extend(shlex::split(command).unwrap());
+        crate::cli::Cli::try_parse_from(&argv).expect(command);
     }
 
     #[tokio::test]
@@ -977,7 +1286,7 @@ mod tests {
             .mount(&server)
             .await;
         accept_writes(&server).await;
-        let text = message(client(&server).close_sprint(&plan_of(60)).await);
+        let text = message(unselected(client(&server).close_sprint(&plan_of(60))).await);
         let all = keys(60).join(",");
         assert!(
             text.starts_with(&format!(
@@ -987,6 +1296,61 @@ mod tests {
                  50 of 60 issues were already added to sprint 2 before this request failed"
             )),
             "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_does_not_show_the_move_says_issues_may_have_moved() {
+        for (response, why) in [
+            (ResponseTemplate::new(502), "the answer was HTTP 502"),
+            (
+                ResponseTemplate::new(207).set_body_string("not JSON"),
+                "Atlassian answered with success, but the response could not be read",
+            ),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/rest/agile/1.0/sprint/2/issue"))
+                .respond_with(response)
+                .mount(&server)
+                .await;
+            accept_writes(&server).await;
+            let err = client(&server).close_sprint(&plan_of(1)).await.unwrap_err();
+            assert!(is_unconfirmed(&err), "{err:#}");
+            let text = err.to_string();
+            assert!(
+                text.starts_with(&format!(
+                    "Sprint 1 is closed, and some or all of its open issues may have been \
+                     moved to sprint 2: {why}"
+                )),
+                "{text}"
+            );
+            assert!(!format!("{err:#}").contains("not all moved"), "{err:#}");
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_issues_come_with_the_command_that_moves_them() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/agile/1.0/sprint/2/issue"))
+            .respond_with(ResponseTemplate::new(207).set_body_json(json!({"entries": [
+                {"issueKey": "P-1", "status": 200},
+                {"issueKey": "P-2", "status": 400, "errors": ["No"]}
+            ]})))
+            .mount(&server)
+            .await;
+        accept_writes(&server).await;
+        let result = unselected(client(&server).close_sprint(&plan_of(2)))
+            .await
+            .unwrap();
+        assert_eq!(result.moved, ["P-1"]);
+        assert_eq!(
+            result.move_them_with.as_deref(),
+            Some(
+                "`jira sprint add --sprint-id 2 --issues P-2` (MCP: `jira_sprint_add` with \
+                 `sprint_id: 2` and `issue_keys`)"
+            )
         );
     }
 

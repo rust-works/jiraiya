@@ -292,6 +292,22 @@ pub fn current_call_target() -> Option<CallTarget> {
     CALL_TARGET.try_with(Clone::clone).ok()
 }
 
+/// The `profile` and `instance` that this tool call or invocation selected,
+/// for a message that tells the caller what to run next: the current
+/// selection's, or else the `JIRAIYA_INSTANCE` that `--instance` sets in
+/// `env`.
+#[must_use]
+pub(crate) fn selected_target(env: &impl EnvSource) -> (Option<String>, Option<String>) {
+    match current_call_target() {
+        Some(target) => (target.profile, target.instance),
+        None => (
+            None,
+            env.var(ATLASSIAN_INSTANCE_OVERRIDE_ENV)
+                .filter(|url| !url.trim().is_empty()),
+        ),
+    }
+}
+
 /// Whether the current selection names a profile, so the process
 /// environment is not read for credentials (rust-works/jiraiya#405).
 #[must_use]

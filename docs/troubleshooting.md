@@ -353,7 +353,10 @@ The notification about PROJ-1 may have been sent: the request was sent, but no r
 | `jira sprint swap`                             | Swaps them back            | The order in `jira sprint list`                          |
 
 A lost answer to the close of a sprint leaves its open issues unmoved, so the
-error also gives the command that moves them.
+error also gives the command that moves them. A lost answer, or a server or
+gateway error, to the move that follows a close says that the sprint is closed
+and that some or all of the issues may have been moved, with the command that
+lists the other sprint's issues.
 
 A lost bulk submit returns no task ID, and Jira has no list of bulk tasks, so
 the issues are what can be checked. The task runs in the background: an issue it
