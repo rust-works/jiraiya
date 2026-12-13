@@ -2902,8 +2902,8 @@ impl ConfluenceContentSpaceResponse {
             Some(SpaceUnread::Scope(why)) => {
                 return Err(AtlassianError::OAuthScopeMismatch(why.clone()).into());
             }
-            // Not the failed request's own error: its 403 or 404 is of the
-            // space, and would be read as one of the content.
+            // Kept as text: `anyhow::Error` cannot be cloned, this borrows,
+            // and its callers need only the message.
             Some(SpaceUnread::Failed(why)) => return Err(anyhow::anyhow!("{why}")),
             None => {}
         }
