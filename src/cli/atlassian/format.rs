@@ -1619,6 +1619,7 @@ mod tests {
             body_adf: None,
             updated: None,
             visibility: None,
+            jsd_public: None,
         }
     }
 

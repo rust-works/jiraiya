@@ -699,6 +699,13 @@ pub struct JiraComment {
     /// the comment is visible to everyone who can see the issue.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub visibility: Option<JiraReportedVisibility>,
+    /// Jira's `jsdPublic`, when it gives one. `false` on an internal comment of
+    /// a Service Management request. `true` does not mean that a customer can
+    /// see the comment: Jira also gives it for a restricted comment, for an
+    /// issue that is not a customer request and in other kinds of project
+    /// (rust-works/jiraiya#779).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jsd_public: Option<bool>,
 }
 
 /// A comment with its author's account ID: what is needed to recognise a
@@ -2870,6 +2877,8 @@ pub(crate) struct JiraCommentEntry {
     pub(crate) updated: Option<String>,
     #[serde(default)]
     pub(crate) visibility: Option<JiraReportedVisibility>,
+    #[serde(rename = "jsdPublic", default)]
+    pub(crate) jsd_public: Option<bool>,
 }
 
 #[derive(Deserialize)]

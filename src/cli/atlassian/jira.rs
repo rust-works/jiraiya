@@ -462,6 +462,7 @@ mod tests {
                     resolution: None,
                     comment: None,
                     visibility: crate::cli::atlassian::jira::visibility::VisibilityArgs::default(),
+                    dry_run: false,
                 }),
             }),
             instance: crate::cli::atlassian::InstanceArg::default(),

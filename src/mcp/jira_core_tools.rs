@@ -58,19 +58,21 @@ use crate::atlassian::jira_write::{
 };
 use crate::atlassian::media_embed::{embed_body, has_embeddable_images, JiraAttachmentStore};
 use crate::atlassian::section_view::{section_document, section_document_for, JiraSectionTarget};
-use crate::atlassian::transition_fields::resolve_transition_fields;
+use crate::atlassian::transition_fields::{resolve_transition_fields, ResolvedTransitionFields};
 use crate::cli::atlassian::helpers::{create_client, issue_fields_json};
 use crate::cli::atlassian::jira::comment::{check_comment_editable, check_comment_edited};
 use crate::cli::atlassian::jira::comment_audience::NewComment;
 use crate::cli::atlassian::jira::read::{dedupe_keys, issue_adf_value, render_jfm};
-use crate::cli::atlassian::jira::transition::TransitionComment;
+use crate::cli::atlassian::jira::transition::{TransitionComment, TransitionPreview};
 use crate::cli::atlassian::jira::visibility::Caller;
 use crate::mcp::jira_tools::default_notify_users;
 
 use super::cancel::TaskCall;
 use super::catalogue_cache::CatalogueCache;
 use super::content_input::{name_blank_comment_file, require_content_input, resolve_content_input};
-use super::dry_run::{dry_run_delete_yaml, dry_run_outcome_yaml, dry_run_request_yaml};
+use super::dry_run::{
+    dry_run_delete_yaml, dry_run_outcome_yaml, dry_run_request_yaml, dry_run_sequence_yaml,
+};
 use super::error::tool_error;
 use super::local_path::resolve_local_path;
 use super::output_file::{prepare_output_file, OutputFile};
@@ -491,6 +493,12 @@ pub struct JiraTransitionParams {
     /// If true, returns the available transitions without applying one.
     #[serde(default)]
     pub list: Option<bool>,
+    /// Returns the requests that would transition the issue, without sending
+    /// them (needs a `transition`, and not `list: true`). It reads Jira as the
+    /// call does, and warns as it would of a `comment` that customers may see.
+    /// Defaults to `false`.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 /// Parameters for the `jira_transition_list` tool.
@@ -1736,6 +1744,68 @@ impl From<&FieldPlan> for JiraWritePreview {
     }
 }
 
+/// The transition `target` names among those of `key`, with `custom_fields`
+/// and `resolution` resolved against its screen. Only reads.
+async fn resolve_mcp_transition(
+    client: &AtlassianClient,
+    key: &str,
+    target: &str,
+    resolution: Option<&str>,
+    custom_fields: Option<&std::collections::BTreeMap<String, serde_json::Value>>,
+) -> Result<(JiraTransition, ResolvedTransitionFields)> {
+    let (transitions, metas) = client.get_transitions_with_fields(key).await?;
+    let matched = resolve_transition(target, &transitions)?.clone();
+
+    // Resolve `custom_fields` / `resolution` against this transition's screen.
+    let scalars = custom_fields
+        .map(json_fields_to_yaml_scalars)
+        .unwrap_or_default();
+    // Server and Data Center name users by user name, not account ID.
+    if names_user_field(&scalars, metas.get(&matched.id)) {
+        client.require_jira_cloud(TRANSITION_USER_FIELD, ServerDcGap::AccountIds)?;
+    }
+    let resolved = resolve_transition_fields(
+        &scalars,
+        resolution,
+        &matched,
+        metas.get(&matched.id),
+        "the `jira_edit` tool",
+    )?;
+    if let Some(screen) = metas.get(&matched.id) {
+        let target = WriteTarget::Transition(key);
+        check_unlisted_ids(client, target, screen, &resolved.fields).await?;
+    }
+    Ok((matched, resolved))
+}
+
+/// The dry run of [`run_jira_transition`]: the requests it would send, after
+/// the reads and checks it makes first, as YAML. Sends no write.
+#[allow(clippy::too_many_arguments)]
+async fn run_jira_transition_dry_run(
+    client: &AtlassianClient,
+    key: &str,
+    transition: Option<&str>,
+    comment: Option<&str>,
+    visibility: Option<&JiraVisibilityParam>,
+    resolution: Option<&str>,
+    custom_fields: Option<&std::collections::BTreeMap<String, serde_json::Value>>,
+    list: bool,
+) -> Result<String> {
+    let Some(target) = transition.filter(|_| !list) else {
+        anyhow::bail!(
+            "`dry_run` previews a transition being executed: give `transition` (and not \
+             `list: true`)"
+        );
+    };
+    let visibility = visibility.map(|v| v.to_visibility("comment")).transpose()?;
+    let comment = TransitionComment::new(comment, visibility, Caller::Mcp)?;
+    let (matched, resolved) =
+        resolve_mcp_transition(client, key, target, resolution, custom_fields).await?;
+    let preview =
+        TransitionPreview::new(client, key, &matched, &resolved, comment.as_ref()).await?;
+    dry_run_sequence_yaml(preview.outcome, preview.requests, preview.not_checked)
+}
+
 /// Lists or executes a transition on an issue. When `list` is true (or
 /// `transition` is absent), returns the available transitions as YAML.
 #[allow(clippy::too_many_arguments)]
@@ -1763,29 +1833,9 @@ async fn run_jira_transition(
     let visibility = visibility.map(|v| v.to_visibility("comment")).transpose()?;
     let comment = TransitionComment::new(comment, visibility, Caller::Mcp)?;
 
-    let (transitions, metas) = client.get_transitions_with_fields(key).await?;
     let target = transition.unwrap_or_default();
-    let matched = resolve_transition(target, &transitions)?.clone();
-
-    // Resolve `custom_fields` / `resolution` against this transition's screen.
-    let scalars = custom_fields
-        .map(json_fields_to_yaml_scalars)
-        .unwrap_or_default();
-    // Server and Data Center name users by user name, not account ID.
-    if names_user_field(&scalars, metas.get(&matched.id)) {
-        client.require_jira_cloud(TRANSITION_USER_FIELD, ServerDcGap::AccountIds)?;
-    }
-    let resolved = resolve_transition_fields(
-        &scalars,
-        resolution,
-        &matched,
-        metas.get(&matched.id),
-        "the `jira_edit` tool",
-    )?;
-    if let Some(screen) = metas.get(&matched.id) {
-        let target = WriteTarget::Transition(key);
-        check_unlisted_ids(client, target, screen, &resolved.fields).await?;
-    }
+    let (matched, resolved) =
+        resolve_mcp_transition(client, key, target, resolution, custom_fields).await?;
 
     // The comment rides in the transition when it has a screen, else it is
     // posted separately (a restricted one before the transition).
@@ -1949,6 +1999,8 @@ struct JiraCommentJfmView<'a> {
     updated: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     visibility: Option<&'a JiraReportedVisibility>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    jsd_public: Option<bool>,
 }
 
 /// Serializes listed JIRA comments as YAML in `format`: JFM markdown (`body`)
@@ -1995,6 +2047,7 @@ fn render_jira_comments_yaml(
                         created: &comment.created,
                         updated: comment.updated.as_deref(),
                         visibility: comment.visibility.as_ref(),
+                        jsd_public: comment.jsd_public,
                     }
                 })
                 .collect();
@@ -2752,7 +2805,9 @@ impl JiraiyaServer {
                        the restriction Jira applied. On an issue of a Jira Service Management \
                        project the comment is public (customers can see it), which is warned of; \
                        for a note to the team, transition without it and use `jira_comment` with \
-                       `internal: true`.",
+                       `internal: true`. \
+                       `dry_run: true` returns the requests without sending them (`outcome`, \
+                       `requests`, `not_checked`), with the same warning.",
         annotations(
             title = "Transition Jira issue",
             read_only_hint = false,
@@ -2767,6 +2822,22 @@ impl JiraiyaServer {
     ) -> Result<CallToolResult, McpError> {
         let list = params.list.unwrap_or(false);
         let (client, _instance_url) = create_client().map_err(tool_error)?;
+        if params.dry_run {
+            let text = run_jira_transition_dry_run(
+                &client,
+                &params.key,
+                params.transition.as_deref(),
+                params.comment.as_deref(),
+                params.visibility.as_ref(),
+                params.resolution.as_deref(),
+                params.custom_fields.as_ref(),
+                list,
+            )
+            .await
+            .map_err(tool_error)?;
+            // A dry run is a read.
+            return Ok(write_result(true, text));
+        }
         let text = run_jira_transition(
             &client,
             &params.key,
@@ -2843,7 +2914,11 @@ impl JiraiyaServer {
                        `dry_run: true` returns the request without sending it, with the same \
                        warning. \
                        Each listed comment has its author's display name (`author`) and \
-                       account ID (`author_account_id`). To read one comment or a `section` of it \
+                       account ID (`author_account_id`), and Jira's `jsdPublic` as \
+                       `jsd_public` where Jira gives it: `false` on an internal comment, but \
+                       `true` does not mean that a customer can see it (Jira also gives `true` \
+                       for a restricted comment, for an issue that is not a customer request \
+                       and in other kinds of project). To read one comment or a `section` of it \
                        use `jira_comment_read`; to edit one section in place use \
                        `jira_comment_patch`, or `jira_comment_edit` to replace the whole comment.",
         annotations(
@@ -13259,6 +13334,131 @@ mod tests {
                 ["POST /rest/api/3/issue/PROJ-1/attachments", write],
                 "{tool}"
             );
+        }
+    }
+
+    // ── jira_transition dry run (rust-works/jiraiya#780) ───────────────────
+
+    #[tokio::test]
+    async fn run_jira_transition_dry_run_shows_the_requests_and_warns() {
+        let server = MockServer::start().await;
+        mount_project_type(&server, "PROJ-1", "service_desk").await;
+        mount_screenless_transitions(&server).await;
+        let client = mock_client(&server.uri());
+        let admins = admins_param();
+        let (yaml, warned) = crate::atlassian::warnings::collect(run_jira_transition_dry_run(
+            &client,
+            "PROJ-1",
+            Some("resolve"),
+            Some("note"),
+            Some(&admins),
+            None,
+            None,
+            false,
+        ))
+        .await;
+        let preview: serde_json::Value = serde_norway::from_str(&yaml.unwrap()).unwrap();
+        assert_eq!(preview["dry_run"], true);
+        assert_eq!(
+            preview["outcome"],
+            "PROJ-1 would be transitioned to \"Resolve\" (id: 21). The transition has no screen, \
+             so its comment, restricted to role Administrators, would be added separately, before \
+             it."
+        );
+        let requests = preview["requests"].as_array().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0]["method"], "POST");
+        assert_eq!(requests[0]["path"], "/rest/api/3/issue/PROJ-1/comment");
+        assert_eq!(requests[0]["body"]["visibility"]["value"], "Administrators");
+        assert_eq!(requests[1]["path"], "/rest/api/3/issue/PROJ-1/transitions");
+        assert_eq!(requests[1]["body"]["transition"]["id"], "21");
+        assert_eq!(preview["not_checked"].as_array().unwrap().len(), 2);
+        let [warning] = warned.as_slice() else {
+            panic!("{warned:?}")
+        };
+        assert!(
+            warning.contains("an ordinary comment is public")
+                && warning.contains("run the transition without `comment`"),
+            "{warning}"
+        );
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn run_jira_transition_dry_run_needs_a_transition_to_execute() {
+        let server = MockServer::start().await;
+        let client = mock_client(&server.uri());
+        for (transition, list) in [(None, false), (None, true), (Some("Done"), true)] {
+            let err = run_jira_transition_dry_run(
+                &client, "PROJ-1", transition, None, None, None, None, list,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                err.to_string()
+                    .starts_with("`dry_run` previews a transition being executed"),
+                "{err}"
+            );
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    /// The tool itself, asked for a dry run, sends no write.
+    #[tokio::test(flavor = "current_thread")]
+    async fn jira_transition_tool_dry_run_sends_no_write() {
+        let _lock = env_lock();
+        let server = MockServer::start().await;
+        mount_screenless_transitions(&server).await;
+        let _env = EnvGuard::set(&server.uri());
+        let params: JiraTransitionParams = serde_json::from_value(serde_json::json!({
+            "key": "PROJ-1", "transition": "Resolve", "comment": "note", "dry_run": true,
+        }))
+        .unwrap();
+        let result = JiraiyaServer::new()
+            .jira_transition(Parameters(params))
+            .await
+            .unwrap();
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    /// Listed comments carry Jira's `jsdPublic` as `jsd_public` in both
+    /// formats, and nothing where Jira gives none (rust-works/jiraiya#780).
+    #[tokio::test]
+    async fn run_jira_comment_list_shows_jsd_public_where_jira_gives_it() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/comment"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "comments": [
+                    {"id": "1", "jsdPublic": true},
+                    {"id": "2", "jsdPublic": false},
+                    {"id": "3"}
+                ],
+                "total": 3
+            })))
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        for format in ["jfm", "adf"] {
+            let yaml = run_jira_comment(
+                &client,
+                "PROJ-1",
+                "list",
+                None,
+                0,
+                None,
+                CommentMode {
+                    format: Some(format),
+                    ..CommentMode::default()
+                },
+            )
+            .await
+            .unwrap();
+            let listed: serde_json::Value = serde_norway::from_str(&yaml).unwrap();
+            assert_eq!(listed[0]["jsd_public"], true, "{yaml}");
+            assert_eq!(listed[1]["jsd_public"], false, "{yaml}");
+            assert!(listed[2].get("jsd_public").is_none(), "{yaml}");
         }
     }
 }

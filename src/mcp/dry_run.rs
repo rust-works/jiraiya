@@ -155,6 +155,30 @@ pub fn dry_run_requests_yaml(
     .context("Failed to serialize dry-run preview as YAML")
 }
 
+/// A dry run of a call whose several requests differ, in order: `dry_run:
+/// true`, the `outcome`, the `requests` with their bodies, and what was
+/// `not_checked`.
+pub fn dry_run_sequence_yaml(
+    outcome: String,
+    requests: Vec<impl Serialize>,
+    not_checked: Vec<String>,
+) -> Result<String> {
+    #[derive(Serialize)]
+    struct Sequence<T> {
+        dry_run: bool,
+        outcome: String,
+        requests: Vec<T>,
+        not_checked: Vec<String>,
+    }
+    serde_norway::to_string(&Sequence {
+        dry_run: true,
+        outcome,
+        requests,
+        not_checked,
+    })
+    .context("Failed to serialize dry-run preview as YAML")
+}
+
 /// A dry run that read its target and found nothing to change, so it would
 /// send no request: `dry_run: true`, an `outcome` saying why, and
 /// `changed: false`.

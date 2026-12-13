@@ -4,6 +4,8 @@ use std::io::{self, Write};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use serde::Serialize;
+use serde_json::Value;
 
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocument};
@@ -18,7 +20,7 @@ use crate::atlassian::jira_named_ids::{check_unlisted_ids, WriteTarget};
 use crate::atlassian::jira_types::{
     JiraAuthoredComment, JiraComment, JiraTransition, JiraVisibility,
 };
-use crate::atlassian::transition_fields::resolve_transition_fields;
+use crate::atlassian::transition_fields::{resolve_transition_fields, ResolvedTransitionFields};
 use crate::atlassian::unconfirmed_create::is_unconfirmed;
 use crate::cli::atlassian::format::{write_listing, Cell, Column, Listing, OutputFormat, Table};
 use crate::cli::atlassian::helpers::create_client;
@@ -27,7 +29,7 @@ use crate::cli::atlassian::jira::comment_audience::{check_public_comment, AddedB
 use crate::cli::atlassian::jira::project::allowed_values_cell;
 use crate::cli::atlassian::jira::visibility::{self, Caller, VisibilityArgs};
 use crate::cli::atlassian::pasted_url;
-use crate::utils::terminal::{self, safe_print};
+use crate::utils::terminal::{self, safe_print, safe_writeln};
 
 /// Lists or executes workflow transitions on a JIRA issue.
 #[derive(Parser)]
@@ -138,6 +140,12 @@ pub struct ExecuteCommand {
     /// Restricts the `--comment` to a group or project role.
     #[command(flatten)]
     pub visibility: VisibilityArgs,
+
+    /// Prints the requests that would transition the issue without sending
+    /// them. Reads Jira as the command does, and warns as it would of a comment
+    /// that customers may see.
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 impl ExecuteCommand {
@@ -152,6 +160,18 @@ impl ExecuteCommand {
     async fn execute_with_client(self, client: &AtlassianClient) -> Result<()> {
         let visibility = self.visibility.into_visibility("comment")?;
         let comment = TransitionComment::new(self.comment.as_deref(), visibility, Caller::Cli)?;
+        if self.dry_run {
+            return run_preview_transition(
+                client,
+                &self.key,
+                &self.transition,
+                &self.set_fields,
+                self.resolution.as_deref(),
+                comment.as_ref(),
+                &mut io::stdout(),
+            )
+            .await;
+        }
         let report = run_execute_transition(
             client,
             &self.key,
@@ -188,6 +208,192 @@ async fn run_list_transitions(
     })
 }
 
+/// The transition `transition` names among those of `key`, with `set_fields`
+/// and `resolution` resolved against its screen. Only reads.
+async fn resolve_execute_transition(
+    client: &AtlassianClient,
+    key: &str,
+    transition: &str,
+    set_fields: &[String],
+    resolution: Option<&str>,
+) -> Result<(JiraTransition, ResolvedTransitionFields)> {
+    // Read first, so that a malformed or repeated one is refused before any
+    // request.
+    let scalars = parse_set_fields(set_fields)?;
+    let (transitions, metas) = client.get_transitions_with_fields(key).await?;
+    let matched = resolve_transition(transition, &transitions)?;
+
+    // Resolve `--set-field` / `--resolution` against this transition's screen.
+    // Server and Data Center name users by user name, not account ID.
+    if names_user_field(&scalars, metas.get(&matched.id)) {
+        client.require_jira_cloud(TRANSITION_USER_FIELD, ServerDcGap::AccountIds)?;
+    }
+    let resolved = resolve_transition_fields(
+        &scalars,
+        resolution,
+        matched,
+        metas.get(&matched.id),
+        "`jira write --set-field`",
+    )?;
+    if let Some(screen) = metas.get(&matched.id) {
+        check_unlisted_ids(
+            client,
+            WriteTarget::Transition(key),
+            screen,
+            &resolved.fields,
+        )
+        .await?;
+    }
+    Ok((matched.clone(), resolved))
+}
+
+/// Writes what [`run_execute_transition`] would send, after the reads and
+/// checks it makes first, and sends no write.
+async fn run_preview_transition(
+    client: &AtlassianClient,
+    key: &str,
+    transition: &str,
+    set_fields: &[String],
+    resolution: Option<&str>,
+    comment: Option<&TransitionComment>,
+    writer: &mut (dyn Write + Send),
+) -> Result<()> {
+    let (matched, resolved) =
+        resolve_execute_transition(client, key, transition, set_fields, resolution).await?;
+    let preview = TransitionPreview::new(client, key, &matched, &resolved, comment).await?;
+    safe_writeln!(writer, "{}", terminal::line(&preview.outcome))?;
+    for request in &preview.requests {
+        let body =
+            serde_json::to_string_pretty(&request.body).context("Failed to render the request")?;
+        safe_writeln!(
+            writer,
+            "\n{} {}\n{}",
+            request.method,
+            terminal::line(&request.path),
+            terminal::json(&body)
+        )?;
+    }
+    let not_checked: Vec<String> = preview
+        .not_checked
+        .iter()
+        .map(|what| format!("Not checked: {}", terminal::indented(what, 13)))
+        .collect();
+    safe_writeln!(writer, "\n{}", not_checked.join("\n"))?;
+    Ok(())
+}
+
+/// What a dry run of a transition shows.
+#[derive(Debug)]
+pub(crate) struct TransitionPreview {
+    /// What the call would do, naming the issue and the transition.
+    pub(crate) outcome: String,
+    /// The writes it would send, in order.
+    pub(crate) requests: Vec<PlannedRequest>,
+    /// What Jira may still refuse the call for, which only sending it tells.
+    pub(crate) not_checked: Vec<String>,
+}
+
+/// One write of a [`TransitionPreview`].
+#[derive(Debug, Serialize)]
+pub(crate) struct PlannedRequest {
+    /// The HTTP method.
+    pub(crate) method: &'static str,
+    /// The path, relative to the instance URL.
+    pub(crate) path: String,
+    /// The request body.
+    pub(crate) body: Value,
+}
+
+impl PlannedRequest {
+    fn post(client: &AtlassianClient, (url, body): (String, Value)) -> Self {
+        Self {
+            method: "POST",
+            path: client.path_of(&url),
+            body,
+        }
+    }
+}
+
+impl TransitionPreview {
+    /// The preview of the transition `matched` of `key` with `resolved` fields
+    /// and `comment`. Makes the reads the transition makes before its first
+    /// write, and warns of a comment that customers may see.
+    pub(crate) async fn new(
+        client: &AtlassianClient,
+        key: &str,
+        matched: &JiraTransition,
+        resolved: &ResolvedTransitionFields,
+        comment: Option<&TransitionComment>,
+    ) -> Result<Self> {
+        let on_screen = resolved.comment_on_screen;
+        if let Some(comment) = comment {
+            comment.check(client, key).await?;
+            // Read and dropped: a failure here stops the transition too.
+            if on_screen && comment.visibility.is_some() {
+                TransitionComment::baseline(client, key).await?;
+            }
+        }
+        let (in_body, in_body_visibility) = TransitionComment::in_transition(comment, on_screen);
+        let transition = PlannedRequest::post(
+            client,
+            client.transition_request(
+                key,
+                &matched.id,
+                &resolved.fields,
+                in_body,
+                in_body_visibility,
+            )?,
+        );
+        let mut requests = vec![transition];
+        let mut outcome = format!(
+            "{key} would be transitioned to \"{}\" (id: {}).",
+            matched.name, matched.id
+        );
+        let mut not_checked = vec![
+            "whether Jira accepts the transition: the workflow may require a field or refuse it"
+                .to_string(),
+        ];
+        if let Some(comment) = comment {
+            let visibility = comment.visibility.as_ref();
+            let restricted = visibility
+                .map(|v| format!(", restricted to {v},"))
+                .unwrap_or_default();
+            if on_screen {
+                outcome.push_str(&format!(
+                    " Its comment{restricted} would be sent in the transition request."
+                ));
+            } else {
+                let request = PlannedRequest::post(
+                    client,
+                    client.add_comment_request(key, &comment.adf, visibility)?,
+                );
+                // As `before` and `finish` order them.
+                let (at, when) = if visibility.is_some() {
+                    (0, "before")
+                } else {
+                    (requests.len(), "after")
+                };
+                requests.insert(at, request);
+                outcome.push_str(&format!(
+                    " The transition has no screen, so its comment{restricted} would be added \
+                     separately, {when} it."
+                ));
+            }
+            not_checked.push(match visibility {
+                Some(_) => "whether you may add the comment, and whether Jira accepts its \
+                            restriction"
+                    .to_string(),
+                None => "whether you may add the comment".to_string(),
+            });
+        }
+        Ok(Self {
+            outcome,
+            requests,
+            not_checked,
+        })
+    }
+}
+
 /// Resolves and executes a transition on an issue, optionally setting
 /// transition-screen fields, a resolution, and a comment. Returns the lines
 /// reporting it.
@@ -199,35 +405,10 @@ async fn run_execute_transition(
     resolution: Option<&str>,
     comment: Option<&TransitionComment>,
 ) -> Result<String> {
-    // Read first, so that a malformed or repeated one is refused before any
-    // request.
-    let scalars = parse_set_fields(set_fields)?;
-    let (transitions, metas) = client.get_transitions_with_fields(key).await?;
-    let matched = resolve_transition(transition, &transitions)?;
-    let matched_id = matched.id.clone();
-    let matched_name = matched.name.clone();
-
-    // Resolve `--set-field` / `--resolution` against this transition's screen.
-    // Server and Data Center name users by user name, not account ID.
-    if names_user_field(&scalars, metas.get(&matched_id)) {
-        client.require_jira_cloud(TRANSITION_USER_FIELD, ServerDcGap::AccountIds)?;
-    }
-    let resolved = resolve_transition_fields(
-        &scalars,
-        resolution,
-        matched,
-        metas.get(&matched_id),
-        "`jira write --set-field`",
-    )?;
-    if let Some(screen) = metas.get(&matched_id) {
-        check_unlisted_ids(
-            client,
-            WriteTarget::Transition(key),
-            screen,
-            &resolved.fields,
-        )
-        .await?;
-    }
+    let (matched, resolved) =
+        resolve_execute_transition(client, key, transition, set_fields, resolution).await?;
+    let matched_id = matched.id;
+    let matched_name = matched.name;
 
     // The comment rides in the transition when it has a screen, else it is
     // posted separately (a restricted one before the transition).
@@ -408,11 +589,29 @@ impl TransitionComment {
         }
     }
 
-    /// Before the transition: for any comment, warns when the issue's
-    /// customers will see it, and fails when its project type cannot be read
-    /// (see [`check_public_comment`]). Then, for a restricted comment, posts
-    /// it when the transition has no screen, or reads what is needed to find
-    /// it afterwards when it rides in the transition.
+    /// What is checked of the comment before anything is sent, by the
+    /// transition and by its dry run: warns when the issue's customers will see
+    /// it, and fails when its project type cannot be read (see
+    /// [`check_public_comment`]).
+    async fn check(&self, client: &AtlassianClient, key: &str) -> Result<()> {
+        // Refused before anything is sent: a screenless transition would
+        // otherwise run and only then fail to post its comment.
+        client.require_jira_cloud("A transition comment", ServerDcGap::RichText)?;
+        check_public_comment(
+            client,
+            key,
+            self.visibility.as_ref(),
+            AddedBy::Transition,
+            self.caller,
+        )
+        .await
+        .context("the issue was not transitioned and the comment was not added")
+    }
+
+    /// Before the transition: checks any comment (see [`Self::check`]). Then,
+    /// for a restricted comment, posts it when the transition has no screen,
+    /// or reads what is needed to find it afterwards when it rides in the
+    /// transition.
     pub(crate) async fn before(
         comment: Option<&Self>,
         client: &AtlassianClient,
@@ -422,18 +621,7 @@ impl TransitionComment {
         let Some(comment) = comment else {
             return Ok(CommentBefore::Nothing);
         };
-        // Refused before anything is sent: a screenless transition would
-        // otherwise run and only then fail to post its comment.
-        client.require_jira_cloud("A transition comment", ServerDcGap::RichText)?;
-        check_public_comment(
-            client,
-            key,
-            comment.visibility.as_ref(),
-            AddedBy::Transition,
-            comment.caller,
-        )
-        .await
-        .context("the issue was not transitioned and the comment was not added")?;
+        comment.check(client, key).await?;
         let Some(requested) = comment.visibility.as_ref() else {
             return Ok(CommentBefore::Nothing);
         };
@@ -467,6 +655,12 @@ impl TransitionComment {
                 report,
             });
         }
+        Self::baseline(client, key).await
+    }
+
+    /// What a restricted comment that rides in the transition is found by
+    /// afterwards, read before it: the caller and the issue's newest comment.
+    async fn baseline(client: &AtlassianClient, key: &str) -> Result<CommentBefore> {
         let account_id = client.get_myself().await?.account_id;
         let newest_id = client
             .get_newest_comments(key, 1)
@@ -1841,6 +2035,7 @@ mod tests {
             resolution: Some("Fixed".to_string()),
             comment: Some("all done".to_string()),
             visibility: VisibilityArgs::default(),
+            dry_run: false,
         };
         let client = mock_client(&server.uri());
         assert!(cmd.execute_with_client(&client).await.is_ok());
@@ -2426,6 +2621,7 @@ mod tests {
                 resolution: None,
                 comment: None,
                 visibility: VisibilityArgs::default(),
+                dry_run: false,
             }),
         };
         assert!(matches!(cmd.command, TransitionSubcommands::Execute(_)));
@@ -2449,5 +2645,329 @@ mod tests {
                 .contains("project PROJ has no version with the ID 99"),
             "{err:#}"
         );
+    }
+
+    // ── dry run (rust-works/jiraiya#780) ───────────────────────────
+
+    /// Mounts what a real transition of PROJ-1 with a comment reads and
+    /// sends, on a Service Management project, with the "Resolve" transition
+    /// on a screen or without one.
+    async fn mount_service_transition(server: &wiremock::MockServer, on_screen: bool) {
+        mount_project_type(server, "PROJ-1", "service_desk").await;
+        if on_screen {
+            mount_expanded_transitions(server, assignee_field()).await;
+        } else {
+            mount_screenless_transitions(server).await;
+        }
+        for (route, status, answer) in [
+            ("/rest/api/3/issue/PROJ-1/transitions", 204, None),
+            (
+                "/rest/api/3/issue/PROJ-1/comment",
+                201,
+                Some(serde_json::json!({"id": "c1", "visibility": admins()})),
+            ),
+        ] {
+            let mut response = wiremock::ResponseTemplate::new(status);
+            if let Some(answer) = answer {
+                response = response.set_body_json(answer);
+            }
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .and(wiremock::matchers::path(route))
+                .respond_with(response)
+                .mount(server)
+                .await;
+        }
+        for (route, answer) in [
+            (
+                "/rest/api/3/myself",
+                serde_json::json!({"displayName": "Me", "accountId": "me"}),
+            ),
+            (
+                "/rest/api/3/issue/PROJ-1/comment",
+                serde_json::json!({"comments": []}),
+            ),
+        ] {
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(route))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(answer))
+                .mount(server)
+                .await;
+        }
+    }
+
+    /// The writes `server` received, in order, with their bodies.
+    async fn write_bodies(server: &wiremock::MockServer) -> Vec<(String, Value)> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method.as_str() != "GET")
+            .map(|r| {
+                (
+                    format!("{} {}", r.method, r.url.path()),
+                    r.body_json().unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    /// The dry run shows the writes the transition then sends, in their order,
+    /// with their bodies, warns as it does, and sends none of them.
+    #[tokio::test]
+    async fn a_dry_run_shows_the_writes_the_transition_sends() {
+        for (on_screen, restriction) in [
+            (true, None),
+            (true, Some(role("Administrators"))),
+            (false, None),
+            (false, Some(role("Administrators"))),
+        ] {
+            let server = wiremock::MockServer::start().await;
+            mount_service_transition(&server, on_screen).await;
+            let client = mock_client(&server.uri());
+            let restricted = restriction.is_some();
+            let comment = comment("note", restriction);
+
+            let (preview, warned) = warnings::collect(async {
+                let (matched, resolved) =
+                    resolve_execute_transition(&client, "PROJ-1", "resolve", &[], None).await?;
+                TransitionPreview::new(&client, "PROJ-1", &matched, &resolved, comment.as_ref())
+                    .await
+            })
+            .await;
+            let preview = preview.unwrap();
+            assert!(write_bodies(&server).await.is_empty());
+            assert_eq!(warned.len(), 1, "{warned:?}");
+            assert!(
+                warned[0].contains("an ordinary comment is public"),
+                "{warned:?}"
+            );
+
+            let server = wiremock::MockServer::start().await;
+            mount_service_transition(&server, on_screen).await;
+            let client = mock_client(&server.uri());
+            // A restricted comment on the screen is not found afterwards among
+            // the mocked comments; only what was sent matters here.
+            let (_, sent_warnings) = warnings::collect(run_execute_transition(
+                &client,
+                "PROJ-1",
+                "resolve",
+                &[],
+                None,
+                comment.as_ref(),
+            ))
+            .await;
+            assert_eq!(sent_warnings, warned);
+            let planned: Vec<_> = preview
+                .requests
+                .iter()
+                .map(|r| (format!("{} {}", r.method, r.path), r.body.clone()))
+                .collect();
+            assert_eq!(
+                planned,
+                write_bodies(&server).await,
+                "on screen: {on_screen}, restricted: {restricted}"
+            );
+
+            let how = match (on_screen, restricted) {
+                (true, _) => "would be sent in the transition request",
+                (false, true) => "would be added separately, before it",
+                (false, false) => "would be added separately, after it",
+            };
+            assert!(preview.outcome.contains(how), "{}", preview.outcome);
+            assert_eq!(
+                preview
+                    .outcome
+                    .contains("restricted to role Administrators"),
+                restricted,
+                "{}",
+                preview.outcome
+            );
+            assert_eq!(
+                preview.not_checked[1].contains("restriction"),
+                restricted,
+                "{:?}",
+                preview.not_checked
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn run_preview_transition_prints_the_requests_and_what_was_not_checked() {
+        let server = wiremock::MockServer::start().await;
+        mount_screenless_transitions(&server).await;
+        refuse_transition_post(&server).await;
+        let client = mock_client(&server.uri());
+        let comment = comment("note", None);
+        let mut out = Vec::new();
+        run_preview_transition(
+            &client,
+            "PROJ-1",
+            "21",
+            &[],
+            None,
+            comment.as_ref(),
+            &mut out,
+        )
+        .await
+        .unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(
+            out.starts_with("PROJ-1 would be transitioned to \"Resolve\" (id: 21)."),
+            "{out}"
+        );
+        let transition = out.find("\n\nPOST /rest/api/3/issue/PROJ-1/transitions\n{");
+        let added = out.find("\n\nPOST /rest/api/3/issue/PROJ-1/comment\n{");
+        assert!(transition.is_some() && added > transition, "{out}");
+        assert!(
+            out.ends_with(
+                "\n\nNot checked: whether Jira accepts the transition: the workflow may require \
+                 a field or refuse it\nNot checked: whether you may add the comment\n"
+            ),
+            "{out}"
+        );
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    /// Without a comment the dry run reads no project type and warns of
+    /// nothing; a field it cannot set is refused as the transition refuses it.
+    #[tokio::test]
+    async fn a_dry_run_resolves_fields_as_the_transition_does() {
+        let server = wiremock::MockServer::start().await;
+        mount_expanded_transitions(
+            &server,
+            serde_json::json!({
+                "resolution": {"name": "Resolution", "schema": {"type": "resolution"}}
+            }),
+        )
+        .await;
+        let client = mock_client(&server.uri());
+        let mut out = Vec::new();
+        let (result, warned) = warnings::collect(run_preview_transition(
+            &client,
+            "PROJ-1",
+            "Resolve",
+            &[],
+            Some("Fixed"),
+            None,
+            &mut out,
+        ))
+        .await;
+        result.unwrap();
+        assert!(warned.is_empty(), "{warned:?}");
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("\"Fixed\""), "{out}");
+        assert!(!out.contains("comment"), "{out}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+
+        let server = wiremock::MockServer::start().await;
+        mount_screenless_transitions(&server).await;
+        let client = mock_client(&server.uri());
+        let err = run_preview_transition(
+            &client,
+            "PROJ-1",
+            "Resolve",
+            &[],
+            Some("Fixed"),
+            None,
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("screen"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_fails_when_the_project_type_cannot_be_read() {
+        let server = wiremock::MockServer::start().await;
+        // Mounted first, so it answers in place of the helper's.
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1"))
+            .respond_with(wiremock::ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        mount_screenless_transitions(&server).await;
+        let client = mock_client(&server.uri());
+        let mut out = Vec::new();
+        let err = run_preview_transition(
+            &client,
+            "PROJ-1",
+            "Resolve",
+            &[],
+            None,
+            comment("note", None).as_ref(),
+            &mut out,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("could not tell whether PROJ-1"),
+            "{err:#}"
+        );
+        assert!(out.is_empty());
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    /// The reads a restricted comment on the screen needs before the
+    /// transition fail the dry run as they would fail the transition.
+    #[tokio::test]
+    async fn a_dry_run_makes_the_reads_the_transition_makes_first() {
+        let server = wiremock::MockServer::start().await;
+        mount_expanded_transitions(&server, assignee_field()).await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/myself"))
+            .respond_with(wiremock::ResponseTemplate::new(403))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let mut out = Vec::new();
+        run_preview_transition(
+            &client,
+            "PROJ-1",
+            "Resolve",
+            &[],
+            None,
+            comment("note", Some(role("Administrators"))).as_ref(),
+            &mut out,
+        )
+        .await
+        .unwrap_err();
+        assert!(out.is_empty());
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_reports_a_failed_write() {
+        let server = wiremock::MockServer::start().await;
+        mount_screenless_transitions(&server).await;
+        let client = mock_client(&server.uri());
+        let mut writer = crate::test_support::failing_io::FailingWriter;
+        let err =
+            run_preview_transition(&client, "PROJ-1", "Resolve", &[], None, None, &mut writer)
+                .await
+                .unwrap_err();
+        assert!(
+            err.to_string().contains("simulated write failure"),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_with_dry_run_sends_no_write() {
+        let server = wiremock::MockServer::start().await;
+        mount_screenless_transitions(&server).await;
+        let client = mock_client(&server.uri());
+        let cmd = ExecuteCommand::try_parse_from([
+            "execute",
+            "PROJ-1",
+            "Resolve",
+            "--comment",
+            "note",
+            "--dry-run",
+        ])
+        .unwrap();
+        cmd.execute_with_client(&client).await.unwrap();
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
     }
 }

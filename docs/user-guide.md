@@ -1265,6 +1265,7 @@ jiraiya jira transition execute PROJ-123 Done \
   --resolution Done --set-field "Severity=High" --comment "Released in 1.4"
 jiraiya jira transition execute PROJ-123 Done --comment "Note for admins" \
   --visibility-type role --visibility-value Administrators
+jiraiya jira transition execute PROJ-123 Done --comment "Released" --dry-run
 ```
 
 `transition list --include-fields` expands each transition's screen
@@ -1277,6 +1278,17 @@ fields still appear so every available transition stays visible. The MCP
 On an issue of a Service Management project a transition's comment is public,
 and no restriction is known to change that: see [comments on a Service
 Management project](#comments-on-a-service-management-project).
+
+`transition execute --dry-run` (MCP `jira_transition` with `dry_run: true`)
+prints the writes the command would send, in order, each with its `POST` path and
+JSON body, and sends none. It makes the reads the command makes before its first
+write, so it refuses a transition, field, resolution or comment that the command
+refuses before writing, and gives the same warning of a comment customers may see. On a transition
+without a screen the comment is its own request, listed after the transition, or
+before it when restricted. It cannot tell whether Jira will accept the requests:
+a workflow condition or validator, a required field, your permission to comment
+and a restriction's role or group are checked only when they are sent, as the
+output says.
 
 `--resolution` and `--set-field` are resolved against the transition's screen,
 before anything is sent. An unknown field name lists the fields the screen has,
@@ -1339,6 +1351,16 @@ refusing an edit that leaves the body blank.
 the group or role a restricted comment is limited to. With `-o json` or
 `-o yaml`, each comment also has its author's account ID (`author_account_id`).
 
+It also shows Jira's `jsdPublic` where Jira gives it: `jsdPublic` in the
+`table` view, the `JSD PUBLIC` column of `csv` and `plain`, and `jsd_public` in
+the other formats and in the MCP `jira_comment` list. `false` is what Jira
+reports for an internal comment of a Service Management request, so it confirms
+that `--internal` took effect. **`true` does not mean that a customer can see
+the comment**: Jira also gives it for a comment restricted to a group or role,
+for a comment on an issue that is not a customer request, and in projects that
+are not service projects. Whether a restricted comment shows in the portal has
+not been checked.
+
 `--visibility-type role|group` restricts a comment to a project role or a group
 as it is added, or changes the restriction on `edit`; `edit --clear-visibility`
 removes it, so everyone who can see the issue can read the comment, and an
@@ -1378,8 +1400,8 @@ This covers every way jiraiya adds a comment to an issue:
 
 - `jira comment add`, also with `--dry-run`;
 - `jira transition execute --comment`: when the project type cannot be read,
-  neither the transition nor the comment is sent. `transition execute` has no
-  dry run, so the warning comes as the transition is made;
+  neither the transition nor the comment is sent. `--dry-run` reads the type
+  and warns in the same way, sending neither;
 - [`jira link create --comment`](#links), also with `--dry-run`. It reads the
   projects of **both** linked issues, since Jira was seen to add the comment to
   the inward one and Atlassian describes it as added to the outward one, warns
