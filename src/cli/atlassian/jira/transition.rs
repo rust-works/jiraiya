@@ -152,12 +152,17 @@ impl ExecuteCommand {
     /// Executes the transition.
     pub async fn execute(self) -> Result<()> {
         let (client, _instance_url) = create_client()?;
-        self.execute_with_client(&client).await
+        self.execute_with_client(&client, &mut io::stdout()).await
     }
 
     /// Runs the transition against an explicit client. Split out so tests can
-    /// inject a wiremock-backed client without env-configured credentials.
-    async fn execute_with_client(self, client: &AtlassianClient) -> Result<()> {
+    /// inject a wiremock-backed client without env-configured credentials, and
+    /// capture what a dry run writes to `preview`.
+    async fn execute_with_client(
+        self,
+        client: &AtlassianClient,
+        preview: &mut (dyn Write + Send),
+    ) -> Result<()> {
         let visibility = self.visibility.into_visibility("comment")?;
         let comment = TransitionComment::new(self.comment.as_deref(), visibility, Caller::Cli)?;
         if self.dry_run {
@@ -168,7 +173,7 @@ impl ExecuteCommand {
                 &self.set_fields,
                 self.resolution.as_deref(),
                 comment.as_ref(),
-                &mut io::stdout(),
+                preview,
             )
             .await;
         }
@@ -2038,7 +2043,10 @@ mod tests {
             dry_run: false,
         };
         let client = mock_client(&server.uri());
-        assert!(cmd.execute_with_client(&client).await.is_ok());
+        assert!(cmd
+            .execute_with_client(&client, &mut Vec::new())
+            .await
+            .is_ok());
     }
 
     #[tokio::test]
@@ -2967,7 +2975,88 @@ mod tests {
             "--dry-run",
         ])
         .unwrap();
-        cmd.execute_with_client(&client).await.unwrap();
+        cmd.execute_with_client(&client, &mut Vec::new())
+            .await
+            .unwrap();
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    /// Every argument of `transition execute --dry-run` reaches the body it
+    /// previews.
+    #[tokio::test]
+    async fn execute_with_dry_run_previews_every_argument() {
+        let server = wiremock::MockServer::start().await;
+        mount_expanded_transitions(
+            &server,
+            serde_json::json!({
+                "resolution": {"name": "Resolution", "schema": {"type": "resolution"}},
+                "customfield_100": {
+                    "name": "Severity",
+                    "schema": {"type": "option"},
+                    "allowedValues": [{"value": "High"}]
+                }
+            }),
+        )
+        .await;
+        // What a restricted comment on the screen reads first.
+        for (route, answer) in [
+            (
+                "/rest/api/3/myself",
+                serde_json::json!({"displayName": "Me", "accountId": "me"}),
+            ),
+            (
+                "/rest/api/3/issue/PROJ-1/comment",
+                serde_json::json!({"comments": []}),
+            ),
+        ] {
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(route))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(answer))
+                .mount(&server)
+                .await;
+        }
+        let client = mock_client(&server.uri());
+        let cmd = ExecuteCommand::try_parse_from([
+            "execute",
+            "PROJ-1",
+            "Resolve",
+            "--set-field",
+            "Severity=High",
+            "--resolution",
+            "Fixed",
+            "--comment",
+            "all done",
+            "--visibility-type",
+            "role",
+            "--visibility-value",
+            "Administrators",
+            "--dry-run",
+        ])
+        .unwrap();
+        let mut out = Vec::new();
+        cmd.execute_with_client(&client, &mut out).await.unwrap();
+
+        let out = String::from_utf8(out).unwrap();
+        let (_, rest) = out
+            .split_once("\n\nPOST /rest/api/3/issue/PROJ-1/transitions\n")
+            .unwrap();
+        let (body, _) = rest.split_once("\n\nNot checked: ").unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(body).unwrap(),
+            serde_json::json!({
+                "transition": {"id": "21"},
+                "fields": {
+                    "customfield_100": {"value": "High"},
+                    "resolution": {"name": "Fixed"}
+                },
+                "update": {"comment": [{"add": {
+                    "body": {"type": "doc", "version": 1, "content": [
+                        {"type": "paragraph", "content": [{"type": "text", "text": "all done"}]}
+                    ]},
+                    "visibility": {"type": "role", "value": "Administrators"}
+                }}]}
+            })
+        );
         assert!(crate::test_support::writes_sent(&server).await.is_empty());
     }
 }
