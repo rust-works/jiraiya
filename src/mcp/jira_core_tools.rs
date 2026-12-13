@@ -13966,6 +13966,44 @@ mod tests {
         );
     }
 
+    /// A held document that is not ADF passes only for being the one held,
+    /// which it still is once given its `localId`s (issue
+    /// rust-works/jiraiya#939).
+    #[tokio::test]
+    async fn run_jira_write_and_edit_send_back_a_held_document_lacking_local_ids() {
+        let without_version = |local_ids| {
+            let mut body = crate::test_support::task_and_decision_body(local_ids);
+            body.as_object_mut().unwrap().remove("version");
+            body
+        };
+        let (held, filled) = (without_version(false), without_version(true));
+        let server = mount_issue_holding_documents(&held).await;
+        // As held, and with the ids already filled in.
+        for document in [&held, &filled] {
+            write_raw_fields(
+                &server,
+                serde_json::json!({"customfield_1": document}),
+                false,
+            )
+            .await
+            .unwrap();
+            let fields = serde_json::from_value(serde_json::json!({"Code": document})).unwrap();
+            run_jira_edit(
+                &mock_client(&server.uri()),
+                &mock_cache(),
+                "PROJ-1",
+                &fields,
+                false,
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            sent_fields(&server).await,
+            vec![serde_json::json!({"customfield_1": filled}); 4]
+        );
+    }
+
     #[tokio::test]
     async fn run_jira_write_and_edit_send_back_the_invalid_document_a_field_holds() {
         let held = crate::test_support::expand_in_panel_body("a");
