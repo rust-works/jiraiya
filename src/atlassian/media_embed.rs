@@ -2164,6 +2164,27 @@ mod tests {
         assert!(!err.contains(r"\\?\"), "{err}");
     }
 
+    /// A short name keeps three characters of a longer extension, so
+    /// `KEYS~1.PNG` opens `keys.pngx`: only the resolved name says so.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn embed_images_refuses_a_short_name_of_another_kind_of_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("keys.pngx"), b"secret").unwrap();
+        if !dir.path().join("KEYS~1.PNG").is_file() {
+            // A volume can have 8.3 names turned off. CI's must not, or the
+            // check goes untested without anyone seeing.
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "no 8.3 names in {}",
+                dir.path().display()
+            );
+            return;
+        }
+        let err = refused_upload(dir.path(), "![x](KEYS~1.PNG)\n").await;
+        assert!(err.contains("must have one of the extensions"), "{err}");
+    }
+
     // ── Percent-encoded image paths (issue #916) ────────────────────
 
     /// What a dry run of `body`, with local images from `base`, would upload.
@@ -2322,6 +2343,35 @@ mod tests {
             err.to_string().contains("Refusing the absolute image path"),
             "{err:#}"
         );
+    }
+
+    /// The error for a rooted path is the same whether or not it was looked up,
+    /// so what is looked up is watched here: on Windows, looking a share up
+    /// reaches another machine.
+    #[test]
+    fn image_path_meant_never_looks_up_a_rooted_path() {
+        let mut targets = vec!["/nowhere/my%20shot.png", "%2Fnowhere%2Fshot.png"];
+        if cfg!(windows) {
+            targets.extend([
+                r"\\host.invalid\share\my%20shot.png",
+                "//host.invalid/share/my%20shot.png",
+                "%5C%5Chost.invalid%5Cshare%5Cshot.png",
+                r"C:my%20shot.png",
+                r"\img\my%20shot.png",
+            ]);
+        }
+        for written in targets {
+            let mut looked_up = Vec::new();
+            let meant = image_path_meant(written, |path| {
+                looked_up.push(path.to_string());
+                false
+            });
+            assert!(
+                looked_up.iter().all(|path| !is_rooted(Path::new(path))),
+                "{written}: {looked_up:?}"
+            );
+            assert!(is_rooted(Path::new(&*meant)), "{written}: {meant}");
+        }
     }
 
     #[tokio::test]
