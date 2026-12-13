@@ -2264,9 +2264,9 @@ fn require_page_for_images(
 ) -> Result<()> {
     if page_id.is_none() && has_embeddable_images(content, upload_images) {
         anyhow::bail!(
-            "Embedding images in a comment needs `page_id`, the page the comment is on: its \
-             attachments are what `attachment:` names and where `upload_images` uploads. \
-             Nothing was sent"
+            "Embedding images in a comment needs `page_id`, the page or blog post the comment \
+             is on: its attachments are what `attachment:` names and where `upload_images` \
+             uploads. Nothing was sent"
         );
     }
     Ok(())
@@ -5027,7 +5027,7 @@ impl JiraiyaServer {
                        body (no content, or only empty paragraphs and whitespace) is refused \
                        before anything is sent. To embed images as for \
                        `confluence_comment_add` (`attachment:` references, `upload_images`), \
-                       pass `page_id`, the page the comment is on. Pass \
+                       pass `page_id`, the page or blog post the comment is on. Pass \
                        the comment's `version` as `expected_version` to fail instead of \
                        overwriting a change made since you read it. A body holding media \
                        whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`, as \
@@ -22737,6 +22737,18 @@ mod tests {
                 "PUT /wiki/api/v2/blogposts/777",
             ]
         );
+    }
+
+    /// A dry run of `confluence_blog_write` with `upload_images` says what it
+    /// would upload, and uploads and writes nothing.
+    #[tokio::test]
+    #[allow(clippy::future_not_send)]
+    async fn a_blog_write_dry_run_uploads_nothing() {
+        let params = serde_json::json!({"id": "777", "content_path": "BODY", "dry_run": true});
+        let (failed, writes) =
+            call_uploading("confluence_blog_write", params, UPLOADING_POST).await;
+        assert!(!failed);
+        assert!(writes.is_empty(), "{writes:?}");
     }
 
     /// Issue rust-works/jiraiya#890: `attachment:` references resolve in a
