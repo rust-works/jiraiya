@@ -3614,7 +3614,8 @@ mod tests {
         .unwrap();
 
         let written_path = std::fs::canonicalize(&out_path).unwrap();
-        assert!(summary.contains(&format!("path: {}", written_path.display())));
+        let written_path = crate::utils::path::display_path(&written_path);
+        assert!(summary.contains(&format!("path: {written_path}")));
         assert!(summary.contains("format: jfm"));
         assert!(summary.contains("bytes:"));
         // Inline content must NOT leak into the summary.

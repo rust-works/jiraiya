@@ -14,7 +14,9 @@
 //! - A leading `~` names the home directory, and a relative path resolves
 //!   against the server's working directory, which the client chose and the
 //!   assistant cannot see ([`super::local_path`]). The summary therefore
-//!   reports the absolute, canonical path that was written.
+//!   reports the absolute, canonical path that was written, without the
+//!   `\\?\` prefix Windows puts on it where the shorter form names the same
+//!   file.
 //! - An existing file is replaced only with `overwrite`, as the download tools
 //!   do, so a name already in use does not destroy what is there. The new
 //!   file is renamed into place, so a symbolic link there is replaced rather
@@ -29,12 +31,14 @@ use serde::Serialize;
 
 use super::local_path::resolve_local_path;
 use crate::utils::download::{ensure_not_overwritten, names_a_stream, save_download};
+use crate::utils::path::openable_path;
 
 /// Summary returned to the assistant when a read tool wrote its output to a
 /// file rather than returning the content inline.
 #[derive(Debug, Serialize)]
 pub struct WriteFileSummary {
-    /// Absolute, canonical path the content was written to.
+    /// Absolute, canonical path the content was written to. On Windows it has
+    /// no `\\?\` prefix, unless the shorter form would name another file.
     pub path: String,
     /// Number of bytes written.
     pub bytes: usize,
@@ -74,7 +78,7 @@ impl OutputFile {
         save_download(&self.path, content.as_bytes(), self.overwrite)?;
         let written = std::fs::canonicalize(&self.path).unwrap_or_else(|_| self.path.clone());
         let summary = WriteFileSummary {
-            path: written.to_string_lossy().into_owned(),
+            path: openable_path(&written),
             bytes: content.len(),
             format: format.to_string(),
         };
@@ -99,11 +103,16 @@ mod tests {
         OutputFile::prepare(path.to_str().unwrap(), overwrite)?.write_yaml(content, "jfm")
     }
 
+    /// The path a summary reports for `path`, a file with an ordinary name.
     fn canonical(path: &Path) -> String {
-        std::fs::canonicalize(path)
-            .unwrap()
-            .to_string_lossy()
-            .into_owned()
+        crate::utils::path::display_path(&std::fs::canonicalize(path).unwrap())
+    }
+
+    /// The `path` field of a summary.
+    #[cfg(windows)]
+    fn reported_path(yaml: &str) -> String {
+        let summary: serde_norway::Value = serde_norway::from_str(yaml).unwrap();
+        summary["path"].as_str().unwrap().to_string()
     }
 
     #[test]
@@ -169,6 +178,35 @@ mod tests {
 
         let expected = canonical(&tmp.path().join("out.md"));
         assert!(yaml.contains(&format!("path: {expected}")), "{yaml}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_summary_path_has_no_verbatim_prefix_and_names_the_file_written() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("out.md");
+
+        let reported = reported_path(&write(&path, "x", false).unwrap());
+
+        assert!(!reported.starts_with(r"\\?\"), "{reported}");
+        assert_eq!(
+            std::fs::canonicalize(&reported).unwrap(),
+            std::fs::canonicalize(&path).unwrap()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_summary_keeps_the_prefix_a_name_ending_in_a_dot_needs() {
+        let tmp = tempfile::tempdir().unwrap();
+        // The canonical form has the prefix, under which Windows keeps the dot.
+        let dir = std::fs::canonicalize(tmp.path()).unwrap();
+        std::fs::write(dir.join("out.md"), "another file").unwrap();
+
+        let reported = reported_path(&write(&dir.join("out.md."), "x", false).unwrap());
+
+        assert!(reported.starts_with(r"\\?\"), "{reported}");
+        assert_eq!(std::fs::read_to_string(&reported).unwrap(), "x");
     }
 
     #[cfg(unix)]

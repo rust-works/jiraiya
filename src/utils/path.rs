@@ -32,7 +32,8 @@ pub(crate) fn home_dir() -> Option<PathBuf> {
 ///
 /// For messages only. The result names every component as it is, but Windows
 /// may read it as another file (it drops a dot or a space from the end of a
-/// name), so open and compare `path` itself.
+/// name), so open and compare `path` itself. A path a caller may open is
+/// reported with [`openable_path`].
 pub(crate) fn display_path(path: &Path) -> String {
     let shown = path.display().to_string();
     if let Some(share) = shown.strip_prefix(r"\\?\UNC\") {
@@ -48,6 +49,25 @@ pub(crate) fn display_path(path: &Path) -> String {
 /// Whether `path` starts at the root of a drive, as `C:\` does.
 fn starts_with_a_drive(path: &str) -> bool {
     matches!(path.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic())
+}
+
+/// `path` as a result reports it to a caller that may open it: as
+/// [`display_path`] shows it, or in full if Windows would read that short form
+/// as another file or a device. Windows takes a `\\?\` path as it is, and
+/// drops a dot or a space from the end of a name in any other.
+// Only the MCP server's results report such a path so far.
+#[cfg_attr(not(feature = "mcp"), allow(dead_code))]
+pub(crate) fn openable_path(path: &Path) -> String {
+    let shown = display_path(path);
+    // Without the prefix to drop, both forms are the same.
+    let as_written = shown
+        .split('\\')
+        .all(|name| !name.ends_with([' ', '.']) && !names_a_windows_device(name));
+    if as_written {
+        shown
+    } else {
+        path.display().to_string()
+    }
 }
 
 /// Returns a safe, single-component filename to save a download of an
@@ -261,6 +281,49 @@ mod tests {
             r"a\\?\C:\a.png",
         ] {
             assert_eq!(display_path(Path::new(path)), path);
+        }
+    }
+
+    #[test]
+    fn openable_path_drops_the_prefix_where_the_short_form_names_the_same_file() {
+        for (path, reported) in [
+            (r"\\?\C:\Users\me\out.md", r"C:\Users\me\out.md"),
+            (r"\\?\z:\", r"z:\"),
+            (r"\\?\UNC\server\share\out.md", r"\\server\share\out.md"),
+            // A dot or a space elsewhere in a name is kept by Windows.
+            (r"\\?\C:\ .dir\ out v2.md", r"C:\ .dir\ out v2.md"),
+            (r"\\?\C:\console\com10.txt", r"C:\console\com10.txt"),
+        ] {
+            assert_eq!(openable_path(Path::new(path)), reported, "{path:?}");
+        }
+    }
+
+    #[test]
+    fn openable_path_keeps_the_full_form_where_the_short_one_names_another_file() {
+        for path in [
+            r"\\?\C:\dir\out.md.",
+            r"\\?\C:\dir\out.md ",
+            r"\\?\C:\dir.\out.md",
+            r"\\?\C:\dir \out.md",
+            r"\\?\UNC\server\share\dir.\out.md",
+            r"\\?\C:\dir\NUL",
+            r"\\?\C:\dir\con.md",
+            r"\\?\C:\com1\out.md",
+        ] {
+            assert_eq!(openable_path(Path::new(path)), path);
+        }
+    }
+
+    #[test]
+    fn openable_path_keeps_a_path_without_the_prefix() {
+        for path in [
+            "/tmp/out.md",
+            "/tmp/dir./out.md ",
+            r"C:\dir\out.md",
+            r"C:\dir.\NUL",
+            r"\\?\Volume{6b0c2b2c-0000-0000-0000-100000000000}\out.md",
+        ] {
+            assert_eq!(openable_path(Path::new(path)), path);
         }
     }
 
