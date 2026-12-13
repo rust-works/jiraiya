@@ -241,7 +241,7 @@ impl std::str::FromStr for FilterShareSpec {
 
 impl FilterShareSpec {
     /// The target in words, as the caller named it.
-    fn describe(&self) -> String {
+    pub(crate) fn describe(&self) -> String {
         match self {
             Self::Project {
                 project,
@@ -450,7 +450,7 @@ fn project_role_id(project: &ShareProjectEntry, project_label: &str, role: &str)
 
 /// A share target with the IDs Jira needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum ResolvedShare {
+pub(crate) enum ResolvedShare {
     /// A project, by ID.
     Project(String),
     /// A role of a project, both by ID.
@@ -604,7 +604,7 @@ impl<'a> ShareResolver<'a> {
     /// Resolves `spec`, reading its project the first time it is named. On
     /// Server and Data Center a user (named by user name) is looked up for
     /// their key, and a group ID is refused.
-    async fn resolve(&mut self, spec: &FilterShareSpec) -> Result<ResolvedShare> {
+    pub(crate) async fn resolve(&mut self, spec: &FilterShareSpec) -> Result<ResolvedShare> {
         Ok(match spec {
             FilterShareSpec::Project { project, role } => {
                 if !self.projects.contains_key(project) {
@@ -644,6 +644,17 @@ impl<'a> ShareResolver<'a> {
             },
             FilterShareSpec::Authenticated => ResolvedShare::Authenticated,
             FilterShareSpec::Global => ResolvedShare::Global,
+        })
+    }
+
+    /// Whether the project `project`, which [`Self::resolve`] has read, has
+    /// the role `role_id`: a role given by ID is not otherwise looked for.
+    pub(crate) fn has_role(&self, project: &str, role_id: &str) -> bool {
+        self.projects.get(project).is_some_and(|entry| {
+            entry
+                .roles
+                .values()
+                .any(|url| url.rsplit('/').next() == Some(role_id))
         })
     }
 

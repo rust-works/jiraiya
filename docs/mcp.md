@@ -426,7 +426,7 @@ project or value is an error with Jira's message (`Jira rejected the JQL query:
 | Versions    | `jira_version_list`, `jira_version_get` (issue counts), `jira_version_related_work` (Cloud), `jira_version_release_notes` (JFM or YAML, Cloud), `jira_version_create`, `jira_version_edit`, `jira_version_release`, `jira_version_unrelease`, `jira_version_archive`, `jira_version_unarchive`, `jira_version_rename`, `jira_version_merge`, `jira_version_delete` |
 | Components  | `jira_component_list`, `jira_component_create`, `jira_component_update`, `jira_component_delete`                                                                                                                                                                                                                                                                   |
 | Bulk        | `jira_move`, `jira_bulk_transition`, `jira_bulk_transition_list`, `jira_bulk_edit`, `jira_bulk_fields`, `jira_bulk_delete`, `jira_bulk_watch`, `jira_bulk_unwatch`, `jira_bulk_status`. See [Bulk changes](#bulk-changes-jira_move-jira_bulk_).                                                                                                                    |
-| Filters     | `jira_filter_list`, `jira_filter_get`, `jira_filter_create` and `jira_filter_update` (both take `share` and `editors`), `jira_filter_delete`, `jira_filter_favourite` (`favourite: false` removes)                                                                                                                                                                 |
+| Filters     | `jira_filter_list`, `jira_filter_get`, `jira_filter_create` (`dry_run`) and `jira_filter_update` (both take `share` and `editors`), `jira_filter_delete`, `jira_filter_favourite` (`favourite: false` removes)                                                                                                                                                                 |
 | Sharing     | `jira_filter_share_list`, `jira_filter_share_add` (`project` with an optional `role`, `group`, `group_id`, `account_id`, `authenticated` or `global`), `jira_filter_share_remove`, `jira_filter_share_default`; `edit: true` for editors                                                                                                                           |
 | Dashboards  | `jira_dashboard_list` (`mine`, `favourite`, `name`, `owner_account_id`, `limit`), `jira_dashboard_get` (metadata, shares and gadgets), `jira_dashboard_gadgets` (gadgets with position, colour and module key; Jira Cloud only)                                                                                                                                    |
 
@@ -1432,7 +1432,7 @@ These tools accept `dry_run`, mirroring the CLI's `--dry-run`: `jira_create`,
 `jira_comment` (add), `jira_comment_delete`, `jira_attachment_delete`,
 `jira_sprint_delete`, `jira_version_release`, `jira_version_merge`,
 `jira_version_delete`, `jira_component_delete`,
-`jira_filter_delete`, `jira_filter_share_remove`, `jira_label_remove`,
+`jira_filter_create`, `jira_filter_delete`, `jira_filter_share_remove`, `jira_label_remove`,
 `jira_worklog_delete`, `jira_watcher_remove`, `jira_vote_remove`, `jira_move`,
 `jira_bulk_transition`, `jira_bulk_edit`, `jira_bulk_delete`, `jira_bulk_watch`,
 `jira_bulk_unwatch`, `jira_patch`, `jira_comment_patch`, `confluence_create`,
@@ -1466,6 +1466,12 @@ ADF still errors) but changes nothing, returning the request it would have sent
 as YAML: `dry_run: true`, the `method` and `path`, and the request `body`. A dry
 run never needs `confirm`, so the dry run of a delete, a removal, a revoke or a
 bulk change can leave it out.
+
+The dry run of `jira_filter_create` also reads Jira to check what the create
+would be refused for, as `jira filter create --dry-run` does (see [Saved
+filters](user-guide.md#saved-filters)), and fails with every reason it finds.
+It adds an `outcome`, Jira's `warnings` about the JQL, and `not_checked`, a
+list of what it could not check, each left out when empty.
 
 A delete can send two requests (a purge of a page not yet in the trash moves it
 there first), so the dry run of `confluence_delete`, `confluence_blog_delete`,

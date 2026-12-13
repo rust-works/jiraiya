@@ -903,6 +903,7 @@ jiraiya jira filter list --mine                  # or --favourite
 jiraiya jira filter show 10000                   # name, owner, description, JQL, URL and shares
 jiraiya jira filter create --name "Open bugs" --jql 'project = PROJ AND type = Bug' --favourite
 jiraiya jira filter create --name "Team bugs" --jql 'type = Bug' --share project:PROJ --editor project:PROJ:Developers
+jiraiya jira filter create --name "Team bugs" --jql 'type = Bug' --share group:NAME --dry-run   # creates nothing
 jiraiya jira filter update 10000 --jql 'project = PROJ AND type = Bug ORDER BY priority'
 jiraiya jira filter update 10000 --share project:PROJ --share group-id:GROUP_ID   # replaces every share
 jiraiya jira filter update 10000 --private --no-editors   # removes every share and every editor
@@ -915,6 +916,8 @@ Sharing:
 
 ```bash
 jiraiya jira filter share list 10000                                # share IDs and who they share with
+jiraiya jira filter share add 10000 --share project:PROJ            # SPEC, as filter create takes it
+jiraiya jira filter share add 10000 --editor project:PROJ:Developers
 jiraiya jira filter share add 10000 --project PROJ                  # the whole project
 jiraiya jira filter share add 10000 --project PROJ --role Developers
 jiraiya jira filter share add 10000 --group-id GROUP_ID             # or --group NAME, --user ACCOUNT_ID
@@ -941,8 +944,21 @@ jiraiya jira filter share default --set private                     # or authent
   `update` they replace the filter's current shares or editors; `--private`
   and `--no-editors` remove them all. To add one share and keep the rest, use
   `filter share add`.
-- `share add` takes exactly one target. `--project` takes a key or ID, and
-  `--role` a role name (in any case) or ID of that project. Only the owner can
+- `create --dry-run` creates nothing. It reads Jira to check what a create
+  would be refused for, and fails with every reason it finds: a blank name, one
+  over 255 characters or one a filter of yours already has (compared exactly,
+  case and spaces included); JQL Jira's parser rejects; a project or role that
+  does not exist; a group you are not in; a role you are not in; a user that
+  does not exist; `authenticated` or `global` shared along with another target;
+  and, when it shares or names editors, a missing "Share dashboards and
+  filters" permission. What it cannot read it lists as `Not checked`, as it
+  does whether the site allows `global` shares. On Server and Data Center it
+  checks only the name's form and the JQL (with a search that returns no
+  issues).
+- `share add` takes exactly one target, as `--share SPEC` or `--editor SPEC`
+  (the same as `--share SPEC --edit`), or with a flag for its kind:
+  `--project` takes a key or ID, and `--role` a role name (in any case) or ID
+  of that project. Only the owner can
   change a filter's shares, sharing with a role needs you to be in that role,
   and a site can turn off group or public sharing; Jira's refusal is shown as
   it comes. `share add` prints the filter's shares afterwards. Jira answers

@@ -6,7 +6,10 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 use crate::atlassian::client::AtlassianClient;
-use crate::atlassian::jira_filter::{FilterListScope, FilterUpdate, JiraFilter, JiraFilterList};
+use crate::atlassian::jira_filter::{
+    FilterListScope, FilterUpdate, JiraFilter, JiraFilterList, NewFilter,
+};
+use crate::atlassian::jira_filter_create_check::FilterCreatePlan;
 use crate::atlassian::jira_filter_share::FilterShareSpec;
 use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::format::{
@@ -16,7 +19,7 @@ use crate::cli::atlassian::format::{
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
-use crate::utils::terminal::{self, safe_println, safe_writeln};
+use crate::utils::terminal::{self, safe_eprintln, safe_println, safe_writeln};
 
 mod share;
 
@@ -201,6 +204,12 @@ pub struct CreateCommand {
     /// KEY may be the project's URL.
     #[arg(long, value_name = "SPEC", value_parser = pasted_url::share_spec)]
     pub editor: Vec<FilterShareSpec>,
+
+    /// Prints the filter that would be created without creating it. Reads Jira
+    /// to check what it would refuse (the name, the JQL and the shares), and
+    /// says what could not be checked.
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 impl CreateCommand {
@@ -212,6 +221,13 @@ impl CreateCommand {
     /// Runs against an injected client result (issue #950 DI seam).
     async fn execute_with(self, client: Result<(AtlassianClient, String)>) -> Result<()> {
         let (client, _instance_url) = client?;
+        if self.dry_run {
+            let plan = client.plan_filter_create(&self.new_filter()).await?;
+            for warning in &plan.warnings {
+                safe_eprintln!("warning: {}", terminal::line(warning));
+            }
+            return self.print_plan(&plan, &mut std::io::stdout());
+        }
         let filter = client
             .create_filter(
                 &self.name,
@@ -227,6 +243,47 @@ impl CreateCommand {
         safe_writeln!(out, "Created filter {name} (id: {}).", filter.id)?;
         if !self.share.is_empty() || !self.editor.is_empty() {
             print_filter_permissions(&filter, &mut out)?;
+        }
+        Ok(())
+    }
+
+    /// The filter the flags ask for.
+    fn new_filter(&self) -> NewFilter<'_> {
+        NewFilter {
+            name: &self.name,
+            jql: &self.jql,
+            description: self.description.as_deref(),
+            favourite: self.favourite,
+            shares: &self.share,
+            editors: &self.editor,
+        }
+    }
+
+    /// Prints what a dry run found: the filter, then what was not checked.
+    fn print_plan(&self, plan: &FilterCreatePlan, out: &mut dyn std::io::Write) -> Result<()> {
+        safe_writeln!(out, "Would create filter {}.", terminal::line(&self.name))?;
+        if let Some(description) = self.description.as_deref().filter(|d| !d.is_empty()) {
+            let description = terminal::indented(description, 13);
+            safe_writeln!(out, "Description: {description}")?;
+        }
+        safe_writeln!(out, "JQL:         {}", terminal::indented(&self.jql, 13))?;
+        let favourite = if self.favourite { "yes" } else { "no" };
+        safe_writeln!(out, "Favourite:   {favourite}")?;
+        if self.share.is_empty() {
+            safe_writeln!(out, "Shared with: your default share scope")?;
+        }
+        for (label, specs) in [
+            ("Shared with:", &self.share),
+            ("Editable by:", &self.editor),
+        ] {
+            for (i, spec) in specs.iter().enumerate() {
+                let label = if i == 0 { label } else { "" };
+                let who = terminal::line(&spec.describe());
+                safe_writeln!(out, "{label:<12} {who}")?;
+            }
+        }
+        for what in &plan.not_checked {
+            safe_writeln!(out, "Not checked: {}", terminal::indented(what, 13))?;
         }
         Ok(())
     }
@@ -1360,5 +1417,90 @@ mod tests {
             "{err}"
         );
         assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    fn parse_create(args: &[&str]) -> CreateCommand {
+        CreateCommand::try_parse_from(
+            ["create", "--name", "Bugs", "--jql", ""]
+                .into_iter()
+                .chain(args.iter().copied()),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn create_dry_run_reads_and_posts_nothing() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/filter/my"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        parse_create(&["--dry-run"])
+            .execute_with(client_for(&server))
+            .await
+            .unwrap();
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn create_dry_run_fails_for_a_taken_name() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/filter/my"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!([{"id": "7", "name": "Bugs"}])),
+            )
+            .mount(&server)
+            .await;
+        let err = parse_create(&["--dry-run"])
+            .execute_with(client_for(&server))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("already have a filter"), "{err}");
+    }
+
+    #[test]
+    fn a_plan_prints_the_filter_and_what_was_not_checked() {
+        let plan = |not_checked: &[&str]| FilterCreatePlan {
+            request: crate::atlassian::client::PlannedRequest {
+                method: "POST",
+                url: String::new(),
+                body: None,
+            },
+            warnings: Vec::new(),
+            not_checked: not_checked.iter().map(ToString::to_string).collect(),
+        };
+        let printed = |args: &[&str], plan: &FilterCreatePlan| {
+            let mut out = Vec::new();
+            parse_create(args).print_plan(plan, &mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        assert_eq!(
+            printed(&[], &plan(&[])),
+            "Would create filter Bugs.\nJQL:         \nFavourite:   no\n\
+             Shared with: your default share scope\n"
+        );
+        assert_eq!(
+            printed(
+                &[
+                    "--description",
+                    "Open",
+                    "--favourite",
+                    "--share",
+                    "project:PROJ",
+                    "--share",
+                    "global",
+                    "--editor",
+                    "group:devs",
+                ],
+                &plan(&["this", "that"])
+            ),
+            "Would create filter Bugs.\nDescription: Open\nJQL:         \nFavourite:   yes\n\
+             Shared with: project PROJ\n             everyone (public)\n\
+             Editable by: group devs\nNot checked: this\nNot checked: that\n"
+        );
     }
 }
