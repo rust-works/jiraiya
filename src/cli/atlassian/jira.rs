@@ -39,6 +39,7 @@ pub(crate) mod resolution;
 pub(crate) mod screen;
 pub(crate) mod search;
 pub(crate) mod sprint;
+pub(crate) mod sprint_report;
 pub(crate) mod time_in_status;
 pub(crate) mod transition;
 pub(crate) mod user;

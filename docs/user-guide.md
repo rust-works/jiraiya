@@ -111,6 +111,7 @@ show.
 | `jira rank`, `jira backlog add`, `jira board add`, `jira sprint add` | `ISSUE`, `OK`, `ERRORS`: a row for every issue                                                                   |
 | `jira sprint close`                                                  | `ISSUE`, `NOW IN`: a row for each open issue (with `--dry-run`, `ISSUE`, `GROUP`: for every issue)               |
 | `jira sprint swap`                                                   | `ID`, `NAME`: a row for each of the two sprints                                                                  |
+| `jira sprint report`                                                 | A row for each issue; the summary is in `table` and the serialized formats only                                  |
 | `jira comment list`, `confluence comment list` and `replies`         | A row for each comment, with its whole body                                                                      |
 | `confluence comment audit`                                           | A row for each inline comment                                                                                    |
 | `jira changelog`                                                     | `KEY`, `DATE`, `AUTHOR`, `FIELD`, `FROM`, `TO`: a row for each changed field                                                                        |
@@ -2079,6 +2080,7 @@ jiraiya jira sprint create --board-id 1 --name "Sprint 42" \
   --start-date 2027-01-04 --end-date 2027-01-18 --goal "Ship checkout"
 jiraiya jira sprint update --sprint-id 10 --state active
 jiraiya jira sprint delete --sprint-id 10
+jiraiya jira sprint report --sprint-id 10
 ```
 
 On Jira Cloud, `board issues` and `sprint issues` read the Jira Software API
@@ -2164,6 +2166,70 @@ jiraiya jira sprint issues --board-id 1 --next
 
 Only sprints created on the board are picked. A board also lists other boards'
 sprints that hold its issues.
+
+#### Sprint report
+
+```bash
+jiraiya jira sprint report --sprint-id 10
+jiraiya jira sprint report --board-id 1 --previous -o yaml
+jiraiya jira sprint report --sprint-id 10 --project OTHER --scan-limit 0
+```
+
+`sprint report` (MCP `jira_sprint_report`) says what an active or closed sprint
+committed to, completed and carried over. It changes nothing, and is Jira Cloud
+only.
+
+| Figure                     | The issues                                                                           |
+|----------------------------|--------------------------------------------------------------------------------------|
+| `committed`                | In the sprint at its start date and not done by then, estimated as then              |
+| `committed_completed`      | Those of `committed` that are `completed`                                            |
+| `done_before_start`        | In the sprint at its start date and already done, so not committed to                |
+| `added`                    | Put in after the start, estimated as when added; includes those taken out again      |
+| `removed`                  | Taken out after the start and not back by the end, estimated as when removed         |
+| `completed`                | In the sprint at the end and done, and not already done when they entered it         |
+| `completed_outside_sprint` | In the sprint at the end, and done since before they entered it                      |
+| `not_completed`            | In the sprint at the end and not done: carried over, for a closed sprint             |
+| `carried_in`               | Those of the report that had been in an earlier sprint, since completed              |
+| `final_scope`              | In the sprint at the end, also split `by_status_category` (To Do, In Progress, Done) |
+| `estimate_change`          | `final_scope - committed - done_before_start - added + removed`, in points           |
+
+The **end** is when a closed sprint was completed, and now for an active one, so
+later changes do not alter a closed sprint's report. **Done** means in the last
+column with statuses of the board the sprint was created on, as when Jira
+completes a sprint. The **estimate** is the field that board estimates with;
+`--points-field` names another, and a board that estimates by issue count has
+counts alone. Each issue says when it was added or removed, the sprints it was
+in earlier and where it went.
+
+Jira's own report also leaves an issue done before the start out of what was
+committed. A start date can be earlier than the moment the previous sprint was
+completed (a planned date, say). The issues carried over from that sprint then
+were not in this one at its start date, so they read as `added` rather than
+`committed`; they still count as `carried_in`, and a warning says so.
+
+Jira publishes no report endpoint, so the report is rebuilt from the issues'
+histories of the Sprint, status and estimate fields. An issue removed from the
+sprint is no longer listed in it, so it is looked for among the issues of the
+board's projects, and of the sprint's, that were updated since the sprint
+started. `--scan-limit` caps that search (10000 by default, `0` for no limit),
+and for a sprint long closed it can be reached. When it is, when an issue or
+its history cannot be read, or when the sprint's start date is after it was
+completed, the report says `complete: false` (`INCOMPLETE` in a table) with the
+reason, and its figures are not to be taken as the sprint's.
+
+Even a complete report cannot know some things, and says so in `limitations`:
+
+- Deleted issues, archived issues and issues you cannot see are not in it.
+- An issue removed from the sprint and then moved to a project outside
+  `scanned.projects` is missed. Name that project with `--project`. (Jira's
+  own burndown report does not show an issue moved to another project at all.)
+- The start is the sprint's start date, which can be edited. Jira's own report
+  may use the moment the sprint was started, which the API does not give, so
+  the two can differ on what was committed.
+- The done column and the estimation field are the board's as they are
+  configured now, not as they were.
+- Jira's search index lags, so a change made in the last moments may be missing.
+- Sub-tasks are listed (where Jira lists them in a sprint) but not counted.
 
 #### Closing a sprint
 
@@ -2869,8 +2935,9 @@ These are refused until each gets its Server/Data Center form:
   `activity` / `standup` (MCP `atlassian_activity`), `epic progress` (MCP
   `jira_epic_progress`), `link confluence` (MCP `jira_link_confluence`;
   `link remote create --application-type ...` works with a PAT),
-  `time-in-status` (MCP `jira_time_in_status`), `permissions`, `pick` (MCP
-  `jira_pick`), `label list` (MCP `jira_label_list`),
+  `time-in-status` (MCP `jira_time_in_status`), `sprint report` (MCP
+  `jira_sprint_report`), `permissions`, `pick` (MCP `jira_pick`),
+  `label list` (MCP `jira_label_list`),
   `field options`, `jql check`, `filter list` and
   `filter list --mine` (Server and Data Center list only favourite filters:
   use `--favourite`), `dashboard` (`list`, `show` and `gadgets`), `group`

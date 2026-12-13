@@ -64,6 +64,7 @@ impl JiraiyaServer {
             + Self::jira_jql_tool_router()
             + Self::jira_project_tool_router()
             + Self::jira_property_tool_router()
+            + Self::jira_sprint_report_tool_router()
             + Self::jira_time_in_status_tool_router()
             + Self::jira_timesheet_tool_router()
             + Self::jira_workflow_screen_tool_router()
@@ -1310,6 +1311,7 @@ mod tests {
             "jira_sprint_delete",
             "jira_sprint_close",
             "jira_sprint_swap",
+            "jira_sprint_report",
             "jira_watcher_list",
             "jira_watcher_add",
             "jira_watcher_remove",

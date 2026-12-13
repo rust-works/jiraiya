@@ -61,6 +61,7 @@ use crate::atlassian::jira_picker::IssuePickerResult;
 use crate::atlassian::jira_property::JiraEntityProperty;
 use crate::atlassian::jira_release_notes::JiraVersionRelatedWorkList;
 use crate::atlassian::jira_sprint::{SprintClosePlan, SprintCloseResult, SprintSwap};
+use crate::atlassian::jira_sprint_report::SprintReport;
 use crate::atlassian::jira_time_in_status::TimeInStatusReport;
 use crate::atlassian::jira_timesheet::JiraTimesheet;
 use crate::atlassian::jira_types::{
@@ -677,6 +678,14 @@ impl JsonlSerialize for AgileBoardConfig {
 }
 
 impl JsonlSerialize for AgileSprint {
+    fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
+        write_scalar_jsonl(self, out)
+    }
+}
+
+// The whole report on one line: a line per issue would lose whether the report
+// is complete.
+impl JsonlSerialize for SprintReport {
     fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
         write_scalar_jsonl(self, out)
     }

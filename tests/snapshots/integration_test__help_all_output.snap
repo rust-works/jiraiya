@@ -5329,6 +5329,7 @@ Commands:
   delete  Deletes a sprint (mirrors the `jira_sprint_delete` MCP tool)
   close   Closes an active sprint and moves its open issues on (mirrors the `jira_sprint_close` MCP tool)
   swap    Swaps the places of two sprints in the backlog (mirrors the `jira_sprint_swap` MCP tool)
+  report  Reports what a sprint committed to, completed and carried over (mirrors the `jira_sprint_report` MCP tool)
   help    Print this message or the help of the given subcommand(s)
 
 Options:
@@ -5451,6 +5452,27 @@ Options:
       --current                The board's active sprint
       --previous               The board's closed sprint that was closed last
       --next                   The board's first future sprint, in backlog order
+  -o, --output <OUTPUT>        Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help                   Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira sprint report - Reports what a sprint committed to, completed and carried over (mirrors the `jira_sprint_report` MCP tool)
+
+Reports what a sprint committed to, completed and carried over (mirrors the `jira_sprint_report` MCP tool)
+
+Usage: report [OPTIONS] <--sprint-id <SPRINT_ID>|--board-id <BOARD_ID>>
+
+Options:
+      --sprint-id <SPRINT_ID>  Sprint ID. Also takes a URL with `?sprint=`
+      --board-id <BOARD_ID>    Board whose current, previous or next sprint to use, in place of `--sprint-id`. Also takes the board's URL
+      --current                The board's active sprint
+      --previous               The board's closed sprint that was closed last
+      --next                   The board's first future sprint, in backlog order
+      --project <PROJECTS>     Also searches these projects for issues removed from the sprint, besides the board's: one removed and then moved elsewhere. Repeatable, or comma-separated. Also takes a project's URL
+      --points-field <FIELD>   Estimation field ID (e.g. `customfield_10016`) or display name, in place of the one the board estimates with
+      --scan-limit <N>         Most recently updated issues of those projects to search for removed ones, 0 for all of them. Reaching it makes the report incomplete [default: 10000]
   -o, --output <OUTPUT>        Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help                   Print help (see more with '--help')
 

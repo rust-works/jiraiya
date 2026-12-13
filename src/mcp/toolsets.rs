@@ -147,6 +147,7 @@ pub const TOOLSETS: &[Toolset] = &[
             "jira_sprint_delete",
             "jira_sprint_close",
             "jira_sprint_swap",
+            "jira_sprint_report",
         ],
     },
     Toolset {

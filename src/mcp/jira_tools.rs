@@ -687,7 +687,7 @@ pub struct SprintReadParams {
 }
 
 /// The ID of the sprint a call names, by itself or as a board's `position`.
-async fn chosen_sprint(
+pub(super) async fn chosen_sprint(
     client: &AtlassianClient,
     sprint_id: Option<u64>,
     board_id: Option<u64>,

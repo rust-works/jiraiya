@@ -80,6 +80,7 @@ pub mod jira_project;
 pub mod jira_property;
 pub mod jira_release_notes;
 pub mod jira_sprint;
+pub mod jira_sprint_report;
 pub mod jira_time_in_status;
 pub mod jira_timesheet;
 pub mod jira_types;
