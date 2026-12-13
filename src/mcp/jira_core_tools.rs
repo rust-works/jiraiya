@@ -3066,6 +3066,9 @@ impl JiraiyaServer {
                        fails, naming the comment, when Jira's answer does not show the \
                        restriction change asked for (none, a different group or role, or one \
                        asked to be removed still there), although the edit was saved. \
+                       The metadata has Jira's `jsdPublic` as `jsd_public` where Jira gives \
+                       it: `true` does not mean that a customer can see the comment (see \
+                       `jira_comment`). \
                        `notify_users: false` asks Jira not to email watchers about the edit, \
                        which it need not honour (see the parameter).",
         annotations(
@@ -13460,5 +13463,96 @@ mod tests {
             assert_eq!(listed[1]["jsd_public"], false, "{yaml}");
             assert!(listed[2].get("jsd_public").is_none(), "{yaml}");
         }
+    }
+
+    /// Every argument of `jira_transition` with `dry_run` reaches the body it
+    /// previews, through the tool itself.
+    #[tokio::test(flavor = "current_thread")]
+    async fn jira_transition_tool_dry_run_previews_every_argument() {
+        let _lock = env_lock();
+        let server = MockServer::start().await;
+        mount_expanded_transitions(
+            &server,
+            serde_json::json!({
+                "resolution": {"name": "Resolution", "schema": {"type": "resolution"}},
+                "customfield_100": {
+                    "name": "Severity",
+                    "schema": {"type": "option"},
+                    "allowedValues": [{"value": "High"}]
+                }
+            }),
+        )
+        .await;
+        // What a restricted comment on the screen reads first.
+        for (route, answer) in [
+            (
+                "/rest/api/3/myself",
+                serde_json::json!({"displayName": "Me", "accountId": "me"}),
+            ),
+            (
+                "/rest/api/3/issue/PROJ-1/comment",
+                serde_json::json!({"comments": []}),
+            ),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(route))
+                .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+                .mount(&server)
+                .await;
+        }
+        let _env = EnvGuard::set(&server.uri());
+        let arguments = serde_json::json!({
+            "key": "PROJ-1",
+            "transition": "Resolve",
+            "comment": "all done",
+            "visibility": {"type": "role", "value": "Administrators"},
+            "resolution": "Fixed",
+            "custom_fields": {"Severity": "High"},
+            "dry_run": true,
+        });
+        let tools = JiraiyaServer::new();
+        let result = tools
+            .jira_transition(Parameters(
+                serde_json::from_value(arguments.clone()).unwrap(),
+            ))
+            .await
+            .unwrap();
+        let text = &result.content[0].as_text().unwrap().text;
+        let preview: serde_json::Value = serde_norway::from_str(text).unwrap();
+        assert_eq!(
+            preview["requests"],
+            serde_json::json!([{
+                "method": "POST",
+                "path": "/rest/api/3/issue/PROJ-1/transitions",
+                "body": {
+                    "transition": {"id": "21"},
+                    "fields": {
+                        "customfield_100": {"value": "High"},
+                        "resolution": {"name": "Fixed"}
+                    },
+                    "update": {"comment": [{"add": {
+                        "body": {"type": "doc", "version": 1, "content": [
+                            {"type": "paragraph", "content": [
+                                {"type": "text", "text": "all done"}
+                            ]}
+                        ]},
+                        "visibility": {"type": "role", "value": "Administrators"}
+                    }}]}
+                }
+            }])
+        );
+
+        // `list` reaches the dry run too, which refuses it.
+        let mut listing = arguments;
+        listing["list"] = serde_json::json!(true);
+        let refused = tools
+            .jira_transition(Parameters(serde_json::from_value(listing).unwrap()))
+            .await
+            .unwrap_err();
+        assert!(
+            refused.message.contains("`dry_run` previews"),
+            "{refused:?}"
+        );
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
     }
 }

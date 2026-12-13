@@ -84,6 +84,10 @@ pub enum CommentSubcommands {
     /// login` asks for only when `--scope` names it.
     Add(AddCommand),
     /// Edits an existing comment on a JIRA issue (mirrors the `jira_comment_edit` MCP tool).
+    ///
+    /// The updated comment it prints has Jira's `jsdPublic`, as `jsd_public`,
+    /// where Jira gives it. `true` does not mean that a customer can see the
+    /// comment (see `jira comment list --help`).
     Edit(EditCommand),
     /// Edits one section of a comment on a JIRA issue in place (mirrors the `jira_comment_patch` MCP tool).
     ///

@@ -1436,7 +1436,8 @@ These behave as the CLI does:
 ### `dry_run: true`
 
 These tools accept `dry_run`, mirroring the CLI's `--dry-run`: `jira_create`,
-`jira_clone`, `jira_write`, `jira_edit`, `jira_assign`, `jira_notify`,
+`jira_clone`, `jira_write`, `jira_edit`, `jira_assign`, `jira_transition`,
+`jira_notify`,
 `jira_link_create`, `jira_link_parent`, `jira_link_remove`,
 `jira_link_remote_create`, `jira_link_remote_delete`, `jira_link_confluence`, `jira_delete`,
 `jira_comment` (add), `jira_comment_delete`, `jira_attachment_delete`,
@@ -1739,6 +1740,8 @@ signed-in customer sees** in the portal.
 comment. **`true` does not mean that a customer can see the comment**: Jira also
 gives it for a comment restricted to a group or role, for a comment on an issue
 that is not a customer request, and in projects that are not service projects.
+The updated comment `jira_comment_edit` returns has `jsd_public` too, read the
+same way.
 
 For a note to the team only, call `jira_comment` with `action: "add"` and
 `internal: true`. It uses the Service Management API's create request comment

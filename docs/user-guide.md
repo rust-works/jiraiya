@@ -1350,12 +1350,13 @@ the group or role a restricted comment is limited to. With `-o json` or
 It also shows Jira's `jsdPublic` where Jira gives it: `jsdPublic` in the
 `table` view, the `JSD PUBLIC` column of `csv` and `plain`, and `jsd_public` in
 the other formats and in the MCP `jira_comment` list. `false` is what Jira
-reports for an internal comment of a Service Management request, so it confirms
-that `--internal` took effect. **`true` does not mean that a customer can see
+reports for an internal comment of a Service Management request, so it shows
+that Jira holds the comment as internal. **`true` does not mean that a customer can see
 the comment**: Jira also gives it for a comment restricted to a group or role,
 for a comment on an issue that is not a customer request, and in projects that
 are not service projects. Whether a restricted comment shows in the portal has
-not been checked.
+not been checked. The updated comment `comment edit` prints (and
+`jira_comment_edit` returns) has `jsd_public` too, read the same way.
 
 `--visibility-type role|group` restricts a comment to a project role or a group
 as it is added, or changes the restriction on `edit`; `edit --clear-visibility`
