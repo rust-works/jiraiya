@@ -98,10 +98,11 @@ environment takes precedence over `settings.json`:
 | `ATLASSIAN_API_TOKEN`    | Cloud API token (Basic authentication)         |
 | `ATLASSIAN_PAT`          | Server/Data Center personal access token       |
 
-The two secrets also accept a `_FILE` companion (a path to a file holding the
-secret), a `_COMMAND` companion (a command that prints it, such as a
-password manager CLI) and an `_ENV` companion (the name of another
-environment variable holding it). See
+`ATLASSIAN_API_TOKEN` and `ATLASSIAN_PAT` also accept a `_FILE` companion (a
+path to a file holding the secret), a `_COMMAND` companion (a command that
+prints it, such as a password manager CLI) and an `_ENV` companion (the name of
+another environment variable holding it). So do jiraiya's other secrets, the
+tokens of an OAuth login and the OAuth app's client secret. See
 [docs/secret-commands.md](docs/secret-commands.md).
 
 ### Atlassian Cloud with OAuth 2.0
