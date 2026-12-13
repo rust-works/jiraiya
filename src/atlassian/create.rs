@@ -7,7 +7,7 @@
 //! per surface — is what lets the read → edit → create round-trip behave
 //! identically on the CLI and over MCP.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result};
 
@@ -31,7 +31,9 @@ use crate::atlassian::jira_hierarchy::check_parent_input;
 use crate::atlassian::jira_label::check_labels;
 use crate::atlassian::jira_marks::check_marks;
 use crate::atlassian::jira_named_ids::{check_unlisted_ids, saying_archived, WriteTarget};
-use crate::atlassian::jira_team::offer_teams;
+use crate::atlassian::jira_team::{
+    gives_team_id, is_team_field, offer_teams, other_sites_team_warning, INHERITED_TEAM_WARNING,
+};
 use crate::atlassian::jira_types::{
     AssignableScope, CreateScreen, EditMeta, JiraCreatedIssue, JiraField,
 };
@@ -589,11 +591,28 @@ pub async fn resolve_create_custom_fields(
         }
     };
     check_unlisted_ids(client, target, &screen.meta, &fields).await?;
+    report_inherited_team(&screen, &fields, |_| true);
     Ok(CreateFields {
         fields,
         warnings: Vec::new(),
         screen: Some(screen),
     })
+}
+
+/// Warns when `fields`, those of a create on `screen`, give a team to a
+/// sub-task: Jira takes any value there and gives the sub-task its parent's
+/// team. Only a field `asked` for is reported.
+fn report_inherited_team(
+    screen: &CreateScreen,
+    fields: &BTreeMap<String, serde_json::Value>,
+    asked: impl Fn(&str) -> bool,
+) {
+    let given = fields.iter().any(|(id, value)| {
+        !value.is_null() && screen.meta.fields.get(id).is_some_and(is_team_field) && asked(id)
+    });
+    if screen.subtask && given {
+        crate::atlassian::warnings::report(INHERITED_TEAM_WARNING.to_string());
+    }
 }
 
 /// The create screen of a project and issue type, which must have fields.
@@ -782,10 +801,16 @@ pub async fn plan_create_fields(
     if let Some(screen) = &screen {
         plan_document_custom_fields(client, create, &screen.meta, &explicit, &mut plan).await?;
     }
+    let set: BTreeSet<String> = explicit.keys().cloned().collect();
     plan.fields.extend(explicit);
     if let Some(screen) = &screen {
         let target = WriteTarget::Project(&create.project);
         check_unlisted_ids(client, target, &screen.meta, &plan.fields).await?;
+        // A clone's copied values are not reported: its sub-tasks have their
+        // new parent's team.
+        report_inherited_team(screen, &plan.fields, |id| {
+            create.warn_overrides || set.contains(id)
+        });
     }
     plan.screen = screen;
     Ok(plan)
@@ -936,6 +961,15 @@ async fn plan_document_custom_fields(
                     continue;
                 }
                 if is_empty_value(value) {
+                    continue;
+                }
+                // As for a custom field ID, a team ID of another site is that
+                // site's.
+                if !of_this_site
+                    && screen.fields.get(*id).is_some_and(is_team_field)
+                    && gives_team_id(value)
+                {
+                    plan.warnings.push(other_sites_team_warning(name));
                     continue;
                 }
                 claims.claim(screen, id, FieldSource::Entry(name))?;
@@ -3858,5 +3892,98 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(fields.fields["customfield_10500"], TEAM_ID);
+    }
+
+    #[tokio::test]
+    async fn a_create_skips_a_team_id_of_another_sites_document() {
+        let server = team_site().await;
+        let read = serde_json::to_string(&team_read(TEAM_ID, "Platform")).unwrap();
+        let create = resolve(&format!(
+            "instance: https://other.atlassian.net\ncustom_fields:\n  Team: {read}\n"
+        ))
+        .unwrap();
+        let plan = plan_create_fields(&client(&server), &create).await.unwrap();
+        assert!(!plan.fields.contains_key("customfield_10500"));
+        assert_eq!(plan.warnings.len(), 1, "{:?}", plan.warnings);
+        assert!(plan.warnings[0].contains("`Team` was not set"));
+    }
+
+    #[tokio::test]
+    async fn a_create_looks_a_team_name_of_another_sites_document_up() {
+        let server = team_site().await;
+        mount_suggestions(&server, platform()).await;
+        let create =
+            resolve("instance: https://other.atlassian.net\ncustom_fields:\n  Team: Platform\n")
+                .unwrap();
+        let plan = plan_create_fields(&client(&server), &create).await.unwrap();
+        assert_eq!(plan.fields["customfield_10500"], TEAM_ID);
+    }
+
+    /// [`team_site`] with its type a sub-task type.
+    async fn team_subtask_site() -> wiremock::MockServer {
+        let server = team_site().await;
+        wiremock::Mock::given(wiremock::matchers::path(
+            "/rest/api/3/issue/createmeta/PROJ/issuetypes",
+        ))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "startAt": 0, "maxResults": 100, "total": 1,
+                "issueTypes": [{
+                    "id": crate::test_support::CREATE_SCREEN_ISSUE_TYPE_ID,
+                    "name": "Task",
+                    "subtask": true
+                }]
+            })),
+        )
+        .with_priority(1)
+        .mount(&server)
+        .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn a_team_given_for_a_sub_task_is_reported() {
+        // Jira takes it and gives the sub-task its parent's team.
+        let given = BTreeMap::from([("Team".to_string(), TEAM_ID.into())]);
+        for (server, warned) in [
+            (team_subtask_site().await, true),
+            (team_site().await, false),
+        ] {
+            let mut create = resolve("").unwrap();
+            create.set_fields = given.clone();
+            let (plan, warnings) =
+                crate::atlassian::warnings::collect(plan_create_fields(&client(&server), &create))
+                    .await;
+            assert_eq!(plan.unwrap().fields["customfield_10500"], TEAM_ID);
+            assert_eq!(
+                warnings.iter().any(|w| w == INHERITED_TEAM_WARNING),
+                warned,
+                "{warnings:?}"
+            );
+
+            let (fields, warnings) = crate::atlassian::warnings::collect(
+                resolve_create_custom_fields(&client(&server), "PROJ", "Task", &given, &[]),
+            )
+            .await;
+            fields.unwrap();
+            assert_eq!(!warnings.is_empty(), warned, "{warnings:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_copied_or_cleared_team_of_a_sub_task_is_not_reported() {
+        let server = team_subtask_site().await;
+        // As a clone gives its sub-tasks: copied values are not asked for.
+        let mut copied = resolve(&format!("custom_fields:\n  Team: {TEAM_ID}\n")).unwrap();
+        copied.warn_overrides = false;
+        let mut cleared = resolve("").unwrap();
+        cleared.set_fields = BTreeMap::from([("Team".to_string(), serde_norway::Value::Null)]);
+        for create in [copied, cleared] {
+            let (plan, warnings) =
+                crate::atlassian::warnings::collect(plan_create_fields(&client(&server), &create))
+                    .await;
+            plan.unwrap();
+            assert!(warnings.is_empty(), "{warnings:?}");
+        }
     }
 }

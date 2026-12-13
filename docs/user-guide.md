@@ -757,20 +757,36 @@ check; `jira write`, which is refused there anyway, checks `--assignee` and
   [`jira sprint add`](#boards-and-sprints) to move multiple issues at once.
 - **Teams.** Jira's Team field takes a team's ID
   (`'Team=00000000-0000-4000-8000-000000000000'`) or its whole name
-  (`'Team=Platform'`), and sends the ID; an empty value clears it. A name is
-  looked up among the values Jira suggests for the field, which needs no scope
-  beyond `read:jira-work`: an exact match first, then one in any case. It is
-  refused when no suggested team has it, or more than one does, naming the
-  teams and their IDs. Jira suggests only a few teams for a text, and a team
-  created minutes ago may not be among them yet, so give the ID if its name is
-  not found; `jira jql suggest 'cf[<number>]' TEXT` (the number of the field's
-  `customfield_` ID) lists teams. An ID is not checked before the request, and
-  Jira refuses one it does not know, so a dry run accepts it. A `custom_fields:`
-  entry takes the same, or the mapping a read gives, whose `id` decides: to
-  change the team, edit the `id` or replace the entry with a name. A create or
-  [clone](#cloning-issues) carries the team over. `jira move --field` takes the
-  ID only, and `jira bulk edit` cannot set a team, as Jira's bulk edit has no
-  entry for one.
+  (`'Team=Platform'`), and sends the ID, in lower case; an empty value clears
+  it. A name is looked up among the values Jira suggests for the field, which
+  needs no scope beyond `read:jira-work`: an exact match first, then one in any
+  case. It is refused when no suggested team has it, or more than one does,
+  naming the teams and their IDs. Jira documents that it suggests 15 values by
+  default and 50 at most, and does not say what it leaves out, so a name is also
+  refused, even one listed once, when Jira suggests exactly 15 teams for it, or
+  50 or more. A team created minutes ago may not be suggested yet, a second team
+  of a name included: until it is, the name can still pick the older one. The ID is the sure form; `jira jql suggest
+  'cf[<number>]' TEXT` (the number of the field's `customfield_` ID) lists
+  teams. An ID is not checked before the request, and Jira refuses one it does
+  not know, so a dry run accepts it.
+  - **Documents.** A `custom_fields:` entry takes the same, or the mapping a
+    read gives, whose `id` decides: to change the team, edit the `id` or replace
+    the entry with a name. A create from a document,
+    [`jira clone`](#cloning-issues) and a document write all send the team, so
+    writing a document read earlier sets back the team it holds, over a change
+    or clearing made since. An emptied `Team:` entry clears the team, and a
+    document without the entry leaves it alone. When the document's `instance`
+    is another site, a team given by ID is skipped with a warning, as the site
+    may be of another organisation; a name is looked up on the site written to.
+  - **`--set-field Team=`** clears the team on `jira write`, over a document's
+    entry. On `jira create` and `jira clone` it leaves the new issue without
+    one, over the document's or the copied team.
+  - **Sub-tasks** have their parent's team. Jira refuses an edit of a sub-task's
+    team, so remove a `Team:` entry that differs from the parent's before
+    writing a sub-task's document. On a create it takes any value and ignores
+    it, which is warned of when the value was asked for.
+  - `jira move --field` takes the ID only, and `jira bulk edit` cannot set a
+    team, as Jira's bulk edit has no entry for one.
 - **Other types.** The assignee and reporter, attachments and other
   structured fields cannot be set this way, and are refused before the request;
   use `--assignee`, `--reporter` or `jira attachment upload`.
@@ -1167,7 +1183,7 @@ jiraiya jira clone PROJ-123 --with-subtasks --with-links --with-attachments
 
 # Into a project that wants another sub-task type and a field on each sub-task
 jiraiya jira clone PROJ-123 --project OTHER --with-subtasks \
-  --subtask-type "Sub-task" --set-field "Team=Platform" --subtask-field "Team=Platform"
+  --subtask-type "Sub-task" --set-field "Severity=High" --subtask-field "Severity=High"
 
 # Into another project and type, keeping the summary, with a field changed
 jiraiya jira clone PROJ-123 --project OTHER --type Bug --summary-prefix "" \
@@ -1571,11 +1587,11 @@ jiraiya jira move PROJ-1 PROJ-2 --project NEW --type Task
 jiraiya jira move PROJ-7 --project NEW --type Subtask --parent NEW-3
 jiraiya jira move --jql "project = PROJ AND labels = migrate" --project NEW --type Story --wait
 jiraiya jira move PROJ-1 --project NEW --type Task --status-map "In Review=In Progress" \
-  --field "Fix versions=1.0" --field "Team=Platform"
+  --field "Fix versions=1.0" --field "Severity=High"
 # Choosing the type of the subtasks that go along, their statuses and fields
-jiraiya jira move PROJ-1 --project NEW --type Task --field "Team=Platform" \
+jiraiya jira move PROJ-1 --project NEW --type Task --field "Severity=High" \
   --subtask-type "Sub-task" --subtask-status-map "In Review=In Progress" \
-  --subtask-field "Team=Platform"
+  --subtask-field "Severity=High"
 # Converting an issue with subtasks to a subtask type in another project
 jiraiya jira move PROJ-1 --project NEW --type Sub-task --parent NEW-3 \
   --subtask-status-map "In Review=In Progress"

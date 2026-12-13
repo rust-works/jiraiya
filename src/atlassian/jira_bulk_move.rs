@@ -22,6 +22,7 @@
 //! `retain: true`: issues that have a value keep it. Jira ignores a value for
 //! a field the destination does not require, so one is refused.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{bail, Context, Result};
@@ -32,7 +33,7 @@ use crate::atlassian::custom_fields::{list_elements, rich_text_scalar_to_api_val
 use crate::atlassian::jira_bulk::{describe_keys, BulkFieldOption, MoveMappings, ProjectIssueType};
 use crate::atlassian::jira_bulk_edit::pick_option;
 use crate::atlassian::jira_deployment::ServerDcGap;
-use crate::atlassian::jira_team::{is_team_id, TEAM_CUSTOM_TYPE};
+use crate::atlassian::jira_team::{as_sent, is_team_id, TEAM_CUSTOM_TYPE};
 use crate::atlassian::jira_types::{CreateMetaField, JiraStatus, TEXTAREA_CUSTOM_TYPE};
 
 /// The status an issue is in.
@@ -343,15 +344,18 @@ pub fn plan_field_mappings(
         if value.is_null() || value.as_str().is_some_and(|v| v.trim().is_empty()) {
             bail!("Give a value for field \"{}\" ({id})", field.name);
         }
-        // Jira takes a team's ID, and a move looks no name up.
-        if field.custom.as_deref() == Some(TEAM_CUSTOM_TYPE)
-            && !value.as_str().is_some_and(|v| is_team_id(v.trim()))
-        {
-            bail!(
-                "Field \"{}\" ({id}) takes a team's ID in a move, not its name",
-                field.name
-            );
+        // Jira takes a team's ID, in lower case, and a move looks no name up.
+        let mut value = Cow::Borrowed(value);
+        if field.custom.as_deref() == Some(TEAM_CUSTOM_TYPE) {
+            let Some(team) = value.as_str().map(str::trim).filter(|v| is_team_id(v)) else {
+                bail!(
+                    "Field \"{}\" ({id}) takes a team's ID in a move, not its name",
+                    field.name
+                );
+            };
+            value = Cow::Owned(serde_norway::Value::String(as_sent(team)));
         }
+        let value = value.as_ref();
         let entry = if is_rich_text(field) {
             serde_json::json!({
                 "retain": true,
@@ -1046,7 +1050,8 @@ mod tests {
             Some(TEAM_CUSTOM_TYPE),
         )];
         let id = "00000000-0000-4000-8000-00000000000a";
-        let planned = plan_field_mappings(&[text("Team", id)], &team).unwrap();
+        let upper = id.to_uppercase();
+        let planned = plan_field_mappings(&[text("Team", &upper)], &team).unwrap();
         assert_eq!(
             planned["customfield_10500"],
             serde_json::json!({"retain": true, "type": "raw", "value": [id]})

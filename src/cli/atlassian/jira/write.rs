@@ -95,7 +95,10 @@ pub struct WriteCommand {
     /// a mapping (`{originalEstimate: 2h, remainingEstimate: 1h}`), cascading
     /// selects take a parent option or `{value: Parent, child: Child}` (or
     /// IDs), and the Sprint field takes a positive numeric sprint ID. The Team
-    /// field takes a team's ID or whole name. An empty VALUE clears the field.
+    /// field takes a team's ID or whole name; a name is refused when Jira may
+    /// have cut off its list of teams for it, and a team created minutes ago (a
+    /// second of the same name included) may not be listed yet, so the ID is
+    /// the sure form. An empty VALUE clears the field.
     /// Overrides values
     /// from the frontmatter `custom_fields:` map for the same name. Setting
     /// the description this way needs `--no-content` (or no FILE), since a

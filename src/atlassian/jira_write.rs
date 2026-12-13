@@ -47,7 +47,8 @@ use crate::atlassian::jira_named_ids::{
     check_unlisted_ids, offering_held, saying_archived, WriteTarget,
 };
 use crate::atlassian::jira_team::{
-    change_preview, is_team_field, names_held_team, offer_teams, unused_name,
+    change_preview, gives_team_id, held_team_label, is_team_field, names_held_team, offer_teams,
+    other_sites_team_warning, unused_name,
 };
 use crate::atlassian::jira_types::{
     AssignableScope, EditMeta, EditMetaField, FieldSelection, JiraField, JiraIssue,
@@ -1341,16 +1342,22 @@ async fn plan_custom_fields(
         }
         // The team the issue holds, given by its ID or name, is no change, and
         // is not looked up.
-        if let [id] = ids.as_slice() {
-            let team = editmeta.fields.get(*id).is_some_and(is_team_field);
-            let held = existing.iter().find(|raw| names_held_team(value, raw));
-            if let Some(held) = held.filter(|_| team) {
+        let team = matches!(ids.as_slice(), [id]
+            if editmeta.fields.get(*id).is_some_and(is_team_field));
+        if team {
+            if let Some(held) = existing.iter().find(|raw| names_held_team(value, raw)) {
                 if let Some(unused) = unused_name(value, held) {
                     plan.decline(format!(
                         "`{name}` names the team the issue holds by its `id`, so its `name` \
                          (\"{unused}\") was not applied"
                     ));
                 }
+                continue;
+            }
+            // As for a custom field ID, a team ID of another site is that
+            // site's.
+            if !of_this_site && gives_team_id(value) {
+                plan.decline(other_sites_team_warning(name));
                 continue;
             }
         }
@@ -2124,7 +2131,7 @@ fn yaml_equal(a: &serde_norway::Value, b: &serde_norway::Value) -> bool {
     }
 }
 
-fn truncate(text: String) -> String {
+pub(crate) fn truncate(text: String) -> String {
     if text.chars().count() <= PREVIEW_CHARS {
         return text;
     }
@@ -2158,6 +2165,10 @@ fn preview_optional(value: &str) -> String {
 fn preview_raw(raw: &serde_json::Value) -> String {
     if is_adf_document(raw) {
         return preview_json(raw);
+    }
+    // A team as a read gives it is cut short before its name or ID.
+    if let Some(team) = held_team_label(raw) {
+        return team;
     }
     extract_custom_field_scalar(raw).map_or_else(|| "(none)".to_string(), |v| render_value(&v))
 }
@@ -6431,5 +6442,141 @@ mod tests {
         assert!(change.contains("Platform"), "{change}");
         assert!(change.contains("Ops"), "{change}");
         assert!(change.contains(OTHER_ID), "{change}");
+    }
+
+    #[tokio::test]
+    async fn another_field_naming_the_held_id_is_still_written() {
+        // Only a team is left alone for naming what the issue holds by ID: a
+        // cascading select whose child alone changes keeps its parent's ID.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/editmeta"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"fields": {
+                "customfield_6": {
+                    "name": "Region",
+                    "schema": {
+                        "type": "option-with-child",
+                        "custom": "com.atlassian.jira.plugin.system.customfieldtypes:cascadingselect"
+                    },
+                    "allowedValues": [{"id": "10100", "value": "Europe", "children": [
+                        {"id": "10101", "value": "France"},
+                        {"id": "10102", "value": "Spain"}
+                    ]}]
+                }
+            }})))
+            .mount(&server)
+            .await;
+        let mut current = issue();
+        current.custom_fields.push(custom(
+            "customfield_6",
+            "Region",
+            serde_json::json!({
+                "self": "https://example.atlassian.net/rest/api/3/customFieldOption/10100",
+                "id": "10100",
+                "value": "Europe",
+                "child": {"id": "10101", "value": "France"}
+            }),
+        ));
+        let doc = document(
+            "summary: Old summary\ncustom_fields:\n  Region: {id: '10100', child: {id: '10102'}}\n",
+            "Body\n",
+        );
+        let plan = plan_document_fields(
+            &client(&server.uri()),
+            "PROJ-1",
+            &on_site(&doc, &server),
+            &current,
+            &BTreeMap::new(),
+            &mut None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            plan.fields["customfield_6"],
+            serde_json::json!({"id": "10100", "child": {"id": "10102"}})
+        );
+    }
+
+    #[tokio::test]
+    async fn an_explicit_team_is_previewed_beside_the_held_teams_name_and_id() {
+        // `--set-field Team=` and the MCP `fields` map, with no edit screen
+        // read for them.
+        for (sent, to) in [
+            (serde_json::Value::Null, "(none)".to_string()),
+            (serde_json::json!(OTHER_ID), format!("\"{OTHER_ID}\"")),
+        ] {
+            let server = MockServer::start().await;
+            let mut current = issue();
+            current.custom_fields.push(custom(
+                "customfield_10500",
+                "Team",
+                team_read(TEAM_ID, "Platform"),
+            ));
+            let plan = plan_document_fields(
+                &client(&server.uri()),
+                "PROJ-1",
+                &on_site(&document("summary: Old summary\n", "Body\n"), &server),
+                &current,
+                &BTreeMap::from([("customfield_10500".to_string(), sent)]),
+                &mut None,
+            )
+            .await
+            .unwrap();
+            let change = &plan.changes["customfield_10500"];
+            assert_eq!(change.from, format!("\"Platform\" (id: {TEAM_ID})"));
+            assert_eq!(change.to, to);
+        }
+    }
+
+    /// Plans `value` for the empty Team of `PROJ-1` from a document of another
+    /// site, which names no issue.
+    async fn plan_other_sites_team(server: &MockServer, value: &str) -> FieldPlan {
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/editmeta"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"fields": {"customfield_10500": team_meta()}}),
+                ),
+            )
+            .mount(server)
+            .await;
+        let doc = JiraDocument::parse(&format!(
+            "---\ntype: jira\ninstance: https://other.atlassian.net\nsummary: Old summary\n\
+             custom_fields:\n  Team: {value}\n---\n\nBody\n"
+        ))
+        .unwrap();
+        plan_document_fields(
+            &client(&server.uri()),
+            "PROJ-1",
+            &doc,
+            &issue(),
+            &BTreeMap::new(),
+            &mut None,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_team_id_of_another_sites_document_is_not_written() {
+        for value in [TEAM_ID.to_string(), format!("{{id: {TEAM_ID}, name: Ops}}")] {
+            let server = MockServer::start().await;
+            let plan = plan_other_sites_team(&server, &value).await;
+            assert!(plan.fields.is_empty(), "{value}");
+            assert!(
+                format!("{:?}", plan.not_applied).contains("another site"),
+                "{:?}",
+                plan.not_applied
+            );
+        }
+        // A name is looked up on the site written to.
+        let server = MockServer::start().await;
+        mount_suggestions(
+            &server,
+            serde_json::json!([{"value": OTHER_ID, "displayName": "Ops"}]),
+        )
+        .await;
+        let plan = plan_other_sites_team(&server, "Ops").await;
+        assert_eq!(plan.fields["customfield_10500"], OTHER_ID);
     }
 }

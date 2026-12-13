@@ -1460,6 +1460,7 @@ mod tests {
             "timetracking" => "Time tracking",
             "customfield_106" => "Region",
             "customfield_107" => "Sprint",
+            "customfield_10500" => "Team",
             other => other,
         }
     }
@@ -3869,5 +3870,81 @@ mod tests {
                 .await
                 .is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn a_clone_and_its_subtasks_are_given_the_copied_team() {
+        // Issue rust-works/jiraiya#516: a team used to be skipped.
+        use crate::atlassian::jira_team::test_support::{team_meta, team_read, TEAM_ID};
+
+        let server = MockServer::start().await;
+        let team = team_read(TEAM_ID, "Platform");
+        let editable = json!({"customfield_10500": team_meta()});
+        mount_issue(
+            &server,
+            "PROJ-1",
+            json!({
+                "summary": "Original",
+                "issuetype": {"name": "Task"},
+                "project": {"key": "PROJ"},
+                "customfield_10500": team,
+                "subtasks": [{"key": "PROJ-2", "fields": {"summary": "Sub"}}]
+            }),
+            editable.clone(),
+        )
+        .await;
+        mount_issue(
+            &server,
+            "PROJ-2",
+            json!({
+                "summary": "Sub",
+                "issuetype": {"name": "Sub-task"},
+                "parent": {"key": "PROJ-1", "fields": {"summary": "Original"}},
+                "customfield_10500": team
+            }),
+            editable,
+        )
+        .await;
+        let summary = screen_field("Summary", json!({"type": "string", "system": "summary"}));
+        let parent = screen_field("Parent", json!({"type": "issuelink", "system": "parent"}));
+        mount_screens(
+            &server,
+            "PROJ",
+            &[
+                (
+                    "Task",
+                    "10001",
+                    json!({"summary": summary, "customfield_10500": team_meta()}),
+                ),
+                (
+                    "Sub-task",
+                    "10002",
+                    json!({"summary": summary, "parent": parent, "customfield_10500": team_meta()}),
+                ),
+            ],
+        )
+        .await;
+        mount_create(&server, "CLONE - Original", "PROJ-10").await;
+        mount_create(&server, "Sub", "PROJ-11").await;
+        mount_links(&server, 201).await;
+        let client = client(&server);
+        let options = CloneOptions {
+            with_subtasks: true,
+            ..CloneOptions::default()
+        };
+
+        let (report, warnings) = Box::pin(crate::atlassian::warnings::collect(async {
+            let plan = plan_clone(&client, "PROJ-1", &options).await?;
+            run_clone(&client, plan).await
+        }))
+        .await;
+        assert!(report.unwrap().failed.is_empty());
+        let creates = json_bodies(&server, "POST", "/rest/api/3/issue").await;
+        assert_eq!(creates.len(), 2);
+        for create in creates {
+            assert_eq!(create["fields"]["customfield_10500"], TEAM_ID);
+        }
+        // The sub-task has its parent's team anyway, so nothing is said of it.
+        assert!(!warnings.iter().any(|w| w.contains("team")), "{warnings:?}");
     }
 }

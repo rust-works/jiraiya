@@ -1,11 +1,15 @@
 //! Jira's Team field (rust-works/jiraiya#516).
 //!
 //! The field takes a team's ID as a bare string: Jira refuses an object, a
-//! name, and an ID written in upper case (all seen live). A screen lists no
+//! name, and an ID written in upper case (all seen live), so an ID is sent in
+//! lower case. A screen lists no
 //! teams for it, so a name is looked up among the field's JQL suggestions,
 //! which need no more than the `read:jira-work` scope and no organisation ID.
 //! [`offer_teams`] lists what they give on the screen, for [`team_value`] to
 //! pick from.
+//!
+//! A sub-task has its parent's team: Jira refuses an edit of its field, and
+//! on a create takes any value and ignores it (all seen live).
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -17,14 +21,26 @@ use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::custom_fields::{clears, flow_collection, mapping_text, name_or_id_text};
 use crate::atlassian::jira_bulk::BulkFieldOption;
 use crate::atlassian::jira_types::{EditMeta, EditMetaField};
-use crate::atlassian::jira_write::matching_ids;
+use crate::atlassian::jira_write::{matching_ids, truncate};
 
 /// The schema `custom` type of Jira's Team field.
 pub(crate) const TEAM_CUSTOM_TYPE: &str =
     "com.atlassian.jira.plugin.system.customfieldtypes:atlassian-team";
 
-/// The most values Jira Cloud suggests for a field.
-const SUGGESTION_LIMIT: usize = 15;
+/// How many values Jira documents that it suggests for a field by default.
+const DEFAULT_SUGGESTIONS: usize = 15;
+
+/// The most values Jira documents that it can be asked to suggest.
+const MOST_SUGGESTIONS: usize = 50;
+
+/// Whether Jira may have left teams out of a list of `count`.
+///
+/// It gives them in no documented order and says nothing of any it leaves out.
+/// For teams it was seen to give all of 57, so a count of neither documented
+/// size, and below the larger, is taken as the whole.
+fn may_be_cut(count: usize) -> bool {
+    count == DEFAULT_SUGGESTIONS || count >= MOST_SUGGESTIONS
+}
 
 /// Whether `field` is Jira's Team field.
 pub(crate) fn is_team_field(field: &EditMetaField) -> bool {
@@ -44,6 +60,15 @@ pub(crate) fn is_team_id(text: &str) -> bool {
         (None, _) => true,
         (Some(suffix), None) => !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()),
         (Some(_), Some(_)) => false,
+    }
+}
+
+/// `id` as Jira takes it: in lower case, where it is shaped like a team ID.
+pub(crate) fn as_sent(id: &str) -> String {
+    if is_team_id(id) {
+        id.to_ascii_lowercase()
+    } else {
+        id.to_string()
     }
 }
 
@@ -74,7 +99,7 @@ fn given(value: &Yaml, field: &str) -> Result<Option<Given>> {
     Ok(Some(match written.as_ref().unwrap_or(value) {
         Yaml::Mapping(mapping) => {
             if let Some(id) = mapping_text(mapping, "id", field)? {
-                Given::Id(id)
+                Given::Id(as_sent(&id))
             } else {
                 Given::Name(mapping_text(mapping, "name", field)?.ok_or_else(expected)?)
             }
@@ -82,7 +107,7 @@ fn given(value: &Yaml, field: &str) -> Result<Option<Given>> {
         other => {
             let text = name_or_id_text(other, field)?.ok_or_else(expected)?;
             if is_team_id(&text) {
-                Given::Id(text)
+                Given::Id(as_sent(&text))
             } else {
                 Given::Name(text)
             }
@@ -92,9 +117,10 @@ fn given(value: &Yaml, field: &str) -> Result<Option<Given>> {
 
 /// A Team field's value: the team's ID as a string, or `null` to clear it.
 ///
-/// An ID is sent as it is, for Jira to check. A name is picked from the teams
-/// [`offer_teams`] listed on the field: by exact name, or else by name in any
-/// case.
+/// An ID is sent [`as_sent`], for Jira to check. A name is picked from the
+/// teams [`offer_teams`] listed on the field: by exact name, or else by name in
+/// any case. It is refused when the list [`may_be_cut`], since a team left out
+/// of it may have the name.
 pub(crate) fn team_value(
     value: &Yaml,
     field: &EditMetaField,
@@ -125,14 +151,15 @@ fn offered_team<'a>(name: &str, field: &'a EditMetaField, id: &str) -> Result<&'
             .collect::<Vec<_>>()
             .join(", ")
     };
+    let cut = may_be_cut(teams.len());
     match matches.as_slice() {
-        [only] => Ok(&only.id),
+        [only] if !cut => Ok(&only.id),
         [] => {
             let suggested = if teams.is_empty() {
                 String::new()
             } else {
-                let more = if teams.len() >= SUGGESTION_LIMIT {
-                    " (it gives only the first few)"
+                let more = if cut {
+                    " (not all of them, perhaps)"
                 } else {
                     ""
                 };
@@ -146,6 +173,13 @@ fn offered_team<'a>(name: &str, field: &'a EditMetaField, id: &str) -> Result<&'
                 field.name
             )
         }
+        [_] => bail!(
+            "Field '{}' ({id}): Jira suggests {} teams for \"{name}\" and may have left some out, \
+             another of the name among them; give the team's ID. Suggested by that name: {}",
+            field.name,
+            teams.len(),
+            list(&mut matches.iter().copied())
+        ),
         several => bail!(
             "Field '{}' ({id}): more than one team is called \"{name}\": {}; give the team's ID",
             field.name,
@@ -229,6 +263,30 @@ pub(crate) fn unused_name<'a>(value: &'a Yaml, held: &serde_json::Value) -> Opti
     (name != held).then_some(name)
 }
 
+/// A team in a preview: its name, cut short, and its whole ID.
+fn label(name: Option<&str>, id: &str) -> String {
+    match name {
+        Some(name) => format!("\"{}\" (id: {id})", truncate(name.to_string())),
+        None => id.to_string(),
+    }
+}
+
+/// The [`label`] of the team `held`, a field's current value.
+fn labelled(held: &serde_json::Value) -> Option<String> {
+    let text = |key: &str| held.get(key).and_then(serde_json::Value::as_str);
+    Some(label(text("name"), text("id")?))
+}
+
+/// The [`label`] of `raw`, a value of a field whose type is not known, when it
+/// is shaped like a team as a read gives one; `None` for anything else.
+pub(crate) fn held_team_label(raw: &serde_json::Value) -> Option<String> {
+    for flag in ["isShared", "isVisible"] {
+        raw.get(flag)?.as_bool()?;
+    }
+    raw.get("name")?.as_str()?;
+    labelled(raw)
+}
+
 /// What a change from the team `held` to `sent`, the ID that `value` came to,
 /// is shown as: each team by its ID, with its name where one is known.
 pub(crate) fn change_preview(
@@ -237,20 +295,36 @@ pub(crate) fn change_preview(
     sent: &serde_json::Value,
 ) -> (String, String) {
     let none = || "(none)".to_string();
-    let label = |name: Option<&str>, id: &str| match name {
-        Some(name) => format!("\"{name}\" (id: {id})"),
-        None => id.to_string(),
-    };
-    let from = held.and_then(|held| {
-        let text = |key: &str| held.get(key).and_then(serde_json::Value::as_str);
-        Some(label(text("name"), text("id")?))
-    });
     let to = sent.as_str().map(|id| match given(value, "") {
         Ok(Some(Given::Name(name))) => label(Some(&name), id),
         _ => label(None, id),
     });
-    (from.unwrap_or_else(none), to.unwrap_or_else(none))
+    (
+        held.and_then(labelled).unwrap_or_else(none),
+        to.unwrap_or_else(none),
+    )
 }
+
+/// Whether `value` gives a team by its ID, which is one of the organisation of
+/// the site it was read from.
+pub(crate) fn gives_team_id(value: &Yaml) -> bool {
+    matches!(given(value, ""), Ok(Some(Given::Id(_))))
+}
+
+/// The warning that the document's `name`, a team given by ID in a document of
+/// another site, is not set.
+pub(crate) fn other_sites_team_warning(name: &str) -> String {
+    format!(
+        "`{name}` was not set: the document gives the team by ID and its `instance` is another \
+         site, which may be of another organisation; give the team's name in the document, or \
+         its ID with `--set-field` (MCP: the tool's field parameter)"
+    )
+}
+
+/// The warning that a team given for a sub-task is not applied.
+pub(crate) const INHERITED_TEAM_WARNING: &str =
+    "the team given for the new sub-task is not applied: a sub-task has its parent's team, and \
+     Jira ignores any other";
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
@@ -436,6 +510,82 @@ mod tests {
         );
     }
 
+    /// The answer to `asked` among `count` suggestions, one of them `offered_as`.
+    async fn picked_among(
+        count: usize,
+        asked: &str,
+        offered_as: &str,
+    ) -> Result<serde_json::Value> {
+        let server = MockServer::start().await;
+        let mut results: Vec<_> = (1..count)
+            .map(|i| serde_json::json!({"value": OTHER_ID, "displayName": format!("Ops {i}")}))
+            .collect();
+        results.push(serde_json::json!({"value": TEAM_ID, "displayName": offered_as}));
+        mount_suggestions(&server, results.into()).await;
+        let screen = screen();
+        let offered = offer_teams(&client(&server), &scalars(yaml(asked)), &screen)
+            .await
+            .unwrap();
+        resolve(yaml(asked), &offered)
+    }
+
+    #[tokio::test]
+    async fn a_list_that_may_be_cut_refuses_a_name_it_holds_once() {
+        // The team meant may be one of those left out.
+        for count in [15, 50, 57] {
+            for offered_as in ["Ops", "OPS"] {
+                let said = format!(
+                    "{:#}",
+                    picked_among(count, "Ops", offered_as).await.unwrap_err()
+                );
+                let expected = format!("Jira suggests {count} teams for \"Ops\" and may have");
+                assert!(said.contains(&expected), "{said}");
+                assert!(said.contains("give the team's ID"), "{said}");
+                assert!(said.contains(TEAM_ID), "{said}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_list_of_no_documented_size_is_taken_as_whole() {
+        for count in [1, 14, 16, 49] {
+            let sent = picked_among(count, "Ops", "Ops").await.unwrap();
+            assert_eq!(sent, serde_json::json!(TEAM_ID), "{count}");
+        }
+    }
+
+    #[test]
+    fn an_id_is_sent_and_compared_in_lower_case() {
+        let upper = TEAM_ID.to_uppercase();
+        for value in [upper.clone(), format!("{{id: {upper}}}")] {
+            let sent = resolve(yaml(&value), &screen()).unwrap();
+            assert_eq!(sent, serde_json::json!(TEAM_ID), "{value}");
+            assert!(names_held_team(&yaml(&value), &team_read(TEAM_ID, "Ops")));
+        }
+        // An ID of another shape is left as it is.
+        assert_eq!(as_sent("Legacy-7"), "Legacy-7");
+    }
+
+    #[test]
+    fn only_a_read_team_is_labelled_without_its_field() {
+        let held = team_read(TEAM_ID, "Platform");
+        assert_eq!(
+            held_team_label(&held).unwrap(),
+            format!("\"Platform\" (id: {TEAM_ID})")
+        );
+        let long = team_read(TEAM_ID, &"x".repeat(200));
+        assert!(held_team_label(&long)
+            .unwrap()
+            .ends_with(&format!("(id: {TEAM_ID})")));
+        for other in [
+            serde_json::json!({"id": "1", "name": "Ops"}),
+            serde_json::json!({"value": "Ops", "id": "1"}),
+            serde_json::json!("Ops"),
+        ] {
+            assert_eq!(held_team_label(&other), None, "{other}");
+        }
+    }
+
     #[tokio::test]
     async fn a_name_two_teams_have_is_refused_with_their_ids() {
         let server = MockServer::start().await;
@@ -458,7 +608,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_name_not_suggested_is_refused_with_those_that_are() {
-        for (count, few) in [(1, false), (SUGGESTION_LIMIT, true)] {
+        for (count, cut) in [(1, false), (DEFAULT_SUGGESTIONS, true)] {
             let server = MockServer::start().await;
             let results: Vec<_> = (0..count)
                 .map(|i| serde_json::json!({"value": TEAM_ID, "displayName": format!("Ops {i}")}))
@@ -472,7 +622,7 @@ mod tests {
             assert!(said.contains("no team called \"Ops\""), "{said}");
             assert!(said.contains("cf[10500]"), "{said}");
             assert!(said.contains("\"Ops 0\""), "{said}");
-            assert_eq!(said.contains("only the first few"), few, "{said}");
+            assert_eq!(said.contains("not all of them"), cut, "{said}");
         }
     }
 

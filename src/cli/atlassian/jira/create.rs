@@ -96,7 +96,11 @@ pub struct CreateCommand {
     /// Time tracking takes `{originalEstimate: 2h, remainingEstimate: 1h}`,
     /// cascading selects take a parent option or `{value: Parent, child: Child}`
     /// (or IDs), and the Sprint field takes a positive numeric sprint ID. The
-    /// Team field takes a team's ID or whole name.
+    /// Team field takes a team's ID or whole name; a name is refused when
+    /// Jira may have cut off its list of teams for it, and a team created
+    /// minutes ago (a second of the same name included) may not be listed yet,
+    /// so the ID is the sure form. A sub-task has its parent's team whatever is
+    /// given.
     ///
     /// NAME resolves against the project + issue-type create screen: a
     /// `customfield_<digits>` id matches first, otherwise the display name.
