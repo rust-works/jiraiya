@@ -33,7 +33,8 @@ pub enum ShareSubcommands {
     /// Shares a filter with a project, project role, group, user, every logged-in user or everyone, or with `--edit` lets one edit it (mirrors the `jira_filter_share_add` MCP tool).
     ///
     /// Name the target with `--share SPEC` or `--editor SPEC`, as `filter
-    /// create` does, or with the flag for its kind.
+    /// create` does, or with the flag for its kind. A share with every
+    /// logged-in user or everyone replaces the filter's other shares.
     Add(ShareAddCommand),
     /// Removes one of a filter's share or edit permissions; on Server/Data Center a share that lets edit takes the edit with it (mirrors the `jira_filter_share_remove` MCP tool).
     Remove(ShareRemoveCommand),
@@ -118,7 +119,7 @@ pub struct ShareAddCommand {
     pub filter_id: String,
 
     /// Shares with SPEC: project:KEY, project:KEY:ROLE, group:NAME, group-id:ID, user:ACCOUNT_ID, authenticated or global.
-    /// KEY may be the project's URL.
+    /// KEY may be the project's URL. `authenticated` and `global` replace the filter's other shares.
     #[arg(long, value_name = "SPEC", value_parser = pasted_url::share_spec)]
     pub share: Option<FilterShareSpec>,
 
@@ -153,11 +154,11 @@ pub struct ShareAddCommand {
     #[arg(long, value_name = "USER")]
     pub user: Option<String>,
 
-    /// Shares with every logged-in user.
+    /// Shares with every logged-in user, replacing the filter's other shares.
     #[arg(long)]
     pub authenticated: bool,
 
-    /// Shares with everyone, including anonymous users (most sites refuse it).
+    /// Shares with everyone, including anonymous users, replacing the filter's other shares (most sites refuse it).
     #[arg(long)]
     pub global: bool,
 

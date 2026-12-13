@@ -4063,15 +4063,15 @@ Arguments:
   <FILTER_ID>  Filter ID (from `filter list`). Also takes the filter's URL
 
 Options:
-      --share <SPEC>     Shares with SPEC: project:KEY, project:KEY:ROLE, group:NAME, group-id:ID, user:ACCOUNT_ID, authenticated or global. KEY may be the project's URL
+      --share <SPEC>     Shares with SPEC: project:KEY, project:KEY:ROLE, group:NAME, group-id:ID, user:ACCOUNT_ID, authenticated or global. KEY may be the project's URL. `authenticated` and `global` replace the filter's other shares
       --editor <SPEC>    Lets SPEC edit the filter, as `--share SPEC --edit` does: project:KEY, project:KEY:ROLE, group:NAME, group-id:ID or user:ACCOUNT_ID. KEY may be the project's URL
       --project <KEY>    Shares with this project (key or ID), or with one role in it with `--role`. Also takes the project's URL
       --role <ROLE>      Shares with this role (name or ID) of `--project` instead of the whole project
       --group <NAME>     Shares with this group, by name
       --group-id <ID>    Shares with this group, by ID
       --user <USER>      Shares with this user (an account ID, or on Server/Data Center a user name, from `jira user search`)
-      --authenticated    Shares with every logged-in user
-      --global           Shares with everyone, including anonymous users (most sites refuse it)
+      --authenticated    Shares with every logged-in user, replacing the filter's other shares
+      --global           Shares with everyone, including anonymous users, replacing the filter's other shares (most sites refuse it)
       --edit             Lets the target edit the filter (and so see it) instead of only see it
   -o, --output <OUTPUT>  Output format of the filter's share (or edit) permissions afterwards [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')

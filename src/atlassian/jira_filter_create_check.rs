@@ -2,25 +2,31 @@
 //! the dry run of `jira filter create` and `jira_filter_create`
 //! (rust-works/jiraiya#517).
 //!
-//! Jira has no validate-only form of `POST /rest/api/3/filter`, so each check
-//! here repeats one that Jira Cloud was seen to make when creating a filter
-//! (Server and Data Center get only the name and JQL checks):
+//! Jira has no validate-only form of `POST /rest/api/3/filter`, so each
+//! refusal here repeats one that Jira Cloud was seen to make when creating a
+//! filter:
 //!
 //! - A name is required, is at most 255 UTF-16 code units, and is not that of
 //!   another filter the caller owns, compared exactly (case and spaces count).
 //! - The JQL passes the strict parse of `POST /rest/api/3/jql/parse`; an
 //!   empty query is accepted.
-//! - A group share names one of the caller's own groups.
-//! - A role share names a role the caller is in, as a user or through a group.
-//! - A user share names a user.
-//! - `authenticated` and `global` cannot be shared along with any other share
+//! - A project and a role named to share with, or to edit, exist.
+//! - A group share or editor is one of the caller's own groups.
+//! - A role share or editor is a role the caller is in, as a user or through
+//!   a group.
+//! - A user share or editor is a user.
+//! - `authenticated` and `global` are not shared along with any other share
 //!   target (editors are fine).
 //!
-//! Sharing also needs the "Share dashboards and filters" global permission,
-//! which Atlassian's reference states and which was not seen refused.
+//! Two refusals are jiraiya's own, which the create makes too: an editor that
+//! is every logged-in user or everyone, and a role name the project lacks.
 //!
 //! A refusal is reported only when what was read settles it. A check that
-//! cannot be made is listed in the plan's `not_checked` instead.
+//! cannot be made is listed in the plan's `not_checked` instead, as is a
+//! missing "Share dashboards and filters" permission: Atlassian's reference
+//! requires it to share an existing filter, and a create without it was not
+//! tried. Server and Data Center get only the name's form, the credentials and
+//! the JQL checked.
 
 use anyhow::{bail, Result};
 use serde::Deserialize;
@@ -67,6 +73,12 @@ impl Findings {
 
     fn unchecked(&mut self, what: impl Into<String>) {
         self.not_checked.push(what.into());
+    }
+
+    /// Refuses for `err`, which the create would fail with, as one reason
+    /// among several: without its final full stop.
+    fn refuse_error(&mut self, err: &anyhow::Error) {
+        self.refuse(format!("{err:#}").trim_end_matches('.'));
     }
 }
 
@@ -144,6 +156,14 @@ fn check_share_combination(shares: &[FilterShareSpec], found: &mut Findings) {
     }
 }
 
+/// jiraiya gives edit rights to no one as broad as every logged-in user or
+/// everyone, so a create with such an editor fails.
+fn check_editors(editors: &[FilterShareSpec], found: &mut Findings) {
+    if let Some(err) = editors.iter().find_map(|spec| spec.ensure_editor().err()) {
+        found.refuse_error(&err);
+    }
+}
+
 /// True when `err` is Jira's answer with HTTP `status`.
 fn is_status(err: &anyhow::Error, status: u16) -> bool {
     matches!(
@@ -162,17 +182,28 @@ impl AtlassianClient {
     /// role name, a list of shares on Server/Data Center), when Jira would
     /// refuse the filter, or when it does not accept the credentials.
     pub(crate) async fn plan_filter_create(&self, new: &NewFilter<'_>) -> Result<FilterCreatePlan> {
-        let url = self.jira_api_url("filter");
         let mut resolver = ShareResolver::new(self);
-        let body = self.filter_create_body(&mut resolver, new).await?;
+        let mut targets: Vec<&FilterShareSpec> = Vec::new();
+        for spec in new.shares.iter().chain(new.editors) {
+            if !targets.contains(&spec) {
+                targets.push(spec);
+            }
+        }
+        if !targets.is_empty() {
+            resolver.require_share_lists()?;
+        }
 
         let mut found = Findings::default();
         check_name_form(new.name, &mut found);
         check_share_combination(new.shares, &mut found);
+        check_editors(new.editors, &mut found);
         self.check_name_is_free(new.name, &mut found).await?;
-        self.check_filter_jql(new.jql, &mut found).await;
-        self.check_share_targets(&mut resolver, new, &mut found)
-            .await?;
+        self.check_filter_jql(new.jql, &mut found).await?;
+        if !targets.is_empty() {
+            self.check_may_share(&mut found).await;
+            self.check_share_targets(&mut resolver, &targets, &mut found)
+                .await?;
+        }
 
         match found.refusals.as_slice() {
             [] => {}
@@ -183,10 +214,11 @@ impl AtlassianClient {
                 several.join("\n- ")
             ),
         }
+        let body = self.filter_create_body(&mut resolver, new).await?;
         Ok(FilterCreatePlan {
             request: PlannedRequest {
                 method: "POST",
-                url,
+                url: self.jira_api_url("filter"),
                 body: Some(body),
             },
             warnings: found.warnings,
@@ -194,14 +226,29 @@ impl AtlassianClient {
         })
     }
 
-    /// Looks for `name` among the caller's filters. This is the first read, so
-    /// refused credentials fail here rather than leaving every check unmade.
+    /// Reads the caller, to see that Jira accepts the credentials.
+    async fn check_credentials(&self) -> Result<()> {
+        let response = self.get_json(&self.jira_api_url("myself")).await?;
+        Self::ensure_success(response).await?;
+        Ok(())
+    }
+
+    /// Looks for `name` among the caller's filters. On Server and Data Center,
+    /// which list only favourites, it checks the credentials instead, as
+    /// nothing else may be read there.
     async fn check_name_is_free(&self, name: &str, found: &mut Findings) -> Result<()> {
         const WHAT: &str = "whether you already have a filter with this name";
         if self.auth_mode() == AuthMode::Bearer {
             found.unchecked(format!(
                 "{WHAT} (jiraiya cannot list your filters on Server/Data Center)"
             ));
+            match self.check_credentials().await {
+                Ok(()) => {}
+                Err(err) if is_status(&err, 401) => return Err(err),
+                Err(err) => {
+                    found.unchecked(format!("whether Jira accepts your credentials ({err:#})"));
+                }
+            }
             return Ok(());
         }
         match self.get_filters(&FilterListScope::Mine, 0).await {
@@ -220,30 +267,36 @@ impl AtlassianClient {
     }
 
     /// Checks `jql` with Jira Cloud's parser. Server and Data Center have
-    /// none, but their search validates what it is given.
-    async fn check_filter_jql(&self, jql: &str, found: &mut Findings) {
+    /// none, but their search validates what it is given. Refused credentials
+    /// are an error.
+    async fn check_filter_jql(&self, jql: &str, found: &mut Findings) -> Result<()> {
         // Jira saves a filter with an empty query.
         if jql.trim().is_empty() {
-            return;
+            return Ok(());
         }
-        let errors = if self.auth_mode() == AuthMode::Bearer {
-            match self.count_issues(jql).await {
-                Ok(_) => return,
-                Err(err) if is_status(&err, 400) => vec![format!("{err:#}")],
-                Err(err) => return found.unchecked(format!("the JQL query ({err:#})")),
-            }
+        let server = self.auth_mode() == AuthMode::Bearer;
+        let checked = if server {
+            self.count_issues(jql).await.map(|_| Vec::new())
         } else {
-            match self.check_jql(jql).await {
-                Ok(check) => {
-                    found.warnings.extend(check.warnings);
-                    check.errors
-                }
-                Err(err) => return found.unchecked(format!("the JQL query ({err:#})")),
+            self.check_jql(jql).await.map(|check| {
+                found.warnings.extend(check.warnings);
+                check.errors
+            })
+        };
+        let errors = match checked {
+            Ok(errors) => errors,
+            Err(err) if is_status(&err, 401) => return Err(err),
+            // Server and Data Center answer a search of a bad query this way.
+            Err(err) if server && is_status(&err, 400) => vec![format!("{err:#}")],
+            Err(err) => {
+                found.unchecked(format!("the JQL query ({err:#})"));
+                return Ok(());
             }
         };
         if !errors.is_empty() {
             found.refuse(format!("the JQL query: {}", errors.join("; ")));
         }
+        Ok(())
     }
 
     /// Checks what Jira requires of the caller to share with, or give edit
@@ -251,24 +304,33 @@ impl AtlassianClient {
     async fn check_share_targets(
         &self,
         resolver: &mut ShareResolver<'_>,
-        new: &NewFilter<'_>,
+        targets: &[&FilterShareSpec],
         found: &mut Findings,
     ) -> Result<()> {
-        let mut targets: Vec<&FilterShareSpec> = Vec::new();
-        for spec in new.shares.iter().chain(new.editors) {
-            if !targets.contains(&spec) {
-                targets.push(spec);
-            }
-        }
-        if targets.is_empty() {
-            return Ok(());
-        }
-        self.check_may_share(found).await;
-
         // Read once, and only for the targets that depend on who the caller is.
         let mut myself: Option<Result<Myself, String>> = None;
-        for spec in targets {
-            let resolved = resolver.resolve(spec).await?;
+        for &spec in targets {
+            if let FilterShareSpec::Project { project, .. } = spec {
+                match resolver.read_project(project).await {
+                    Ok(()) => {}
+                    Err(err) if is_status(&err, 404) => {
+                        found.refuse(format!(
+                            "{}: there is no such project (or none you may see)",
+                            spec.describe()
+                        ));
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            // The project is read, so what fails now is the target itself.
+            let resolved = match resolver.resolve(spec).await {
+                Ok(resolved) => resolved,
+                Err(err) => {
+                    found.refuse_error(&err);
+                    continue;
+                }
+            };
             let needs_me = matches!(
                 resolved,
                 ResolvedShare::Group(_) | ResolvedShare::GroupId(_) | ResolvedShare::Role { .. }
@@ -292,16 +354,24 @@ impl AtlassianClient {
                     project_id,
                     role_id,
                 } => {
-                    let has_role = matches!(
-                        spec,
-                        FilterShareSpec::Project { project, .. }
-                            if resolver.has_role(project, role_id)
-                    );
-                    if has_role {
-                        self.check_in_role(me, spec, project_id, role_id, found)
-                            .await;
-                    } else {
-                        found.refuse(format!("{}: the project has no such role", spec.describe()));
+                    let has_role = match spec {
+                        FilterShareSpec::Project { project, .. } => {
+                            resolver.has_role(project, role_id)
+                        }
+                        _ => None,
+                    };
+                    match has_role {
+                        Some(true) => {
+                            self.check_in_role(me, spec, project_id, role_id, found)
+                                .await;
+                        }
+                        Some(false) => found
+                            .refuse(format!("{}: the project has no such role", spec.describe())),
+                        None => found.unchecked(format!(
+                            "whether {} exists and you are in it (Jira listed none of the \
+                             project's roles)",
+                            spec.describe()
+                        )),
                     }
                 }
                 ResolvedShare::User(account_id) => {
@@ -319,7 +389,8 @@ impl AtlassianClient {
         Ok(())
     }
 
-    /// Checks the caller may share at all.
+    /// Looks for the permission Jira requires to share a filter. Its absence
+    /// is not a refusal: a create without it was not tried.
     async fn check_may_share(&self, found: &mut Findings) {
         const WHAT: &str = "whether you may share filters";
         let wanted = [SHARE_PERMISSION.to_string()];
@@ -329,9 +400,10 @@ impl AtlassianClient {
         {
             Ok(check) => match check.permissions.first() {
                 Some(permission) if permission.have_permission => {}
-                Some(_) => found.refuse(
-                    "you lack the \"Share dashboards and filters\" global permission, which \
-                     sharing and adding editors need",
+                Some(_) => found.unchecked(
+                    "whether Jira lets you set shares or editors: you lack the \"Share \
+                     dashboards and filters\" global permission, which it requires to share an \
+                     existing filter",
                 ),
                 None => found.unchecked(format!("{WHAT} (Jira did not say)")),
             },
@@ -624,7 +696,14 @@ mod tests {
         let server = MockServer::start().await;
         mount_mine(&server).await;
         mount_parse(&server, &["Field 'x' does not exist."], &[]).await;
-        mount_sharing(&server, false).await;
+        mount_sharing(&server, true).await;
+        mount_get(
+            &server,
+            "/rest/api/3/project/NOPE",
+            404,
+            serde_json::json!({}),
+        )
+        .await;
         mount_get(&server, "/rest/api/3/user", 404, serde_json::json!({})).await;
         let shares = specs(&[
             "authenticated",
@@ -634,9 +713,14 @@ mod tests {
             "group:others",
             "group-id:g-2",
             &format!("user:{OTHER}"),
+            "project:NOPE",
+            "project:NOPE:Developers",
+            "project:PROJ:Absent",
+            "user:not an id",
         ]);
+        let editors = specs(&["authenticated", "global"]);
         let err = client(&server)
-            .plan_filter_create(&filter("Taken", &shares, &[]))
+            .plan_filter_create(&filter("Taken", &shares, &editors))
             .await
             .unwrap_err()
             .to_string();
@@ -645,7 +729,11 @@ mod tests {
             "`authenticated` cannot be shared along with other targets",
             "`global` cannot be shared along with other targets",
             "the JQL query: Field 'x' does not exist.",
-            "global permission",
+            "Edit permissions go to a project, project role, group or user",
+            "project NOPE: there is no such project",
+            "project NOPE, role Developers: there is no such project",
+            "Project PROJ has no role named \"Absent\"",
+            "The user to share with",
             "project PROJ, role Theirs: you are not in that role",
             "project PROJ, role 999: the project has no such role",
             "group others: you are not in that group",
@@ -654,6 +742,109 @@ mod tests {
         ] {
             assert!(err.contains(why), "{why}: {err}");
         }
+        assert!(!err.contains(".."), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_missing_permission_is_not_checked_rather_than_refused() {
+        let server = MockServer::start().await;
+        mount_mine(&server).await;
+        mount_parse(&server, &[], &[]).await;
+        mount_sharing(&server, false).await;
+        let shares = specs(&["project:PROJ"]);
+        let plan = client(&server)
+            .plan_filter_create(&filter("Bugs", &shares, &[]))
+            .await
+            .unwrap();
+        assert_eq!(plan.not_checked.len(), 1);
+        assert!(
+            plan.not_checked[0].contains("Share dashboards and filters"),
+            "{:?}",
+            plan.not_checked
+        );
+    }
+
+    #[tokio::test]
+    async fn a_role_id_is_not_checked_when_no_roles_are_listed() {
+        for body in [
+            serde_json::json!({"id": "10001"}),
+            serde_json::json!({"id": "10001", "roles": {}}),
+        ] {
+            let server = MockServer::start().await;
+            mount_mine(&server).await;
+            mount_parse(&server, &[], &[]).await;
+            mount_sharing(&server, true).await;
+            mount_get(&server, "/rest/api/3/project/BARE", 200, body).await;
+            let shares = specs(&["project:BARE:10100"]);
+            let plan = client(&server)
+                .plan_filter_create(&filter("Bugs", &shares, &[]))
+                .await
+                .unwrap();
+            let listed = plan.not_checked.join("\n");
+            assert!(
+                listed.contains("whether project BARE, role 10100 exists"),
+                "{listed}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_project_that_cannot_be_read_fails_the_dry_run() {
+        let server = MockServer::start().await;
+        mount_mine(&server).await;
+        mount_parse(&server, &[], &[]).await;
+        mount_sharing(&server, true).await;
+        mount_get(
+            &server,
+            "/rest/api/3/project/SHUT",
+            403,
+            serde_json::json!({}),
+        )
+        .await;
+        let shares = specs(&["project:SHUT"]);
+        let err = client(&server)
+            .plan_filter_create(&filter("Bugs", &shares, &[]))
+            .await
+            .unwrap_err();
+        assert!(is_status(&err, 403), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn server_refused_credentials_fail_the_dry_run() {
+        for (jql, myself, search) in [("type = Bug", 200, 401), ("", 401, 200)] {
+            let server = MockServer::start().await;
+            mount_get(&server, "/rest/api/2/myself", myself, serde_json::json!({})).await;
+            Mock::given(method("POST"))
+                .and(path("/rest/api/2/search"))
+                .respond_with(ResponseTemplate::new(search).set_body_json(serde_json::json!({})))
+                .mount(&server)
+                .await;
+            let new = NewFilter {
+                jql,
+                ..filter("Bugs", &[], &[])
+            };
+            let err = server_dc_client(&server)
+                .plan_filter_create(&new)
+                .await
+                .unwrap_err();
+            assert!(is_status(&err, 401), "{jql:?}: {err:#}");
+        }
+    }
+
+    #[tokio::test]
+    async fn server_says_when_the_credentials_could_not_be_checked() {
+        let server = MockServer::start().await;
+        mount_get(&server, "/rest/api/2/myself", 403, serde_json::json!({})).await;
+        let new = NewFilter {
+            jql: "",
+            ..filter("Bugs", &[], &[])
+        };
+        let plan = server_dc_client(&server)
+            .plan_filter_create(&new)
+            .await
+            .unwrap();
+        let listed = plan.not_checked.join("\n");
+        assert!(listed.contains("accepts your credentials ("), "{listed}");
     }
 
     #[tokio::test]
@@ -806,6 +997,7 @@ mod tests {
             (500, serde_json::json!({}), Some(false)),
         ] {
             let server = MockServer::start().await;
+            mount_get(&server, "/rest/api/2/myself", 200, serde_json::json!({})).await;
             Mock::given(method("POST"))
                 .and(path("/rest/api/2/search"))
                 .and(body_json(

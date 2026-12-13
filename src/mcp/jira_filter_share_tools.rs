@@ -439,7 +439,8 @@ impl JiraiyaServer {
                        `group` (name), `group_id` (Cloud only), `account_id` (a user, from \
                        `jira_user_search`; a user name on Server/Data Center), \
                        `authenticated: true` (every logged-in user) or `global: true` \
-                       (everyone; most sites refuse it). `edit: true` lets the target edit the \
+                       (everyone; most sites refuse it). `authenticated` and `global` replace \
+                       the filter's other shares. `edit: true` lets the target edit the \
                        filter instead (not `authenticated` or `global`). Only the owner can. Returns YAML for all of the filter's share (or edit) \
                        permissions, renumbered, with a `note` when nothing was added: Jira adds \
                        no share for a target an edit permission already lets see the filter, \

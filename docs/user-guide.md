@@ -949,16 +949,19 @@ jiraiya jira filter share default --set private                     # or authent
   over 255 characters or one a filter of yours already has (compared exactly,
   case and spaces included); JQL Jira's parser rejects; a project or role that
   does not exist; a group you are not in; a role you are not in; a user that
-  does not exist; `authenticated` or `global` shared along with another target;
-  and, when it shares or names editors, a missing "Share dashboards and
-  filters" permission. What it cannot read it lists as `Not checked`, as it
-  does whether the site allows `global` shares. On Server and Data Center it
-  checks only the name's form and the JQL (with a search that returns no
-  issues).
+  does not exist; `authenticated` or `global` shared along with another share;
+  and an editor that is `authenticated` or `global`. What it cannot check it
+  lists as `Not checked`: what it cannot read, whether the site allows `global`
+  shares and, for an account without the "Share dashboards and filters"
+  permission, whether Jira lets it set shares or editors. On Server and Data
+  Center it checks only the name's form, the credentials and the JQL (with a
+  search that returns no issues).
 - `share add` takes exactly one target, as `--share SPEC` or `--editor SPEC`
   (the same as `--share SPEC --edit`), or with a flag for its kind:
   `--project` takes a key or ID, and `--role` a role name (in any case) or ID
-  of that project. Only the owner can
+  of that project. Sharing with `authenticated` or `global` replaces the
+  filter's other shares, without asking; its editors are kept. Only the owner
+  can
   change a filter's shares, sharing with a role needs you to be in that role,
   and a site can turn off group or public sharing; Jira's refusal is shown as
   it comes. `share add` prints the filter's shares afterwards. Jira answers

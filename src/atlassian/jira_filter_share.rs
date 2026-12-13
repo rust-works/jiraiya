@@ -607,10 +607,7 @@ impl<'a> ShareResolver<'a> {
     pub(crate) async fn resolve(&mut self, spec: &FilterShareSpec) -> Result<ResolvedShare> {
         Ok(match spec {
             FilterShareSpec::Project { project, role } => {
-                if !self.projects.contains_key(project) {
-                    let entry = self.client.share_project(project).await?;
-                    self.projects.insert(project.clone(), entry);
-                }
+                self.read_project(project).await?;
                 let entry = &self.projects[project];
                 let project_id = entry
                     .id
@@ -647,24 +644,40 @@ impl<'a> ShareResolver<'a> {
         })
     }
 
-    /// Whether the project `project`, which [`Self::resolve`] has read, has
-    /// the role `role_id`: a role given by ID is not otherwise looked for.
-    pub(crate) fn has_role(&self, project: &str, role_id: &str) -> bool {
-        self.projects.get(project).is_some_and(|entry| {
-            entry
-                .roles
+    /// Reads `project`, for its ID and roles, unless it was read already.
+    pub(crate) async fn read_project(&mut self, project: &str) -> Result<()> {
+        if !self.projects.contains_key(project) {
+            let entry = self.client.share_project(project).await?;
+            self.projects.insert(project.to_string(), entry);
+        }
+        Ok(())
+    }
+
+    /// Whether the project `project`, which [`Self::read_project`] has read,
+    /// has the role `role_id`: a role given by ID is not otherwise looked
+    /// for. `None` when Jira listed none of the project's roles.
+    pub(crate) fn has_role(&self, project: &str, role_id: &str) -> Option<bool> {
+        let roles = &self.projects.get(project)?.roles;
+        (!roles.is_empty()).then(|| {
+            roles
                 .values()
                 .any(|url| url.rsplit('/').next() == Some(role_id))
         })
     }
 
-    /// `specs` as `sharePermissions` entries. Server and Data Center set no
-    /// whole list, so this is refused there before anything is sent.
-    pub(crate) async fn share_inputs(&mut self, specs: &[FilterShareSpec]) -> Result<Vec<Value>> {
+    /// Refuses, on Server and Data Center, setting shares or editors as a
+    /// whole list.
+    pub(crate) fn require_share_lists(&self) -> Result<()> {
         self.client.require_jira_cloud(
             "Setting a Jira filter's shares or editors as a list",
             ServerDcGap::ShareLists,
-        )?;
+        )
+    }
+
+    /// `specs` as `sharePermissions` entries. Server and Data Center set no
+    /// whole list, so this is refused there before anything is sent.
+    pub(crate) async fn share_inputs(&mut self, specs: &[FilterShareSpec]) -> Result<Vec<Value>> {
+        self.require_share_lists()?;
         let mut inputs = Vec::with_capacity(specs.len());
         for spec in specs {
             inputs.push(self.resolve(spec).await?.filter_input());
@@ -675,10 +688,7 @@ impl<'a> ShareResolver<'a> {
     /// `specs` as `editPermissions` entries, refusing every logged-in user
     /// and everyone before reading anything.
     pub(crate) async fn edit_inputs(&mut self, specs: &[FilterShareSpec]) -> Result<Vec<Value>> {
-        self.client.require_jira_cloud(
-            "Setting a Jira filter's shares or editors as a list",
-            ServerDcGap::ShareLists,
-        )?;
+        self.require_share_lists()?;
         specs.iter().try_for_each(FilterShareSpec::ensure_editor)?;
         self.share_inputs(specs).await
     }
