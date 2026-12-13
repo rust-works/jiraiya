@@ -22,6 +22,11 @@ impl JiraApi {
         Self { client }
     }
 
+    /// The client this API sends its requests with.
+    pub(crate) fn client(&self) -> &AtlassianClient {
+        &self.client
+    }
+
     /// Returns the underlying HTTP client's instance URL.
     pub fn instance_url(&self) -> &str {
         self.client.instance_url()
@@ -123,6 +128,11 @@ impl JiraFieldApi {
             field_name,
         }
     }
+
+    /// The client this API sends its requests with.
+    pub(crate) fn client(&self) -> &AtlassianClient {
+        &self.client
+    }
 }
 
 impl AtlassianApi for JiraFieldApi {
@@ -189,6 +199,11 @@ impl JiraCommentApi {
     /// Creates a new backend targeting comment `comment_id` on an issue.
     pub fn new(client: AtlassianClient, comment_id: String) -> Self {
         Self { client, comment_id }
+    }
+
+    /// The client this API sends its requests with.
+    pub(crate) fn client(&self) -> &AtlassianClient {
+        &self.client
     }
 }
 

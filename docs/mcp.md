@@ -1164,6 +1164,13 @@ JFM cannot spell.
   `level` or `occurrence` picks one.
 - New content that reuses a `localId` or `annotation-id` the rest of the body
   holds, or holds one twice, is refused.
+- `![alt](attachment:<id or filename>)` in JFM `content` is embedded as an
+  attachment of the page, blog post or issue, and `upload_images: true` uploads
+  and embeds images given by a path relative to the `content_path` file, as the
+  [write tools](#attachments) do. The edit is checked before anything is
+  uploaded, and `dry_run` uploads nothing. A reference that matches no
+  attachment fails the edit, except one the body holds already, which a replace
+  of its section leaves as it is.
 
 The reply is YAML: `edit` (what was done), `target` (the heading, its level,
 its container and the blocks, or the matches), `matches`, `version` (the
@@ -1309,7 +1316,8 @@ and the upload still succeeded.
 The write tools that take one JFM body (`jira_comment` add, `jira_comment_edit`,
 `jira_write`, `confluence_write`, `confluence_blog_write`,
 `confluence_comment_add`, `confluence_comment_add_inline`, and
-`confluence_comment_reply` and `confluence_comment_edit` given `page_id`)
+`confluence_comment_reply` and `confluence_comment_edit` given `page_id`), and
+the [`*_patch` tools](#section-edits-_patch-tools) for their `content`,
 embed `![alt](attachment:<id or filename>)` as an attachment of the issue,
 page or blog post, and with `upload_images: true` upload and embed images given by a local
 path, relative to the `body_path`/`content_path` file. Only an image file
@@ -1323,7 +1331,8 @@ that is not the page or blog post the comment is on before they look anything
 up there or upload to it.
 Every other write refuses an `attachment:` image, with nothing written. One
 that the content holds already may be written back by an ADF body, a
-`jira_edit` or `jira_write` field value, a section patch, a template update and
+`jira_edit` or `jira_write` field value, a section patch (which leaves it as it
+is when it matches no attachment), a template update and
 a re-anchor; `jira_bulk_edit`, `jira_transition` and anything that creates
 content refuse it even then.
 See "Embedding attachments by name" in the JFM specification.

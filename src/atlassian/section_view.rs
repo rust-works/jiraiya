@@ -441,6 +441,21 @@ pub(crate) fn refuse_view(input: &str) -> Result<()> {
     Ok(())
 }
 
+/// How much of `input`, the new content of a section edit, is the frontmatter
+/// of a section read, which names no image of the content. `0` for any other
+/// input.
+///
+/// # Errors
+///
+/// Fails when the frontmatter of a section read is unterminated.
+pub(crate) fn section_frontmatter_len(input: &str) -> Result<usize> {
+    if !declares_section(input) {
+        return Ok(0);
+    }
+    let (_, body) = split_delimited(input)?;
+    Ok(input.len() - body.len())
+}
+
 /// What a section edit takes from `input` when it is a section read: its
 /// markdown without the frontmatter and the marker line, and what the
 /// frontmatter says, if it has one. `None` for any other input.

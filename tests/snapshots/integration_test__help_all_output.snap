@@ -494,6 +494,7 @@ Arguments:
 
 Options:
       --message <TEXT>  A message to store with the new version, which `confluence history --blog` shows. Nothing is sent, the message included, when the edit changes neither the title nor the body. A draft keeps no message
+      --upload-images   Uploads the images a local path names in the edited body as attachments and embeds them, reusing an attachment of the same name and size, after asking. A path is relative to the directory of the document being edited, which `edit` prints: copy the image there first, as that directory is deleted with everything in it when the session ends. Only an image file (by extension) inside it is uploaded. Without it local image paths are sent as they are; `![alt](attachment:<id or filename>)` is embedded either way
   -h, --help            Print help (see more with '--help')
 
 
@@ -537,7 +538,8 @@ Options:
       --all                     Replaces every match of `--find`. Without it or `--nth`, more than one match is refused, listing them
       --nth <N>                 Replaces only match N of `--find`, counting from 1 in document order
       --format <FORMAT>         Format of the new content: JFM markdown, or an ADF document whose blocks are the content [default: jfm] [possible values: jfm, adf]
-      --force                   Skips the confirmation prompt
+      --upload-images           Uploads the images a local path names in the JFM body (e.g. `![shot](img/shot.png)`, relative to the input file's directory) as attachments and embeds them, reusing an attachment of the same name and size. Only an image file (by extension) inside the input file's directory is uploaded: an absolute path, a symbolic link or a path leading out of it is refused. Without it local image paths are sent as they are; `![alt](attachment:<id or filename>)` is embedded either way
+      --force                   Skips the confirmation prompt, and the one before an upload
       --dry-run                 Shows the section or matches the edit applies to and the change as a diff, without writing
       --version <N>             The version of the blog post the edit is based on, as `blog read` shows it. The edit is refused when the blog post is at another version
       --detach-comments         Makes an edit that drops the highlight of open inline comments, detaching them from the text. Without it such an edit is refused
@@ -1300,6 +1302,7 @@ Arguments:
 
 Options:
       --message <TEXT>  A message to store with the new version, which `confluence history` shows. Nothing is sent, the message included, when the edit changes neither the title nor the body. A draft keeps no message
+      --upload-images   Uploads the images a local path names in the edited body as attachments and embeds them, reusing an attachment of the same name and size, after asking. A path is relative to the directory of the document being edited, which `edit` prints: copy the image there first, as that directory is deleted with everything in it when the session ends. Only an image file (by extension) inside it is uploaded. Without it local image paths are sent as they are; `![alt](attachment:<id or filename>)` is embedded either way
   -h, --help            Print help
 
 
@@ -1618,7 +1621,8 @@ Options:
       --all                     Replaces every match of `--find`. Without it or `--nth`, more than one match is refused, listing them
       --nth <N>                 Replaces only match N of `--find`, counting from 1 in document order
       --format <FORMAT>         Format of the new content: JFM markdown, or an ADF document whose blocks are the content [default: jfm] [possible values: jfm, adf]
-      --force                   Skips the confirmation prompt
+      --upload-images           Uploads the images a local path names in the JFM body (e.g. `![shot](img/shot.png)`, relative to the input file's directory) as attachments and embeds them, reusing an attachment of the same name and size. Only an image file (by extension) inside the input file's directory is uploaded: an absolute path, a symbolic link or a path leading out of it is refused. Without it local image paths are sent as they are; `![alt](attachment:<id or filename>)` is embedded either way
+      --force                   Skips the confirmation prompt, and the one before an upload
       --dry-run                 Shows the section or matches the edit applies to and the change as a diff, without writing
       --version <N>             The version of the page the edit is based on, as `read` shows it. The edit is refused when the page is at another version
       --detach-comments         Makes an edit that drops the highlight of open inline comments, detaching them from the text. Without it such an edit is refused
@@ -3659,7 +3663,8 @@ Options:
       --all                        Replaces every match of `--find`. Without it or `--nth`, more than one match is refused, listing them
       --nth <N>                    Replaces only match N of `--find`, counting from 1 in document order
       --format <FORMAT>            Format of the new content: JFM markdown, or an ADF document whose blocks are the content [default: jfm] [possible values: jfm, adf]
-      --force                      Skips the confirmation prompt
+      --upload-images              Uploads the images a local path names in the JFM body (e.g. `![shot](img/shot.png)`, relative to the input file's directory) as attachments and embeds them, reusing an attachment of the same name and size. Only an image file (by extension) inside the input file's directory is uploaded: an absolute path, a symbolic link or a path leading out of it is refused. Without it local image paths are sent as they are; `![alt](attachment:<id or filename>)` is embedded either way
+      --force                      Skips the confirmation prompt, and the one before an upload
       --dry-run                    Shows the section or matches the edit applies to and the change as a diff, without writing
       --overwrite-changed-section  Replaces a section with a read of it even though the section has changed since it was read, discarding what was changed. Without it such an edit (and its dry run) is refused
   -h, --help                       Print help (see more with '--help')
@@ -3941,8 +3946,9 @@ Arguments:
   <KEY>  JIRA issue key (e.g., PROJ-123). Also takes the issue's URL
 
 Options:
-      --no-notify  Asks Jira not to email the issue's watchers about this edit (`notifyUsers=false`). Jira may email them all the same, or refuse the edit: for an issue edit Atlassian documents that withholding the email needs Jira or project administration
-  -h, --help       Print help
+      --upload-images  Uploads the images a local path names in the edited body as attachments and embeds them, reusing an attachment of the same name and size, after asking. A path is relative to the directory of the document being edited, which `edit` prints: copy the image there first, as that directory is deleted with everything in it when the session ends. Only an image file (by extension) inside it is uploaded. Without it local image paths are sent as they are; `![alt](attachment:<id or filename>)` is embedded either way
+      --no-notify      Asks Jira not to email the issue's watchers about this edit (`notifyUsers=false`). Jira may email them all the same, or refuse the edit: for an issue edit Atlassian documents that withholding the email needs Jira or project administration. It does not cover the images `--upload-images` attaches, which are added first, by requests of their own that Jira may email watchers about
+  -h, --help           Print help
 
 
 ================================================================================
@@ -4889,7 +4895,8 @@ Options:
       --all                        Replaces every match of `--find`. Without it or `--nth`, more than one match is refused, listing them
       --nth <N>                    Replaces only match N of `--find`, counting from 1 in document order
       --format <FORMAT>            Format of the new content: JFM markdown, or an ADF document whose blocks are the content [default: jfm] [possible values: jfm, adf]
-      --force                      Skips the confirmation prompt
+      --upload-images              Uploads the images a local path names in the JFM body (e.g. `![shot](img/shot.png)`, relative to the input file's directory) as attachments and embeds them, reusing an attachment of the same name and size. Only an image file (by extension) inside the input file's directory is uploaded: an absolute path, a symbolic link or a path leading out of it is refused. Without it local image paths are sent as they are; `![alt](attachment:<id or filename>)` is embedded either way
+      --force                      Skips the confirmation prompt, and the one before an upload
       --dry-run                    Shows the section or matches the edit applies to and the change as a diff, without writing
       --field <FIELD>              Rich-text field to edit instead of the description, by field ID (e.g. `customfield_10088`) or display name on the edit screen (e.g. `"Acceptance Criteria"`, `"Environment"`)
       --overwrite-changed-section  Replaces a section with a read of it even though the section has changed since it was read, discarding what was changed. Without it such an edit (and its dry run) is refused

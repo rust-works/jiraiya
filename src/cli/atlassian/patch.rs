@@ -2,6 +2,8 @@
 //! patch`, `jira patch` and `jira comment patch`, which edit one part of a body
 //! in place (rust-works/jiraiya#444, rust-works/jiraiya#534).
 
+use std::path::Path;
+
 use anyhow::{bail, Result};
 use clap::Args;
 
@@ -9,14 +11,16 @@ use crate::atlassian::adf_patch::{Matches, PatchEdit, SectionSelector};
 use crate::atlassian::api::{AtlassianApi, ContentItem};
 use crate::atlassian::confluence_write::{no_new_version_message, unrecorded_message_note};
 use crate::atlassian::content_patch::{
-    parse_fragment, plan_patch, recheck_patch, send_patch, Fragment, PatchChecks, PatchPlan,
-    PatchProduct,
+    embed_patch_images, parse_fragment, plan_patch, recheck_patch, send_patch, Fragment,
+    PatchChecks, PatchImages, PatchPlan, PatchProduct,
 };
 use crate::atlassian::inline_comment::OnDetach;
+use crate::atlassian::media_embed::{ApproveUploads, AttachmentStore};
 use crate::atlassian::section_view::SectionRead;
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::{
-    print_new_warnings, print_version_message, print_write_warnings, read_input,
+    apply_prompt, print_new_warnings, print_version_message, print_write_warnings, read_input,
+    UPLOAD_IMAGES_HELP,
 };
 use crate::utils::terminal::{self, safe_print, safe_println};
 
@@ -82,7 +86,10 @@ pub struct PatchArgs {
     #[arg(long, value_enum, default_value_t = ContentFormat::Jfm, conflicts_with = "find")]
     pub format: ContentFormat,
 
-    /// Skips the confirmation prompt.
+    #[arg(long, help = UPLOAD_IMAGES_HELP, conflicts_with = "find")]
+    pub upload_images: bool,
+
+    /// Skips the confirmation prompt, and the one before an upload.
     #[arg(long)]
     pub force: bool,
 
@@ -92,10 +99,21 @@ pub struct PatchArgs {
     pub dry_run: bool,
 }
 
+/// The edit the arguments of a patch ask for.
+#[derive(Debug)]
+pub(crate) struct AskedEdit {
+    /// The edit.
+    pub edit: PatchEdit,
+    /// Where its new content was read from, when that is a section read.
+    pub read: Option<SectionRead>,
+    /// The new content as it was given, when it is JFM, whose images are
+    /// still to be embedded.
+    pub jfm: Option<String>,
+}
+
 impl PatchArgs {
-    /// The edit asked for, reading the new content when there is one, and
-    /// where that content was read from when it is a section read.
-    pub(crate) fn edit(&self, product: PatchProduct) -> Result<(PatchEdit, Option<SectionRead>)> {
+    /// The edit asked for, reading the new content when there is one.
+    pub(crate) fn edit(&self, product: PatchProduct) -> Result<AskedEdit> {
         let section = self.section.as_ref().map(|heading| SectionSelector {
             heading: heading.clone(),
             level: self.level,
@@ -113,21 +131,68 @@ impl PatchArgs {
                 replace: self.replace.clone().unwrap_or_default(),
                 matches,
             };
-            return Ok((edit, None));
+            return Ok(AskedEdit {
+                edit,
+                read: None,
+                jfm: None,
+            });
         }
         let Some(section) = section else {
             bail!("Name the section to edit with --section, or the text to replace with --find");
         };
         let input = read_input(self.file.as_deref())?;
-        let Fragment { content, read } =
-            parse_fragment(&input, matches!(self.format, ContentFormat::Adf), product)?;
+        let adf = matches!(self.format, ContentFormat::Adf);
+        let Fragment { content, read } = parse_fragment(&input, adf, product)?;
         let edit = if self.append {
             PatchEdit::AppendToSection { section, content }
         } else {
             PatchEdit::ReplaceSection { section, content }
         };
-        Ok((edit, read))
+        Ok(AskedEdit {
+            edit,
+            read,
+            jfm: (!adf).then_some(input),
+        })
     }
+}
+
+/// Embeds the images of `asked`'s new content from the attachments of `store`
+/// ([`embed_patch_images`]), and runs the edit of `current` ([`run_patch`]).
+///
+/// `approve` is asked before an upload unless `--force`, and `confirm` is
+/// given the question to ask before the edit, which says what was uploaded.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn embed_and_run_patch<S: AttachmentStore>(
+    api: &dyn AtlassianApi,
+    store: &S,
+    current: ContentItem,
+    asked: AskedEdit,
+    hold: &(dyn Fn(&ContentItem, &PatchEdit) -> Result<PatchChecks> + Sync),
+    noun: &str,
+    args: &PatchArgs,
+    approve: ApproveUploads<'_>,
+    confirm: impl FnOnce(&str) -> Result<bool>,
+) -> Result<()> {
+    let AskedEdit { edit, jfm, .. } = asked;
+    let images = PatchImages {
+        input: jfm.as_deref().unwrap_or_default(),
+        body_path: args.file.as_deref().map(Path::new),
+        upload_images: args.upload_images,
+        dry_run: args.dry_run,
+        approve_uploads: (!args.force).then_some(approve),
+    };
+    let embedded = embed_patch_images(api, store, current, edit, hold, images).await?;
+    let prompt = apply_prompt(embedded.uploaded, &store.container());
+    run_patch(
+        api,
+        &embedded.current,
+        &embedded.edit,
+        embedded.checks,
+        noun,
+        args,
+        || confirm(&prompt),
+    )
+    .await
 }
 
 /// Plans `edit` of `current`, shows it, and unless it is a dry run sends it,
@@ -283,7 +348,7 @@ mod tests {
     fn a_find_needs_no_section_and_no_file() {
         let args = parse(&["--find", "a", "--replace", "b", "--nth", "2"]).unwrap();
         assert_eq!(
-            args.edit(PatchProduct::Confluence).unwrap().0,
+            args.edit(PatchProduct::Confluence).unwrap().edit,
             PatchEdit::FindReplace {
                 section: None,
                 find: "a".to_string(),
@@ -293,7 +358,7 @@ mod tests {
         );
         let args = parse(&["--find", "a", "--replace", "", "--all", "--section", "S"]).unwrap();
         assert!(matches!(
-            args.edit(PatchProduct::Jira).unwrap().0,
+            args.edit(PatchProduct::Jira).unwrap().edit,
             PatchEdit::FindReplace {
                 section: Some(_),
                 matches: Matches::All,
@@ -302,7 +367,7 @@ mod tests {
         ));
         let args = parse(&["--find", "a", "--replace", "b"]).unwrap();
         assert!(matches!(
-            args.edit(PatchProduct::Jira).unwrap().0,
+            args.edit(PatchProduct::Jira).unwrap().edit,
             PatchEdit::FindReplace {
                 matches: Matches::Only,
                 ..
@@ -342,7 +407,7 @@ mod tests {
         std::fs::write(&file, "New text.\n").unwrap();
         let file = file.to_str().unwrap();
         let args = parse(&["--section", "## S", "--occurrence", "2", file]).unwrap();
-        let edit = args.edit(PatchProduct::Confluence).unwrap().0;
+        let edit = args.edit(PatchProduct::Confluence).unwrap().edit;
         assert!(
             matches!(&edit, PatchEdit::ReplaceSection { section, content }
                 if section.heading == "## S"
@@ -353,7 +418,7 @@ mod tests {
 
         let args = parse(&["--section", "S", "--append", file]).unwrap();
         assert!(matches!(
-            args.edit(PatchProduct::Jira).unwrap().0,
+            args.edit(PatchProduct::Jira).unwrap().edit,
             PatchEdit::AppendToSection { .. }
         ));
 
@@ -365,7 +430,7 @@ mod tests {
         let json = dir.path().join("section.json");
         let args = parse(&["--section", "S", "--format", "adf", json.to_str().unwrap()]).unwrap();
         assert!(matches!(
-            args.edit(PatchProduct::Confluence).unwrap().0,
+            args.edit(PatchProduct::Confluence).unwrap().edit,
             PatchEdit::ReplaceSection { content, .. } if content.is_empty()
         ));
     }

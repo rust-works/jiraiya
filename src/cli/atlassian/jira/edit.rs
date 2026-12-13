@@ -3,7 +3,9 @@
 use anyhow::Result;
 use clap::Parser;
 
-use crate::cli::atlassian::helpers::{create_client, run_jira_edit, NO_NOTIFY_HELP};
+use crate::cli::atlassian::helpers::{
+    create_client, run_jira_edit, NO_NOTIFY_UPLOAD_HELP, UPLOAD_IMAGES_EDIT_HELP,
+};
 use crate::cli::atlassian::pasted_url;
 
 /// Interactive fetch-edit-push cycle for a JIRA issue.
@@ -13,7 +15,10 @@ pub struct EditCommand {
     #[arg(value_parser = pasted_url::issue_key)]
     pub key: String,
 
-    #[arg(long, help = NO_NOTIFY_HELP)]
+    #[arg(long, help = UPLOAD_IMAGES_EDIT_HELP)]
+    pub upload_images: bool,
+
+    #[arg(long, help = NO_NOTIFY_UPLOAD_HELP)]
     pub no_notify: bool,
 }
 
@@ -23,7 +28,7 @@ impl EditCommand {
         let (client, instance_url) = create_client()?;
         let client = client.with_edit_notifications(!self.no_notify);
 
-        run_jira_edit(&self.key, &client, &instance_url).await
+        run_jira_edit(&self.key, &client, &instance_url, self.upload_images).await
     }
 }
 
@@ -36,6 +41,7 @@ mod tests {
     fn edit_command_struct_fields() {
         let cmd = EditCommand {
             key: "PROJ-42".to_string(),
+            upload_images: false,
             no_notify: false,
         };
         assert_eq!(cmd.key, "PROJ-42");

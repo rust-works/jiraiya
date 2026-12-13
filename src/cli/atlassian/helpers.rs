@@ -29,7 +29,7 @@ use crate::atlassian::confluence_write::{
 use crate::atlassian::convert::markdown_to_adf;
 use crate::atlassian::custom_fields::ids_to_key_by;
 use crate::atlassian::document::{
-    content_item_to_document, issue_to_jfm_document, issue_to_jfm_document_keyed,
+    content_item_to_document, issue_to_jfm_document, issue_to_jfm_document_keyed, split_delimited,
     CustomFieldSection, JfmDocument, JfmFrontmatter,
 };
 use crate::atlassian::editor_draft::OnEditorDraft;
@@ -41,13 +41,17 @@ use crate::atlassian::jira_write::{
     check_field_values, compare_description_field, plan_document_fields, DescriptionEffect,
     FieldPlan, JiraDocument,
 };
-use crate::atlassian::media_embed::{embed_body, ApproveUploads, AttachmentStore, EmbeddedBody};
+use crate::atlassian::media_embed::{
+    embed_body, embed_body_over, has_embeddable_images, ApproveUploads, AttachmentStore,
+    ConfluenceAttachmentStore, EmbeddedBody, JiraAttachmentStore,
+};
 use crate::atlassian::recheck::{check_write_of, reread_for_write, Replaced};
 use crate::atlassian::warnings;
 use crate::cli::confirm::ask;
 
 use super::edit_session::{edit_and_apply, Applied, OpenEditor, ReadLine};
 use super::format::ContentFormat;
+use super::jira::write::check_new_parent;
 use crate::utils::path::display_path;
 use crate::utils::terminal::{
     self, safe_eprintln, safe_print, safe_println, safe_writeln, Document,
@@ -691,17 +695,38 @@ pub fn print_jira_offline_dry_run(
     print_adf_and_validation(adf, Some(&document.body))
 }
 
+/// How an interactive edit embeds the images of what was typed.
+#[derive(Clone, Copy)]
+pub(crate) struct EditImages<'a> {
+    /// Upload the images a local path names, relative to the directory of the
+    /// file being edited, and embed them.
+    pub upload_images: bool,
+    /// Asked before anything is uploaded.
+    pub approve: ApproveUploads<'a>,
+}
+
+/// The frontmatter of the edited document `edited`, and its body. Only the
+/// body's images are embedded: the frontmatter gives the title and field
+/// values, and names no image.
+fn split_document(edited: &str) -> Result<(&str, &str)> {
+    let (_, body) = split_delimited(edited)?;
+    Ok(edited.split_at(edited.len() - body.len()))
+}
+
 /// Interactive fetch-edit-push cycle for Confluence page or blog post `id`,
 /// as `content_type` says. Applies the title and body, writing nothing when
 /// neither changes, and rejects frontmatter changes a write cannot make. When
 /// the ID is the other type's, the error names the command that edits it.
-/// The write stores `message` with the version it makes.
+/// The write stores `message` with the version it makes. `attachment:`
+/// references of a changed body are embedded, and with `upload_images` its
+/// local images are uploaded and embedded.
 pub async fn run_edit(
     confluence: &ConfluenceApi,
     content_type: ConfluenceContentType,
     id: &str,
     message: Option<String>,
     instance_url: &str,
+    upload_images: bool,
 ) -> Result<()> {
     safe_println!("Fetching {id}...");
     let api = confluence
@@ -713,23 +738,31 @@ pub async fn run_edit(
     run_edit_with(
         id,
         &api,
+        confluence,
         item,
         instance_url,
         &mut read_stdin_line,
         &mut open_editor,
+        EditImages {
+            upload_images,
+            approve: &confirm_uploads,
+        },
     )
     .await
 }
 
 /// [`run_edit`] of `item`, the content already read as `id`, with the
 /// terminal injected.
+#[allow(clippy::too_many_arguments)]
 async fn run_edit_with(
     id: &str,
     api: &dyn AtlassianApi,
+    confluence: &ConfluenceApi,
     item: ContentItem,
     instance_url: &str,
     read_line: &mut ReadLine<'_>,
     editor: &mut OpenEditor<'_>,
+    images: EditImages<'_>,
 ) -> Result<()> {
     // Refuse a page that cannot be written before any work is put into it.
     if let ContentMetadata::Confluence {
@@ -757,9 +790,100 @@ async fn run_edit_with(
         original_content,
         read_line,
         editor,
-        |edited| async move { apply_page_edit(id, api, instance_url, item, &edited).await },
+        |edited, file| async move {
+            let edited = embed_page_edit(
+                id,
+                api,
+                confluence,
+                instance_url,
+                item,
+                edited,
+                &file,
+                images,
+            )
+            .await?;
+            apply_page_edit(id, api, instance_url, item, &edited).await
+        },
     )
     .await
+}
+
+/// `edited`, the document the editor returned in `file`, with the
+/// `attachment:` references of its body embedded from the attachments of page
+/// or blog post `id`, and with `--upload-images` its local images uploaded and
+/// embedded. A body left as it was is not sent, so nothing is embedded in it.
+///
+/// Nothing is uploaded for an edit [`apply_page_edit`] would refuse for a
+/// reason known by then.
+#[allow(clippy::too_many_arguments)]
+async fn embed_page_edit(
+    id: &str,
+    api: &dyn AtlassianApi,
+    confluence: &ConfluenceApi,
+    instance_url: &str,
+    original: &ContentItem,
+    edited: String,
+    file: &Path,
+    images: EditImages<'_>,
+) -> Result<String> {
+    if !has_embeddable_images(&edited, images.upload_images) {
+        return Ok(edited);
+    }
+    let content = PageContent::from_document(&edited)?;
+    if body_untouched(&content, original, instance_url)? {
+        return Ok(edited);
+    }
+    let content_type = content_type_of(original);
+    let store = ConfluenceAttachmentStore::new(confluence, id).of_type(content_type);
+    let (head, body) = split_document(&edited)?;
+    let held = AttachmentRefs::of_stored(original.body_adf.as_ref());
+    let embedded = embed_body_over(
+        &store,
+        body.to_string(),
+        Some(file),
+        images.upload_images,
+        false,
+        Some(images.approve),
+        &held,
+        |preview| {
+            let preview = format!("{head}{preview}");
+            async move {
+                let mode = PageEdit::Check(confluence);
+                page_edit(id, api, instance_url, original, &preview, mode)
+                    .await
+                    .map(drop)
+            }
+        },
+    )
+    .await?;
+    Ok(format!("{head}{}", embedded.markdown))
+}
+
+/// The type of the Confluence content `item`.
+fn content_type_of(item: &ContentItem) -> ConfluenceContentType {
+    match &item.metadata {
+        ContentMetadata::Confluence {
+            content_type: ConfluenceContentType::BlogPost,
+            ..
+        } => ConfluenceContentType::BlogPost,
+        _ => ConfluenceContentType::Page,
+    }
+}
+
+/// Whether `content`, the document the editor returned, leaves the body of
+/// `original` as the editor was given it, or only respells it: such a body is
+/// sent back as it was read, as converting it again could only lose detail.
+fn body_untouched(
+    content: &PageContent,
+    original: &ContentItem,
+    instance_url: &str,
+) -> Result<bool> {
+    let shown = content_item_to_document(original, instance_url)?.render()?;
+    let shown = JfmDocument::parse(&shown)?;
+    Ok(
+        content.source.as_deref().map(str::trim_end) == Some(shown.body.trim_end())
+            || only_respelt(&content.adf, &shown.body),
+    )
 }
 
 /// Whether `edited`, the body of the document the editor returned, converts
@@ -826,6 +950,28 @@ async fn apply_page_edit(
     original: &ContentItem,
     final_content: &str,
 ) -> Result<Applied> {
+    let mode = PageEdit::Send;
+    page_edit(id, api, instance_url, original, final_content, mode).await
+}
+
+/// What [`page_edit`] does with a document that passes its checks.
+enum PageEdit<'a> {
+    /// Writes it.
+    Send,
+    /// Writes nothing: the document holds stand-ins for images still to be
+    /// uploaded. The API also checks a changed title, as the update would.
+    Check(&'a ConfluenceApi),
+}
+
+/// [`apply_page_edit`], or only its checks.
+async fn page_edit(
+    id: &str,
+    api: &dyn AtlassianApi,
+    instance_url: &str,
+    original: &ContentItem,
+    final_content: &str,
+    mode: PageEdit<'_>,
+) -> Result<Applied> {
     use tracing::debug;
 
     let content = PageContent::from_document(final_content)?;
@@ -846,19 +992,11 @@ async fn apply_page_edit(
         OnMismatch::Refuse(None),
         OnStaleVersion::Refuse(None),
     )?;
-    // A body left as it was, or only respelt, is sent back as it was read:
-    // converting it again could only lose detail.
+    // A body left as it was, or only respelt, is sent back as it was read.
     let shown = content_item_to_document(original, instance_url)?.render()?;
     let shown = JfmDocument::parse(&shown)?;
-    let untouched = content.source.as_deref().map(str::trim_end) == Some(shown.body.trim_end())
-        || only_respelt(&content.adf, &shown.body);
-    let content_type = match &original.metadata {
-        ContentMetadata::Confluence {
-            content_type: ConfluenceContentType::BlogPost,
-            ..
-        } => ConfluenceContentType::BlogPost,
-        _ => ConfluenceContentType::Page,
-    };
+    let untouched = body_untouched(&content, original, instance_url)?;
+    let content_type = content_type_of(original);
     // What was asked for and will not be in the content exists only in the
     // document (issues rust-works/jiraiya#597 and #616).
     let mut lost = std::mem::take(&mut plan.not_applied);
@@ -961,6 +1099,13 @@ async fn apply_page_edit(
         .await?,
     );
 
+    if let PageEdit::Check(confluence) = mode {
+        confluence
+            .check_title_change(content_type, id, &current, plan.title.as_deref())
+            .await?;
+        return Ok(Applied::Whole);
+    }
+
     plan.warnings
         .extend(draft_message_warning(api.version_message(), &current));
     print_write_warnings(&plan.warnings);
@@ -998,7 +1143,12 @@ async fn apply_page_edit(
 /// Interactive fetch-edit-push cycle for a JIRA issue. Applies every writable
 /// frontmatter field the user changed, and the description if the body now
 /// says something else.
-pub async fn run_jira_edit(key: &str, client: &AtlassianClient, instance_url: &str) -> Result<()> {
+pub async fn run_jira_edit(
+    key: &str,
+    client: &AtlassianClient,
+    instance_url: &str,
+    upload_images: bool,
+) -> Result<()> {
     safe_println!("Fetching {key}...");
     let issue = client.get_issue(key).await?;
     run_jira_edit_with(
@@ -1008,6 +1158,10 @@ pub async fn run_jira_edit(key: &str, client: &AtlassianClient, instance_url: &s
         instance_url,
         &mut read_stdin_line,
         &mut open_editor,
+        EditImages {
+            upload_images,
+            approve: &confirm_uploads,
+        },
     )
     .await
 }
@@ -1021,6 +1175,7 @@ async fn run_jira_edit_with(
     instance_url: &str,
     read_line: &mut ReadLine<'_>,
     editor: &mut OpenEditor<'_>,
+    images: EditImages<'_>,
 ) -> Result<()> {
     let original_content = issue_to_jfm_document(issue, instance_url)?.render()?;
 
@@ -1030,16 +1185,90 @@ async fn run_jira_edit_with(
         original_content.clone(),
         read_line,
         editor,
-        |edited| async move { apply_jira_edit(key, client, issue, original, &edited).await },
+        |edited, file| async move {
+            let (edited, untouched) =
+                embed_jira_edit(key, client, issue, original, edited, &file, images).await?;
+            let mode = JiraEdit::Send;
+            jira_edit(key, client, issue, original, &edited, untouched, mode).await
+        },
     )
     .await
 }
 
-/// Writes the difference between the document the editor was given and the one
-/// it returned. Part of the edit is not applied when the plan declines it, or
-/// when what was typed is dropped by the conversion. A write sent without it
-/// answers [`Applied::InPart`]. Finding nothing to send is an error, so that
-/// the document is kept, when part of the edit is not applied.
+/// `edited`, the document the editor returned in `file`, with the
+/// `attachment:` references of its description and custom field sections
+/// embedded from the attachments of issue `key`, and with `--upload-images`
+/// their local images uploaded and embedded. Also returns whether its
+/// description is left as `original_content` showed it, which is then not
+/// sent, whatever was embedded in it.
+///
+/// Nothing is uploaded for an edit [`jira_edit`] would refuse for a reason
+/// known by then.
+async fn embed_jira_edit(
+    key: &str,
+    client: &AtlassianClient,
+    original: &JiraIssue,
+    original_content: &str,
+    edited: String,
+    file: &Path,
+    images: EditImages<'_>,
+) -> Result<(String, bool)> {
+    if !has_embeddable_images(&edited, images.upload_images) {
+        return Ok((edited, false));
+    }
+    let before = JiraDocument::parse(original_content)?;
+    let after = JiraDocument::parse(&edited)?;
+    let untouched = after.body.trim_end() == before.body.trim_end()
+        || only_respelt(&markdown_to_adf(&after.body)?, &before.body);
+    if untouched && !after.has_custom_values() {
+        return Ok((edited, true));
+    }
+    client.require_jira_cloud("Editing a Jira issue", ServerDcGap::RichText)?;
+    // What the description, and any field the document gives, hold already may
+    // be written back.
+    let mut held = AttachmentRefs::of_stored(original.description_adf.as_ref());
+    if after.has_custom_values() {
+        let current = client
+            .get_issue_with_fields(key, after.field_selection())
+            .await?;
+        for field in &current.custom_fields {
+            held.add(AttachmentRefs::of_value(&field.value));
+        }
+    }
+    let store = JiraAttachmentStore::new(client, key);
+    let (head, body) = split_document(&edited)?;
+    let embedded = embed_body_over(
+        &store,
+        body.to_string(),
+        Some(file),
+        images.upload_images,
+        false,
+        Some(images.approve),
+        &held,
+        |preview| {
+            let preview = format!("{head}{preview}");
+            async move {
+                let mode = JiraEdit::Check;
+                jira_edit(
+                    key,
+                    client,
+                    original,
+                    original_content,
+                    &preview,
+                    untouched,
+                    mode,
+                )
+                .await
+                .map(drop)
+            }
+        },
+    )
+    .await?;
+    Ok((format!("{head}{}", embedded.markdown), untouched))
+}
+
+/// [`jira_edit`] of a document nothing was embedded in, writing it.
+#[cfg(test)]
 async fn apply_jira_edit(
     key: &str,
     client: &AtlassianClient,
@@ -1047,13 +1276,55 @@ async fn apply_jira_edit(
     original_content: &str,
     final_content: &str,
 ) -> Result<Applied> {
+    let mode = JiraEdit::Send;
+    jira_edit(
+        key,
+        client,
+        original,
+        original_content,
+        final_content,
+        false,
+        mode,
+    )
+    .await
+}
+
+/// What [`jira_edit`] does with a document that passes its checks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JiraEdit {
+    /// Writes it.
+    Send,
+    /// Writes nothing: the document holds stand-ins for images still to be
+    /// uploaded.
+    Check,
+}
+
+/// Writes the difference between the document the editor was given and the one
+/// it returned. Part of the edit is not applied when the plan declines it, or
+/// when what was typed is dropped by the conversion. A write sent without it
+/// answers [`Applied::InPart`]. Finding nothing to send is an error, so that
+/// the document is kept, when part of the edit is not applied.
+///
+/// With [`JiraEdit::Check`] only the checks are made. `description_untouched`
+/// says that the description is left as it was, though images may have been
+/// embedded in it since.
+async fn jira_edit(
+    key: &str,
+    client: &AtlassianClient,
+    original: &JiraIssue,
+    original_content: &str,
+    final_content: &str,
+    description_untouched: bool,
+    mode: JiraEdit,
+) -> Result<Applied> {
     let before = JiraDocument::parse(original_content)?;
     let after = JiraDocument::parse(final_content)?;
 
     // An untouched body is not sent: converting it back could only lose detail.
     // Nor is one only respelt, or edited into the description's own content,
     // as for `jira write`.
-    let (description, effect) = if after.body.trim_end() == before.body.trim_end() {
+    let unchanged = description_untouched || after.body.trim_end() == before.body.trim_end();
+    let (description, effect) = if unchanged {
         (None, DescriptionEffect::Unchanged)
     } else {
         let adf = markdown_to_adf(&after.body)?;
@@ -1108,7 +1379,11 @@ async fn apply_jira_edit(
         );
     }
 
-    run_write_jira_document(key, description.as_ref(), &plan, true, client).await?;
+    if mode == JiraEdit::Check {
+        check_new_parent(client, &original.key, &plan.fields).await?;
+    } else {
+        run_write_jira_document(key, description.as_ref(), &plan, true, client).await?;
+    }
     Ok(Applied::without(lost))
 }
 
@@ -1170,24 +1445,13 @@ pub fn read_input(file: Option<&str>) -> Result<String> {
     }
 }
 
-/// [`NO_NOTIFY_HELP`], as a literal that [`NO_NOTIFY_UPLOAD_HELP`] can extend.
-macro_rules! no_notify_help {
-    () => {
-        "Asks Jira not to email the issue's watchers about this edit (`notifyUsers=false`). Jira \
-         may email them all the same, or refuse the edit: for an issue edit Atlassian documents \
-         that withholding the email needs Jira or project administration"
-    };
-}
-
-/// The help of `--no-notify` on the commands that edit an issue or a comment.
-pub(crate) const NO_NOTIFY_HELP: &str = no_notify_help!();
-
-/// [`NO_NOTIFY_HELP`] on a command that also takes `--upload-images`.
-pub(crate) const NO_NOTIFY_UPLOAD_HELP: &str = concat!(
-    no_notify_help!(),
-    ". It does not cover the images `--upload-images` attaches, which are added first, by \
-     requests of their own that Jira may email watchers about"
-);
+/// The help of `--no-notify` on the commands that edit an issue or a comment,
+/// all of which also take `--upload-images`.
+pub(crate) const NO_NOTIFY_UPLOAD_HELP: &str = "Asks Jira not to email the issue's watchers \
+     about this edit (`notifyUsers=false`). Jira may email them all the same, or refuse the edit: \
+     for an issue edit Atlassian documents that withholding the email needs Jira or project \
+     administration. It does not cover the images `--upload-images` attaches, which are added \
+     first, by requests of their own that Jira may email watchers about";
 
 /// What a prompt or dry run says of an edit made with `--no-notify`.
 pub(crate) const NO_NOTIFY_LINE: &str = "Notification: Jira will be asked not to email watchers \
@@ -1200,6 +1464,15 @@ pub(crate) const UPLOAD_IMAGES_HELP: &str = "Uploads the images a local path nam
      image file (by extension) inside the input file's directory is uploaded: an absolute \
      path, a symbolic link or a path leading out of it is refused. Without it local image \
      paths are sent as they are; `![alt](attachment:<id or filename>)` is embedded either way";
+
+/// The help of `--upload-images` on the interactive edit commands.
+pub(crate) const UPLOAD_IMAGES_EDIT_HELP: &str = "Uploads the images a local path names in the \
+     edited body as attachments and embeds them, reusing an attachment of the same name and \
+     size, after asking. A path is relative to the directory of the document being edited, which \
+     `edit` prints: copy the image there first, as that directory is deleted with everything in \
+     it when the session ends. Only an image file (by extension) inside it is uploaded. Without \
+     it local image paths are sent as they are; `![alt](attachment:<id or filename>)` is \
+     embedded either way";
 
 /// Embeds the `attachment:` references (and, with `upload_images`, the local
 /// images) of the JFM `input` read from `file` (`None` or `-` for stdin),
@@ -1323,6 +1596,19 @@ mod tests {
     use crate::atlassian::confluence_types::{CommentKind, ConfluenceComment};
     use crate::atlassian::editor_draft::EditorDraft;
     use crate::atlassian::error::AtlassianError;
+
+    /// An API for an edit that embeds nothing, and so sends it no request.
+    fn unused_confluence() -> ConfluenceApi {
+        ConfluenceApi::new(AtlassianClient::new("http://127.0.0.1:9", "u@t.com", "t").unwrap())
+    }
+
+    /// The images of an edit without `--upload-images`.
+    fn no_uploads() -> EditImages<'static> {
+        EditImages {
+            upload_images: false,
+            approve: &|_, _| anyhow::bail!("Nothing is uploaded"),
+        }
+    }
 
     // ── apply_prompt ───────────────────────────────────────────────
 
@@ -3050,6 +3336,7 @@ mod tests {
         run_edit_with(
             "12345",
             &api,
+            &confluence,
             mock.content,
             &server.uri(),
             &mut |line| io::BufRead::read_line(&mut input, line),
@@ -3059,6 +3346,7 @@ mod tests {
                 fs::write(path, replaced(&content, RESPELT))?;
                 Ok(())
             },
+            no_uploads(),
         )
         .await
         .unwrap();
@@ -3124,7 +3412,7 @@ mod tests {
             let api =
                 ConfluenceApi::new(AtlassianClient::new(&server.uri(), "u@t.com", "t").unwrap());
             // It fails before the terminal is used.
-            let err = run_edit(&api, content_type, "777", None, &server.uri())
+            let err = run_edit(&api, content_type, "777", None, &server.uri(), false)
                 .await
                 .unwrap_err();
             assert!(
@@ -3146,7 +3434,7 @@ mod tests {
             let api =
                 ConfluenceApi::new(AtlassianClient::new(&server.uri(), "u@t.com", "t").unwrap());
             // It fails before the terminal is used.
-            let err = run_edit(&api, asked, "777", None, &server.uri())
+            let err = run_edit(&api, asked, "777", None, &server.uri(), false)
                 .await
                 .unwrap_err();
             assert_eq!(err.to_string(), other_type_hint("777", asked, EDIT_CLI));
@@ -3164,9 +3452,11 @@ mod tests {
         let mut input = input.as_bytes();
         let mut replacements = replacements.iter();
         let mut file = std::path::PathBuf::new();
+        let confluence = unused_confluence();
         let result = run_edit_with(
             "12345",
             api,
+            &confluence,
             api.content.clone(),
             "https://example.atlassian.net",
             &mut |line| io::BufRead::read_line(&mut input, line),
@@ -3178,6 +3468,7 @@ mod tests {
                 fs::write(path, content.replace(from, to))?;
                 Ok(())
             },
+            no_uploads(),
         )
         .await;
         (result, file)
@@ -3305,20 +3596,23 @@ mod tests {
         let mut input: &[u8] = b"e\na\nq\n";
         let mut file = std::path::PathBuf::new();
         let (issue, shown, client) = (&issue, original.as_str(), &client);
-        let err = edit_and_apply(
-            "PROJ-1",
-            original.clone(),
-            &mut |line| io::BufRead::read_line(&mut input, line),
-            &mut |path| {
-                path.clone_into(&mut file);
-                fs::write(path, replaced(&original, &[TITLE_IMAGE]))?;
-                Ok(())
-            },
-            |edited| async move { apply_jira_edit("PROJ-1", client, issue, shown, &edited).await },
-        )
-        .await
-        .unwrap_err()
-        .to_string();
+        let err =
+            edit_and_apply(
+                "PROJ-1",
+                original.clone(),
+                &mut |line| io::BufRead::read_line(&mut input, line),
+                &mut |path| {
+                    path.clone_into(&mut file);
+                    fs::write(path, replaced(&original, &[TITLE_IMAGE]))?;
+                    Ok(())
+                },
+                |edited, _| async move {
+                    apply_jira_edit("PROJ-1", client, issue, shown, &edited).await
+                },
+            )
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(err.contains(&file.display().to_string()), "{err}");
         assert!(fs::read_to_string(&file).unwrap().contains("A caption"));
         assert!(server.received_requests().await.unwrap().is_empty());
@@ -3410,6 +3704,7 @@ mod tests {
                 fs::write(path, edit(&document))?;
                 Ok(())
             },
+            no_uploads(),
         )
         .await;
         let kept = fs::read_to_string(&file).ok();
@@ -3767,9 +4062,11 @@ mod tests {
                 let edits = [TITLE_IMAGE, change];
                 let mut input: &[u8] = b"e\na\nq\n";
                 let mut file = std::path::PathBuf::new();
+                let confluence = unused_confluence();
                 let result = run_edit_with(
                     "12345",
                     &api,
+                    &confluence,
                     api.content.clone(),
                     "https://example.atlassian.net",
                     &mut |line| io::BufRead::read_line(&mut input, line),
@@ -3779,6 +4076,7 @@ mod tests {
                         fs::write(path, replaced(&content, &edits))?;
                         Ok(())
                     },
+                    no_uploads(),
                 )
                 .await;
                 let message = assert_applied_in_part(&api, result, &file);
@@ -4596,5 +4894,258 @@ mod tests {
         let sent = crate::test_support::put_bodies(&server).await;
         assert_eq!(sent.len(), 1);
         assert!(sent[0].to_string().contains("attachment:a.png"), "{sent:?}");
+    }
+
+    // ── an edit embedding images (rust-works/jiraiya#937) ──
+
+    use crate::test_support::image_upload::{
+        self, writes, MEDIA_ID, OLD_ISSUE_MEDIA_ID, OLD_MEDIA_ID,
+    };
+
+    /// What a driven edit session that embeds images did.
+    struct Embedded {
+        result: Result<()>,
+        writes: Vec<String>,
+        asked_to_upload: bool,
+        /// The session's file is still there.
+        kept: bool,
+    }
+
+    /// The editor of a test: copies an image `shot.png` beside the document and
+    /// makes `change` to it.
+    fn editing(path: &Path, change: &(dyn Fn(&str) -> String + Sync)) -> Result<()> {
+        fs::write(path.with_file_name("shot.png"), b"png")?;
+        let document = fs::read_to_string(path)?;
+        fs::write(path, change(&document))?;
+        Ok(())
+    }
+
+    /// Edits page 12345 of `server`, holding an attachment `old.png`, accepting
+    /// the `change` once and quitting if the menu returns.
+    async fn edit_page(
+        server: &wiremock::MockServer,
+        upload_images: bool,
+        upload: bool,
+        change: impl Fn(&str) -> String + Sync,
+    ) -> Embedded {
+        image_upload::attach_old_png(server, "pages", "12345").await;
+        let confluence =
+            ConfluenceApi::new(AtlassianClient::new(&server.uri(), "u@t.com", "t").unwrap());
+        let api = confluence.content(ConfluenceContentType::Page);
+        let item = api.get_content("12345").await.unwrap();
+        let asked = std::sync::atomic::AtomicBool::new(false);
+        let approve = |_: &str, _: &[PathBuf]| {
+            asked.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(upload)
+        };
+        let mut input: &[u8] = b"e\na\nq\n";
+        let mut file = PathBuf::new();
+        let result = Box::pin(run_edit_with(
+            "12345",
+            &api,
+            &confluence,
+            item,
+            &server.uri(),
+            &mut |line| io::BufRead::read_line(&mut input, line),
+            &mut |path| {
+                path.clone_into(&mut file);
+                editing(path, &change)
+            },
+            EditImages {
+                upload_images,
+                approve: &approve,
+            },
+        ))
+        .await;
+        let kept = file.exists();
+        if kept {
+            fs::remove_dir_all(file.parent().unwrap()).unwrap();
+        }
+        Embedded {
+            result,
+            writes: writes(server).await,
+            asked_to_upload: asked.load(std::sync::atomic::Ordering::SeqCst),
+            kept,
+        }
+    }
+
+    /// Edits issue PROJ-1 of `server` as [`edit_page`] does a page.
+    async fn edit_issue_with_images(
+        server: &wiremock::MockServer,
+        upload_images: bool,
+        upload: bool,
+        change: impl Fn(&str) -> String + Sync,
+    ) -> Embedded {
+        let client = AtlassianClient::new(&server.uri(), "u@t.com", "t").unwrap();
+        let issue = client.get_issue("PROJ-1").await.unwrap();
+        let asked = std::sync::atomic::AtomicBool::new(false);
+        let approve = |_: &str, _: &[PathBuf]| {
+            asked.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(upload)
+        };
+        let mut input: &[u8] = b"e\na\nq\n";
+        let mut file = PathBuf::new();
+        let result = Box::pin(run_jira_edit_with(
+            "PROJ-1",
+            &client,
+            &issue,
+            &server.uri(),
+            &mut |line| io::BufRead::read_line(&mut input, line),
+            &mut |path| {
+                path.clone_into(&mut file);
+                editing(path, &change)
+            },
+            EditImages {
+                upload_images,
+                approve: &approve,
+            },
+        ))
+        .await;
+        let kept = file.exists();
+        if kept {
+            fs::remove_dir_all(file.parent().unwrap()).unwrap();
+        }
+        Embedded {
+            result,
+            writes: writes(server).await,
+            asked_to_upload: asked.load(std::sync::atomic::Ordering::SeqCst),
+            kept,
+        }
+    }
+
+    const PAGE_UPLOAD: &str = "POST /wiki/rest/api/content/12345/child/attachment";
+    const PAGE_UPDATE: &str = "PUT /wiki/api/v2/pages/12345";
+    const ISSUE_UPLOAD: &str = "POST /rest/api/3/issue/PROJ-1/attachments";
+    const ISSUE_UPDATE: &str = "PUT /rest/api/3/issue/PROJ-1";
+
+    fn appending(text: &'static str) -> impl Fn(&str) -> String + Sync {
+        move |document| format!("{document}\n{text}\n")
+    }
+
+    #[tokio::test]
+    async fn a_page_edit_embeds_attachments_and_uploads_local_images() {
+        let both = "![o](attachment:old.png)\n\n![s](shot.png)";
+        let server = image_upload::confluence().await;
+        let done = edit_page(&server, true, true, appending(both)).await;
+        done.result.unwrap();
+        assert!(done.asked_to_upload && !done.kept);
+        assert_eq!(done.writes, [PAGE_UPLOAD, PAGE_UPDATE]);
+        let sent = image_upload::sent_adf(&server, PAGE_UPDATE).await;
+        assert!(
+            sent.contains(OLD_MEDIA_ID) && sent.contains(MEDIA_ID),
+            "{sent}"
+        );
+
+        // Declining keeps the document and writes nothing.
+        let server = image_upload::confluence().await;
+        let done = edit_page(&server, true, false, appending(both)).await;
+        assert!(done.result.is_err());
+        assert!(done.asked_to_upload && done.kept);
+        assert!(done.writes.is_empty(), "{:?}", done.writes);
+
+        // Without `--upload-images` a local path is sent as it is.
+        let server = image_upload::confluence().await;
+        let done = edit_page(&server, false, true, appending(both)).await;
+        done.result.unwrap();
+        assert_eq!(done.writes, [PAGE_UPDATE]);
+    }
+
+    #[tokio::test]
+    async fn a_page_edit_that_would_be_refused_uploads_nothing() {
+        // A reference to no attachment, and an editor draft that differs.
+        let server = image_upload::confluence().await;
+        let unknown = "![n](attachment:none.png)\n\n![s](shot.png)";
+        let done = edit_page(&server, true, true, appending(unknown)).await;
+        assert!(done.result.is_err());
+        assert!(!done.asked_to_upload && done.kept);
+        assert!(done.writes.is_empty(), "{:?}", done.writes);
+
+        let server = image_upload::confluence().await;
+        crate::test_support::mount_editor_draft(
+            &server,
+            "pages",
+            "12345",
+            "My Page",
+            &crate::test_support::paragraph_body("Unpublished."),
+        )
+        .await;
+        let done = edit_page(&server, true, true, appending("![s](shot.png)")).await;
+        assert!(done.result.is_err());
+        assert!(!done.asked_to_upload && done.kept);
+        assert!(done.writes.is_empty(), "{:?}", done.writes);
+    }
+
+    #[tokio::test]
+    async fn a_page_edit_of_the_title_leaves_a_broken_image_as_it_was() {
+        let server = image_upload::confluence().await;
+        let held = image_upload::usage_body("![o](attachment:old.png)");
+        image_upload::set_page_body(&server, &held).await;
+        crate::test_support::mount_title_lookup(&server, "98765", serde_json::json!([])).await;
+        let done = edit_page(&server, true, true, |document| {
+            document.replace("title: My Page", "title: Renamed")
+        })
+        .await;
+        done.result.unwrap();
+        assert_eq!(done.writes, [PAGE_UPDATE]);
+        let sent = image_upload::sent_adf(&server, PAGE_UPDATE).await;
+        assert!(sent.contains("attachment:old.png"), "{sent}");
+
+        // A change to the body repairs it, the file now being there.
+        let server = image_upload::confluence().await;
+        image_upload::set_page_body(&server, &held).await;
+        let done = edit_page(&server, false, true, appending("More.")).await;
+        done.result.unwrap();
+        let sent = image_upload::sent_adf(&server, PAGE_UPDATE).await;
+        assert!(
+            sent.contains(OLD_MEDIA_ID) && !sent.contains("attachment:"),
+            "{sent}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_issue_edit_embeds_attachments_and_uploads_local_images() {
+        let both = "![o](attachment:old.png)\n\n![s](shot.png)";
+        let held = image_upload::usage_body("Call it.");
+        let server = image_upload::jira().await;
+        image_upload::set_description(&server, &held, true).await;
+        let done = edit_issue_with_images(&server, true, true, appending(both)).await;
+        done.result.unwrap();
+        assert!(done.asked_to_upload && !done.kept);
+        assert_eq!(done.writes, [ISSUE_UPLOAD, ISSUE_UPDATE]);
+        let sent = crate::test_support::put_bodies(&server).await[0].to_string();
+        assert!(
+            sent.contains(OLD_ISSUE_MEDIA_ID) && sent.contains(MEDIA_ID),
+            "{sent}"
+        );
+
+        let server = image_upload::jira().await;
+        image_upload::set_description(&server, &held, true).await;
+        let done = edit_issue_with_images(&server, true, false, appending(both)).await;
+        assert!(done.result.is_err());
+        assert!(done.asked_to_upload && done.kept);
+        assert!(done.writes.is_empty(), "{:?}", done.writes);
+
+        let server = image_upload::jira().await;
+        image_upload::set_description(&server, &held, true).await;
+        let unknown = "![n](attachment:none.png)\n\n![s](shot.png)";
+        let done = edit_issue_with_images(&server, true, true, appending(unknown)).await;
+        assert!(done.result.is_err());
+        assert!(!done.asked_to_upload && done.kept);
+        assert!(done.writes.is_empty(), "{:?}", done.writes);
+    }
+
+    #[tokio::test]
+    async fn an_issue_edit_of_the_summary_sends_no_description() {
+        let held = image_upload::usage_body("![o](attachment:old.png)");
+        let server = image_upload::jira().await;
+        image_upload::set_description(&server, &held, true).await;
+        let done = edit_issue_with_images(&server, true, true, |document| {
+            document.replace("summary: T", "summary: Renamed")
+        })
+        .await;
+        done.result.unwrap();
+        assert_eq!(done.writes, [ISSUE_UPDATE]);
+        let sent = crate::test_support::put_bodies(&server).await;
+        assert_eq!(sent[0]["fields"], serde_json::json!({"summary": "Renamed"}));
     }
 }

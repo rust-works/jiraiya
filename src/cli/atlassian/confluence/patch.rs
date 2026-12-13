@@ -3,7 +3,8 @@
 use anyhow::Result;
 use clap::Parser;
 
-use crate::atlassian::api::AtlassianApi;
+use crate::atlassian::adf_patch::PatchEdit;
+use crate::atlassian::api::{AtlassianApi, ContentItem};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_api::{ConfluenceApi, PATCH_CLI};
 use crate::atlassian::confluence_media::OnUnknownMedia;
@@ -12,9 +13,10 @@ use crate::atlassian::confluence_write::check_version_message;
 use crate::atlassian::content_patch::{hold_to_read, OnChangedSection, PatchChecks, PatchProduct};
 use crate::atlassian::editor_draft::OnEditorDraft;
 use crate::atlassian::inline_comment::OnDetach;
-use crate::cli::atlassian::helpers::{confirm_apply, create_client};
+use crate::atlassian::media_embed::{ApproveUploads, ConfluenceAttachmentStore};
+use crate::cli::atlassian::helpers::{ask_on_terminal, confirm_uploads, create_client};
 use crate::cli::atlassian::pasted_url;
-use crate::cli::atlassian::patch::{run_patch, PatchArgs};
+use crate::cli::atlassian::patch::{embed_and_run_patch, PatchArgs};
 
 /// Edits one section of a Confluence page in place.
 #[derive(Parser)]
@@ -75,23 +77,26 @@ impl PatchCommand {
     where
         F: FnOnce() -> Result<(AtlassianClient, String)>,
     {
-        self.dispatch_asking(content_type, make_client, confirm_apply)
+        self.dispatch_asking(content_type, make_client, &confirm_uploads, ask_on_terminal)
             .await
     }
 
-    /// [`Self::dispatch`], putting the question before the edit to `confirm`.
+    /// [`Self::dispatch`], putting the question before an upload to `approve`
+    /// and the one before the edit to `confirm`.
     async fn dispatch_asking<F, C>(
         self,
         content_type: ConfluenceContentType,
         make_client: F,
+        approve: ApproveUploads<'_>,
         confirm: C,
     ) -> Result<()>
     where
         F: FnOnce() -> Result<(AtlassianClient, String)>,
-        C: FnOnce() -> Result<bool>,
+        C: FnOnce(&str) -> Result<bool>,
     {
         check_version_message(self.message.as_deref())?;
-        let (edit, read) = self.args.edit(PatchProduct::Confluence)?;
+        let asked = self.args.edit(PatchProduct::Confluence)?;
+        let read = asked.read.clone();
         let checks = PatchChecks {
             expected_version: self.version,
             on_detach: if self.detach_comments {
@@ -127,14 +132,18 @@ impl PatchCommand {
                 PATCH_CLI,
             )
             .await?;
-        let checks = hold_to_read(read.as_ref(), &current, &instance_url, &edit, checks)?;
-        run_patch(
+        let store = ConfluenceAttachmentStore::new(&confluence, &self.id).of_type(content_type);
+        embed_and_run_patch(
             &api,
-            &current,
-            &edit,
-            checks,
+            &store,
+            current,
+            asked,
+            &|current: &ContentItem, edit: &PatchEdit| {
+                hold_to_read(read.as_ref(), current, &instance_url, edit, checks)
+            },
             content_type.noun(),
             &self.args,
+            approve,
             confirm,
         )
         .await
@@ -167,6 +176,7 @@ mod tests {
                 format: ContentFormat::Jfm,
                 force: true,
                 dry_run: false,
+                upload_images: false,
             },
             version: None,
             detach_comments: false,
@@ -295,7 +305,8 @@ mod tests {
                     let client = AtlassianClient::new(&server.uri(), "u@t.com", "token")?;
                     Ok((client, server.uri()))
                 },
-                || {
+                &confirm_uploads,
+                |_| {
                     asked.store(true, Ordering::SeqCst);
                     Ok(agreed)
                 },
@@ -410,7 +421,8 @@ mod tests {
                     let client = AtlassianClient::new(&server.uri(), "u@t.com", "token")?;
                     Ok((client, server.uri()))
                 },
-                || {
+                &confirm_uploads,
+                |_| {
                     asked.store(true, Ordering::SeqCst);
                     Ok(true)
                 },
@@ -505,7 +517,8 @@ mod tests {
                         let client = AtlassianClient::new(&server.uri(), "u@t.com", "token")?;
                         Ok((client, server.uri()))
                     },
-                    || {
+                    &confirm_uploads,
+                    |_| {
                         asked.store(true, Ordering::SeqCst);
                         Ok(true)
                     },
@@ -589,6 +602,8 @@ mod tests {
         for dry_run in [false, true] {
             let server = wiremock::MockServer::start().await;
             mount_sectioned_content(&server, ConfluenceContentType::Page, "12345").await;
+            crate::test_support::mount_page_attachments(&server, "12345", serde_json::json!([]))
+                .await;
             let dir = tempfile::tempdir().unwrap();
             let file = dir.path().join("section.md");
             std::fs::write(&file, "![a](attachment:a.png)\n").unwrap();
@@ -647,5 +662,230 @@ mod tests {
             sent["content"][0]["content"][0]["attrs"]["url"],
             "attachment:a.png"
         );
+    }
+
+    // ── attachment: references and --upload-images (rust-works/jiraiya#937) ──
+
+    use crate::test_support::image_upload::{self, body_file, writes, MEDIA_ID, OLD_MEDIA_ID};
+
+    /// What a patch of the `Usage` section of page 12345 did.
+    struct Embedding {
+        result: Result<()>,
+        writes: Vec<String>,
+        /// The body sent, when one was.
+        sent: String,
+        asked_to_upload: bool,
+        questions: Vec<String>,
+    }
+
+    /// Patches the `Usage` section of page 12345, holding `held`, with
+    /// `markdown`, a file beside `shot.png`, answering `upload` to the question
+    /// before an upload.
+    async fn embed(
+        held: &str,
+        markdown: &str,
+        upload: bool,
+        adjust: impl FnOnce(&mut PatchCommand),
+    ) -> Embedding {
+        let server = image_upload::confluence().await;
+        image_upload::set_page_body(&server, &image_upload::usage_body(held)).await;
+        image_upload::attach_old_png(&server, "pages", "12345").await;
+        let (_dir, file) = body_file(markdown);
+        let mut cmd = command("12345", std::path::Path::new(&file));
+        cmd.args.section = Some("Usage".to_string());
+        cmd.args.force = false;
+        adjust(&mut cmd);
+        let asked = AtomicBool::new(false);
+        let approve = |_: &str, _: &[std::path::PathBuf]| {
+            asked.store(true, Ordering::SeqCst);
+            Ok(upload)
+        };
+        let mut questions = Vec::new();
+        let result = Box::pin(cmd.dispatch_asking(
+            ConfluenceContentType::Page,
+            || {
+                let client = AtlassianClient::new(&server.uri(), "u@t.com", "token")?;
+                Ok((client, server.uri()))
+            },
+            &approve,
+            |question| {
+                questions.push(question.to_string());
+                Ok(true)
+            },
+        ))
+        .await;
+        let writes = writes(&server).await;
+        let sent = if writes.iter().any(|w| w.starts_with("PUT ")) {
+            image_upload::sent_adf(&server, "PUT /wiki/api/v2/pages/12345").await
+        } else {
+            String::new()
+        };
+        Embedding {
+            result,
+            writes,
+            sent,
+            asked_to_upload: asked.load(Ordering::SeqCst),
+            questions,
+        }
+    }
+
+    const UPLOAD: &str = "POST /wiki/rest/api/content/12345/child/attachment";
+    const UPDATE: &str = "PUT /wiki/api/v2/pages/12345";
+
+    #[tokio::test]
+    async fn a_section_edit_embeds_an_attachment_of_the_page() {
+        for append in [false, true] {
+            let done = embed("Call it.", "![o](attachment:old.png)\n", true, |cmd| {
+                cmd.args.append = append;
+            })
+            .await;
+            done.result.unwrap();
+            assert_eq!(done.writes, [UPDATE]);
+            assert!(done.sent.contains(OLD_MEDIA_ID), "{}", done.sent);
+            assert!(!done.sent.contains("attachment:"), "{}", done.sent);
+            assert_eq!(done.sent.contains("Call it."), append, "{}", done.sent);
+            assert_eq!(done.questions, ["\nApply changes? [y/N] "]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_section_edit_naming_no_attachment_is_not_sent() {
+        let markdown = "![o](attachment:old.png)\n\n![n](attachment:none.png)\n\n![s](shot.png)\n";
+        for dry_run in [false, true] {
+            let done = embed("Call it.", markdown, true, |cmd| {
+                cmd.args.upload_images = true;
+                cmd.args.dry_run = dry_run;
+            })
+            .await;
+            let err = format!("{:#}", done.result.unwrap_err());
+            assert!(
+                err.contains("Unknown attachment `attachment:none.png`"),
+                "{err}"
+            );
+            assert!(done.writes.is_empty(), "{:?}", done.writes);
+            assert!(!done.asked_to_upload);
+        }
+    }
+
+    #[tokio::test]
+    async fn local_images_are_uploaded_once_the_edit_is_checked_and_agreed_to() {
+        let markdown = "![s](shot.png)\n";
+        let done = embed("Call it.", markdown, true, |cmd| {
+            cmd.args.upload_images = true;
+        })
+        .await;
+        done.result.unwrap();
+        assert_eq!(done.writes, [UPLOAD, UPDATE]);
+        assert!(done.sent.contains(MEDIA_ID), "{}", done.sent);
+        assert!(done.asked_to_upload);
+        assert!(
+            done.questions[0].contains("1 image(s) were already uploaded to page 12345"),
+            "{:?}",
+            done.questions
+        );
+
+        // `--force` asks nothing before the upload.
+        let done = embed("Call it.", markdown, false, |cmd| {
+            cmd.args.upload_images = true;
+            cmd.args.force = true;
+        })
+        .await;
+        done.result.unwrap();
+        assert!(!done.asked_to_upload);
+        assert_eq!(done.writes, [UPLOAD, UPDATE]);
+
+        let done = embed("Call it.", markdown, false, |cmd| {
+            cmd.args.upload_images = true;
+        })
+        .await;
+        let err = done.result.unwrap_err().to_string();
+        assert!(err.contains("Declined uploading"), "{err}");
+        assert!(done.writes.is_empty(), "{:?}", done.writes);
+
+        // A dry run and a path without `--upload-images` upload nothing.
+        let done = embed("Call it.", markdown, true, |cmd| {
+            cmd.args.upload_images = true;
+            cmd.args.dry_run = true;
+        })
+        .await;
+        done.result.unwrap();
+        assert!(done.writes.is_empty(), "{:?}", done.writes);
+        let done = embed("Call it.", markdown, true, |_| {}).await;
+        done.result.unwrap();
+        assert_eq!(done.writes, [UPDATE]);
+        assert!(done.sent.contains("shot.png"), "{}", done.sent);
+
+        // An edit refused for what is known before the upload uploads nothing.
+        let done = embed("Call it.", markdown, true, |cmd| {
+            cmd.args.upload_images = true;
+            cmd.version = Some(2);
+        })
+        .await;
+        let err = done.result.unwrap_err().to_string();
+        assert!(err.starts_with("Version conflict"), "{err}");
+        assert!(done.writes.is_empty() && !done.asked_to_upload);
+        let done = embed("Call it.", markdown, true, |cmd| {
+            cmd.args.upload_images = true;
+            cmd.args.section = Some("Missing".to_string());
+        })
+        .await;
+        assert!(done.result.is_err());
+        assert!(done.writes.is_empty() && !done.asked_to_upload);
+    }
+
+    #[tokio::test]
+    async fn a_replace_writes_back_the_broken_image_its_section_holds() {
+        let held = "![a](attachment:a.png)";
+        let markdown = "![a](attachment:a.png)\n\nUse it.\n";
+        let done = embed(held, markdown, true, |_| {}).await;
+        done.result.unwrap();
+        assert!(done.sent.contains("attachment:a.png"), "{}", done.sent);
+
+        // One more than the section holds is not added, and an append adds
+        // whatever it names.
+        let twice = "![a](attachment:a.png)\n\n![a](attachment:a.png)\n";
+        for (markdown, append) in [(twice, false), (markdown, true)] {
+            let done = embed(held, markdown, true, |cmd| cmd.args.append = append).await;
+            let err = format!("{:#}", done.result.unwrap_err());
+            assert!(
+                err.contains("Unknown attachment `attachment:a.png`"),
+                "{err}"
+            );
+            assert!(done.writes.is_empty(), "{:?}", done.writes);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_image_added_to_a_section_read_is_embedded() {
+        let server = image_upload::confluence().await;
+        image_upload::set_page_body(&server, &image_upload::usage_body("Call it.")).await;
+        image_upload::attach_old_png(&server, "pages", "12345").await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("section.md");
+        let document = format!(
+            "---\ntype: confluence-section\npage_id: '12345'\nsection: '## Usage'\n\
+             instance: {}\n---\n\n## Usage\n\n![o](attachment:old.png)\n",
+            server.uri()
+        );
+        std::fs::write(&file, document).unwrap();
+        let mut cmd = command("12345", &file);
+        cmd.args.section = Some("Usage".to_string());
+        cmd.dispatch(ConfluenceContentType::Page, || {
+            let client = AtlassianClient::new(&server.uri(), "u@t.com", "token")?;
+            Ok((client, server.uri()))
+        })
+        .await
+        .unwrap();
+        let sent = image_upload::sent_adf(&server, UPDATE).await;
+        assert!(sent.contains(OLD_MEDIA_ID), "{sent}");
+    }
+
+    #[test]
+    fn upload_images_is_not_for_a_find() {
+        let parse = |args: &[&str]| {
+            PatchCommand::try_parse_from(["patch", "12345", "--upload-images"].iter().chain(args))
+        };
+        assert!(parse(&["--section", "S"]).unwrap().args.upload_images);
+        assert!(parse(&["--find", "a", "--replace", "b"]).is_err());
     }
 }

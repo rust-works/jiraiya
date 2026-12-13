@@ -68,6 +68,19 @@ impl AttachmentRefs {
         body.map(Self::of_value).unwrap_or_default()
     }
 
+    /// How often `url` is among these.
+    #[must_use]
+    pub fn count(&self, url: &str) -> usize {
+        self.0.get(url.trim()).copied().unwrap_or_default()
+    }
+
+    /// Adds the references of `other` to these.
+    pub fn add(&mut self, other: Self) {
+        for (url, count) in other.0 {
+            *self.0.entry(url).or_default() += count;
+        }
+    }
+
     /// Whether there are none.
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -235,12 +248,13 @@ impl std::fmt::Display for UnembeddedAttachments {
         let named: Vec<String> = self.urls.iter().map(|url| format!("`{url}`")).collect();
         let advice = match self.by {
             RefusedBy::Write => {
-                "this write does not embed attachments, so it would be a broken external image. \
-                 To embed one, upload the file to the issue or page, then give the JFM body to \
-                 `jira write`, `jira comment add`, `confluence write`, `confluence blog write` or \
-                 `confluence comment add` (MCP: `jira_write`, `jira_comment`, `confluence_write`, \
-                 `confluence_blog_write`, `confluence_comment_add`). Otherwise remove it, or give \
-                 the image an `https:` URL"
+                "nothing embeds it here, so it would be a broken external image. To embed one, \
+                 upload the file to the issue or page, then name it in a JFM body given to \
+                 `jira write`, `jira patch`, `jira edit`, `jira comment add`, `confluence write`, \
+                 `confluence patch`, `confluence edit`, `confluence blog write` or \
+                 `confluence comment add` (MCP: `jira_write`, `jira_patch`, `jira_comment`, \
+                 `confluence_write`, `confluence_patch`, `confluence_blog_write`, \
+                 `confluence_comment_add`). Otherwise remove it, or give the image an `https:` URL"
             }
             RefusedBy::Template => {
                 "a template cannot embed an attachment, so it would be a broken external image. \

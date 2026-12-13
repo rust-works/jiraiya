@@ -7,6 +7,8 @@
 //! `jira patch`, `jira comment patch` and their MCP tools all go through
 //! [`plan_patch`] and [`send_patch`].
 
+use std::path::Path;
+
 use anyhow::{bail, Context, Result};
 
 use crate::atlassian::adf::{AdfDocument, AdfNode};
@@ -31,9 +33,13 @@ use crate::atlassian::editor_draft::{check_write_draft, OnEditorDraft};
 use crate::atlassian::error::AtlassianError;
 use crate::atlassian::inline_comment::{check_write_anchors, OnDetach};
 use crate::atlassian::jira_marks::check_marks;
+use crate::atlassian::media_embed::{
+    embed_body_over, has_embeddable_images, ApproveUploads, AttachmentStore,
+};
 use crate::atlassian::recheck::recheck_write_with_media;
 use crate::atlassian::section_view::{
-    section_digest, take_section_view, JiraSectionTarget, SectionRead, SectionSource,
+    section_digest, section_frontmatter_len, take_section_view, JiraSectionTarget, SectionRead,
+    SectionSource,
 };
 
 /// The product whose content an edit is for.
@@ -97,6 +103,140 @@ pub fn parse_fragment(input: &str, adf: bool, product: PatchProduct) -> Result<F
     Ok(Fragment {
         content: doc.content,
         read,
+    })
+}
+
+/// The new content of a JFM section edit, and how to embed its images.
+#[derive(Clone, Copy)]
+pub struct PatchImages<'a> {
+    /// The content as it was given: JFM, or a section read.
+    pub input: &'a str,
+    /// The file it was read from, against whose directory a relative image
+    /// path resolves.
+    pub body_path: Option<&'a Path>,
+    /// Upload the images a local path names, and embed them.
+    pub upload_images: bool,
+    /// Upload nothing.
+    pub dry_run: bool,
+    /// Asked before anything is uploaded, when set.
+    pub approve_uploads: Option<ApproveUploads<'a>>,
+}
+
+impl PatchImages<'_> {
+    /// Whether the content holds an image to embed, so that the attachments
+    /// of the target are needed.
+    #[must_use]
+    pub fn wanted(&self) -> bool {
+        has_embeddable_images(self.input, self.upload_images)
+    }
+}
+
+/// What [`plan_patch`] is given once the images of a section edit are embedded.
+#[derive(Debug)]
+pub struct EmbeddedPatch {
+    /// The content to edit: read again if images were uploaded for it.
+    pub current: ContentItem,
+    /// The edit, its new content holding the embedded images.
+    pub edit: PatchEdit,
+    /// The checks to make of it.
+    pub checks: PatchChecks,
+    /// How many images were uploaded.
+    pub uploaded: usize,
+}
+
+/// Embeds the images of the new content of `edit` to `current`.
+///
+/// Its `attachment:` references (and, with [`PatchImages::upload_images`], its
+/// local images) are embedded from the attachments of `store`, those of what
+/// is being edited ([`embed_body_over`]).
+///
+/// `hold` gives the checks of an edit of the content as read
+/// ([`hold_to_read`]). Before anything is uploaded, the edit is planned with a
+/// stand-in for each image still to be uploaded, so that an edit refused for a
+/// reason known by then uploads nothing. An `attachment:` reference matching
+/// no attachment fails the call, unless the content holds it already and the
+/// edit replaces a section, which may write it back.
+///
+/// # Errors
+///
+/// As [`embed_body_over`], [`plan_patch`] and `hold`, or when the content
+/// cannot be read again after an upload.
+pub async fn embed_patch_images<S: AttachmentStore>(
+    api: &dyn AtlassianApi,
+    store: &S,
+    current: ContentItem,
+    edit: PatchEdit,
+    hold: &(dyn Fn(&ContentItem, &PatchEdit) -> Result<PatchChecks> + Sync),
+    images: PatchImages<'_>,
+) -> Result<EmbeddedPatch> {
+    let checks = hold(&current, &edit)?;
+    if !images.wanted() {
+        return Ok(EmbeddedPatch {
+            current,
+            edit,
+            checks,
+            uploaded: 0,
+        });
+    }
+    let product = match &current.metadata {
+        ContentMetadata::Confluence { .. } => PatchProduct::Confluence,
+        ContentMetadata::Jira { .. } => PatchProduct::Jira,
+    };
+    // An append keeps all that the content holds, so whatever it names is added.
+    let held = match &edit {
+        PatchEdit::ReplaceSection { .. } => AttachmentRefs::of_stored(current.body_adf.as_ref()),
+        PatchEdit::AppendToSection { .. } | PatchEdit::FindReplace { .. } => {
+            AttachmentRefs::default()
+        }
+    };
+    let (frontmatter, body) = images
+        .input
+        .split_at(section_frontmatter_len(images.input)?);
+    let with_body = |body: &str| -> Result<PatchEdit> {
+        let fragment = parse_fragment(&format!("{frontmatter}{body}"), false, product)?;
+        Ok(match &edit {
+            PatchEdit::ReplaceSection { section, .. } => PatchEdit::ReplaceSection {
+                section: section.clone(),
+                content: fragment.content,
+            },
+            PatchEdit::AppendToSection { section, .. } => PatchEdit::AppendToSection {
+                section: section.clone(),
+                content: fragment.content,
+            },
+            PatchEdit::FindReplace { .. } => edit.clone(),
+        })
+    };
+    let embedded = {
+        let (current, with_body) = (&current, &with_body);
+        embed_body_over(
+            store,
+            body.to_string(),
+            images.body_path,
+            images.upload_images,
+            images.dry_run,
+            images.approve_uploads,
+            &held,
+            |preview| {
+                let preview = with_body(&preview);
+                async move { plan_patch(api, current, &preview?, checks).await.map(drop) }
+            },
+        )
+        .await?
+    };
+    let edit = with_body(&embedded.markdown)?;
+    // Read again after an upload, which the question before it may have held
+    // up: the edit is made on what is there now.
+    let current = if embedded.uploaded > 0 {
+        api.get_content(&current.id).await?
+    } else {
+        current
+    };
+    let checks = hold(&current, &edit)?;
+    Ok(EmbeddedPatch {
+        current,
+        edit,
+        checks,
+        uploaded: embedded.uploaded,
     })
 }
 

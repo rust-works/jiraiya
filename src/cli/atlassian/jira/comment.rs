@@ -4,9 +4,9 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
 use crate::atlassian::adf::AdfDocument;
-use crate::atlassian::adf_patch::SectionSelector;
+use crate::atlassian::adf_patch::{PatchEdit, SectionSelector};
 use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocument};
-use crate::atlassian::api::AtlassianApi;
+use crate::atlassian::api::{AtlassianApi, ContentItem};
 use crate::atlassian::attachment_refs::AttachmentRefs;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::comment_body::{check_comment_body, render_comment_body_jfm};
@@ -21,22 +21,22 @@ use crate::atlassian::jira_api::{jira_content_item, JiraCommentApi};
 use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_marks::check_marks;
 use crate::atlassian::jira_types::{JiraComment, JiraVisibility, JiraVisibilityChange};
-use crate::atlassian::media_embed::{has_embeddable_images, JiraAttachmentStore};
+use crate::atlassian::media_embed::{has_embeddable_images, ApproveUploads, JiraAttachmentStore};
 use crate::atlassian::request_url::path_segment;
 use crate::atlassian::section_view::{refuse_view, JiraSectionTarget};
 use crate::cli::atlassian::format::{
     print_listing, Cell, ContentFormat, Listing, OutputFormat, Table,
 };
 use crate::cli::atlassian::helpers::{
-    confirm_apply, create_client, embed_input_images, input_name, output_text, read_input,
-    NO_NOTIFY_UPLOAD_HELP, UPLOAD_IMAGES_HELP,
+    ask_on_terminal, confirm_uploads, create_client, embed_input_images, input_name, output_text,
+    read_input, NO_NOTIFY_UPLOAD_HELP, UPLOAD_IMAGES_HELP,
 };
 use crate::cli::atlassian::jira::comment_audience::NewComment;
 use crate::cli::atlassian::jira::visibility::{
     self, check_visibility_applied, Caller, RestrictedItem, VisibilityArgs, VisibilityEditArgs,
 };
 use crate::cli::atlassian::pasted_url;
-use crate::cli::atlassian::patch::{run_patch, PatchArgs};
+use crate::cli::atlassian::patch::{embed_and_run_patch, PatchArgs};
 use crate::cli::atlassian::section::{output_section_for, PlainSectionArgs};
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
 use crate::utils::terminal::{self, safe_eprintln, safe_println, safe_writeln, Document};
@@ -458,7 +458,24 @@ impl PatchCommand {
     where
         F: FnOnce() -> Result<AtlassianClient>,
     {
-        let (edit, read) = self.args.edit(PatchProduct::Jira)?;
+        self.dispatch_asking(make_client, &confirm_uploads, ask_on_terminal)
+            .await
+    }
+
+    /// [`Self::dispatch`], putting the question before an upload to `approve`
+    /// and the one before the edit to `confirm`.
+    async fn dispatch_asking<F, C>(
+        self,
+        make_client: F,
+        approve: ApproveUploads<'_>,
+        confirm: C,
+    ) -> Result<()>
+    where
+        F: FnOnce() -> Result<AtlassianClient>,
+        C: FnOnce(&str) -> Result<bool>,
+    {
+        let asked = self.args.edit(PatchProduct::Jira)?;
+        let read = asked.read.clone();
         let client = make_client()?;
         client.require_jira_cloud("Editing a Jira comment", ServerDcGap::RichText)?;
         let instance_url = client.instance_url().to_string();
@@ -476,22 +493,20 @@ impl PatchCommand {
                 OnChangedSection::Refuse(Some("pass --overwrite-changed-section"))
             },
         };
-        let checks = hold_to_read_for(
-            read.as_ref(),
-            &current,
-            &api.jira_target(),
-            &instance_url,
-            &edit,
-            checks,
-        )?;
-        run_patch(
+        let target = api.jira_target();
+        let store = JiraAttachmentStore::new(api.client(), &self.key);
+        embed_and_run_patch(
             &api,
-            &current,
-            &edit,
-            checks,
+            &store,
+            current,
+            asked,
+            &|current: &ContentItem, edit: &PatchEdit| {
+                hold_to_read_for(read.as_ref(), current, &target, &instance_url, edit, checks)
+            },
             "comment",
             &self.args,
-            confirm_apply,
+            approve,
+            confirm,
         )
         .await
     }
@@ -3006,5 +3021,54 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(crate::test_support::put_bodies(&server).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_comment_section_edit_embeds_an_attachment_of_the_issue() {
+        // Issue rust-works/jiraiya#937.
+        use crate::test_support::image_upload::{self, body_file, writes, OLD_ISSUE_MEDIA_ID};
+        let server = image_upload::jira().await;
+        image_upload::set_description(&server, &image_upload::usage_body("Call it."), true).await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/comment/10",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"id": "10", "body": image_upload::usage_body("Call it.")}),
+            ))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        for (markdown, sends) in [
+            ("![n](attachment:none.png)\n", false),
+            ("![o](attachment:old.png)\n", true),
+        ] {
+            let (_dir, file) = body_file(markdown);
+            let cmd = PatchCommand::try_parse_from([
+                "patch",
+                "PROJ-1",
+                "10",
+                file.as_str(),
+                "--section",
+                "Usage",
+                "--force",
+            ])
+            .unwrap();
+            let result = cmd
+                .dispatch(|| AtlassianClient::new(&server.uri(), "u@t.com", "token"))
+                .await;
+            assert_eq!(result.is_ok(), sends, "{result:?}");
+        }
+        assert_eq!(
+            writes(&server).await,
+            ["PUT /rest/api/3/issue/PROJ-1/comment/10"]
+        );
+        let requests = server.received_requests().await.unwrap();
+        let sent = requests
+            .iter()
+            .find(|r| r.method == wiremock::http::Method::PUT)
+            .unwrap();
+        let sent = String::from_utf8(sent.body.clone()).unwrap();
+        assert!(sent.contains(OLD_ISSUE_MEDIA_ID), "{sent}");
     }
 }

@@ -3,6 +3,8 @@
 //! Serves `confluence_patch`, `confluence_blog_patch`, `jira_patch` and
 //! `jira_comment_patch` (rust-works/jiraiya#444, rust-works/jiraiya#534).
 
+use std::path::PathBuf;
+
 use anyhow::{Context, Result};
 use rmcp::{
     handler::server::wrapper::Parameters, model::CallToolResult, schemars, tool, tool_router,
@@ -11,7 +13,7 @@ use rmcp::{
 use serde::{Deserialize, Serialize};
 
 use crate::atlassian::adf_patch::{Matches, PatchEdit, SectionSelector};
-use crate::atlassian::api::{AtlassianApi, ContentMetadata};
+use crate::atlassian::api::{AtlassianApi, ContentItem, ContentMetadata};
 use crate::atlassian::confluence_api::{ConfluenceApi, PATCH_MCP};
 use crate::atlassian::confluence_media::OnUnknownMedia;
 use crate::atlassian::confluence_types::ConfluenceContentType;
@@ -19,14 +21,17 @@ use crate::atlassian::confluence_write::{
     check_version_message, no_new_version_message, unrecorded_message_note,
 };
 use crate::atlassian::content_patch::{
-    hold_to_read, hold_to_read_for, parse_fragment, plan_patch, send_patch, Fragment,
-    OnChangedSection, PatchChecks, PatchPlan, PatchProduct,
+    embed_patch_images, hold_to_read, hold_to_read_for, parse_fragment, plan_patch, send_patch,
+    EmbeddedPatch, Fragment, OnChangedSection, PatchChecks, PatchImages, PatchPlan, PatchProduct,
 };
 use crate::atlassian::custom_fields::resolve_rich_text_edit_field;
 use crate::atlassian::editor_draft::OnEditorDraft;
 use crate::atlassian::inline_comment::OnDetach;
 use crate::atlassian::jira_api::{JiraApi, JiraCommentApi, JiraFieldApi};
 use crate::atlassian::jira_deployment::ServerDcGap;
+use crate::atlassian::media_embed::{
+    AttachmentStore, ConfluenceAttachmentStore, JiraAttachmentStore,
+};
 use crate::atlassian::section_view::{JiraSectionTarget, SectionRead};
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::create_client;
@@ -34,6 +39,7 @@ use crate::cli::atlassian::helpers::create_client;
 use super::confluence_tools::{on_editor_draft, parse_format};
 use super::content_input::resolve_content_input;
 use super::error::tool_error;
+use super::local_path::resolve_local_path;
 use super::server::JiraiyaServer;
 use super::truncate::{build_record_result, build_truncated_result};
 use super::warnings_yaml::{prepend_warnings_key, warnings_key_len};
@@ -224,6 +230,16 @@ pub struct PatchEditParams {
     /// Replaces only match N of `find`, counting from 1 in document order.
     #[serde(default)]
     pub nth: Option<usize>,
+    /// Uploads the images a local path names in JFM `content` (e.g.
+    /// `![shot](img/shot.png)`, relative to the `content_path` file) as
+    /// attachments of the page or issue and embeds them, reusing an attachment
+    /// of the same name and size. Only an image file (by extension) inside
+    /// that file's directory is uploaded, so inline `content` embeds no local
+    /// image. `![alt](attachment:<id or filename>)` is embedded either way.
+    /// With `dry_run` nothing is uploaded. Not with `find`. Defaults to
+    /// `false`.
+    #[serde(default)]
+    pub upload_images: bool,
     /// When true, read the content, make the edit's checks, and return the
     /// section or matches it applies to and the change as a diff, without
     /// writing. Defaults to `false`.
@@ -231,10 +247,20 @@ pub struct PatchEditParams {
     pub dry_run: bool,
 }
 
+/// The edit a patch tool's parameters ask for.
+#[derive(Debug)]
+struct AskedEdit {
+    edit: PatchEdit,
+    /// Where its new content was read from, when that is a section read.
+    read: Option<SectionRead>,
+    /// The new content as it was given, when it is JFM, whose images are
+    /// still to be embedded.
+    jfm: Option<String>,
+}
+
 impl PatchEditParams {
-    /// The edit asked for, reading `content_path` when given, and where its
-    /// content was read from when that is a section read.
-    fn edit(&self, product: PatchProduct) -> Result<(PatchEdit, Option<SectionRead>)> {
+    /// The edit asked for, reading `content_path` when given.
+    fn edit(&self, product: PatchProduct) -> Result<AskedEdit> {
         let section = self.section.as_ref().map(|heading| SectionSelector {
             heading: heading.clone(),
             level: self.level,
@@ -251,6 +277,9 @@ impl PatchEditParams {
         if let Some(find) = &self.find {
             if self.format.is_some() {
                 anyhow::bail!("`format` is the format of `content`, which `find` does not take");
+            }
+            if self.upload_images {
+                anyhow::bail!("`upload_images` goes with `content`, which `find` does not take");
             }
             if content.is_some() || self.append {
                 anyhow::bail!(
@@ -275,7 +304,11 @@ impl PatchEditParams {
                 replace: replace.clone(),
                 matches,
             };
-            return Ok((edit, None));
+            return Ok(AskedEdit {
+                edit,
+                read: None,
+                jfm: None,
+            });
         }
         if self.replace.is_some() || self.all || self.nth.is_some() {
             anyhow::bail!("`replace`, `all` and `nth` go with `find`");
@@ -290,13 +323,35 @@ impl PatchEditParams {
             anyhow::bail!("Provide the section's new body as `content` or `content_path`");
         };
         let adf = matches!(parse_format(self.format.as_deref())?, ContentFormat::Adf);
-        let Fragment { content, read } = parse_fragment(&content, adf, product)?;
+        let Fragment {
+            content: blocks,
+            read,
+        } = parse_fragment(&content, adf, product)?;
         let edit = if self.append {
-            PatchEdit::AppendToSection { section, content }
+            PatchEdit::AppendToSection {
+                section,
+                content: blocks,
+            }
         } else {
-            PatchEdit::ReplaceSection { section, content }
+            PatchEdit::ReplaceSection {
+                section,
+                content: blocks,
+            }
         };
-        Ok((edit, read))
+        Ok(AskedEdit {
+            edit,
+            read,
+            jfm: (!adf).then_some(content),
+        })
+    }
+
+    /// `content_path` resolved, against whose directory a relative image path
+    /// resolves.
+    fn image_base_file(&self) -> Result<Option<PathBuf>> {
+        self.content_path
+            .as_deref()
+            .map(|path| resolve_local_path(path, "content_path"))
+            .transpose()
     }
 }
 
@@ -398,16 +453,40 @@ fn patch_result(dry_run: bool, yaml: String) -> CallToolResult {
     build_record_result(yaml, start..end)
 }
 
-/// Plans `edit` of the item `api` reads as `current`, and sends it unless it
-/// is a dry run.
-async fn run(
+/// Embeds the images of `asked`'s new content from the attachments of `store`
+/// ([`embed_patch_images`]), plans the edit of the item `api` reads as
+/// `current`, and sends it unless `params.dry_run`. `hold` gives the checks of
+/// the content as read.
+async fn run<S: AttachmentStore>(
     api: &dyn AtlassianApi,
-    current: &crate::atlassian::api::ContentItem,
-    edit: &PatchEdit,
-    checks: PatchChecks,
-    dry_run: bool,
+    store: &S,
+    current: ContentItem,
+    asked: AskedEdit,
+    hold: &(dyn Fn(&ContentItem, &PatchEdit) -> Result<PatchChecks> + Sync),
+    params: &PatchEditParams,
 ) -> Result<String> {
-    let plan = plan_patch(api, current, edit, checks).await?;
+    let dry_run = params.dry_run;
+    let jfm = asked.jfm.as_deref().unwrap_or_default();
+    let mut images = PatchImages {
+        input: jfm,
+        body_path: None,
+        upload_images: params.upload_images,
+        dry_run,
+        approve_uploads: None,
+    };
+    let body_path = if images.wanted() {
+        params.image_base_file()?
+    } else {
+        None
+    };
+    images.body_path = body_path.as_deref();
+    let EmbeddedPatch {
+        current,
+        edit,
+        checks,
+        ..
+    } = embed_patch_images(api, store, current, asked.edit, hold, images).await?;
+    let plan = plan_patch(api, &current, &edit, checks).await?;
     let kept = if dry_run {
         None
     } else {
@@ -434,7 +513,8 @@ pub(super) async fn patch_confluence(
     params: &ConfluencePatchParams,
 ) -> Result<String> {
     check_version_message(params.version_message.as_deref())?;
-    let (edit, read) = params.edit.edit(PatchProduct::Confluence)?;
+    let asked = params.edit.edit(PatchProduct::Confluence)?;
+    let read = asked.read.clone();
     let checks = PatchChecks {
         expected_version: params.version,
         on_detach: if params.detach_comments {
@@ -466,8 +546,18 @@ pub(super) async fn patch_confluence(
             PATCH_MCP,
         )
         .await?;
-    let checks = hold_to_read(read.as_ref(), &current, &instance_url, &edit, checks)?;
-    run(&api, &current, &edit, checks, params.edit.dry_run).await
+    let store = ConfluenceAttachmentStore::new(&confluence, &params.id).of_type(content_type);
+    run(
+        &api,
+        &store,
+        current,
+        asked,
+        &|current: &ContentItem, edit: &PatchEdit| {
+            hold_to_read(read.as_ref(), current, &instance_url, edit, checks)
+        },
+        &params.edit,
+    )
+    .await
 }
 
 fn jira_patch_checks(overwrite_changed_section: bool) -> PatchChecks {
@@ -487,8 +577,9 @@ fn jira_patch_checks(overwrite_changed_section: bool) -> PatchChecks {
 
 /// Edits the description or `params.field` of the issue `params.key`.
 pub(super) async fn patch_jira(params: &JiraPatchParams) -> Result<String> {
-    let (edit, read) = params.edit.edit(PatchProduct::Jira)?;
-    if params.overwrite_changed_section && !matches!(edit, PatchEdit::ReplaceSection { .. }) {
+    let asked = params.edit.edit(PatchProduct::Jira)?;
+    let read = asked.read.clone();
+    if params.overwrite_changed_section && !matches!(asked.edit, PatchEdit::ReplaceSection { .. }) {
         anyhow::bail!(
             "`overwrite_changed_section` goes with a replace of a section: not with `find` or \
              `append`"
@@ -502,34 +593,43 @@ pub(super) async fn patch_jira(params: &JiraPatchParams) -> Result<String> {
         let (field_id, field_name) = resolve_rich_text_edit_field(&editmeta, field_arg, "`field`")?;
         let api = JiraFieldApi::new(client, field_id, field_name);
         let current = api.get_content(&params.key).await?;
-        let checks = hold_to_read_for(
-            read.as_ref(),
-            &current,
-            &api.jira_target(),
-            &instance_url,
-            &edit,
-            checks,
-        )?;
-        return run(&api, &current, &edit, checks, params.edit.dry_run).await;
+        let target = api.jira_target();
+        let store = JiraAttachmentStore::new(api.client(), &params.key);
+        return run(
+            &api,
+            &store,
+            current,
+            asked,
+            &|current: &ContentItem, edit: &PatchEdit| {
+                hold_to_read_for(read.as_ref(), current, &target, &instance_url, edit, checks)
+            },
+            &params.edit,
+        )
+        .await;
     }
     client.require_jira_cloud("Editing a Jira issue's description", ServerDcGap::RichText)?;
     let api = JiraApi::new(client);
     let current = api.get_content(&params.key).await?;
-    let checks = hold_to_read_for(
-        read.as_ref(),
-        &current,
-        &api.jira_target(),
-        &instance_url,
-        &edit,
-        checks,
-    )?;
-    run(&api, &current, &edit, checks, params.edit.dry_run).await
+    let target = api.jira_target();
+    let store = JiraAttachmentStore::new(api.client(), &params.key);
+    run(
+        &api,
+        &store,
+        current,
+        asked,
+        &|current: &ContentItem, edit: &PatchEdit| {
+            hold_to_read_for(read.as_ref(), current, &target, &instance_url, edit, checks)
+        },
+        &params.edit,
+    )
+    .await
 }
 
 /// Edits comment `params.comment_id` on issue `params.key`.
 pub(super) async fn patch_jira_comment(params: &JiraCommentPatchParams) -> Result<String> {
-    let (edit, read) = params.edit.edit(PatchProduct::Jira)?;
-    if params.overwrite_changed_section && !matches!(edit, PatchEdit::ReplaceSection { .. }) {
+    let asked = params.edit.edit(PatchProduct::Jira)?;
+    let read = asked.read.clone();
+    if params.overwrite_changed_section && !matches!(asked.edit, PatchEdit::ReplaceSection { .. }) {
         anyhow::bail!(
             "`overwrite_changed_section` goes with a replace of a section: not with `find` or \
              `append`"
@@ -539,15 +639,20 @@ pub(super) async fn patch_jira_comment(params: &JiraCommentPatchParams) -> Resul
     client.require_jira_cloud("Editing a Jira comment", ServerDcGap::RichText)?;
     let api = JiraCommentApi::new(client, params.comment_id.clone());
     let current = api.get_content(&params.key).await?;
-    let checks = hold_to_read_for(
-        read.as_ref(),
-        &current,
-        &api.jira_target(),
-        &instance_url,
-        &edit,
-        jira_patch_checks(params.overwrite_changed_section),
-    )?;
-    run(&api, &current, &edit, checks, params.edit.dry_run).await
+    let target = api.jira_target();
+    let store = JiraAttachmentStore::new(api.client(), &params.key);
+    let checks = jira_patch_checks(params.overwrite_changed_section);
+    run(
+        &api,
+        &store,
+        current,
+        asked,
+        &|current: &ContentItem, edit: &PatchEdit| {
+            hold_to_read_for(read.as_ref(), current, &target, &instance_url, edit, checks)
+        },
+        &params.edit,
+    )
+    .await
 }
 
 #[allow(missing_docs)] // #[tool_router] generates a pub `patch_tool_router` fn.
@@ -579,6 +684,10 @@ impl JiraiyaServer {
                        may hold unpublished changes, is refused unless \
                        `overwrite_editor_draft: true` (ask the user first). \
                        `version_message` is stored with the new version. \
+                       `![alt](attachment:<id or filename>)` in `content` embeds that \
+                       attachment of the page, and `upload_images: true` uploads and embeds \
+                       images given by a path relative to the `content_path` file, checking \
+                       the edit first. \
                        Returns YAML: the edit, its `target` (heading, level, container and \
                        blocks, or the matches), `matches`, the new `version` and a JFM `diff`. \
                        An edit that leaves the body as it is sends nothing, and returns \
@@ -619,8 +728,9 @@ impl JiraiyaServer {
                        written back exactly as it is in ADF, inline-comment highlights \
                        included; the same checks apply (`version`, `detach_comments`, \
                        `unlink_media`, `overwrite_editor_draft`, `dry_run`, and \
-                       `version_message`, stored with the new version). Returns the same \
-                       YAML. Use `confluence_patch` for a page. \
+                       `version_message`, stored with the new version), and \
+                       `attachment:` images and `upload_images` are as there, with the \
+                       blog post's attachments. Returns the same YAML. Use `confluence_patch` for a page. \
                        Mirrors `jiraiya confluence blog patch --force` (and `--dry-run`).",
         annotations(
             title = "Edit Confluence blog post section",
@@ -658,7 +768,10 @@ impl JiraiyaServer {
                        `content`; replacing the section with it is refused if the section has \
                        changed since it was read, unless `overwrite_changed_section: true` \
                        (ask the user first), and warns when the read gives no `digest` to \
-                       tell. Returns YAML: `id` (and `field` when set), `edit`, `target`, \
+                       tell. `![alt](attachment:<id or filename>)` in `content` embeds that \
+                       attachment of the issue, and `upload_images: true` uploads and embeds \
+                       images given by a path relative to the `content_path` file, checking \
+                       the edit first. Returns YAML: `id` (and `field` when set), `edit`, `target`, \
                        `matches` and a JFM `diff`. An edit that leaves the body as it is sends \
                        nothing, and returns `updated: false` and `unchanged: true`. Set \
                        `dry_run: true` to see that without writing. Use `jira_write` or \
@@ -696,7 +809,9 @@ impl JiraiyaServer {
                        body changed meanwhile. A section read by `jira_comment_read` with \
                        `section`, edited, can be passed as `content`; replacing the section with \
                        it is refused if the section has changed since it was read, unless \
-                       `overwrite_changed_section: true` (ask the user first). Returns YAML: \
+                       `overwrite_changed_section: true` (ask the user first). `attachment:` \
+                       images and `upload_images` are as for `jira_patch`, with the issue's \
+                       attachments. Returns YAML: \
                        `id` (comment ID), `key` (issue key), `edit`, `target`, `matches` and a \
                        JFM `diff` (`updated: false` and `unchanged: true` when nothing \
                        changed). Set `dry_run: true` to preview the diff without writing. Use \
@@ -783,6 +898,13 @@ mod tests {
                 },
                 "`replace`, `all` and `nth` go with `find`",
             ),
+            (
+                PatchEditParams {
+                    upload_images: true,
+                    ..find("a", "b")
+                },
+                "`upload_images` goes with `content`",
+            ),
             (PatchEditParams::default(), "Name the section to edit"),
             (
                 PatchEditParams {
@@ -839,7 +961,7 @@ mod tests {
         }
         .edit(PatchProduct::Jira)
         .unwrap()
-        .0;
+        .edit;
         let wanted = SectionSelector {
             heading: "Install".to_string(),
             level: Some(2),
@@ -862,7 +984,7 @@ mod tests {
             }
             .edit(PatchProduct::Jira)
             .unwrap()
-            .0;
+            .edit;
             assert!(
                 matches!(edit, PatchEdit::FindReplace { matches: m, .. } if m == matches),
                 "{matches:?}"
@@ -874,7 +996,7 @@ mod tests {
         }
         .edit(PatchProduct::Confluence)
         .unwrap()
-        .0;
+        .edit;
         assert!(matches!(edit, PatchEdit::ReplaceSection { content, .. } if content.is_empty()));
     }
 
@@ -1822,5 +1944,125 @@ mod tests {
             "{}",
             err.message
         );
+    }
+
+    // ── attachment: references and upload_images (rust-works/jiraiya#937) ──
+
+    use crate::test_support::image_upload::{
+        self, body_file, writes, MEDIA_ID, OLD_ISSUE_MEDIA_ID, OLD_MEDIA_ID,
+    };
+
+    /// The `Usage` section of a body replaced with `content`.
+    fn usage_edit(content: &str) -> PatchEditParams {
+        PatchEditParams {
+            section: Some("Usage".to_string()),
+            ..section_edit(content)
+        }
+    }
+
+    /// The `Usage` section of a body replaced with the file `path`, uploading
+    /// its images.
+    fn upload_edit(path: &str, dry_run: bool) -> PatchEditParams {
+        PatchEditParams {
+            content: None,
+            content_path: Some(path.to_string()),
+            upload_images: true,
+            dry_run,
+            ..usage_edit("")
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_patch_embeds_attachments_and_uploads_images_of_a_file() {
+        let server = image_upload::confluence().await;
+        image_upload::set_page_body(&server, &image_upload::usage_body("Call it.")).await;
+        image_upload::attach_old_png(&server, "pages", "12345").await;
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        let tool = JiraiyaServer::new();
+        let patch = |edit| {
+            tool.confluence_patch(Parameters(ConfluencePatchParams {
+                id: "12345".to_string(),
+                edit,
+                ..ConfluencePatchParams::default()
+            }))
+        };
+
+        let err = patch(usage_edit("![n](attachment:none.png)"))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("Unknown attachment"), "{err:?}");
+        // Inline content names no file for a local path to be relative to.
+        let inline = PatchEditParams {
+            upload_images: true,
+            ..usage_edit("![s](shot.png)")
+        };
+        let err = patch(inline).await.unwrap_err();
+        assert!(err.message.contains("content_path"), "{err:?}");
+        let (_dir, file) = body_file("![o](attachment:old.png)\n\n![s](shot.png)\n");
+        patch(upload_edit(&file, true)).await.unwrap();
+        assert!(writes(&server).await.is_empty());
+
+        patch(upload_edit(&file, false)).await.unwrap();
+        assert_eq!(
+            writes(&server).await,
+            [
+                "POST /wiki/rest/api/content/12345/child/attachment",
+                "PUT /wiki/api/v2/pages/12345"
+            ]
+        );
+        let sent = image_upload::sent_adf(&server, "PUT /wiki/api/v2/pages/12345").await;
+        assert!(
+            sent.contains(OLD_MEDIA_ID) && sent.contains(MEDIA_ID),
+            "{sent}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_jira_patch_tools_embed_an_attachment_of_the_issue() {
+        let server = image_upload::jira().await;
+        image_upload::set_description(&server, &image_upload::usage_body("Call it."), true).await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/comment/10",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"id": "10", "body": image_upload::usage_body("Call it.")}),
+            ))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        let tool = JiraiyaServer::new();
+        let content = "![o](attachment:old.png)";
+
+        tool.jira_patch(Parameters(JiraPatchParams {
+            key: "PROJ-1".to_string(),
+            edit: usage_edit(content),
+            ..JiraPatchParams::default()
+        }))
+        .await
+        .unwrap();
+        tool.jira_comment_patch(Parameters(JiraCommentPatchParams {
+            key: "PROJ-1".to_string(),
+            comment_id: "10".to_string(),
+            edit: usage_edit(content),
+            ..JiraCommentPatchParams::default()
+        }))
+        .await
+        .unwrap();
+
+        assert_eq!(
+            writes(&server).await,
+            [
+                "PUT /rest/api/3/issue/PROJ-1",
+                "PUT /rest/api/3/issue/PROJ-1/comment/10"
+            ]
+        );
+        for request in server.received_requests().await.unwrap() {
+            if request.method == wiremock::http::Method::PUT {
+                let sent = String::from_utf8(request.body).unwrap();
+                assert!(sent.contains(OLD_ISSUE_MEDIA_ID), "{sent}");
+            }
+        }
     }
 }
