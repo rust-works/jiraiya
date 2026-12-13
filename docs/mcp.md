@@ -1884,7 +1884,11 @@ them, are of the issues so named.
   version Jira sets the field to what a removal there lists, so `REMOVE`, and a
   `REMOVE_ALL` that lists a version, are refused (see
   [removals from a single-version
-  picker](user-guide.md#removals-from-a-single-version-picker)).
+  picker](user-guide.md#removals-from-a-single-version-picker)). An option that
+  is not one of the four names, an entry without its list, `version` or
+  `componentId`, an `ADD`, `REMOVE` or `REPLACE` that gives Fix versions, Affects
+  versions or Components no value, and on a single-version picker a misspelt ID,
+  or `-1` where the field is required, are refused as well.
 
 - **`jira_bulk_delete`** deletes the issues permanently; they cannot be
   restored. Sub-tasks of the selected issues go with them: Jira deletes a

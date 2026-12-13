@@ -988,6 +988,12 @@ impl JiraiyaServer {
                        there lists, so `REMOVE`, and `REMOVE_ALL` listing a version, are \
                        refused: `REMOVE_ALL` with `versions: []` asks Jira to empty the field \
                        (refused if it is required), and `singleVersionPickerFields` sets it. \
+                       Refused too, as Jira refuses them: an option that is not one of those \
+                       four names (a number too); a version or component entry without its \
+                       list, `version` or `componentId`; `ADD`, `REMOVE` or `REPLACE` with no \
+                       value for Fix versions, Affects versions or Components; and on a picker \
+                       of one version a misspelt ID such as `1.0`, or `-1` where it is \
+                       required. \
                        Edits of \
                        the `comment` field add a comment to each issue, public in a Jira \
                        Service Management project: such an edit reads the issues' projects, in \
