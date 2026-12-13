@@ -1691,7 +1691,8 @@ jiraiya jira bulk create batch.yaml
   Jira also refuses some entries of `multipleVersionPickerFields`,
   `singleVersionPickerFields` and `multiselectComponents` whatever else the edit
   holds, a replaced entry or one for a field that is not selected included. So
-  does jiraiya, before it reads anything:
+  does jiraiya, once the issues are selected and before it reads any project,
+  version or field for the edit:
 
   - a `bulkEditMultiSelectFieldOption` that is missing or is none of `ADD`,
     `REMOVE`, `REPLACE` and `REMOVE_ALL` in capitals;
