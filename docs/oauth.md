@@ -224,8 +224,9 @@ profiles or machines.
 - An OAuth token is not accepted at the site's own address. Requests are sent to
   `https://api.atlassian.com/ex/jira/{cloud ID}/rest/...` and
   `https://api.atlassian.com/ex/confluence/{cloud ID}/wiki/...` (the `/wiki`
-  stays). The mapping is one table in `src/atlassian/oauth/gateway.rs`; the
-  rest of jiraiya still builds its URLs from the site.
+  stays). Jira Forms is at `/ex/jira/{cloud ID}/forms/...`. The mapping is one
+  table in `src/atlassian/oauth/gateway.rs`; the rest of jiraiya still builds
+  its URLs from the site.
 - The token goes to `api.atlassian.com`, and to `auth.atlassian.com` for the
   token endpoint, and nowhere else. A request for another host is refused. A
   redirect is followed by jiraiya itself, only for a `GET` and at most five
@@ -497,8 +498,10 @@ descriptions:
 | Confluence v1           | `https://dac-static.atlassian.com/cloud/confluence/swagger.v3.json`       |
 | Confluence v2           | `https://dac-static.atlassian.com/cloud/confluence/openapi-v2.v3.json`    |
 | Jira Service Management | `https://developer.atlassian.com/cloud/jira/service-desk/swagger.v3.json` |
+| Jira Forms              | `https://dac-static.atlassian.com/cloud/forms/swagger.v3.json`            |
 
-The Jira Service Management description was read on 2026-12-13.
+The Jira Service Management and Jira Forms descriptions were read on
+2026-12-13.
 
 Some rows are assumptions, marked as such in the table's last column: the
 published Confluence v1 description is a trimmed subset that leaves out the

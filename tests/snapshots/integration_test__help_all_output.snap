@@ -2838,6 +2838,7 @@ Commands:
   dev             Shows development status (linked PRs, branches, repositories) for a JIRA issue (mirrors the `jira_dev` MCP tool)
   project         Lists and manages JIRA projects, and shows one project's details, issue types, statuses and create screen
   property        Manages JIRA entity properties on issues, projects, comments and users
+  form            Reads, answers, submits and reopens the forms on a JIRA issue (Jira Forms, formerly ProForma)
   priority        Lists JIRA issue priorities
   resolution      Lists JIRA issue resolutions
   field           Manages JIRA field definitions and options
@@ -4283,6 +4284,115 @@ Options:
       --editor <SPEC>              Lets SPEC edit the filter, replacing every current editor: project:KEY, project:KEY:ROLE, group:NAME, group-id:ID or user:ACCOUNT_ID. Repeat for more. KEY may be the project's URL
       --no-editors                 Removes every editor, so only the owner can edit the filter
   -h, --help                       Print help
+
+
+================================================================================
+
+jiraiya jira form - Reads, answers, submits and reopens the forms on a JIRA issue (Jira Forms, formerly ProForma)
+
+Reads, answers, submits and reopens the forms on a JIRA issue (Jira Forms, formerly ProForma)
+
+Usage: form <COMMAND>
+
+Commands:
+  list    Lists the forms on an issue (mirrors the `jira_form_list` MCP tool)
+  get     Shows a form's questions, choices and answers (mirrors the `jira_form_get` MCP tool)
+  answer  Saves answers to an open form, without submitting it (mirrors the `jira_form_answer` MCP tool)
+  submit  Submits an open form (mirrors the `jira_form_submit` MCP tool)
+  reopen  Reopens a submitted or locked form so that it can be changed (mirrors the `jira_form_reopen` MCP tool)
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira form answer - Saves answers to an open form, without submitting it (mirrors the `jira_form_answer` MCP tool)
+
+Saves answers to an open form, without submitting it (mirrors the `jira_form_answer` MCP tool)
+
+Usage: answer [OPTIONS] <--answer <QUESTION=VALUE>|--other <QUESTION=TEXT>> <KEY> <FORM_ID>
+
+Arguments:
+  <KEY>      Issue key (e.g. `PROJ-123`), or the issue's URL
+  <FORM_ID>  The form's ID, from `jira form list`
+
+Options:
+      --answer <QUESTION=VALUE>  An answer, as `QUESTION=VALUE`; an empty value clears it. Repeatable
+      --other <QUESTION=TEXT>    Chooses the question's "other" choice with this text, as `QUESTION=TEXT`. Repeatable
+      --force                    Skips the confirmation asked before overwriting a Jira field edited since the form was answered
+      --dry-run                  Checks the answers and prints what would be saved, without saving
+  -h, --help                     Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira form get - Shows a form's questions, choices and answers (mirrors the `jira_form_get` MCP tool)
+
+Shows a form's questions, choices and answers (mirrors the `jira_form_get` MCP tool)
+
+Usage: get [OPTIONS] <KEY> <FORM_ID>
+
+Arguments:
+  <KEY>      Issue key (e.g. `PROJ-123`), or the issue's URL
+  <FORM_ID>  The form's ID, from `jira form list`
+
+Options:
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira form list - Lists the forms on an issue (mirrors the `jira_form_list` MCP tool)
+
+Lists the forms on an issue (mirrors the `jira_form_list` MCP tool)
+
+Usage: list [OPTIONS] <KEY>
+
+Arguments:
+  <KEY>  Issue key (e.g. `PROJ-123`), or the issue's URL
+
+Options:
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira form reopen - Reopens a submitted or locked form so that it can be changed (mirrors the `jira_form_reopen` MCP tool)
+
+Reopens a submitted or locked form so that it can be changed (mirrors the `jira_form_reopen` MCP tool)
+
+Usage: reopen [OPTIONS] <KEY> <FORM_ID>
+
+Arguments:
+  <KEY>      Issue key (e.g. `PROJ-123`), or the issue's URL
+  <FORM_ID>  The form's ID, from `jira form list`
+
+Options:
+      --force    Skips the confirmation prompt
+      --dry-run  Prints what would be done without doing it
+  -h, --help     Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira form submit - Submits an open form (mirrors the `jira_form_submit` MCP tool)
+
+Submits an open form (mirrors the `jira_form_submit` MCP tool)
+
+Usage: submit [OPTIONS] <KEY> <FORM_ID>
+
+Arguments:
+  <KEY>      Issue key (e.g. `PROJ-123`), or the issue's URL
+  <FORM_ID>  The form's ID, from `jira form list`
+
+Options:
+      --force    Skips the confirmation prompt
+      --dry-run  Prints what would be done without doing it
+  -h, --help     Print help (see more with '--help')
 
 
 ================================================================================

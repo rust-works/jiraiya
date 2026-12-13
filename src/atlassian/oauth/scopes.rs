@@ -100,8 +100,8 @@ const CATALOGUE: &str = include_str!("scope_catalogue.tsv");
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Operation {
     /// The API whose document lists the operation (`jira-platform`,
-    /// `jira-software`, `jira-service-management`, `confluence-v1` or
-    /// `confluence-v2`).
+    /// `jira-software`, `jira-service-management`, `jira-forms`,
+    /// `confluence-v1` or `confluence-v2`).
     pub(crate) api: String,
     /// The HTTP method, upper case.
     pub(crate) method: String,
@@ -217,7 +217,8 @@ pub(crate) fn default_scopes() -> Vec<String> {
 /// paths (`/rest/api/2/`, `/rest/api/content/`) and the site's
 /// `/wiki/download/` links, which take no OAuth token, are not among them.
 #[cfg(test)]
-const LISTED_PREFIXES: [&str; 6] = [
+const LISTED_PREFIXES: [&str; 7] = [
+    "/forms/",
     "/rest/api/3/",
     "/rest/agile/",
     "/rest/software/",
@@ -246,7 +247,14 @@ pub(crate) fn require_listed(method: &str, url: &str) {
     let Ok(url) = reqwest::Url::parse(url) else {
         return;
     };
-    let path = url.path();
+    // An API token reaches Jira Forms at another path than an OAuth login,
+    // whose path the table has.
+    let forms = url
+        .path()
+        .strip_prefix("/jira/forms/cloud/")
+        .and_then(|rest| rest.split_once('/'))
+        .map(|(_cloud, rest)| format!("/forms/{rest}"));
+    let path = forms.as_deref().unwrap_or_else(|| url.path());
     if !LISTED_PREFIXES
         .iter()
         .any(|prefix| path.starts_with(prefix))
@@ -482,6 +490,7 @@ mod tests {
                     "jira-platform",
                     "jira-software",
                     "jira-service-management",
+                    "jira-forms",
                     "confluence-v1",
                     "confluence-v2"
                 ]

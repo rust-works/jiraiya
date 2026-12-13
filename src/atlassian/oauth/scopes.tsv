@@ -10,6 +10,12 @@
 # with the published documents. A `{name}` in a path stands for one segment.
 # In test builds, a request for a Cloud operation with no row fails its test
 # (scopes.rs).
+jira-forms	GET	/forms/issue/{issueIdOrKey}/form	read:jira-work	spec
+jira-forms	GET	/forms/issue/{issueIdOrKey}/form/{formId}	read:jira-work	spec
+jira-forms	PUT	/forms/issue/{issueIdOrKey}/form/{formId}	write:jira-work	spec
+jira-forms	PUT	/forms/issue/{issueIdOrKey}/form/{formId}/action/reopen	write:jira-work	spec
+jira-forms	PUT	/forms/issue/{issueIdOrKey}/form/{formId}/action/submit	write:jira-work	spec
+jira-forms	GET	/forms/issue/{issueIdOrKey}/form/{formId}/externaldata	read:jira-work	spec
 jira-platform	GET	/rest/api/3/attachment/content/{id}	read:jira-work	spec
 jira-platform	GET	/rest/api/3/attachment/{id}	read:jira-work	spec
 jira-platform	DELETE	/rest/api/3/attachment/{id}	write:jira-work	spec

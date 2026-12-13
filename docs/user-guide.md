@@ -374,6 +374,12 @@ These commands ask for confirmation:
 | `jira filter share remove` |                                 |
 | `jira project delete`      |                                 |
 | `jira board delete`        |                                 |
+| `jira form answer`         |                                 |
+| `jira form submit`         |                                 |
+| `jira form reopen`         |                                 |
+
+`jira form answer` asks only when saving would [overwrite a Jira
+field](#forms-and-jira-fields) edited since the form was answered.
 
 ```text
 Delete PROJ-123 (Fix login)? [y/N]
@@ -930,6 +936,78 @@ input); plain strings must be JSON-quoted (for example `'"hello"'`). Pass
 `--dry-run` to preview the `PUT` path and payload without writing.
 `property delete` prompts for confirmation unless `--force` is passed, and
 supports `--dry-run`.
+
+### Forms
+
+```bash
+jiraiya jira form list PROJ-123
+jiraiya jira form get PROJ-123 FORM_ID
+jiraiya jira form answer PROJ-123 FORM_ID --answer summary="Laptop" --answer urgency=High --dry-run
+jiraiya jira form answer PROJ-123 FORM_ID --answer 'platforms=macOS' --answer 'platforms=Linux' \
+  --other 'reason=Replacing a broken one'
+jiraiya jira form submit PROJ-123 FORM_ID
+jiraiya jira form reopen PROJ-123 FORM_ID
+```
+
+`jira form` works with the forms attached to an issue (Jira Forms, formerly
+ProForma), a Jira Cloud feature. Atlassian's Forms API documentation says it
+covers every edition of Jira Cloud (in business projects, the "advanced forms"
+only). It reads and answers forms that are already on
+the issue; adding a form to an issue and editing form templates are done in
+Jira. The MCP tools are `jira_form_list`, `jira_form_get`, `jira_form_answer`,
+`jira_form_submit` and `jira_form_reopen`.
+
+`answer` names each question by its ID, key or label, as `get` shows them:
+
+| Question                        | Value                                                           |
+|---------------------------------|-----------------------------------------------------------------|
+| Text, email, URL                | The text                                                        |
+| Paragraph                       | Markdown (JFM)                                                  |
+| Number                          | A number                                                        |
+| Date, time, date and time       | `YYYY-MM-DD`, `HH:MM`, `YYYY-MM-DD HH:MM`                       |
+| Dropdown, radio buttons         | A choice's label or ID                                          |
+| Multiselect, checkboxes         | One `--answer` per choice                                       |
+| Cascading dropdown              | One `--answer` per level, from the top                          |
+| User, users                     | An account ID (`jira user search`) or `me`, one `--answer` each |
+| A choice with an "other" option | `--other QUESTION=TEXT`                                         |
+| Attachment, Assets object       | Not supported: answer in Jira                                   |
+
+An empty value (`--answer date=`) clears an answer. Questions you do not name
+keep their answers. In the MCP tool, `answers` is an object from question to a
+string, number or array, and `other` an object from question to text.
+
+The checks are jiraiya's own, because Jira saves a choice the question does not
+have, two choices for a single-choice question and an account ID nobody has
+without complaint, and lets the answers of a submitted or locked form be
+changed. jiraiya refuses all of these, so reopen a form before changing it.
+
+#### Forms and Jira fields
+
+A question can be linked to a Jira field, which `get` names, along with what
+the field holds where that differs from the answer. Know this before answering:
+
+- Saving **any** answer writes **every** answer the form holds for a linked
+  question to its field, including over an edit made to the field since. Where
+  that would overwrite a field whose question you did not name, `answer` asks
+  first (`--force` skips the question; the MCP tool needs
+  `allow_field_overwrite: true`).
+- Saving an answer to a linked question changes the issue at once, before the
+  form is submitted, and clearing it empties the field.
+- Submitting takes what each linked field holds then as the question's answer.
+- When a linked field refuses a value, Jira reports an error but can keep the
+  answer in the form; read the form back with `get`.
+
+#### Submitting and reopening
+
+`submit` and `reopen` ask first (`--force`; MCP `confirm: true`), and both have
+`--dry-run`. Jira validates the answers when a form is submitted. A form can be
+set to **lock** on submit, after which only a project admin can reopen it, and
+to attach a **PDF** of itself to the issue, which reopening does not remove.
+The dry run says which of these apply. Saving answers cannot be undone: Jira
+keeps no earlier answers.
+
+In a Service Management project a form can be **external**, so that customers
+read it in the portal; `get` shows this and `answer` and `submit` warn of it.
 
 ### Picking issues
 
@@ -2978,7 +3056,7 @@ These are refused until each gets its Server/Data Center form:
   use `--favourite`), `dashboard` (`list`, `show` and `gadgets`), `group`
   (`search` and `members`), `project roles` and `project role`, `workflow`
   (`list` and `show`), `screen` (`list` and `show`), `version related-work`,
-  `version release-notes`, `move` and every
+  `version release-notes`, `form` (Jira Forms), `move` and every
   `bulk` command (the bulk endpoints are
   Cloud-only, even when the issues are picked with `--jql`).
 - **A field only Cloud lets an edit set**: `link parent`.

@@ -574,6 +574,8 @@ pub struct AtlassianClient {
     /// `pat` for a bearer token. Recorded as the request log's
     /// `auth_principal`.
     principal: String,
+    /// The site's cloud ID, once [`Self::site_cloud_id`] has asked for it.
+    cloud_id: tokio::sync::OnceCell<String>,
 }
 
 /// The file one part of an upload sends.
@@ -16296,7 +16298,65 @@ impl AtlassianClient {
             auth_mode: auth.mode().deployment(),
             suppress_edit_notifications: false,
             principal,
+            cloud_id: tokio::sync::OnceCell::new(),
         })
+    }
+
+    /// Whether requests are signed with an OAuth login, and so go through the
+    /// Atlassian API gateway.
+    pub(crate) const fn uses_oauth(&self) -> bool {
+        self.oauth.is_some()
+    }
+
+    /// The cloud ID of the site, which names it in an API that is not served
+    /// at the site's own URL. It is read from the site's `/_edge/tenant_info`,
+    /// which is public, so no credentials are sent, and then kept.
+    ///
+    /// Only for an API token: an OAuth login knows its cloud ID, and its
+    /// requests are mapped to the gateway as they are sent.
+    pub(crate) async fn site_cloud_id(&self) -> Result<&str> {
+        self.cloud_id
+            .get_or_try_init(|| self.read_cloud_id())
+            .await
+            .map(String::as_str)
+    }
+
+    /// Reads the cloud ID from the site.
+    async fn read_cloud_id(&self) -> Result<String> {
+        #[derive(serde::Deserialize)]
+        struct TenantInfo {
+            #[serde(rename = "cloudId")]
+            cloud_id: String,
+        }
+
+        let url = format!("{}/_edge/tenant_info", self.instance_url);
+        let response = send_with_retry_rebuilt(
+            || {
+                let request = self.request_with(Method::GET, &url, None, Redirects::Follow);
+                std::future::ready(Ok(request.header("Accept", "application/json")))
+            },
+            Self::log_capture(),
+            |attempt| self.log_request("GET", &url, attempt),
+        )
+        .await
+        .map_err(|error| transport_error(error, "GET"))?;
+        let response = Self::ensure_success(response)
+            .await
+            .context("Failed to read the site's cloud ID")?;
+        let info: TenantInfo =
+            Self::parse_json(response, "Failed to parse the site's cloud ID").await?;
+        // It becomes part of a URL the credentials are sent to.
+        let plain = !info.cloud_id.is_empty()
+            && info
+                .cloud_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        if !plain {
+            anyhow::bail!(
+                "The site gave a cloud ID that is not valid (letters, digits and - only)"
+            );
+        }
+        Ok(info.cloud_id)
     }
 
     /// The same client, whose edits of an issue

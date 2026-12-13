@@ -322,6 +322,7 @@ Every tool is in at least one toolset.
 | `jira-properties`         | 4     | Entity properties on issues, projects, comments and users                                                              |
 | `jira-users`              | 5     | Find Jira users, groups and who can be assigned                                                                        |
 | `jira-agile`              | 24    | Boards, epics, sprints, the backlog and ranking                                                                        |
+| `jira-forms`              | 5     | Forms (Jira Forms, ProForma) on issues                                                                                 |
 | `jira-links`              | 9     | Issue links, remote links and parents                                                                                  |
 | `jira-attachments`        | 5     | Issue attachments                                                                                                      |
 | `jira-worklogs`           | 5     | Work logged on issues                                                                                                  |
@@ -397,7 +398,7 @@ the query with Jira's JQL parser first, so a query that names an unknown field,
 project or value is an error with Jira's message (`Jira rejected the JQL query:
 ...`), not an empty result. See [Searching](user-guide.md#searching).
 
-### Jira: everything else (125 tools)
+### Jira: everything else (130 tools)
 
 | Family      | Tools                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 |-------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -411,6 +412,7 @@ project or value is an error with Jira's message (`Jira rejected the JQL query:
 | Screens     | `jira_screen_list` (`query`, `scope`, `limit`; Administer Jira; Cloud only), `jira_screen_get` (`screen_id`, optional `project` and `tab`; tabs and ordered fields; Cloud only)                                                                                                                                                                                                                                                                                                     |
 | JQL         | `jira_jql_check` (`valid`, `errors`, `warnings`), `jira_jql_fields` (`search`; `total`, `has_more`), `jira_jql_functions`, `jira_jql_suggest`. See [Writing JQL](user-guide.md#writing-jql)                                                                                                                                                                                                                                                                                         |
 | Properties  | `jira_property_list`, `jira_property_get`, `jira_property_set` (`dry_run`), `jira_property_delete` (`confirm`, `dry_run`) on `issue`, `project`, `comment` and `user` (`me` on Cloud). See [Entity properties](user-guide.md#entity-properties)                                                                                                                                                                                                                                     |
+| Forms       | `jira_form_list`, `jira_form_get`, `jira_form_answer` (`allow_field_overwrite`, `dry_run`), `jira_form_submit` and `jira_form_reopen` (`confirm`, `dry_run`). See [Forms](user-guide.md#forms)                                                                                                                                                                                                                                                                                      |
 | Boards      | `jira_board_list` (`total`, `has_more`), `jira_board_issues` (`fields` adds issue fields), `jira_board_backlog` (rank order), `jira_board_config` (columns, filter, estimation, rank field), `jira_board_epics`, `jira_board_add` (backlog to board), `jira_board_create`, `jira_board_delete`, `jira_board_quick_filters`, `jira_board_versions`, `jira_board_projects`                                                                                                            |
 | Epics       | `jira_epic_progress` (children, status-category and story-point progress, optional `include_subtasks`, and cross-project issue-link dependencies; select by `keys`, `project`, or `board_id` with optional `done`; Jira Cloud only)                                                                                                                                                                                                                                                 |
 | Sprints     | `jira_sprint_list` (`total`, `has_more`), `jira_sprint_read`, `jira_sprint_issues` (`fields` as for boards; both take `sprint_id`, or `board_id` and `position`), `jira_sprint_add`, `jira_sprint_create`, `jira_sprint_update`, `jira_sprint_delete`, `jira_sprint_close`, `jira_sprint_swap`, `jira_sprint_report` (committed, completed, added, removed and carried over, from issue histories; Cloud only)                                                                      |
@@ -1725,6 +1727,11 @@ does `confluence_access_set`, which changes who may reach a piece of content.
 
 `confluence_set_owner` requires it too: once a page is another account's, only
 that account or an administrator can change its owner back.
+
+`jira_form_submit` and `jira_form_reopen` require it too, except for a dry run.
+`jira_form_answer` takes no `confirm`; it needs `allow_field_overwrite: true`
+when saving would [overwrite a Jira field](user-guide.md#forms-and-jira-fields)
+the answers do not name.
 
 The bulk changes `jira_move`, `jira_bulk_transition`, `jira_bulk_edit` and
 `jira_bulk_delete`, which act on up to 1,000 issues, require it too, except for
