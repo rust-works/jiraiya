@@ -185,6 +185,17 @@ pub fn board_id(input: &str) -> Result<u64, String> {
     parse_number(RefKind::Board, input)
 }
 
+/// A Jira board ID, or the URL of the board itself, for a command that
+/// deletes the board.
+///
+/// # Errors
+///
+/// A URL that names no board or names something on one, or a value that is
+/// not a number.
+pub fn own_board_id(input: &str) -> Result<u64, String> {
+    parse_number(RefKind::OwnBoard, input)
+}
+
 /// A Jira sprint ID, or a URL with `?sprint=`.
 ///
 /// # Errors

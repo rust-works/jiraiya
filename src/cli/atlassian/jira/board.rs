@@ -412,8 +412,8 @@ fn created_board_listing(board: &AgileBoardSummary) -> Listing {
 /// Deletes a board.
 #[derive(Parser)]
 pub struct DeleteCommand {
-    /// Board ID. Also takes the board's URL.
-    #[arg(long, value_parser = pasted_url::board_id)]
+    /// Board ID. Also takes the board's own URL, not one of something on it.
+    #[arg(long, value_parser = pasted_url::own_board_id)]
     pub board_id: u64,
 
     /// Skips the confirmation prompt.
@@ -1801,6 +1801,13 @@ mod tests {
             out.contains("sprint 2 (Now, active), 1 closed sprint."),
             "{out}"
         );
+        assert!(
+            out.ends_with(
+                "To have one not outlive the board, delete it first (`jira sprint delete`, MCP \
+                 `jira_sprint_delete`); closing a sprint keeps it.\n"
+            ),
+            "{out}"
+        );
         assert!(!out.contains("Theirs"), "{out}");
     }
 
@@ -1917,6 +1924,21 @@ mod tests {
             let (result, _) = delete(&server, false, false, "y\n").await;
             let err = format!("{:#}", result.unwrap_err());
             assert!(err.contains(why), "{err}");
+        }
+    }
+
+    #[test]
+    fn delete_takes_only_the_url_of_the_board_itself() {
+        let parse = |board: &str| DeleteCommand::try_parse_from(["delete", "--board-id", board]);
+        let board = "https://example.atlassian.net/jira/software/projects/P/boards/7";
+        assert_eq!(parse(board).unwrap().board_id, 7);
+        assert_eq!(parse("7").unwrap().board_id, 7);
+        for inside in [
+            format!("{board}?selectedIssue=P-1"),
+            format!("{board}/reports/burndown"),
+        ] {
+            let message = parse(&inside).err().unwrap().to_string();
+            assert!(message.contains("not the board's own URL"), "{message}");
         }
     }
 

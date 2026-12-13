@@ -359,6 +359,61 @@ mod tests {
             .await;
     }
 
+    /// Creates and deletes through the handlers, each of which must drop the
+    /// cached board list, after a success or a failure.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_write_handlers_drop_the_cached_board_list() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/agile/1.0/board"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"values": [], "isLast": true})),
+            )
+            .expect(4)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/agile/1.0/board"))
+            .respond_with(
+                ResponseTemplate::new(201)
+                    .set_body_json(serde_json::json!({"id": 9, "name": "T", "type": "kanban"})),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/rest/agile/1.0/board/7"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let guard = crate::atlassian::auth::test_util::EnvGuard::take();
+        let _home = guard.set_credentials(&server.uri());
+        let s = JiraiyaServer::new();
+        let cached = client(&server);
+        let create = || {
+            s.jira_board_create(Parameters(params(serde_json::json!({
+                "name": "T", "board_type": "kanban", "filter_id": "5"
+            }))))
+        };
+
+        s.catalogue_cache.boards(&cached).await.unwrap();
+        create().await.unwrap();
+        s.catalogue_cache.boards(&cached).await.unwrap();
+        s.jira_board_delete(Parameters(BoardDeleteParams {
+            board_id: 7,
+            confirm: true,
+            dry_run: false,
+        }))
+        .await
+        .unwrap();
+        s.catalogue_cache.boards(&cached).await.unwrap();
+        // The POST has no answer left, so this create fails.
+        assert!(create().await.is_err());
+        s.catalogue_cache.boards(&cached).await.unwrap();
+    }
+
     #[tokio::test]
     async fn create_returns_the_board() {
         let server = MockServer::start().await;

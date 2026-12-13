@@ -324,8 +324,9 @@ them: it says the server could not take the request.
 
 These creates say it: Jira projects, issues (also by `jira bulk create` and
 `jira clone`), comments (also the one sent with a new issue link, though the
-link itself can be asked for again), worklogs, sprints, versions, components, filters, attachments
-and remote links without a global ID; and Confluence pages, blog posts, drafts of
+link itself can be asked for again), worklogs, sprints, boards, versions,
+components, filters, attachments and remote links without a global ID; and
+Confluence pages, blog posts, drafts of
 either, folders, footer and inline comments, replies, page copies, attachments
 and new attachment versions. An [internal
 comment](user-guide.md#comments-on-a-service-management-project) says, in its
@@ -352,6 +353,7 @@ The notification about PROJ-1 may have been sent: the request was sent, but no r
 | `jira sprint close`                            | Refused once closed        | `jira sprint read`; if closed, `jira sprint add`         |
 | `jira sprint swap`                             | Swaps them back            | The order in `jira sprint list`                          |
 | `jira project delete`                          | Finds nothing more to do   | `jira project restore --dry-run`, or `delete --dry-run`  |
+| `jira board delete`                            | Finds no board once done   | `jira board config`, which no longer finds it            |
 
 A lost answer to the close of a sprint leaves its open issues unmoved, so the
 error also gives the command that moves them. A lost answer, or a server or

@@ -214,9 +214,10 @@ fn board_delete_consequences(board_id: u64, sprints: &[AgileSprint]) -> String {
          only by its ID.",
         named.join(", ")
     ));
-    if !open.is_empty() {
-        text.push_str(" Close or delete those first if they should not outlive the board.");
-    }
+    text.push_str(
+        " To have one not outlive the board, delete it first (`jira sprint delete`, MCP \
+         `jira_sprint_delete`); closing a sprint keeps it.",
+    );
     text
 }
 
