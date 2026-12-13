@@ -3409,11 +3409,13 @@ is sent as
   `type`, `id` and `collection` are replaced.
 - Images in fenced code blocks and inline code are left alone.
 - Every other write (`create`, `patch`, `confluence push`, an interactive
-  `edit`, an ADF body, a field value, a template body in any format) embeds no
-  `attachment:` reference and refuses one before writing anything, naming it:
-  sent as it is, it would be a broken external image. So is a `jira clone` of
-  an issue whose description or rich-text field holds one. The scheme is
-  matched without regard to case.
+  `edit`, an ADF body, a field value, a template body) embeds no `attachment:`
+  reference and refuses one before writing anything, naming it: sent as it is,
+  it would be a broken external image. So is a `jira clone` of an issue whose
+  description or rich-text field holds one. The scheme is matched without
+  regard to case. In a template body in storage format, only the `<ri:url>` of
+  an `<ac:image>` is checked: other markup that names such a URL, such as an
+  HTML `<img>`, is sent as it is.
 - One such image that the content holds already, left there by an earlier
   write, may be written back, as many times as it is held and no more, by: a
   section edit (`patch`), an interactive `edit`, a `confluence push` of a page
