@@ -1014,7 +1014,9 @@ pub struct ConfluenceCommentReplyParams {
     pub unlink_media: bool,
     /// ID of the page (or blog post) the comment is on. Needed only to embed
     /// images (`attachment:` references or `upload_images`), which resolve
-    /// against that page's attachments.
+    /// against that page's attachments. Another ID is then refused, with
+    /// nothing uploaded. For a comment on an attachment, give the page that
+    /// holds the attachment.
     #[serde(default)]
     pub page_id: Option<String>,
     /// Uploads the images a local path names in the JFM body (e.g.
@@ -1100,7 +1102,9 @@ pub struct ConfluenceCommentEditParams {
     pub unlink_media: bool,
     /// ID of the page (or blog post) the comment is on. Needed only to embed
     /// images (`attachment:` references or `upload_images`), which resolve
-    /// against that page's attachments.
+    /// against that page's attachments. Another ID is then refused, with
+    /// nothing uploaded. For a comment on an attachment, give the page that
+    /// holds the attachment.
     #[serde(default)]
     pub page_id: Option<String>,
     /// Uploads the images a local path names in the JFM body (e.g.
@@ -5027,7 +5031,8 @@ impl JiraiyaServer {
                        body (no content, or only empty paragraphs and whitespace) is refused \
                        before anything is sent. To embed images as for \
                        `confluence_comment_add` (`attachment:` references, `upload_images`), \
-                       pass `page_id`, the page or blog post the comment is on. Pass \
+                       pass `page_id`, the page or blog post the comment is on; \
+                       another ID is refused before anything is uploaded. Pass \
                        the comment's `version` as `expected_version` to fail instead of \
                        overwriting a change made since you read it. A body holding media \
                        whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`, as \
@@ -5058,27 +5063,32 @@ impl JiraiyaServer {
         let (client, _url) = create_client().map_err(tool_error)?;
         let api = ConfluenceApi::new(client);
         let content = match params.page_id.as_deref() {
-            Some(page_id) => {
-                let (api, params_ref) = (&api, &params);
+            Some(page_id) if has_embeddable_images(&content, params.upload_images) => {
+                let content_type = api
+                    .check_comment_update_images(
+                        &params.comment_id,
+                        kind,
+                        params.expected_version,
+                        page_id,
+                    )
+                    .await
+                    .map_err(tool_error)?;
+                let params_ref = &params;
                 embed_page_images(
-                    ConfluenceAttachmentStore::new(api, page_id),
+                    ConfluenceAttachmentStore::new(&api, page_id).of_type(content_type),
                     content,
                     params.content_path.as_deref(),
                     params.upload_images,
                     false,
                     |preview| async move {
-                        let comment_id = params_ref.comment_id.as_str();
-                        let write = CommentWrite::Edit(kind, comment_id);
-                        comment_body(&preview, write, params_ref.unlink_media)?;
-                        api.check_comment_update(comment_id, kind, params_ref.expected_version)
-                            .await
-                            .map(drop)
+                        let write = CommentWrite::Edit(kind, &params_ref.comment_id);
+                        comment_body(&preview, write, params_ref.unlink_media).map(drop)
                     },
                 )
                 .await
                 .map_err(tool_error)?
             }
-            None => content,
+            _ => content,
         };
         let yaml = edit_comment_result(
             &api,
@@ -5203,7 +5213,7 @@ impl JiraiyaServer {
                        paragraphs and whitespace) is refused before anything is sent. \
                        To embed images as for `confluence_comment_add` (`attachment:` \
                        references, `upload_images`), pass `page_id`, the page or blog post the \
-                       comment is on. \
+                       comment is on; another ID is refused before anything is uploaded. \
                        A footer reply to a reply nests under it; an inline \
                        reply to a reply joins the thread's first comment. A reply to a resolved \
                        inline thread leaves it resolved. Media whose attachment Confluence cannot find \
@@ -5236,25 +5246,27 @@ impl JiraiyaServer {
         let (client, _url) = create_client().map_err(tool_error)?;
         let api = ConfluenceApi::new(client);
         let content = match params.page_id.as_deref() {
-            Some(page_id) => {
-                let (api, params_ref) = (&api, &params);
+            Some(page_id) if has_embeddable_images(&content, params.upload_images) => {
+                let content_type = api
+                    .check_comment_reply_images(&params.comment_id, kind, page_id)
+                    .await
+                    .map_err(tool_error)?;
+                let params_ref = &params;
                 embed_page_images(
-                    ConfluenceAttachmentStore::new(api, page_id),
+                    ConfluenceAttachmentStore::new(&api, page_id).of_type(content_type),
                     content,
                     params.content_path.as_deref(),
                     params.upload_images,
                     false,
                     |preview| async move {
-                        let comment_id = params_ref.comment_id.as_str();
-                        let write = CommentWrite::Reply(kind, comment_id);
-                        comment_body(&preview, write, params_ref.unlink_media)?;
-                        api.check_comment_reply(comment_id, kind).await.map(drop)
+                        let write = CommentWrite::Reply(kind, &params_ref.comment_id);
+                        comment_body(&preview, write, params_ref.unlink_media).map(drop)
                     },
                 )
                 .await
                 .map_err(tool_error)?
             }
-            None => content,
+            _ => content,
         };
         let yaml = reply_comment_result(
             &api,
@@ -22775,7 +22787,7 @@ mod tests {
             .unwrap();
         assert_ne!(result.is_error, Some(true));
         let params = serde_json::json!({
-            "comment_id": "555", "kind": "footer", "page_id": "777",
+            "comment_id": "666", "kind": "footer", "page_id": "777",
             "content": "![o](attachment:att2)"
         });
         let result = tools
@@ -22791,6 +22803,89 @@ mod tests {
             let adf = image_upload::sent_adf(&server, request).await;
             assert!(adf.contains(OLD_MEDIA_ID), "{request}: {adf}");
             assert!(adf.contains("contentId-777"), "{request}: {adf}");
+        }
+    }
+
+    /// Issue rust-works/jiraiya#912: `confluence_comment_reply` and
+    /// `confluence_comment_edit` refuse a `page_id` that is not the comment's
+    /// before they look anything up there or upload to it.
+    #[tokio::test]
+    #[allow(clippy::future_not_send)]
+    async fn comment_tools_embed_only_from_the_comments_page() {
+        use crate::test_support::image_upload;
+
+        for (segment, kind, parent) in [
+            ("footer-comments", "footer", None),
+            ("inline-comments", "inline", None),
+            ("footer-comments", "footer", Some("899")),
+            ("inline-comments", "inline", Some("899")),
+        ] {
+            for edit in [false, true] {
+                for (content, upload_images) in [
+                    ("![o](attachment:old.png)", false),
+                    ("![s](shot.png)", true),
+                ] {
+                    for (page_id, right) in [("12345", true), ("999", false)] {
+                        let server = image_upload::confluence().await;
+                        image_upload::attach_old_png(&server, "pages", "12345").await;
+                        let mut on = serde_json::json!({"pageId": "12345"});
+                        if let Some(parent) = parent {
+                            on["parentCommentId"] = parent.into();
+                        }
+                        image_upload::add_comment(&server, segment, "900", on).await;
+                        let (_dir, file) = image_upload::body_file(content);
+                        let _env = crate::test_support::atlassian_env::AtlassianEnvGuard::new(
+                            &server.uri(),
+                            "u@t.com",
+                            "tok",
+                        );
+                        let params = serde_json::json!({
+                            "comment_id": "900", "kind": kind, "page_id": page_id,
+                            "content_path": file, "upload_images": upload_images,
+                        });
+                        let tools = JiraiyaServer::new();
+                        let result = if edit {
+                            tools
+                                .confluence_comment_edit(Parameters(
+                                    serde_json::from_value(params).unwrap(),
+                                ))
+                                .await
+                        } else {
+                            tools
+                                .confluence_comment_reply(Parameters(
+                                    serde_json::from_value(params).unwrap(),
+                                ))
+                                .await
+                        };
+
+                        let case = format!("{kind} {parent:?} edit={edit} {content} {page_id}");
+                        if right {
+                            result.unwrap();
+                            let writes = image_upload::writes(&server).await;
+                            assert_eq!(
+                                writes.len(),
+                                1 + usize::from(upload_images),
+                                "{case}: {writes:?}"
+                            );
+                            continue;
+                        }
+                        assert_eq!(
+                            result.unwrap_err().message,
+                            "Comment 900 is on page 12345, not 999: to embed images in it, give \
+                             12345 as the page ID. Nothing was sent",
+                            "{case}"
+                        );
+                        let sent: Vec<String> = server
+                            .received_requests()
+                            .await
+                            .unwrap()
+                            .iter()
+                            .map(|r| format!("{} {}", r.method, r.url.path()))
+                            .collect();
+                        assert_eq!(sent, [format!("GET /wiki/api/v2/{segment}/900")], "{case}");
+                    }
+                }
+            }
         }
     }
 }

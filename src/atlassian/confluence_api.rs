@@ -366,6 +366,16 @@ fn new_content_create(
     )
 }
 
+/// What to call the content of v2 collection `collection`, which holds a
+/// comment or an attachment.
+fn holder_name(collection: &str) -> &'static str {
+    match collection {
+        "pages" => "page",
+        "blogposts" => "blog post",
+        _ => "custom content",
+    }
+}
+
 /// What a footer or inline comment that got no answer is checked by.
 fn new_comment_create(content_type: ConfluenceContentType, id: &str, kind: CommentKind) -> Create {
     let (blog_flag, blog_param) = match content_type {
@@ -6530,18 +6540,17 @@ impl ConfluenceApi {
         .await
     }
 
-    /// Reads a single comment's current `version.number`, and the ID of the
-    /// comment it replies to, if any.
+    /// Reads a single comment's current `version.number`, and the comment.
     ///
     /// `GET /wiki/api/v2/{segment}/{id}`. Used by
     /// [`Self::update_page_comment`] and
     /// [`Self::set_inline_comment_resolved`], which both need the version to
     /// bump.
-    async fn get_comment_version_and_parent(
+    async fn get_versioned_comment(
         &self,
         comment_id: &str,
         kind: CommentKind,
-    ) -> Result<(u32, Option<String>)> {
+    ) -> Result<(u32, ConfluenceCommentDetail)> {
         let response = self
             .client
             .get_json(&self.comment_url(comment_id, kind)?)
@@ -6554,25 +6563,31 @@ impl ConfluenceApi {
         )
         .await?;
 
-        let version = detail.version.and_then(|v| v.number).ok_or_else(|| {
-            anyhow::anyhow!("Confluence comment {comment_id} response is missing version.number")
-        })?;
+        let version = detail
+            .version
+            .as_ref()
+            .and_then(|v| v.number)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Confluence comment {comment_id} response is missing version.number"
+                )
+            })?;
 
-        Ok((version, detail.parent_comment_id))
+        Ok((version, detail))
     }
 
-    /// Reads comment `comment_id` and returns its version, or the refusal
-    /// [`Self::update_page_comment`] makes before it sends anything: a comment
-    /// that is not there as a comment of `kind`, or one at another version than
-    /// `expected_version`.
+    /// Reads comment `comment_id` and returns its version and the comment, or
+    /// the refusal [`Self::update_page_comment`] makes before it sends
+    /// anything: a comment that is not there as a comment of `kind`, or one at
+    /// another version than `expected_version`.
     pub(crate) async fn check_comment_update(
         &self,
         comment_id: &str,
         kind: CommentKind,
         expected_version: Option<u32>,
-    ) -> Result<u32> {
+    ) -> Result<(u32, ConfluenceCommentDetail)> {
         self.require_cloud("Editing a Confluence comment", Gap::RichText)?;
-        let (version, _parent) = match self.get_comment_version_and_parent(comment_id, kind).await {
+        let (version, comment) = match self.get_versioned_comment(comment_id, kind).await {
             Err(err) if is_not_found(&err) => {
                 return Err(self
                     .comment_not_of_kind(err, comment_id, kind, "changed")
@@ -6586,7 +6601,90 @@ impl ConfluenceApi {
                  List the comments again and reapply the change"
             );
         }
-        Ok(version)
+        Ok((version, comment))
+    }
+
+    /// [`Self::check_comment_reply`] for a reply whose images come from content
+    /// `page_id`, which must be what comment `parent_id` is on. Returns the
+    /// type of that content.
+    pub(crate) async fn check_comment_reply_images(
+        &self,
+        parent_id: &str,
+        kind: CommentKind,
+        page_id: &str,
+    ) -> Result<ConfluenceContentType> {
+        let comment = self.check_comment_reply(parent_id, kind).await?;
+        self.check_comment_page(parent_id, &comment, page_id).await
+    }
+
+    /// [`Self::check_comment_update`] for a body whose images come from content
+    /// `page_id`, which must be what comment `comment_id` is on. Returns the
+    /// type of that content.
+    pub(crate) async fn check_comment_update_images(
+        &self,
+        comment_id: &str,
+        kind: CommentKind,
+        expected_version: Option<u32>,
+        page_id: &str,
+    ) -> Result<ConfluenceContentType> {
+        let (_version, comment) = self
+            .check_comment_update(comment_id, kind, expected_version)
+            .await?;
+        self.check_comment_page(comment_id, &comment, page_id).await
+    }
+
+    /// Refuses `page_id` unless it is the content comment `comment_id`, read as
+    /// `comment`, is on: images are uploaded to and looked up on `page_id`, and
+    /// another page may have another audience (rust-works/jiraiya#912).
+    ///
+    /// A comment on an attachment is on the content holding the attachment,
+    /// which takes a read of the attachment to learn. A comment on custom
+    /// content takes that content's ID as `page_id`, and the content is
+    /// reported as a page.
+    async fn check_comment_page(
+        &self,
+        comment_id: &str,
+        comment: &ConfluenceCommentDetail,
+        page_id: &str,
+    ) -> Result<ConfluenceContentType> {
+        let attachment;
+        let mut on_attachment = String::new();
+        let owner = match (comment.owner(), &comment.attachment_id) {
+            (None, Some(attachment_id)) => {
+                attachment = self
+                    .get_attachment_entry(attachment_id)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "Cannot check that comment {comment_id} is on page {page_id}: it is \
+                             on attachment {attachment_id}, which could not be read. Nothing was \
+                             sent"
+                        )
+                    })?;
+                on_attachment = format!("attachment {attachment_id} of ");
+                attachment.owner()
+            }
+            (owner, _) => owner,
+        };
+        let Some((collection, owner_id)) = owner else {
+            anyhow::bail!(
+                "Confluence does not say which page or blog post comment {comment_id} is on, so \
+                 images cannot be embedded from page {page_id}. Nothing was sent"
+            );
+        };
+        let content_type = if collection == ConfluenceContentType::BlogPost.collection() {
+            ConfluenceContentType::BlogPost
+        } else {
+            ConfluenceContentType::Page
+        };
+        if owner_id != page_id {
+            let holder = holder_name(collection);
+            anyhow::bail!(
+                "Comment {comment_id} is on {on_attachment}{holder} {owner_id}, not {page_id}: \
+                 to embed images in it, give {owner_id} as the page ID. Nothing was sent"
+            );
+        }
+        Ok(content_type)
     }
 
     /// Edits an existing footer or inline comment's body.
@@ -6605,7 +6703,7 @@ impl ConfluenceApi {
         body_adf: &ValidatedAdfDocument,
         expected_version: Option<u32>,
     ) -> Result<()> {
-        let version = self
+        let (version, _comment) = self
             .check_comment_update(comment_id, kind, expected_version)
             .await?;
 
@@ -6733,9 +6831,9 @@ impl ConfluenceApi {
         )?;
         let done = if resolved { "resolved" } else { "reopened" };
         let read = self
-            .get_comment_version_and_parent(comment_id, CommentKind::Inline)
+            .get_versioned_comment(comment_id, CommentKind::Inline)
             .await;
-        let (version, parent) = match read {
+        let (version, comment) = match read {
             Err(err) if is_not_found(&err) => {
                 return Err(self
                     .comment_not_inline(err, comment_id, &format!("can be {done}"))
@@ -6743,7 +6841,7 @@ impl ConfluenceApi {
             }
             read => read?,
         };
-        if let Some(parent) = parent {
+        if let Some(parent) = comment.parent_comment_id {
             anyhow::bail!(
                 "Comment {comment_id} is a reply, and only the comment that starts a thread can \
                  be {done}. Use comment {parent}"
@@ -7916,11 +8014,9 @@ impl ConfluenceApi {
         let owner = entry
             .owner()
             .map(|(collection, id)| (collection, id.to_string()));
-        let holder = owner.as_ref().map(|(collection, id)| match *collection {
-            "pages" => format!("page {id}"),
-            "blogposts" => format!("blog post {id}"),
-            _ => format!("custom content {id}"),
-        });
+        let holder = owner
+            .as_ref()
+            .map(|(collection, id)| format!("{} {id}", holder_name(collection)));
         if let Some((collection, owner_id)) = &owner {
             let wanted = entry.title.to_lowercase();
             let existing = self.content_attachments(collection, owner_id).await?;
@@ -9740,6 +9836,93 @@ mod tests {
             .collect();
         assert_eq!(posts.len(), 1);
         serde_json::from_slice(&posts[0].body).unwrap()
+    }
+
+    /// Checks that images of comment `555`, read as `comment`, may come from
+    /// content `page_id`, with `attachment` answering the read of `att9`.
+    async fn check_images_from(
+        comment: serde_json::Value,
+        attachment: wiremock::ResponseTemplate,
+        page_id: &str,
+    ) -> Result<ConfluenceContentType> {
+        let server = wiremock::MockServer::start().await;
+        mount_reply_parent(&server, CommentKind::Footer, "555", comment).await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/attachments/att9"))
+            .respond_with(attachment)
+            .mount(&server)
+            .await;
+        mock_confluence_api(&server)
+            .check_comment_reply_images("555", CommentKind::Footer, page_id)
+            .await
+    }
+
+    /// Issue rust-works/jiraiya#912: a comment on an attachment names only the
+    /// attachment, whose read says what holds it.
+    #[tokio::test]
+    async fn a_comment_on_an_attachment_takes_images_from_what_holds_it() {
+        let comment = serde_json::json!({"attachmentId": "att9"});
+        for (key, content_type, holder) in [
+            ("pageId", ConfluenceContentType::Page, "page"),
+            ("blogPostId", ConfluenceContentType::BlogPost, "blog post"),
+        ] {
+            let attachment = wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"id": "att9", "title": "a.txt", key: "12345"}));
+
+            let checked = check_images_from(comment.clone(), attachment.clone(), "12345").await;
+            assert_eq!(checked.unwrap(), content_type);
+
+            let refused = check_images_from(comment.clone(), attachment, "999").await;
+            assert_eq!(
+                refused.unwrap_err().to_string(),
+                format!(
+                    "Comment 555 is on attachment att9 of {holder} 12345, not 999: to embed \
+                     images in it, give 12345 as the page ID. Nothing was sent"
+                )
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn images_are_refused_when_the_comments_attachment_cannot_be_read() {
+        let comment = serde_json::json!({"attachmentId": "att9"});
+        let gone = wiremock::ResponseTemplate::new(404);
+        let error = check_images_from(comment, gone, "12345").await.unwrap_err();
+        assert!(
+            error.to_string().starts_with(
+                "Cannot check that comment 555 is on page 12345: it is on attachment att9, which \
+                 could not be read. Nothing was sent"
+            ),
+            "{error:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_comment_on_custom_content_takes_images_from_it() {
+        let comment = serde_json::json!({"customContentId": "12345"});
+        let none = wiremock::ResponseTemplate::new(404);
+
+        let checked = check_images_from(comment.clone(), none.clone(), "12345").await;
+        assert_eq!(checked.unwrap(), ConfluenceContentType::Page);
+
+        let error = check_images_from(comment, none, "999").await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .starts_with("Comment 555 is on custom content 12345, not 999:"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn images_are_refused_for_a_comment_that_names_nothing_it_is_on() {
+        let none = wiremock::ResponseTemplate::new(404);
+        let checked = check_images_from(serde_json::json!({}), none, "12345").await;
+        assert_eq!(
+            checked.unwrap_err().to_string(),
+            "Confluence does not say which page or blog post comment 555 is on, so images cannot \
+             be embedded from page 12345. Nothing was sent"
+        );
     }
 
     #[tokio::test]

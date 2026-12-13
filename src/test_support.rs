@@ -2983,7 +2983,7 @@ pub(crate) mod image_upload {
     }
 
     /// Page `12345`, "My Page" at version 3, holding the text "anchor here",
-    /// with footer comment `555` at version 2.
+    /// with footer comment `555` at version 2 on it.
     pub(crate) async fn confluence() -> MockServer {
         let server = MockServer::start().await;
         let body = serde_json::json!({"version": 1, "type": "doc", "content": [
@@ -3017,10 +3017,31 @@ pub(crate) mod image_upload {
         mount(&server, "POST", "/wiki/api/v2/footer-comments", ok(&added)).await;
         mount(&server, "POST", "/wiki/api/v2/inline-comments", ok(&added)).await;
         let comment = "/wiki/api/v2/footer-comments/555";
-        let five = serde_json::json!({"id": "555", "version": {"number": 2}});
+        let five = serde_json::json!({
+            "id": "555", "pageId": "12345", "version": {"number": 2}
+        });
         mount(&server, "GET", comment, ok(&five)).await;
         mount(&server, "PUT", comment, ok(&five)).await;
         server
+    }
+
+    /// Adds to `server` comment `id` of `segment` (`footer-comments` or
+    /// `inline-comments`) at version 2, with the keys of `on` saying what it is
+    /// on and what it replies to, and takes an edit of it.
+    pub(crate) async fn add_comment(
+        server: &MockServer,
+        segment: &str,
+        id: &str,
+        on: serde_json::Value,
+    ) {
+        let mut comment = serde_json::json!({"id": id, "version": {"number": 2}});
+        comment
+            .as_object_mut()
+            .unwrap()
+            .extend(on.as_object().unwrap().clone());
+        let at = format!("/wiki/api/v2/{segment}/{id}");
+        mount(server, "GET", &at, ok(&comment)).await;
+        mount(server, "PUT", &at, ok(&comment)).await;
     }
 
     /// The media ID of the attachment `old.png` that [`attach_old_png`] lists.
@@ -3054,6 +3075,8 @@ pub(crate) mod image_upload {
         }]});
         let upload = "/wiki/rest/api/content/777/child/attachment";
         mount(server, "POST", upload, ok(&uploaded)).await;
+        let on_post = serde_json::json!({"blogPostId": "777"});
+        add_comment(server, "footer-comments", "666", on_post).await;
     }
 
     /// Lists an attachment `old.png` on content `id` of the v2 `collection`

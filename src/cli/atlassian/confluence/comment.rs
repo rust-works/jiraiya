@@ -400,7 +400,9 @@ pub struct ReplyCommand {
 
     /// ID of the page (or blog post) the comment is on. Needed only to embed
     /// images (`attachment:` references or `--upload-images`), which resolve
-    /// against that page's attachments.
+    /// against that page's attachments. Another ID is then refused, with
+    /// nothing uploaded. For a comment on an attachment, give the page that
+    /// holds the attachment.
     #[arg(long, value_parser = pasted_url::content_id)]
     pub page_id: Option<String>,
 
@@ -682,7 +684,9 @@ pub struct EditCommand {
 
     /// ID of the page (or blog post) the comment is on. Needed only to embed
     /// images (`attachment:` references or `--upload-images`), which resolve
-    /// against that page's attachments.
+    /// against that page's attachments. Another ID is then refused, with
+    /// nothing uploaded. For a comment on an attachment, give the page that
+    /// holds the attachment.
     #[arg(long, value_parser = pasted_url::content_id)]
     pub page_id: Option<String>,
 
@@ -992,18 +996,35 @@ enum CommentTarget<'a> {
 }
 
 impl CommentTarget<'_> {
-    /// What the attachments of the target are on, for messages. A reply or an
-    /// edit does not say, and is taken for a page's.
-    fn content_type(&self) -> ConfluenceContentType {
+    /// Whether the content `page_id` the images come from is the target's,
+    /// returning its type. A new comment is added to `page_id` itself. A reply
+    /// or an edit names a comment, which is read as the write reads it, and is
+    /// refused unless it is on `page_id`.
+    async fn check_images_from(
+        &self,
+        api: &ConfluenceApi,
+        page_id: &str,
+    ) -> Result<ConfluenceContentType> {
         match *self {
-            Self::Footer(content_type, _) | Self::Inline { content_type, .. } => content_type,
-            Self::Reply { .. } | Self::Existing { .. } => ConfluenceContentType::Page,
+            Self::Footer(content_type, _) | Self::Inline { content_type, .. } => Ok(content_type),
+            Self::Reply { comment_id, kind } => {
+                api.check_comment_reply_images(comment_id, kind, page_id)
+                    .await
+            }
+            Self::Existing {
+                comment_id,
+                kind,
+                expected_version,
+            } => {
+                api.check_comment_update_images(comment_id, kind, expected_version, page_id)
+                    .await
+            }
         }
     }
 
-    /// Reads the target as the write does: that the content is there and is of
-    /// the type named, that the anchor picks one occurrence, or that the
-    /// comment can be replied to or edited.
+    /// Reads the content of a new comment as the write does: that it is there
+    /// and is of the type named, and that the anchor picks one occurrence. A
+    /// comment replied to or edited was read by [`Self::check_images_from`].
     async fn check(&self, api: &ConfluenceApi) -> Result<()> {
         match *self {
             Self::Footer(content_type, id) => {
@@ -1025,17 +1046,7 @@ impl CommentTarget<'_> {
                     .await
                     .map(drop)
             }
-            Self::Reply { comment_id, kind } => {
-                api.check_comment_reply(comment_id, kind).await.map(drop)
-            }
-            Self::Existing {
-                comment_id,
-                kind,
-                expected_version,
-            } => api
-                .check_comment_update(comment_id, kind, expected_version)
-                .await
-                .map(drop),
+            Self::Reply { .. } | Self::Existing { .. } => Ok(()),
         }
     }
 }
@@ -1054,9 +1065,10 @@ fn api_or_new(made: Option<ConfluenceApi>) -> Result<ConfluenceApi> {
 ///
 /// A body with nothing to embed is parsed before any client is made, and
 /// `None` comes back for the API; otherwise the API the embedding used comes
-/// back. Embedding needs `page_id`: without it such a body is refused. Nothing
-/// is uploaded for a body that does not parse, or a `target` that would refuse
-/// it.
+/// back. Embedding needs `page_id`: without it such a body is refused. A reply
+/// or an edit is refused unless its comment is on `page_id`, before anything is
+/// looked up or uploaded there. Nothing is uploaded for a body that does not
+/// parse, or a `target` that would refuse it.
 async fn read_comment_with_images(
     input: CommentInput<'_>,
     page_id: Option<&str>,
@@ -1076,7 +1088,8 @@ async fn read_comment_with_images(
     };
     let (client, _instance_url) = create_client()?;
     let api = ConfluenceApi::new(client);
-    let store = ConfluenceAttachmentStore::new(&api, page_id).of_type(target.content_type());
+    let content_type = target.check_images_from(&api, page_id).await?;
+    let store = ConfluenceAttachmentStore::new(&api, page_id).of_type(content_type);
     let (api_ref, checked) = (&api, input.clone());
     let embedded = embed_input_images(
         &store,
@@ -4734,8 +4747,10 @@ mod tests {
         for (format, body) in UNKNOWN_MEDIA_BODIES {
             fs::write(&file, body).unwrap();
             for (command, start) in comment_body_commands(&file, &format, true) {
-                let (result, warnings) =
-                    crate::atlassian::warnings::collect(CommentCommand { command }.execute()).await;
+                let (result, warnings) = Box::pin(crate::atlassian::warnings::collect(
+                    CommentCommand { command }.execute(),
+                ))
+                .await;
                 result.unwrap();
                 // The JFM body's inline file is also moved (issue #724).
                 let moved = matches!(format, ContentFormat::Jfm);
@@ -4965,8 +4980,9 @@ mod tests {
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path("/wiki/api/v2/inline-comments/555"))
             .respond_with(
-                wiremock::ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({"id": "555", "version": {"number": 1}})),
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "555", "pageId": "12345", "version": {"number": 1}
+                })),
             )
             .mount(&server)
             .await;
@@ -5081,5 +5097,128 @@ mod tests {
                 "{args:?}"
             );
         }
+    }
+
+    /// Runs `comment reply` or `comment edit` of comment `900`, at version 2
+    /// with `on` saying what it is on, taking images from `--page-id page_id`.
+    /// Page `12345` and blog post `777` each have an attachment `old.png`.
+    /// Returns the result, the requests sent and the server.
+    #[allow(clippy::future_not_send)]
+    async fn embedding_in_comment(
+        verb: &str,
+        kind: &str,
+        on: serde_json::Value,
+        page_id: &str,
+        content: &str,
+    ) -> (Result<()>, Vec<String>, wiremock::MockServer) {
+        let server = image_upload::confluence().await;
+        image_upload::add_blog_post(&server).await;
+        image_upload::attach_old_png(&server, "pages", "12345").await;
+        image_upload::attach_old_png(&server, "blogposts", "777").await;
+        let segment = format!("{kind}-comments");
+        image_upload::add_comment(&server, &segment, "900", on).await;
+        let (_dir, file) = image_upload::body_file(content);
+        let _env = crate::test_support::atlassian_env::AtlassianEnvGuard::new(
+            &server.uri(),
+            "u@t.com",
+            "tok",
+        );
+        let args = [
+            "comment",
+            verb,
+            "900",
+            "--kind",
+            kind,
+            "--page-id",
+            page_id,
+            file.as_str(),
+            "--upload-images",
+        ];
+        let result = CommentCommand::try_parse_from(args)
+            .unwrap()
+            .execute()
+            .await;
+        let sent = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| format!("{} {}", r.method, r.url.path()))
+            .collect();
+        (result, sent, server)
+    }
+
+    /// The writes among the requests `sent`.
+    fn writes_of(sent: &[String]) -> Vec<&str> {
+        sent.iter()
+            .map(String::as_str)
+            .filter(|r| !r.starts_with("GET "))
+            .collect()
+    }
+
+    /// Issue rust-works/jiraiya#912, for an `attachment:` reference, which
+    /// uploads nothing, as for a local image.
+    #[tokio::test]
+    async fn a_reply_or_edit_embeds_only_from_the_comments_page() {
+        let on_page = serde_json::json!({"pageId": "12345"});
+        let replying = serde_json::json!({"pageId": "12345", "parentCommentId": "899"});
+        for kind in ["footer", "inline"] {
+            for on in [&on_page, &replying] {
+                for verb in ["reply", "edit"] {
+                    for content in ["![o](attachment:old.png)\n", "![s](shot.png)\n"] {
+                        let case = format!("{verb} {kind} {on} {content}");
+
+                        let (result, sent, _server) =
+                            embedding_in_comment(verb, kind, on.clone(), "999", content).await;
+                        assert_eq!(
+                            result.unwrap_err().to_string(),
+                            "Comment 900 is on page 12345, not 999: to embed images in it, give \
+                             12345 as the page ID. Nothing was sent",
+                            "{case}"
+                        );
+                        assert_eq!(
+                            sent,
+                            [format!("GET /wiki/api/v2/{kind}-comments/900")],
+                            "{case}"
+                        );
+
+                        let (result, sent, _server) =
+                            embedding_in_comment(verb, kind, on.clone(), "12345", content).await;
+                        result.unwrap();
+                        let write = if verb == "reply" {
+                            format!("POST /wiki/api/v2/{kind}-comments")
+                        } else {
+                            format!("PUT /wiki/api/v2/{kind}-comments/900")
+                        };
+                        let mut expected = vec![write.as_str()];
+                        if content.contains("shot") {
+                            expected
+                                .insert(0, "POST /wiki/rest/api/content/12345/child/attachment");
+                        }
+                        assert_eq!(writes_of(&sent), expected, "{case}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reply_to_a_blog_post_comment_embeds_from_the_blog_post() {
+        let on = serde_json::json!({"blogPostId": "777"});
+        let content = "![o](attachment:old.png)\n";
+
+        let (result, sent, _server) =
+            embedding_in_comment("reply", "footer", on.clone(), "12345", content).await;
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.starts_with("Comment 900 is on blog post 777, not 12345:"),
+            "{error}"
+        );
+        assert!(writes_of(&sent).is_empty(), "{sent:?}");
+
+        let (result, _, server) = embedding_in_comment("reply", "footer", on, "777", content).await;
+        result.unwrap();
+        let adf = image_upload::sent_adf(&server, "POST /wiki/api/v2/footer-comments").await;
+        assert!(adf.contains("contentId-777"), "{adf}");
     }
 }

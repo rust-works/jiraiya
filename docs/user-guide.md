@@ -4017,6 +4017,11 @@ jiraiya confluence comment reopen 555
   their anchored text (`Anchor: "..."` in table output, `ANCHOR` column in CSV and
   plain output). `edit`, `delete`, `replies` and `reply` need the `--kind`, and
   refuse a comment of the other kind, saying which it is, before changing anything.
+- `reply` and `edit` need `--page-id` only to embed images, which are looked up
+  and uploaded there. It must be the page or blog post the comment is on (for a
+  comment on an attachment, the one holding the attachment): another ID is
+  refused, naming the right one, with nothing uploaded or changed. A body with
+  no image to embed does not use the ID, and it is not checked.
 - `add`, `add-inline` and `reply` print the new comment's ID. If Confluence's
   response does not name it, the comment was still made: the command succeeds
   and says so, so do not retry it.
