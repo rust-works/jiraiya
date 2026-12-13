@@ -457,9 +457,8 @@ whose output is closed before it finishes, as in
 A create that exits non-zero may still have happened, when its [response was
 lost or was a server or gateway
 error](troubleshooting.md#a-create-whose-response-is-lost); the error then says
-so and what to check. The same goes for the [writes that have an effect again if
-repeated](troubleshooting.md#writes-that-have-an-effect-again-if-repeated), such
-as `jira notify`.
+so and what to check. The same goes for some [writes that are not
+creates](troubleshooting.md#writes-that-are-not-creates), such as `jira notify`.
 
 ## Authentication
 
