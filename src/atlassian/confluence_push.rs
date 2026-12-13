@@ -46,7 +46,7 @@ use crate::atlassian::interrupt::{self, Cancelled};
 use crate::atlassian::media_embed::{
     percent_decode, read_image_file, resolve_image_file, ImageDir,
 };
-use crate::utils::checked_file::CheckedFile;
+use crate::utils::checked_file::{read_resolved_to_string, CheckedFile};
 use crate::utils::download::replace_file;
 use crate::utils::path::display_path;
 
@@ -300,6 +300,8 @@ pub struct PushPlan {
     internal: Vec<InternalPage>,
     /// Loaded `manifest.json` prior to mutations.
     loaded_manifest: BTreeMap<String, PushManifestEntry>,
+    /// `input_dir` as resolved when the plan was made.
+    canonical_root: PathBuf,
     /// Options the plan was built with.
     options: PushOptions,
 }
@@ -405,6 +407,8 @@ struct InternalLink {
 #[derive(Debug, Clone)]
 struct DiscoveredFile {
     abs_path: PathBuf,
+    /// Where the walk found `abs_path` to be. The file is read from there.
+    resolved_path: PathBuf,
     rel_path: String,
     parent_idx: Option<usize>,
 }
@@ -448,8 +452,22 @@ pub fn portable_path(path: &str) -> String {
 /// manifest exists yet. Fails when `manifest.json` is a symbolic link, cannot
 /// be read or parsed, or maps two page IDs to the same path.
 pub fn read_manifest(input_dir: &Path) -> Result<BTreeMap<String, PushManifestEntry>> {
+    match std::fs::canonicalize(input_dir) {
+        Ok(canonical_root) => read_manifest_in(input_dir, &canonical_root),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(err) => Err(err).with_context(|| format!("Failed to resolve {}", input_dir.display())),
+    }
+}
+
+/// [`read_manifest`] of `input_dir`, which was resolved to `canonical_root`:
+/// what is read is the `manifest.json` in that directory, or nothing.
+fn read_manifest_in(
+    input_dir: &Path,
+    canonical_root: &Path,
+) -> Result<BTreeMap<String, PushManifestEntry>> {
     let path = input_dir.join(MANIFEST_FILE);
-    let meta = match std::fs::symlink_metadata(&path) {
+    let in_root = canonical_root.join(MANIFEST_FILE);
+    let meta = match std::fs::symlink_metadata(&in_root) {
         Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
         Err(err) => {
@@ -462,7 +480,23 @@ pub fn read_manifest(input_dir: &Path) -> Result<BTreeMap<String, PushManifestEn
             path.display()
         );
     }
-    let text = std::fs::read_to_string(&path)
+    // The name as the file system spells it, which may differ in case.
+    let resolved = std::fs::canonicalize(&in_root)
+        .with_context(|| format!("Failed to resolve {}", path.display()))?;
+    // A link put there, or in place of the directory, since either was looked
+    // at leads somewhere else.
+    if resolved.parent() != Some(canonical_root)
+        || !resolved
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case(MANIFEST_FILE))
+    {
+        bail!(
+            "Refusing to read {}: it changed after it was checked, and no longer is in {}",
+            path.display(),
+            display_path(canonical_root)
+        );
+    }
+    let text = read_resolved_to_string(&resolved)
         .with_context(|| format!("Failed to read {}", path.display()))?;
     let mut manifest: BTreeMap<String, PushManifestEntry> = serde_json::from_str(&text)
         .with_context(|| format!("Failed to parse {}", path.display()))?;
@@ -496,13 +530,32 @@ pub fn write_manifest(
         if meta.file_type().is_symlink() {
             bail!(
                 "Refusing to overwrite {}: symbolic links are not allowed",
-                path.display()
+                display_path(&path)
             );
         }
     }
     let json = serde_json::to_string_pretty(manifest).context("Failed to serialize manifest")?;
     replace_file(&path, json.as_bytes())
-        .with_context(|| format!("Failed to write {}", path.display()))
+        .with_context(|| format!("Failed to write {}", display_path(&path)))
+}
+
+/// Writes the manifest of a push into the directory that was pushed, resolved
+/// to `canonical_root`, and fails if that path now leads anywhere else.
+///
+/// The requests since planning give time to put a link where the directory, or
+/// one above it, was. One put there between this check and the write is still
+/// followed.
+fn write_pushed_manifest(
+    canonical_root: &Path,
+    manifest: &BTreeMap<String, PushManifestEntry>,
+) -> Result<()> {
+    if !std::fs::canonicalize(canonical_root).is_ok_and(|now| now == canonical_root) {
+        bail!(
+            "Refusing to write {MANIFEST_FILE}: the pushed directory is no longer {}",
+            display_path(canonical_root)
+        );
+    }
+    write_manifest(canonical_root, manifest)
 }
 
 // ── Tree discovery ──────────────────────────────────────────────────────────
@@ -598,6 +651,21 @@ fn relative_portable(root: &Path, path: &Path) -> Result<String> {
     Ok(parts.join("/"))
 }
 
+/// Where `path`, found under `root`, is, refusing anywhere outside
+/// `canonical_root`.
+fn resolve_inside(path: &Path, root: &Path, canonical_root: &Path) -> Result<PathBuf> {
+    let canonical = std::fs::canonicalize(path)
+        .with_context(|| format!("Failed to resolve {}", path.display()))?;
+    if !canonical.starts_with(canonical_root) {
+        bail!(
+            "Refusing path {} because it resolves outside {}",
+            path.display(),
+            root.display()
+        );
+    }
+    Ok(canonical)
+}
+
 /// Discovers `.md` files under `input_dir` in deterministic parent-before-child
 /// preorder.
 fn discover_tree(input_dir: &Path, canonical_root: &Path) -> Result<Vec<DiscoveredFile>> {
@@ -618,7 +686,7 @@ fn walk_directory(
     out: &mut Vec<DiscoveredFile>,
 ) -> Result<()> {
     let entries = sorted_dir_entries(dir)?;
-    let mut md_files: Vec<(String, PathBuf)> = Vec::new();
+    let mut md_files: Vec<(String, PathBuf, PathBuf)> = Vec::new();
     let mut subdirs: Vec<(String, PathBuf)> = Vec::new();
 
     for (name, path, file_type) in entries {
@@ -631,17 +699,9 @@ fn walk_directory(
                 path.display()
             );
         }
-        let canonical = std::fs::canonicalize(&path)
-            .with_context(|| format!("Failed to resolve {}", path.display()))?;
-        if !canonical.starts_with(canonical_root) {
-            bail!(
-                "Refusing path {} because it resolves outside {}",
-                path.display(),
-                root.display()
-            );
-        }
+        let canonical = resolve_inside(&path, root, canonical_root)?;
         if file_type.is_file() && has_md_extension(&name) {
-            md_files.push((name, path));
+            md_files.push((name, path, canonical));
         } else if file_type.is_dir() {
             subdirs.push((name, path));
         }
@@ -651,12 +711,13 @@ fn walk_directory(
     // the parent directory), register it first so siblings and subdirectories
     // attach below it.
     let container_idx = if is_root {
-        if let Some(pos) = md_files.iter().position(|(name, _)| is_index_md(name)) {
-            let (_, index_path) = md_files.remove(pos);
+        if let Some(pos) = md_files.iter().position(|(name, ..)| is_index_md(name)) {
+            let (_, index_path, resolved_path) = md_files.remove(pos);
             let idx = out.len();
             out.push(DiscoveredFile {
                 rel_path: relative_portable(root, &index_path)?,
                 abs_path: index_path,
+                resolved_path,
                 parent_idx: enclosing_parent_idx,
             });
             Some(idx)
@@ -667,14 +728,14 @@ fn walk_directory(
         // Non-root directories passed to `walk_directory` already had their
         // container page (`sub/index.md` or `sub.md`) registered by the caller,
         // so strip `index.md` if present to avoid registering it twice.
-        md_files.retain(|(name, _)| !is_index_md(name));
+        md_files.retain(|(name, ..)| !is_index_md(name));
         enclosing_parent_idx
     };
 
     // Register non-index `.md` files in lexicographical order, keeping a lookup
     // by lowercase stem so `foo.md` can serve as the container page of `foo/`.
     let mut stem_to_idx: BTreeMap<String, (usize, String)> = BTreeMap::new();
-    for (name, path) in md_files {
+    for (name, path, resolved_path) in md_files {
         let rel_path = relative_portable(root, &path)?;
         let idx = out.len();
         if let Some(stem) = Path::new(&name).file_stem().and_then(|s| s.to_str()) {
@@ -682,6 +743,7 @@ fn walk_directory(
         }
         out.push(DiscoveredFile {
             abs_path: path,
+            resolved_path,
             rel_path,
             parent_idx: container_idx,
         });
@@ -734,6 +796,7 @@ fn walk_directory(
                 let idx = out.len();
                 out.push(DiscoveredFile {
                     rel_path: relative_portable(root, &sub_index)?,
+                    resolved_path: resolve_inside(&sub_index, root, canonical_root)?,
                     abs_path: sub_index,
                     parent_idx: container_idx,
                 });
@@ -1549,7 +1612,8 @@ fn parse_all_pages(
     let mut titles_seen: BTreeMap<String, String> = BTreeMap::new();
 
     for item in discovered {
-        let raw = std::fs::read_to_string(&item.abs_path)
+        // A link put in the way since the walk is refused, not followed.
+        let raw = read_resolved_to_string(&item.resolved_path)
             .with_context(|| format!("Failed to read {}", item.abs_path.display()))?;
         let (yaml, body) =
             split_frontmatter(strip_bom(&raw)).with_context(|| format!("in {}", item.rel_path))?;
@@ -1678,7 +1742,7 @@ pub async fn plan_push(api: Option<&ConfluenceApi>, options: PushOptions) -> Res
     let canonical_root = std::fs::canonicalize(&options.input_dir)
         .with_context(|| format!("Failed to resolve {}", options.input_dir.display()))?;
 
-    let loaded_manifest = read_manifest(&options.input_dir)?;
+    let loaded_manifest = read_manifest_in(&options.input_dir, &canonical_root)?;
     let path_to_manifest_id: BTreeMap<String, (String, PushManifestEntry)> = loaded_manifest
         .iter()
         .map(|(id, entry)| (entry.path.clone(), (id.clone(), entry.clone())))
@@ -1936,6 +2000,7 @@ pub async fn plan_push(api: Option<&ConfluenceApi>, options: PushOptions) -> Res
         counts,
         internal: internal_pages,
         loaded_manifest,
+        canonical_root,
         options,
     })
 }
@@ -2600,7 +2665,7 @@ where
 
         if interrupt::requested() {
             if mutated {
-                let _ = write_manifest(&plan.input_dir, &live_manifest);
+                let _ = write_pushed_manifest(&plan.canonical_root, &live_manifest);
             }
             return Err(Cancelled(cancelled_summary(
                 &plan.manifest_path,
@@ -2639,7 +2704,7 @@ where
             Ok(v) => v,
             Err(err) => {
                 if mutated {
-                    let _ = write_manifest(&plan.input_dir, &live_manifest);
+                    let _ = write_pushed_manifest(&plan.canonical_root, &live_manifest);
                 }
                 return Err(anyhow::Error::from(err)
                     .context(format!("in {}", page.parsed.discovered.rel_path)));
@@ -2662,7 +2727,7 @@ where
             Ok(id) => id,
             Err(err) => {
                 if mutated {
-                    let _ = write_manifest(&plan.input_dir, &live_manifest);
+                    let _ = write_pushed_manifest(&plan.canonical_root, &live_manifest);
                 }
                 return Err(err.context(format!("creating {}", page.parsed.discovered.rel_path)));
             }
@@ -2802,7 +2867,7 @@ where
                 ImagePlan::Upload | ImagePlan::Update { .. } => {
                     if interrupt::requested() {
                         if mutated {
-                            let _ = write_manifest(&plan.input_dir, &live_manifest);
+                            let _ = write_pushed_manifest(&plan.canonical_root, &live_manifest);
                         }
                         return Err(Cancelled(cancelled_summary(
                             &plan.manifest_path,
@@ -2843,7 +2908,7 @@ where
                         Ok(att) => att,
                         Err(err) => {
                             if mutated {
-                                let _ = write_manifest(&plan.input_dir, &live_manifest);
+                                let _ = write_pushed_manifest(&plan.canonical_root, &live_manifest);
                             }
                             return Err(err.context(format!(
                                 "uploading attachment {:?} to page {page_id} ({})",
@@ -2883,7 +2948,7 @@ where
 
         if interrupt::requested() {
             if mutated {
-                let _ = write_manifest(&plan.input_dir, &live_manifest);
+                let _ = write_pushed_manifest(&plan.canonical_root, &live_manifest);
             }
             return Err(Cancelled(cancelled_summary(
                 &plan.manifest_path,
@@ -2911,7 +2976,7 @@ where
             Ok(v) => v,
             Err(err) => {
                 if mutated {
-                    let _ = write_manifest(&plan.input_dir, &live_manifest);
+                    let _ = write_pushed_manifest(&plan.canonical_root, &live_manifest);
                 }
                 return Err(anyhow::Error::from(err)
                     .context(format!("in {}", page.parsed.discovered.rel_path)));
@@ -2952,7 +3017,7 @@ where
                 Ok(kept) => kept,
                 Err(err) => {
                     if mutated {
-                        let _ = write_manifest(&plan.input_dir, &live_manifest);
+                        let _ = write_pushed_manifest(&plan.canonical_root, &live_manifest);
                     }
                     return Err(err.context(format!(
                         "updating page {page_id} ({})",
@@ -3010,7 +3075,7 @@ where
     }
 
     if mutated || !plan.manifest_path.exists() || live_manifest != plan.loaded_manifest {
-        write_manifest(&plan.input_dir, &live_manifest)?;
+        write_pushed_manifest(&plan.canonical_root, &live_manifest)?;
     }
 
     Ok(PushReport {
@@ -3508,6 +3573,166 @@ mod tests {
                 .contains("resolves outside the pushed directory"),
             "{err:#}"
         );
+    }
+
+    // ── What was walked is what is read ─────────────────────────────────────
+
+    /// Replaces the directory at `link` with a link to the one at `target`: a
+    /// junction on Windows, which needs no privilege to make.
+    fn put_directory_link(target: &Path, link: &Path) {
+        fs::rename(link, link.with_extension("moved")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        #[cfg(windows)]
+        {
+            // `mklink` takes no `\\?\` path.
+            let made = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &display_path(link),
+                    &display_path(target),
+                ])
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "{made:?}");
+        }
+    }
+
+    /// Walks `pushed`, changes the files with `change`, then reads the pages
+    /// the walk found, and returns the error. `outside` mirrors `pushed`, with
+    /// a secret in every page.
+    fn refused_after_the_walk(change: impl Fn(&Path)) -> String {
+        let dir = TempDir::new().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        for (tree, body) in [("pushed", "Body."), ("outside", "SECRET")] {
+            for page in ["index.md", "sub/index.md", "sub/leaf.md"] {
+                let title = format!("# {page}\n\n{body}\n");
+                write_file_in(&root, &format!("{tree}/{page}"), title);
+            }
+        }
+        let pushed = root.join("pushed");
+        let discovered = discover_tree(&pushed, &pushed).unwrap();
+        change(&root);
+        let read = parse_all_pages(discovered, &pushed, &default_options(&pushed));
+        format!("{:#}", read.expect_err("the pages were read"))
+    }
+
+    fn assert_changed_after_the_walk(err: &str) {
+        assert!(err.contains("changed after it was checked"), "{err}");
+        assert!(!err.contains("SECRET"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn push_does_not_follow_a_link_put_in_place_of_a_page_after_the_walk() {
+        for page in ["index.md", "sub/index.md", "sub/leaf.md"] {
+            let err = refused_after_the_walk(|root| {
+                let link = root.join("pushed").join(page);
+                fs::remove_file(&link).unwrap();
+                std::os::unix::fs::symlink(root.join("outside").join(page), link).unwrap();
+            });
+            assert_changed_after_the_walk(&err);
+        }
+    }
+
+    #[test]
+    fn push_does_not_follow_a_link_put_in_place_of_a_page_directory_after_the_walk() {
+        let err = refused_after_the_walk(|root| {
+            put_directory_link(&root.join("outside/sub"), &root.join("pushed/sub"));
+        });
+        assert_changed_after_the_walk(&err);
+    }
+
+    #[test]
+    fn push_reads_no_page_once_the_pushed_directory_is_replaced_by_a_link() {
+        let err = refused_after_the_walk(|root| {
+            put_directory_link(&root.join("outside"), &root.join("pushed"));
+        });
+        assert_changed_after_the_walk(&err);
+    }
+
+    #[test]
+    fn push_reads_no_manifest_once_the_pushed_directory_is_replaced_by_a_link() {
+        let dir = TempDir::new().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        write_file_in(&root, "pushed/manifest.json", "{}");
+        write_file_in(&root, "outside/manifest.json", "SECRET");
+        let pushed = root.join("pushed");
+        put_directory_link(&root.join("outside"), &pushed);
+
+        let err = format!("{:#}", read_manifest_in(&pushed, &pushed).unwrap_err());
+
+        assert_changed_after_the_walk(&err);
+    }
+
+    #[test]
+    fn a_manifest_in_a_directory_that_is_not_there_is_empty() {
+        let dir = TempDir::new().unwrap();
+        assert!(read_manifest(&dir.path().join("none")).unwrap().is_empty());
+    }
+
+    /// Windows and macOS find these names whatever their case, and reading a
+    /// file where the walk found it must still do so.
+    #[cfg(any(windows, target_os = "macos"))]
+    #[tokio::test]
+    async fn push_reads_files_whose_names_differ_in_case() {
+        let dir = TempDir::new().unwrap();
+        write_file_in(dir.path(), "Index.md", "# Root\n");
+        write_file_in(dir.path(), "sub/Index.md", "# Sub\n");
+        write_file_in(
+            dir.path(),
+            "Manifest.json",
+            r#"{"1": {"title": "A", "path": "gone.md"}}"#,
+        );
+        let mut options = default_options(dir.path());
+        options.space_key = Some("ENG".to_string());
+
+        let plan = plan_push(None, options).await.unwrap();
+
+        assert_eq!(plan.pages.len(), 2);
+        assert!(plan.loaded_manifest.contains_key("1"));
+    }
+
+    #[tokio::test]
+    async fn push_writes_no_manifest_once_the_pushed_directory_is_replaced_by_a_link() {
+        let server = MockServer::start().await;
+        mount_space(&server, "ENG", "100").await;
+        mount_free_titles(&server, "100").await;
+        Mock::given(method("POST"))
+            .and(path("/wiki/api/v2/pages"))
+            .respond_with(SequentialPageCreator {
+                counter: Arc::new(AtomicUsize::new(0)),
+                space_id: "100".to_string(),
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let dir = TempDir::new().unwrap();
+        write_file_in(
+            dir.path(),
+            "pushed/page.md",
+            "---\ntype: confluence\ninstance: https://site.test\ntitle: Page\nspace_key: ENG\n\
+             ---\n\nBody.\n",
+        );
+        fs::create_dir(dir.path().join("outside")).unwrap();
+        let api = test_api(&server);
+        let pushed = dir.path().join("pushed");
+        let plan = plan_push(Some(&api), default_options(&pushed))
+            .await
+            .unwrap();
+        put_directory_link(&dir.path().join("outside"), &pushed);
+
+        let err = apply_push(&api, plan, |_| {}).await.unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("the pushed directory is no longer"),
+            "{err:#}"
+        );
+        assert!(!dir.path().join("outside").join(MANIFEST_FILE).exists());
     }
 
     // ── Which files a page may name as an image ─────────────────────────────

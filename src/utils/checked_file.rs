@@ -1,11 +1,12 @@
 //! Reads the file that was checked, not whatever its path leads to later.
 //!
-//! A command that uploads a file because a document names it resolves the
-//! path ([`std::fs::canonicalize`]), checks where that is, and only then reads
-//! the file. Whatever can write in the directory can, in between, put a link,
-//! a pipe or another file at the path or at one of its parent directories.
-//! `read_resolved` therefore opens the file at exactly the resolved path,
-//! following no link on the way, and reads from that one handle.
+//! A command that sends a file it found in a directory, or that a document
+//! names, resolves the path ([`std::fs::canonicalize`]), checks where that is,
+//! and only then reads the file. Whatever can write in the directory can, in
+//! between, put a link, a pipe or another file at the path or at one of its
+//! parent directories. `read_resolved` and `read_resolved_to_string` therefore
+//! open the file at exactly the resolved path, following no link on the way,
+//! and read from that one handle.
 //!
 //! A hard link, or a file system mounted inside the directory, is not told
 //! apart from any other file there: it is at the path it was checked at.
@@ -65,6 +66,18 @@ pub(crate) fn read_resolved(resolved: &Path, limit: u64) -> io::Result<Option<Ve
     file.take(limit.saturating_add(1))
         .read_to_end(&mut content)?;
     Ok((content.len() as u64 <= limit).then_some(content))
+}
+
+/// The text of the regular file at `resolved`, a path
+/// [`std::fs::canonicalize`] returned, however much it holds.
+///
+/// # Errors
+///
+/// As [`read_resolved`], and when the file is not UTF-8.
+pub(crate) fn read_resolved_to_string(resolved: &Path) -> io::Result<String> {
+    let mut text = String::new();
+    open_resolved(resolved)?.read_to_string(&mut text)?;
+    Ok(text)
 }
 
 /// The error for a path that no longer leads to the file that was checked.
@@ -236,6 +249,17 @@ mod tests {
         let path = inside_and_outside(&root);
         assert_eq!(read_resolved(&path, 5).unwrap().unwrap(), b"image");
         assert!(read_resolved(&path, 4).unwrap().is_none());
+    }
+
+    #[test]
+    fn reads_the_text_of_the_file_at_the_resolved_path() {
+        let (_dir, root) = resolved_tempdir();
+        let path = inside_and_outside(&root);
+        assert_eq!(read_resolved_to_string(&path).unwrap(), "image");
+
+        std::fs::write(&path, [0xff]).unwrap();
+        let error = read_resolved_to_string(&path).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]
