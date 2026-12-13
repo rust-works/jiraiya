@@ -992,6 +992,15 @@ enum CommentTarget<'a> {
 }
 
 impl CommentTarget<'_> {
+    /// What the attachments of the target are on, for messages. A reply or an
+    /// edit does not say, and is taken for a page's.
+    fn content_type(&self) -> ConfluenceContentType {
+        match *self {
+            Self::Footer(content_type, _) | Self::Inline { content_type, .. } => content_type,
+            Self::Reply { .. } | Self::Existing { .. } => ConfluenceContentType::Page,
+        }
+    }
+
     /// Reads the target as the write does: that the content is there and is of
     /// the type named, that the anchor picks one occurrence, or that the
     /// comment can be replied to or edited.
@@ -1060,14 +1069,14 @@ async fn read_comment_with_images(
     }
     let Some(page_id) = page_id else {
         anyhow::bail!(
-            "Embedding images in a comment needs `--page-id`, the page the comment is on: its \
-             attachments are what `attachment:` names and where `--upload-images` uploads. \
+            "Embedding images in a comment needs `--page-id`, the page or blog post the comment \
+             is on: its attachments are what `attachment:` names and where `--upload-images` uploads. \
              Nothing was sent"
         );
     };
     let (client, _instance_url) = create_client()?;
     let api = ConfluenceApi::new(client);
-    let store = ConfluenceAttachmentStore::new(&api, page_id);
+    let store = ConfluenceAttachmentStore::new(&api, page_id).of_type(target.content_type());
     let (api_ref, checked) = (&api, input.clone());
     let embedded = embed_input_images(
         &store,
@@ -4946,6 +4955,83 @@ mod tests {
         let adf = image_upload::sent_adf(&server, "POST /wiki/api/v2/footer-comments").await;
         for expected in [OLD_MEDIA_ID, MEDIA_ID, "contentId-12345"] {
             assert!(adf.contains(expected), "{expected}: {adf}");
+        }
+    }
+
+    /// An inline reply uploads and embeds as a footer reply does.
+    #[tokio::test]
+    async fn an_inline_reply_embeds_a_local_image() {
+        let server = image_upload::confluence().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/inline-comments/555"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "555", "version": {"number": 1}})),
+            )
+            .mount(&server)
+            .await;
+        let (_dir, file) = image_upload::body_file("![s](shot.png)\n");
+        let _env = crate::test_support::atlassian_env::AtlassianEnvGuard::new(
+            &server.uri(),
+            "u@t.com",
+            "tok",
+        );
+        let args = [
+            "comment",
+            "reply",
+            "555",
+            "--kind",
+            "inline",
+            "--page-id",
+            "12345",
+            file.as_str(),
+            "--upload-images",
+        ];
+        CommentCommand::try_parse_from(args)
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+
+        assert_eq!(
+            image_upload::writes(&server).await,
+            [
+                "POST /wiki/rest/api/content/12345/child/attachment",
+                "POST /wiki/api/v2/inline-comments",
+            ]
+        );
+        let adf = image_upload::sent_adf(&server, "POST /wiki/api/v2/inline-comments").await;
+        assert!(adf.contains(image_upload::MEDIA_ID), "{adf}");
+    }
+
+    /// The upload note of a new comment on a blog post names it as one.
+    #[tokio::test]
+    async fn a_blog_post_comments_upload_names_the_blog_post() {
+        for args in [
+            &["add", "777", "--blog"][..],
+            &["add-inline", "777", "--blog", "--anchor-text", "old"],
+        ] {
+            let server = image_upload::confluence().await;
+            image_upload::add_blog_post(&server).await;
+            let (_dir, file) = image_upload::body_file("![s](shot.png)\n");
+            let _env = crate::test_support::atlassian_env::AtlassianEnvGuard::new(
+                &server.uri(),
+                "u@t.com",
+                "tok",
+            );
+            let args = std::iter::once("comment")
+                .chain(args.iter().copied())
+                .chain([file.as_str(), "--upload-images"]);
+            let command = CommentCommand::try_parse_from(args).unwrap();
+            let (result, _, notes) = Box::pin(crate::atlassian::warnings::collect_with_notes(
+                command.execute(),
+            ))
+            .await;
+            result.unwrap();
+            assert_eq!(
+                notes,
+                ["Uploaded 1 image(s) to blog post 777: shot.png (id att1)"]
+            );
         }
     }
 
