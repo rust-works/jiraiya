@@ -813,10 +813,9 @@ failed call with exit code 1 and the error.
 A failed create is not always one that did not happen: when its response is
 lost, or it is answered `500`, `502` or `504`, the error says that the content
 may exist and what to check [before creating it
-again](troubleshooting.md#a-create-whose-response-is-lost). So do the [writes
-that have an effect again if
-repeated](troubleshooting.md#writes-that-have-an-effect-again-if-repeated), such
-as `jira_notify` and the bulk tools.
+again](troubleshooting.md#a-create-whose-response-is-lost). So do some [writes
+that are not creates](troubleshooting.md#writes-that-are-not-creates), such as
+`jira_notify` and the bulk tools.
 
 ### Cancellation
 

@@ -405,7 +405,8 @@ fn new_folder_create(folder: &NewFolder) -> Create {
 
 /// What a version restore that got no answer is checked by. A restore makes a
 /// new version each time it is sent, so one that was carried out is in the
-/// history after the version the restore was planned against.
+/// history after the version the restore was planned against. So is a version
+/// made by another edit, which its author and message tell apart.
 fn unconfirmed_version_restore(restore: &VersionRestore) -> Create {
     let VersionRestore {
         content_type,
@@ -422,7 +423,8 @@ fn unconfirmed_version_restore(restore: &VersionRestore) -> Create {
         format!("Version {version} of {content_type} {id} may have been restored"),
         format!(
             "with `confluence history {id}{blog_flag}` (MCP: `confluence_history`{blog_param}) \
-             for a version after {current_version}: a restore that was carried out made one"
+             for a version after {current_version}, and its author and message: another edit \
+             makes one too"
         ),
     )
 }

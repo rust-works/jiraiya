@@ -3,10 +3,11 @@
 //! show what became of it (rust-works/jiraiya#785), so its failure says so,
 //! and how to check.
 //!
-//! So do the other writes that have an effect again if repeated
-//! (rust-works/jiraiya#786): a notification, a Confluence version restore, a
-//! bulk operation and a version delete that moves issues. They are described
-//! by a [`Create`] too.
+//! So do some writes that are not creates (rust-works/jiraiya#786): a
+//! notification, a Confluence version restore and a bulk operation, which can
+//! have an effect again if repeated, and a version delete that moves issues,
+//! which finds no version the second time. They are described by a [`Create`]
+//! too.
 //!
 //! A create is not sent again to find out: the retry loop (`utils::http`)
 //! sends a `POST` a second time only after an answer that says it was not
@@ -22,8 +23,8 @@ use reqwest::StatusCode;
 
 use crate::atlassian::error::AtlassianError;
 
-/// What to say of one create, or other write that has an effect again if
-/// repeated, when it is not known to have failed.
+/// What to say of one create, or other write, when it is not known to have
+/// failed.
 #[derive(Debug)]
 pub(crate) struct Create {
     /// What may have happened, such as `The comment may have been added to
@@ -1524,7 +1525,7 @@ mod tests {
         );
     }
 
-    // ── other writes with an effect again if repeated ───────────────────
+    // ── writes that are not creates (rust-works/jiraiya#786) ────────────
 
     /// A server with the reads a version restore is planned from, which
     /// answers every `POST` and `DELETE` with `answer`, and hangs up on one
@@ -1655,7 +1656,8 @@ mod tests {
                 outcome: format!("Version 2 of {noun} {id} may have been restored"),
                 check: format!(
                     "with `confluence history {id}{flag}` (MCP: `confluence_history`{param}) \
-                     for a version after 4: a restore that was carried out made one"
+                     for a version after 4, and its author and message: another edit makes one \
+                     too"
                 ),
             });
         }
@@ -1746,8 +1748,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_refused_repeatable_write_is_not_said_to_have_happened() {
-        for status in [400, 401, 403, 404, 409, 501, 503] {
-            let server = writing_server(Some(ResponseTemplate::new(status))).await;
+        for status in [400, 401, 403, 404, 409, 429, 501, 503] {
+            let mut answer = ResponseTemplate::new(status);
+            if status == 429 {
+                // Longer than the longest wait, so it is not sent again.
+                answer = answer.insert_header("Retry-After", "86400");
+            }
+            let server = writing_server(Some(answer)).await;
             for Failed { error, .. } in each_repeatable_write(&server).await {
                 assert!(!is_unconfirmed(&error), "{status}: {error:#}");
             }
