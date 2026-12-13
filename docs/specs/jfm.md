@@ -1304,8 +1304,9 @@ snake_case), cascading selects (a parent value, `{value, child}`,
 `{value, child: {value}}`, or option IDs), the Sprint field (a positive
 numeric sprint ID, or a read sprint list holding an active or future sprint;
 `null` or `[]` clears it) and the Team field (a team's ID or whole name, or the
-mapping a read gives, whose `id` decides over its `name`) can all be set from a
-document, `--set-field` and MCP field maps. On a create or clone, a time tracking entry with only read-only
+mapping a read gives, whose `id` decides over its `name`; in a document of
+another site an ID is skipped with a warning) can all be set from a document,
+`--set-field` and MCP field maps. On a create or clone, a time tracking entry with only read-only
 `timeSpent` is omitted, and a sprint list holding only closed sprints is skipped
 with a warning.
 

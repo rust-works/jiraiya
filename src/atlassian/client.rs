@@ -17203,6 +17203,7 @@ impl AtlassianClient {
         let found = self.find_create_issue_type(project_key, issue_type).await?;
         let meta = self.get_createmeta_of(project_key, &found).await?;
         Ok(CreateScreen {
+            subtask: found.subtask,
             issue_type: found.name,
             meta,
         })

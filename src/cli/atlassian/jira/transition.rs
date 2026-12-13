@@ -118,7 +118,9 @@ pub struct ExecuteCommand {
     /// ID, a version picker a version's name or ID, time tracking
     /// `{originalEstimate: 2h, remainingEstimate: 1h}`, a cascading select a
     /// parent value or `{value: Parent, child: Child}`, a sprint a numeric
-    /// sprint ID, and a team its ID or whole name). Array fields accept
+    /// sprint ID, and a team its ID, or its whole name unless Jira may have
+    /// cut off its list of teams for it, which can miss one created minutes
+    /// ago). Array fields accept
     /// comma-separated values (`Labels=a,b,c`) or a list (`Labels=[a, b]`);
     /// components and versions are named or given by ID.
     /// Names resolve against the transition's screen fields.

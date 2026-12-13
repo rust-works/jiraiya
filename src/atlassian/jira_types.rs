@@ -166,6 +166,8 @@ pub struct EditMetaField {
 pub struct CreateScreen {
     /// The issue type's name, as the site spells it.
     pub issue_type: String,
+    /// Whether that type is a sub-task type.
+    pub subtask: bool,
     /// The screen's fields.
     pub meta: EditMeta,
 }

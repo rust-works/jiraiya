@@ -272,7 +272,9 @@ pub struct JiraCreateParams {
     /// remainingEstimate}` (or snake_case) for time tracking, a parent string
     /// or `{value, child}` (or `{id, child: {id}}`) for cascading selects, and
     /// a positive numeric sprint ID for the Sprint field, and a team's ID or
-    /// whole name for the Team field. `null` or `""` gives
+    /// whole name for the Team field (a name is refused when Jira may have cut
+    /// off its list of teams for it, and a just-created team may not be listed yet; a
+    /// sub-task has its parent's team whatever is given). `null` or `""` gives
     /// a field no value, as in `jira_edit`. Use this for fields
     /// a project requires at create time — without them JIRA rejects the
     /// create with HTTP 400. To change fields after creation use `jira_edit`.
@@ -406,7 +408,9 @@ pub struct JiraEditParams {
     /// remainingEstimate}` (or snake_case), cascading selects a parent value
     /// or `{value, child}` (or `{id, child: {id}}`), and the Sprint field a
     /// positive numeric sprint ID (sent as an integer, cleared with `null`),
-    /// and the Team field a team's ID or whole name (sent as the ID).
+    /// and the Team field a team's ID or whole name (sent as the ID; a name is
+    /// refused when Jira may have cut off its list of teams for it, and a just-created
+    /// team, a second of the same name included, may not be listed yet).
     /// Rich-text fields (e.g. Acceptance Criteria) take JFM
     /// markdown (auto-converted to ADF) or a raw ADF document object
     /// (`{"type": "doc", ...}`) which is validated and forwarded as-is.
@@ -491,7 +495,7 @@ pub struct JiraTransitionParams {
     /// or versions field a list of them, time tracking `{originalEstimate,
     /// remainingEstimate}`, a cascading select a parent value or `{value,
     /// child}`, a sprint a positive numeric sprint ID, and a team its ID or
-    /// whole name). Names resolve
+    /// whole name, refused when Jira may have cut off its list). Names resolve
     /// against the transition's screen fields. `null` or `""` clears a field,
     /// as in `jira_edit`.
     #[serde(default)]
