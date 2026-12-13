@@ -2,10 +2,10 @@
 //! `ENABLE_ECHO_INPUT` bit of its input mode, and an interrupt is the
 //! console's `CTRL_C_EVENT` or `CTRL_BREAK_EVENT`.
 //!
-//! This module holds the crate's only `unsafe` code, the two console-mode
-//! calls (ADR-0011, `docs/adrs/adr-0011.md`). Everything else
-//! here, the handle and the Ctrl-C handler included, goes through safe std
-//! and tokio APIs.
+//! This module holds two of the crate's `unsafe` calls, the console-mode ones
+//! (ADR-0011, `docs/adrs/adr-0011.md`; the other is in
+//! `utils/checked_file.rs`). Everything else here, the handle and the Ctrl-C
+//! handler included, goes through safe std and tokio APIs.
 
 use std::io;
 use std::os::windows::io::{AsHandle, AsRawHandle, OwnedHandle};

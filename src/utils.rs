@@ -1,5 +1,6 @@
 //! Utility functions and helpers.
 
+pub mod checked_file;
 pub(crate) mod download;
 pub mod env;
 pub mod fs;

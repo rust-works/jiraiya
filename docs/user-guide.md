@@ -2705,7 +2705,10 @@ a symbolic link or a path leading out of it is refused), and `jira write` lists
 the files and asks before uploading them unless `--force`. The body is checked
 before anything is uploaded, so a write refused for a reason known by then
 uploads nothing. A successful upload prints a `note:` line, and the question
-before the write says that the uploaded images stay if you answer no:
+before the write says that the uploaded images stay if you answer no. Each
+image is read from the file that was checked, before you are asked, and all the
+new images of the body are held in memory until they are uploaded, so the
+command needs as much memory as they total:
 
 ```bash
 jiraiya jira comment add PROJ-123 notes.md                    # ![Step 1](attachment:shot.png)
@@ -4933,6 +4936,14 @@ Both hand-authored folders and `confluence download` directories work:
   included, before anything is uploaded or written. A link to a file,
   `[spec](spec.pdf)`, uploads nothing and is sent as written. To put another
   kind of file or a larger one on a page, use `confluence attachment upload`.
+- What is uploaded is what was checked. `push` hashes each image as it checks
+  it, and reads it again, one at a time, to upload it, from a file opened where
+  it was checked. An image that has changed, or that a link now stands in the
+  way of, is not uploaded and ends the push there: the pages already written
+  stay, `manifest.json` records them, and running the push again carries on. A
+  hard link inside `DIR` to a file outside it, a file system mounted inside
+  `DIR`, or a directory moved into the place of another, is not told apart from
+  the other files there.
 - `manifest.json` in `DIR` records each page's ID, path (`/`-separated),
   `parent_id`, `space_key`, `version` and attachment SHA-256 digests, preserving
   any `root` entry written by `confluence download`. Re-pushing an unchanged

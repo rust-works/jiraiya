@@ -707,9 +707,11 @@ If `unsafe` is ever required (e.g., FFI), it must be:
 2. Isolated in a dedicated module
 3. Annotated with a `// SAFETY:` comment per Clippy's `undocumented_unsafe_blocks` lint
 
-The one exception so far is the Windows console-mode calls behind the `auth login` secret
-prompt, in `src/cli/atlassian/auth/hidden_input/console.rs`
-([ADR-0011](adrs/adr-0011.md)). `Cargo.toml` turns `undocumented_unsafe_blocks` on.
+The exceptions so far are Windows calls ([ADR-0011](adrs/adr-0011.md)): the console-mode
+calls behind the `auth login` secret prompt, in
+`src/cli/atlassian/auth/hidden_input/console.rs`, and the one asking where an open file is
+before it is uploaded, in `src/utils/checked_file.rs`. `Cargo.toml` turns
+`undocumented_unsafe_blocks` on.
 
 ### Motivation
 
