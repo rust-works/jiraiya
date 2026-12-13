@@ -19,7 +19,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use crate::atlassian::account_id::{is_account_id, not_an_account_id, ACCOUNT_ID_FORMS};
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::{
-    check_value_schema, AdfValidationError, ValidatedAdfDocument,
+    check_value_schema, fill_value_local_ids, AdfValidationError, ValidatedAdfDocument,
 };
 use crate::atlassian::attachment_refs::AttachmentRefs;
 use crate::atlassian::client::AtlassianClient;
@@ -61,7 +61,8 @@ use crate::atlassian::jira_types::TEXTAREA_CUSTOM_TYPE as CUSTOM_TEXTAREA;
 ///   converted to validated ADF. An `attachment:` image in one, or in a
 ///   rich-text scalar, is refused.
 /// - A mapping given to any other field and sent as it is: an ADF document
-///   in it that breaks the schema, or holds an `attachment:` image, is refused.
+///   in it that breaks the schema, or holds an `attachment:` image, is refused,
+///   and a task or decision node without a `localId` is given `""`.
 ///
 /// Field names are looked up in [`EditMeta`]; entries already formatted as
 /// `customfield_<digits>` bypass the lookup. An unknown or ambiguous name
@@ -150,7 +151,7 @@ fn resolve_fields(
             out.insert(id, payload);
             continue;
         }
-        let payload = scalar_to_api_value(value, field, &id).with_context(|| {
+        let mut payload = scalar_to_api_value(value, field, &id).with_context(|| {
             let kind = if id.starts_with("customfield_") {
                 "custom field"
             } else {
@@ -162,8 +163,10 @@ fn resolve_fields(
             )
         })?;
         // A field that is not rich text is sent a mapping as it is, which may
-        // be a document (issue #914). A write over an issue leaves it to the
-        // caller, as for an `attachment:` image.
+        // be a document: it is given the `localId`s Jira requires (issue
+        // #939), and checked (issue #914). A write over an issue leaves the
+        // check to the caller, as for an `attachment:` image.
+        fill_value_local_ids(&mut payload);
         if matches!(unembedded, Unembedded::Refused) {
             check_new_value(&payload)
                 .with_context(|| format!("Field '{}' ({id}) cannot be sent", field.name))?;
@@ -6517,6 +6520,22 @@ content:
             );
             // A write over an issue leaves it to the check against the issue.
             resolve_custom_fields_over(&scalars(&value), &[], &editmeta).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_document_for_a_field_that_is_not_rich_text_is_given_local_ids() {
+        // Issue rust-works/jiraiya#939.
+        let editmeta = meta(&[("customfield_1", "Code", "string", None)]);
+        let value = crate::test_support::task_and_decision_body(false);
+        let scalars =
+            BTreeMap::from([("Code".to_string(), serde_norway::to_value(value).unwrap())]);
+        let filled = crate::test_support::task_and_decision_body(true);
+        for resolved in [
+            resolve_custom_fields(&scalars, &[], &editmeta).unwrap(),
+            resolve_custom_fields_over(&scalars, &[], &editmeta).unwrap(),
+        ] {
+            assert_eq!(resolved["customfield_1"], filled);
         }
     }
 }

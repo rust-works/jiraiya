@@ -11,7 +11,7 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 
-use crate::atlassian::adf_validated::check_value_schema;
+use crate::atlassian::adf_validated::{check_value_schema, fill_value_local_ids};
 use crate::atlassian::attachment_refs::AttachmentRefs;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::delete_target::UNREAD_AFTER_ANSWER;
@@ -673,7 +673,8 @@ impl EditCommand {
         writer: &mut (dyn Write + Send),
     ) -> Result<()> {
         let (keys, edits, actions, removals) = if let Some(text) = edits {
-            let edits = parse_edits(text)?;
+            let mut edits = parse_edits(text)?;
+            fill_value_local_ids(&mut edits);
             check_documents(&edits).context("The edits cannot be sent")?;
             check_value_schema(&edits, &[]).context("The edits cannot be sent")?;
             AttachmentRefs::of_value(&edits)
@@ -1748,6 +1749,59 @@ pub(crate) mod tests {
                  nesting"
             ),
             "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_gives_a_document_in_the_edits_local_ids() {
+        // Issue rust-works/jiraiya#939.
+        let server = MockServer::start().await;
+        crate::test_support::mount_named_keys(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/bulk/issues/fields"))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({"taskId": "77"})),
+            )
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let edits = serde_json::json!({"richTextFields": [{"fieldId": "environment",
+            "richText": {"adfValue": crate::test_support::task_and_decision_body(false)}}]})
+        .to_string();
+        let filled = crate::test_support::task_and_decision_body(true);
+        for dry_run in [true, false] {
+            let cmd = EditCommand {
+                selection: selection(&["P-1"]),
+                edits: Some("-".to_string()),
+                set_fields: vec![],
+                add_fields: vec![],
+                remove_fields: vec![],
+                actions: vec![],
+                write: BulkWriteArgs {
+                    dry_run,
+                    ..forced()
+                },
+            };
+            let (result, out) =
+                run_out(async |r, w| cmd.run_with_io(&client, Some(&edits), FAST, r, w).await)
+                    .await;
+            result.unwrap();
+            if dry_run {
+                assert_eq!(out.matches("\"localId\": \"\"").count(), 4, "{out}");
+            }
+        }
+        let sent: Vec<serde_json::Value> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path() == "/rest/api/3/bulk/issues/fields")
+            .map(|r| r.body_json().unwrap())
+            .collect();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            sent[0]["editedFieldsInput"]["richTextFields"][0]["richText"]["adfValue"],
+            filled
         );
     }
 

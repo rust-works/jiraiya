@@ -13,7 +13,8 @@
 //! issue #714.
 //!
 //! A document inside a Jira field value that is sent as it is does not pass
-//! through that type; `check_value_schema` checks it instead.
+//! through that type; `check_value_schema` checks it instead, and
+//! `fill_value_local_ids` gives it the `localId`s Jira requires.
 //!
 //! See ADR-0005 for the wiring rationale and the per-`(parent, child)` hint
 //! table surfaced through [`AdfValidationError`]'s `Display` impl.
@@ -528,7 +529,9 @@ fn visit_documents(
 
 /// Refuses `value`, which is sent as it is rather than as a
 /// [`ValidatedAdfDocument`], when a document anywhere in it could not be made
-/// into one for breaking the schema (issue #914). The value is not changed.
+/// into one for breaking the schema (issue #914). The value is not changed: a
+/// missing task or decision `localId` is not held against it, so send it
+/// through [`fill_value_local_ids`] (issue #939).
 ///
 /// `held` is what the value is written over, such as what its field holds now;
 /// none for new content. A site can hold documents the schema refuses, so a
@@ -661,6 +664,48 @@ fn fill_missing_local_ids_in(nodes: &mut [AdfNode]) {
         if let Some(content) = &mut node.content {
             fill_missing_local_ids_in(content);
         }
+    }
+}
+
+/// [`fill_missing_local_ids`] for each document anywhere in `value`, a field
+/// value or a request body of Jira's own shape, found as [`for_each_document`]
+/// finds them (issue #939). Nothing else in `value` is changed, so what a
+/// document holds that [`AdfDocument`] does not model is still sent.
+pub(crate) fn fill_value_local_ids(value: &mut Value) {
+    match value {
+        Value::Object(members) if members.get("type").and_then(Value::as_str) == Some("doc") => {
+            fill_json_content(value);
+        }
+        Value::Object(members) => members.values_mut().for_each(fill_value_local_ids),
+        Value::Array(items) => items.iter_mut().for_each(fill_value_local_ids),
+        _ => {}
+    }
+}
+
+/// [`fill_value_local_ids`] over the content of `parent`, a document or a
+/// node, and its descendants.
+fn fill_json_content(parent: &mut Value) {
+    let Some(Value::Array(nodes)) = parent.get_mut("content") else {
+        return;
+    };
+    for node in nodes {
+        let takes_id = node
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| LOCAL_ID_NODES.contains(&kind));
+        if let Some(members) = node.as_object_mut().filter(|_| takes_id) {
+            let attrs = members.entry("attrs").or_insert(Value::Null);
+            if attrs.is_null() {
+                *attrs = Value::Object(serde_json::Map::new());
+            }
+            if let Value::Object(attrs) = attrs {
+                let id = attrs.entry("localId").or_insert(Value::Null);
+                if id.is_null() {
+                    *id = Value::String(String::new());
+                }
+            }
+        }
+        fill_json_content(node);
     }
 }
 
@@ -1510,5 +1555,53 @@ mod tests {
         let held = [doc(&[text(serde_json::json!([link]))])];
         let edited = doc(&[text(serde_json::json!([{"type": "strong"}, link]))]);
         check_value_schema(&edited, &held).unwrap();
+    }
+
+    // ── `localId`s in field values (rust-works/jiraiya#939) ──
+
+    #[test]
+    fn a_value_is_given_the_local_ids_a_body_is() {
+        let document = serde_json::json!({"version": 1, "type": "doc", "content": [
+            {"type": "taskList", "content": [
+                {"type": "taskItem", "attrs": null},
+                {"type": "taskItem", "attrs": {"localId": null, "state": "TODO"}},
+                {"type": "taskItem", "attrs": {"localId": "kept", "state": "DONE"}},
+                {"type": "taskList", "attrs": {}, "content": [
+                    {"type": "taskItem", "attrs": {"state": "TODO"}}
+                ]}
+            ]},
+            {"type": "panel", "content": [
+                {"type": "decisionList", "content": [{"type": "decisionItem"}]}
+            ]},
+            {"type": "paragraph", "content": [{"type": "text", "text": "a"}]}
+        ]});
+        let mut as_a_body: AdfDocument = serde_json::from_value(document.clone()).unwrap();
+        fill_missing_local_ids(&mut as_a_body);
+
+        let mut value = serde_json::json!({"a": [document], "b": document});
+        fill_value_local_ids(&mut value);
+
+        for filled in [&value["a"][0], &value["b"]] {
+            let parsed: AdfDocument = serde_json::from_value(filled.clone()).unwrap();
+            assert_eq!(parsed, as_a_body);
+        }
+    }
+
+    #[test]
+    fn filling_a_value_changes_nothing_else() {
+        // What a parsed document would not keep, attributes that are not an
+        // object, a document without content and nodes outside a document.
+        let mut value = serde_json::json!({
+            "extra": {"type": "taskItem"},
+            "empty": {"type": "doc"},
+            "document": {"version": 1, "type": "doc", "extra": true, "content": [
+                {"type": "taskItem", "attrs": "not an object", "extra": true},
+                {"type": "paragraph", "extra": true},
+                "not a node"
+            ]}
+        });
+        let given = value.clone();
+        fill_value_local_ids(&mut value);
+        assert_eq!(value, given);
     }
 }

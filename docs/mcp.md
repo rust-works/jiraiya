@@ -2190,7 +2190,9 @@ lists one it leaves out under `unchanged_fields`, and answers with an empty
 
 A raw ADF document given as an object in `fields` is checked against the ADF
 schema, whatever the field, and one that breaks it is refused with nothing
-written, naming the field. A valid one is sent unchanged. A site can hold
+written, naming the field. A valid one is sent as given, except that a task or
+decision list or item without a `localId` is given `""`, as in a body, since
+Jira refuses one without; a dry run shows it. A site can hold
 documents the schema refuses, so the one the field holds may be sent back, and
 edited as long as it breaks the schema in no new way.
 

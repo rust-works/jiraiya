@@ -713,7 +713,8 @@ check; `jira write`, which is refused there anyway, checks `--assignee` and
   A value that is a YAML mapping with `type: doc` is sent as a raw ADF document.
   It is checked against the ADF schema first and refused when it breaks it, as
   a document given to any other field or in the file of
-  `jira bulk edit --edits` is.
+  `jira bulk edit --edits` is. In each, a task or decision list or item without a
+  `localId` is sent with `""`, as in a body, since Jira refuses one without.
   `jira write` sets `Description` this way only without a document (no file, or
   `--no-content`): a document's body is the description, so giving both is an
   error.

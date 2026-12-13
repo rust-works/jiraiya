@@ -21,7 +21,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_patch::SectionSelector;
-use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocument};
+use crate::atlassian::adf_validated::{
+    body_to_validated_adf, fill_value_local_ids, ValidatedAdfDocument,
+};
 use crate::atlassian::api::AtlassianApi;
 use crate::atlassian::attachment_refs::AttachmentRefs;
 use crate::atlassian::client::AtlassianClient;
@@ -1659,7 +1661,9 @@ async fn run_jira_write(
         reporter,
         "the same key inside `fields`",
     )?;
-    // An ADF document given as an object in `fields` was passed through.
+    // An ADF document given as an object in `fields` was passed through: it is
+    // given the `localId`s Jira requires, as a body is.
+    merged.values_mut().for_each(fill_value_local_ids);
     check_field_marks(&merged)?;
 
     if adf.is_none() && merged.is_empty() {
@@ -13915,6 +13919,50 @@ mod tests {
         assert_eq!(
             sent_fields(&server).await,
             vec![serde_json::json!({"customfield_2": valid})]
+        );
+    }
+
+    /// Issue rust-works/jiraiya#939: Jira refuses a task or decision node
+    /// without a `localId`, whichever way the field's value is given.
+    #[tokio::test]
+    async fn run_jira_write_and_edit_give_a_document_in_a_field_local_ids() {
+        let server = mount_issue_holding_documents(&serde_json::Value::Null).await;
+        let given = crate::test_support::task_and_decision_body(false);
+        let filled = crate::test_support::task_and_decision_body(true);
+        let edit_fields = serde_json::from_value(serde_json::json!({"Code": given})).unwrap();
+        for dry_run in [true, false] {
+            let mut said = Vec::new();
+            for field in ["customfield_1", "customfield_2", "description"] {
+                let fields = serde_json::json!({ field: given });
+                said.push(write_raw_fields(&server, fields, dry_run).await.unwrap());
+            }
+            let edited = run_jira_edit(
+                &mock_client(&server.uri()),
+                &mock_cache(),
+                "PROJ-1",
+                &edit_fields,
+                dry_run,
+            )
+            .await
+            .unwrap();
+            said.push(edited);
+            if dry_run {
+                for preview in said {
+                    // Four nodes, each shown with the id it is sent with.
+                    assert_eq!(preview.matches("localId: ''").count(), 4, "{preview}");
+                }
+                assert!(crate::test_support::writes_sent(&server).await.is_empty());
+            }
+        }
+        assert_eq!(
+            sent_fields(&server).await,
+            [
+                "customfield_1",
+                "customfield_2",
+                "description",
+                "customfield_1"
+            ]
+            .map(|field| serde_json::json!({ field: filled }))
         );
     }
 
