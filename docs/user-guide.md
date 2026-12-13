@@ -1006,7 +1006,8 @@ the field holds where that differs from the answer. Know this before answering:
   - empty a field that holds something;
   - change a field edited since the form was answered, whether you send the old
     answer again or a new one;
-  - write to a field whose value Jira did not say.
+  - write to a field whose value Jira did not say, as for an Assets question
+    whose field reports none.
 - A first answer to a question replaces what its field holds without asking.
   The preview and the result show what that was.
 - Submitting takes what each linked field holds then as the question's answer.
