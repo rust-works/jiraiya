@@ -13,7 +13,21 @@
 //! string, not ADF, so only plain text is sent to it (see
 //! [`internal_comment_text`]).
 //!
-//! None of this has been tried on a Service Management project.
+//! Checked on a Jira Cloud Service Management project (rust-works/jiraiya#779),
+//! by what Jira's APIs report; what the portal shows a customer was not read.
+//!
+//! - A comment added through the platform API reads back with `jsdPublic:
+//!   true`, also when it has a visibility restriction. One added as above reads
+//!   back with `jsdPublic: false`.
+//! - Editing through the platform API keeps that: a `PUT` of the comment with a
+//!   `body`, with or without `visibility`, left an internal comment internal.
+//!   The same `PUT` with a `properties` list that sets `sd.public.comment` to
+//!   `{"internal": false}` made it public, so jiraiya's comment body never
+//!   carries `properties`. Setting or deleting that property by its own
+//!   endpoint changed nothing.
+//! - The string body is read as wiki markup.
+//! - An issue of a service project that is not a customer request is answered
+//!   `404`, and nothing is added to it.
 
 use std::collections::BTreeSet;
 
@@ -267,9 +281,9 @@ fn internal_post_failed(key: &str, err: anyhow::Error) -> anyhow::Error {
 /// paragraphs separated by a blank line, with their line breaks, bare URLs and
 /// emoji short names.
 ///
-/// Jira may read the string as wiki markup, which is not verified, so the
-/// text may not hold what would then mention someone or open a macro (see
-/// [`wiki_constructs`]). Other wiki markup is sent as written.
+/// Jira reads the string as wiki markup, so the text may not hold what would
+/// then mention someone or open a macro (see [`wiki_constructs`]). Other wiki
+/// markup is sent as written, and Jira formats it.
 ///
 /// # Errors
 ///
@@ -296,7 +310,7 @@ pub(crate) fn internal_comment_text(adf: &AdfDocument) -> Result<String> {
     if !wiki.is_empty() {
         bail!(
             "An internal comment is sent to the Service Management API as a string, which Jira \
-             may read as wiki markup, so it cannot hold {}, and nothing was posted. Write it \
+             reads as wiki markup, so it cannot hold {}, and nothing was posted. Write it \
              without them",
             wiki.join(" or ")
         );
@@ -307,7 +321,7 @@ pub(crate) fn internal_comment_text(adf: &AdfDocument) -> Result<String> {
     Ok(text)
 }
 
-/// What `text` holds that Jira, reading it as wiki markup, would turn into
+/// What `text` holds that Jira, reading it as wiki markup, turns into
 /// something else than the text: a `[~` user mention, or a macro such as
 /// `{code}` or `{color:red}`.
 fn wiki_constructs(text: &str) -> Vec<&'static str> {

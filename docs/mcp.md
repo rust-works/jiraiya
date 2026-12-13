@@ -1709,8 +1709,10 @@ For a note to the team only, call `jira_comment` with `action: "add"` and
 operation with `public: false`, takes plain text only and no `visibility`, and
 **never posts a public comment instead** when that fails. The rules are those of
 `--internal` in the [user
-guide](user-guide.md#comments-on-a-service-management-project). **None of this
-has been tried on a Service Management project.**
+guide](user-guide.md#comments-on-a-service-management-project), which also says
+what Jira formats in that text, and that `jira_comment_edit`,
+`jira_comment_patch` and the property tools do not change whether a comment is
+internal.
 
 ### A comment with a new link (`jira_link_create`)
 

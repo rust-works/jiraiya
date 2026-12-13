@@ -640,6 +640,9 @@ mod tests {
             .iter()
             .all(|scope| !scope.contains("servicedesk")));
         assert!(is_published(SCOPE));
+        // Its sibling, which `--scope` may name with no operation of the table
+        // using it (rust-works/jiraiya#779).
+        assert!(is_published("read:servicedesk-request"));
         let op = find_operation("POST", PATH).unwrap();
         assert_eq!(op.scopes, [SCOPE]);
         let hint = scope_mismatch_hint(

@@ -162,7 +162,7 @@ jira-software	POST	/rest/agile/1.0/sprint/{sprintId}/issue	write:sprint:jira-sof
 jira-software	GET	/rest/software/1.0/board/{boardId}/backlog	read:board-scope:jira-software read:issue-details:jira	spec
 jira-software	GET	/rest/software/1.0/board/{boardId}/issue	read:board-scope:jira-software read:issue-details:jira	spec
 jira-software	GET	/rest/software/1.0/sprint/{sprintId}/issue	read:issue-details:jira read:jql:jira read:sprint:jira-software	spec
-jira-service-management	POST	/rest/servicedeskapi/request/{issueIdOrKey}/comment	write:servicedesk-request	assumed: the classic scope Atlassian's Jira Service Management scope reference gives for adding request comments; the operation's own security entry was not read, and no OAuth login has tried it
+jira-service-management	POST	/rest/servicedeskapi/request/{issueIdOrKey}/comment	write:servicedesk-request	spec
 confluence-v1	GET	/wiki/rest/api/analytics/content/{contentId}/viewers	read:confluence-content.summary	assumed: the classic scope the operation's REST reference page recommends
 confluence-v1	GET	/wiki/rest/api/analytics/content/{contentId}/views	read:confluence-content.summary	assumed: the classic scope the operation's REST reference page recommends
 confluence-v1	POST	/wiki/rest/api/content/archive	write:confluence-content	spec

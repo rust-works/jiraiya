@@ -2806,9 +2806,9 @@ impl JiraiyaServer {
                        public: the request's customers can see it, and adding one warns of that \
                        (it is not added when the issue's project type cannot be read). \
                        `internal: true` adds an internal comment through the Service Management \
-                       API instead, as plain text without `visibility`; it is never posted as an \
-                       ordinary comment when that fails, and has not been tried on a Service \
-                       Management project. `dry_run: true` returns the request without sending \
+                       API instead, as plain text without `visibility`, in which Jira formats any \
+                       wiki markup; it is never posted as an ordinary comment when that fails, \
+                       and an issue that is not a customer request takes none. `dry_run: true` returns the request without sending \
                        it, with the same warning. \
                        Each listed comment has its author's display name (`author`) and \
                        account ID (`author_account_id`). To read one comment or a `section` of it \
