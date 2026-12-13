@@ -167,7 +167,9 @@ only](#revoking-a-login): its access token and refresh token stop working at
 once, also in any copy of them, and other logins of the same account and app
 keep working. The new credentials are saved first, and the command waits at most
 30 seconds for the revocation, with the client ID and secret of the app
-configured for that map. It says on standard error how it went.
+configured for that map. It says on standard error that it is revoking, and then
+how it went. If you interrupt it in between, the new credentials stay saved, but
+the old login may still work: end it as described below.
 
 When the replaced login cannot be revoked, the new credentials are saved all the
 same, and the command says why:

@@ -88,8 +88,9 @@ pub enum Commands {
     /// secret come from `JIRAIYA_OAUTH_CLIENT_ID` and `JIRAIYA_OAUTH_CLIENT_SECRET`
     /// (the secret also as `_FILE`, `_COMMAND` or `_ENV`), and its callback URL
     /// must be `http://localhost:<port>/callback`. The tokens are saved to
-    /// settings.json, in the selected profile's `env` map, and replace an API token
-    /// or a PAT there.
+    /// settings.json, in the selected profile's `env` map, and replace an API token,
+    /// a PAT or an earlier OAuth login there. A replaced OAuth login is then revoked
+    /// at Atlassian, as far as that works.
     Login(atlassian::login::LoginCommand),
     /// Signs out: removes the stored credentials, revoking an OAuth login.
     Logout(atlassian::auth::LogoutCommand),

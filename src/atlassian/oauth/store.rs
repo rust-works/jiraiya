@@ -389,6 +389,32 @@ mod tests {
     }
 
     #[test]
+    fn a_replaced_login_is_read_under_the_lock_that_removes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let write = |refresh: &str| {
+            let text = serde_json::json!({"env": {REFRESH_TOKEN_VAR: refresh}}).to_string();
+            std::fs::write(&path, text).unwrap();
+        };
+        write("first-refresh");
+        // A refresh holds the lock, and saves the rotated token before it lets
+        // go.
+        let held = Settings::lock(&path).unwrap();
+        let before = std::thread::scope(|scope| {
+            let replacing =
+                scope.spawn(|| replace_login(&path, None, &[], &[REFRESH_TOKEN_VAR]).unwrap());
+            // Long enough for a read made without the lock to have happened.
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            write("rotated-refresh");
+            drop(held);
+            replacing.join().unwrap()
+        })
+        .unwrap();
+        let replaced = stored_tokens(&before, None).refresh.unwrap();
+        assert_eq!(replaced.expose_secret(), "rotated-refresh");
+    }
+
+    #[test]
     fn plain_tokens_in_the_file_are_writable() {
         let s = settings(
             r#"{"env": {"ATLASSIAN_OAUTH_ACCESS_TOKEN": "a", "ATLASSIAN_OAUTH_REFRESH_TOKEN": "r"}}"#,
