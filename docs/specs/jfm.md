@@ -3408,6 +3408,14 @@ is sent as
 - Attributes written after the image (`width`, `layout`, …) are kept;
   `type`, `id` and `collection` are replaced.
 - Images in fenced code blocks and inline code are left alone.
+- Every other write (`create`, `patch`, `confluence push`, an interactive
+  `edit`, an ADF body, a raw field value, a template) embeds no `attachment:`
+  reference and refuses one before writing anything, naming it: sent as it is,
+  it would be a broken external image. So is a `jira clone` of an issue whose
+  description or rich-text field holds one. The exception is one the content
+  being written over holds already, left there by an earlier write: it may be
+  written back, as many times as it is held, so that an edit elsewhere in such
+  a page or issue still goes through and the image can be removed or replaced.
 - With `upload_images` (MCP) or `--upload-images` (CLI), an image whose target
   is a local path, `![shot](img/shot.png)`, is uploaded as an attachment and
   embedded the same way. The path is relative to the directory of the body

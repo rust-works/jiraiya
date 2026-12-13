@@ -22,6 +22,7 @@ use serde::Serialize;
 use crate::atlassian::adf::{AdfDocument, AdfNode};
 use crate::atlassian::adf_hints;
 use crate::atlassian::adf_schema::{validate_document, AdfSchemaViolation};
+use crate::atlassian::attachment_refs::{AttachmentRefs, UnembeddedAttachments};
 use crate::atlassian::convert::markdown_to_adf;
 use crate::atlassian::document::markdown_body;
 
@@ -177,8 +178,9 @@ fn resolve_context(
     }
 }
 
-/// One or more nesting violations discovered when validating an
-/// [`AdfDocument`] against the upstream content model.
+/// What keeps an [`AdfDocument`] from being sent: one or more nesting
+/// violations discovered when validating it against the upstream content
+/// model, or `attachment:` references that nothing embedded.
 //
 // `Eq` is intentionally not derived: `AdfSchemaViolation::InvalidAttr`
 // carries an `AttrProblem` whose `OutOfRangeF` variant holds `f64`, which
@@ -193,6 +195,8 @@ pub struct AdfValidationError {
     /// [`Self::enriched`] so [`Display`](std::fmt::Display) can point at the
     /// offending source location. See issue #1087.
     contexts: Vec<ViolationContext>,
+    /// The `attachment:` references the document would add (issue #915).
+    pub unembedded: Option<UnembeddedAttachments>,
 }
 
 impl AdfValidationError {
@@ -204,6 +208,7 @@ impl AdfValidationError {
         Self {
             violations,
             contexts: Vec::new(),
+            unembedded: None,
         }
     }
 
@@ -305,6 +310,12 @@ impl std::fmt::Display for AdfValidationError {
             if let Some(ctx) = self.contexts.get(i) {
                 append_context(&mut out, ctx);
             }
+        }
+        if let Some(unembedded) = &self.unembedded {
+            if !out.is_empty() {
+                out.push_str("\n\n");
+            }
+            out.push_str(&unembedded.to_string());
         }
         f.write_str(&out)
     }
@@ -547,6 +558,9 @@ fn fill_missing_local_ids_in(nodes: &mut [AdfNode]) {
 /// [`crate::atlassian::confluence_api`]. This makes "I forgot to validate"
 /// a compile error rather than a runtime opaque-500 error.
 ///
+/// It also keeps an `attachment:` image that nothing embedded from being sent
+/// as a broken external one (see [`crate::atlassian::attachment_refs`]).
+///
 /// `Deref<Target = AdfDocument>` and a delegated `Serialize` impl let
 /// callers continue to use the validated document anywhere a `&AdfDocument`
 /// or serialized JSON value is needed.
@@ -561,7 +575,8 @@ impl ValidatedAdfDocument {
     /// # Errors
     ///
     /// Returns [`AdfValidationError`] if `doc` contains any disallowed
-    /// nesting per the schema in [`crate::atlassian::adf_schema`].
+    /// nesting per the schema in [`crate::atlassian::adf_schema`], or an
+    /// `attachment:` reference.
     pub fn try_new(doc: AdfDocument) -> Result<Self, AdfValidationError> {
         Self::try_new_with_source(doc, None)
     }
@@ -578,17 +593,38 @@ impl ValidatedAdfDocument {
     /// # Errors
     ///
     /// Returns [`AdfValidationError`] if `doc` contains any disallowed nesting
-    /// per the schema in [`crate::atlassian::adf_schema`].
+    /// per the schema in [`crate::atlassian::adf_schema`], or an `attachment:`
+    /// reference.
     pub fn try_new_with_source(
+        doc: AdfDocument,
+        source: Option<&str>,
+    ) -> Result<Self, AdfValidationError> {
+        Self::try_new_over(doc, source, &AttachmentRefs::default())
+    }
+
+    /// Like [`Self::try_new_with_source`], for a write over content that holds
+    /// the `attachment:` references in `stored`: `doc` may keep them, and is
+    /// refused only for one more than they are.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AdfValidationError`] if `doc` contains any disallowed nesting
+    /// per the schema in [`crate::atlassian::adf_schema`], or a reference that
+    /// `stored` does not.
+    pub fn try_new_over(
         mut doc: AdfDocument,
         source: Option<&str>,
+        stored: &AttachmentRefs,
     ) -> Result<Self, AdfValidationError> {
         fill_missing_local_ids(&mut doc);
         let violations = validate_document(&doc);
-        if violations.is_empty() {
+        let unembedded = AttachmentRefs::of_doc(&doc).check(stored).err();
+        if violations.is_empty() && unembedded.is_none() {
             Ok(Self(doc))
         } else {
-            Err(AdfValidationError::new(violations).enriched(&doc, source))
+            let mut error = AdfValidationError::new(violations).enriched(&doc, source);
+            error.unembedded = unembedded;
+            Err(error)
         }
     }
 
@@ -1188,5 +1224,28 @@ mod tests {
         .unwrap();
         fill_missing_local_ids_in(&mut nodes);
         assert_eq!(nodes[0].attrs, Some(serde_json::json!(["odd"])));
+    }
+
+    #[test]
+    fn try_new_refuses_an_attachment_image_the_content_does_not_hold() {
+        // Issue rust-works/jiraiya#915.
+        let image = markdown_to_adf("![a](attachment:a.png)\n").unwrap();
+        let err = ValidatedAdfDocument::try_new(image.clone()).unwrap_err();
+        assert!(err.violations.is_empty());
+        let message = err.to_string();
+        assert!(
+            message.starts_with("Refused to send `attachment:a.png`"),
+            "{message}"
+        );
+        let stored = AttachmentRefs::of_doc(&image);
+        ValidatedAdfDocument::try_new_over(image, None, &stored).unwrap();
+
+        // Both are reported when the document is invalid too.
+        let both =
+            markdown_to_adf(":::panel{type=info}\n:::expand\n![a](attachment:a.png)\n:::\n:::\n")
+                .unwrap();
+        let message = ValidatedAdfDocument::try_new(both).unwrap_err().to_string();
+        assert!(message.contains("cannot be a child of"), "{message}");
+        assert!(message.contains("`attachment:a.png`"), "{message}");
     }
 }

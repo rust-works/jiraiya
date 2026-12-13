@@ -8,6 +8,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocument};
 use crate::atlassian::api::AtlassianApi;
+use crate::atlassian::attachment_refs::AttachmentRefs;
 use crate::atlassian::comment_body::{check_comment_body, render_comment_body_jfm};
 use crate::atlassian::confluence_api::{ConfluenceApi, OnReplies, BLOG_FLAG_CLI};
 use crate::atlassian::confluence_links::{check_body, LinkWrite};
@@ -1022,6 +1023,23 @@ impl CommentTarget<'_> {
         }
     }
 
+    /// The `attachment:` references the comment being edited holds, which its
+    /// new body `text` may keep. It is read only when `text` is ADF with such
+    /// a reference.
+    async fn stored_refs(&self, text: &str) -> Result<AttachmentRefs> {
+        let Self::Existing {
+            comment_id, kind, ..
+        } = *self
+        else {
+            return Ok(AttachmentRefs::default());
+        };
+        AttachmentRefs::read_stored(&AttachmentRefs::of_json(text), || async {
+            let api = ConfluenceApi::new(create_client()?.0);
+            api.comment_adf(comment_id, kind).await
+        })
+        .await
+    }
+
     /// Reads the content of a new comment as the write does: that it is there
     /// and is of the type named, and that the anchor picks one occurrence. A
     /// comment replied to or edited was read by [`Self::check_images_from`].
@@ -1077,7 +1095,8 @@ async fn read_comment_with_images(
 ) -> Result<(ValidatedAdfDocument, Option<ConfluenceApi>)> {
     let text = read_input(input.file)?;
     if !matches!(input.format, ContentFormat::Jfm) || !has_embeddable_images(&text, upload_images) {
-        return Ok((parse_comment_text(&text, input)?, None));
+        let stored = target.stored_refs(&text).await?;
+        return Ok((parse_comment_over(&text, input, &stored)?, None));
     }
     let Some(page_id) = page_id else {
         anyhow::bail!(
@@ -1116,6 +1135,16 @@ async fn read_comment_with_images(
 /// holding media Confluence cannot find is refused for `input.write`, or
 /// warned of with `input.unlink_media` (see [`check_comment_unknown_media`]).
 fn parse_comment_text(text: &str, input: CommentInput<'_>) -> Result<ValidatedAdfDocument> {
+    parse_comment_over(text, input, &AttachmentRefs::default())
+}
+
+/// [`parse_comment_text`] of the new body of a comment that holds the
+/// `attachment:` references in `stored`, which ADF input may keep.
+fn parse_comment_over(
+    text: &str,
+    input: CommentInput<'_>,
+    stored: &AttachmentRefs,
+) -> Result<ValidatedAdfDocument> {
     let CommentInput {
         file,
         format,
@@ -1129,7 +1158,7 @@ fn parse_comment_text(text: &str, input: CommentInput<'_>) -> Result<ValidatedAd
             refuse_view(text)?;
             let adf: AdfDocument =
                 serde_json::from_str(text).context("Failed to parse ADF JSON input")?;
-            ValidatedAdfDocument::try_new(adf)?
+            ValidatedAdfDocument::try_new_over(adf, None, stored)?
         }
     };
     check_comment_body(&validated, &input_name(file))?;
@@ -5220,5 +5249,65 @@ mod tests {
         result.unwrap();
         let adf = image_upload::sent_adf(&server, "POST /wiki/api/v2/footer-comments").await;
         assert!(adf.contains("contentId-777"), "{adf}");
+    }
+
+    // ── an `attachment:` image nothing embeds (rust-works/jiraiya#915) ──
+
+    #[test]
+    fn a_comment_with_an_attachment_image_is_refused() {
+        let adf = crate::test_support::broken_image_body().to_string();
+        for (format, text) in [
+            (ContentFormat::Jfm, "![a](attachment:a.png)\n"),
+            (ContentFormat::Adf, adf.as_str()),
+        ] {
+            let input = CommentInput {
+                file: None,
+                format,
+                write: CommentWrite::Add(ConfluenceContentType::Page, "12345"),
+                unlink_media: false,
+            };
+            let err = parse_comment_text(text, input).unwrap_err();
+            assert!(format!("{err:#}").contains("`attachment:a.png`"), "{err:#}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_comment_edit_keeps_the_attachment_image_the_comment_holds() {
+        let stored = crate::test_support::broken_image_body();
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/footer-comments/100"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "100", "version": {"number": 1},
+                    "body": {"atlas_doc_format": {"value": stored.to_string()}}
+                })),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/wiki/api/v2/footer-comments/100"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("comment.json");
+        std::fs::write(&file, stored.to_string()).unwrap();
+        let guard = crate::atlassian::auth::test_util::EnvGuard::take();
+        let _home = guard.set_credentials(&server.uri());
+        EditCommand {
+            comment_id: "100".to_string(),
+            file: Some(file.to_str().unwrap().to_string()),
+            format: ContentFormat::Adf,
+            kind: CommentKindArg::Footer,
+            expected_version: None,
+            unlink_media: false,
+            page_id: None,
+            upload_images: false,
+        }
+        .execute()
+        .await
+        .unwrap();
+        assert_eq!(crate::test_support::put_bodies(&server).await.len(), 1);
     }
 }

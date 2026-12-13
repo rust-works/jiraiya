@@ -5,6 +5,7 @@ use clap::Parser;
 
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
+use crate::atlassian::attachment_refs::AttachmentRefs;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::convert::markdown_to_adf;
 use crate::atlassian::custom_fields::{
@@ -244,7 +245,13 @@ impl WriteCommand {
 
         let resolved = self.explicit_fields(&client, &scalars, &mut None).await?;
 
-        let validated_body = body_adf.map(ValidatedAdfDocument::try_new).transpose()?;
+        let validated_body = match body_adf {
+            Some(adf) => {
+                let stored = AttachmentRefs::of_description(&client, &self.key, &adf).await?;
+                Some(ValidatedAdfDocument::try_new_over(adf, None, &stored)?)
+            }
+            None => None,
+        };
         run_write_jira_with_resolved_fields(
             &self.key,
             validated_body.as_ref(),
@@ -319,16 +326,20 @@ impl WriteCommand {
     where
         F: FnOnce() -> Result<AtlassianClient>,
     {
-        let Ok(body) = ValidatedAdfDocument::try_new(adf.clone()) else {
+        // The schema alone: the references are checked against the issue's.
+        let refs = AttachmentRefs::of_doc(adf);
+        let Ok(body) = ValidatedAdfDocument::try_new_over(adf.clone(), None, &refs) else {
             return Ok(None);
         };
         match make_client() {
             Ok(client) => {
                 client.require_jira_cloud("Editing a Jira issue", ServerDcGap::RichText)?;
+                refs.check(&AttachmentRefs::of_description(&client, &self.key, adf).await?)?;
                 Ok(DescriptionEffect::read(&client, &self.key, &body).await)
             }
             Err(err) => {
                 let err = offline_reason(err)?;
+                refs.check(&AttachmentRefs::default())?;
                 safe_eprintln!(
                     "warning: {} was not read, so the description was not compared with its \
                      current one: {err:#}",
@@ -397,9 +408,11 @@ impl WriteCommand {
         let document = JiraDocument::parse(input)?;
         let adf = markdown_to_adf(&document.body)?;
         check_marks(&adf)?;
-        ValidatedAdfDocument::try_new_with_source(adf.clone(), Some(&document.body))?;
+        let refs = AttachmentRefs::of_doc(&adf);
+        ValidatedAdfDocument::try_new_over(adf.clone(), Some(&document.body), &refs)?;
         client.require_jira_cloud("Editing a Jira issue", ServerDcGap::RichText)?;
         let (current, plan) = self.plan_document(client, &document, scalars, &adf).await?;
+        refs.check(&AttachmentRefs::of_stored(current.description_adf.as_ref()))?;
         check_new_parent(client, &current.key, &plan.fields).await
     }
 
@@ -458,6 +471,8 @@ impl WriteCommand {
     {
         let adf = markdown_to_adf(&document.body)?;
         check_marks(&adf)?;
+        // Checked against the description once the issue is read.
+        let refs = AttachmentRefs::of_doc(&adf);
 
         let client = if self.dry_run {
             match make_client() {
@@ -474,6 +489,7 @@ impl WriteCommand {
                         anyhow::bail!(DESCRIPTION_TWICE);
                     }
                     check_parent_input(document.frontmatter.parent.as_deref(), scalars)?;
+                    refs.check(&AttachmentRefs::default())?;
                     safe_eprintln!(
                         "warning: the current issue was not read ({err:#}); showing the \
                          document's values rather than the changes"
@@ -492,11 +508,13 @@ impl WriteCommand {
             }
         } else {
             // Validate before the first request is made.
-            ValidatedAdfDocument::try_new_with_source(adf.clone(), Some(&document.body))?;
+            ValidatedAdfDocument::try_new_over(adf.clone(), Some(&document.body), &refs)?;
             make_client()?
         };
 
         let (current, plan) = self.plan_document(&client, document, scalars, &adf).await?;
+        let stored = AttachmentRefs::of_stored(current.description_adf.as_ref());
+        refs.check(&stored)?;
 
         if self.dry_run {
             check_new_parent(&client, &current.key, &plan.fields).await?;
@@ -508,7 +526,7 @@ impl WriteCommand {
             return Ok(());
         }
 
-        let validated = ValidatedAdfDocument::try_new_with_source(adf, Some(&document.body))?;
+        let validated = ValidatedAdfDocument::try_new_over(adf, Some(&document.body), &stored)?;
         let description = plan.description.sends().then_some(&validated);
         let prompt = apply_prompt(uploaded, &self.key);
         run_write_jira_document_asking(&self.key, description, &plan, self.force, &client, || {
@@ -2987,6 +3005,42 @@ mod tests {
         assert_eq!(
             written.notes,
             ["Uploaded 1 image(s) to PROJ-1: shot.png (id 300)"]
+        );
+    }
+
+    // ── an `attachment:` image nothing embeds (rust-works/jiraiya#915) ──
+
+    #[tokio::test]
+    async fn a_raw_body_adding_an_attachment_image_is_not_sent() {
+        let broken = crate::test_support::broken_image_body().to_string();
+        for dry_run in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let server = mount_description(stored_body()).await;
+            let mut c = raw_write(&dir, &broken);
+            c.dry_run = dry_run;
+            let err = c
+                .execute_with_client(mock_client(&server.uri()))
+                .await
+                .unwrap_err();
+            assert!(format!("{err:#}").contains("`attachment:a.png`"), "{err:#}");
+            assert!(traffic(&server).await.1.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_raw_body_keeps_the_attachment_image_the_issue_holds() {
+        let stored = crate::test_support::broken_image_body();
+        let mut written = stored.clone();
+        written["content"][2]["content"][0]["text"] = serde_json::json!("Changed.");
+        let dir = tempfile::tempdir().unwrap();
+        let server = mount_description(stored).await;
+        raw_write(&dir, &written.to_string())
+            .execute_with_client(mock_client(&server.uri()))
+            .await
+            .unwrap();
+        assert_eq!(
+            traffic(&server).await.1,
+            [serde_json::json!({"description": written})]
         );
     }
 }

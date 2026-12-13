@@ -607,6 +607,17 @@ pub(crate) async fn mount_kept_version(
         .await;
 }
 
+/// A body as one was stored before an `attachment:` image was refused: the
+/// external image `attachment:a.png` (issue rust-works/jiraiya#915), then the
+/// sections of [`sectioned_body`].
+pub(crate) fn broken_image_body() -> serde_json::Value {
+    let image = crate::atlassian::convert::markdown_to_adf("![a](attachment:a.png)\n").unwrap();
+    let mut body = sectioned_body();
+    let image = serde_json::to_value(&image.content[0]).unwrap();
+    body["content"].as_array_mut().unwrap().insert(0, image);
+    body
+}
+
 /// A body holding one paragraph of `text`.
 pub(crate) fn paragraph_body(text: &str) -> serde_json::Value {
     serde_json::json!({"version": 1, "type": "doc", "content": [

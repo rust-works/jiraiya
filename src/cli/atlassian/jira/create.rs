@@ -2520,4 +2520,35 @@ mod tests {
             );
         }
     }
+
+    // ── an `attachment:` image nothing embeds (rust-works/jiraiya#915) ──
+
+    #[tokio::test]
+    async fn a_create_with_an_attachment_image_makes_no_client() {
+        let adf = crate::test_support::broken_image_body().to_string();
+        let dir = tempfile::tempdir().unwrap();
+        for dry_run in [false, true] {
+            for (format, input) in [
+                (ContentFormat::Jfm, "![a](attachment:a.png)\n"),
+                (ContentFormat::Adf, adf.as_str()),
+            ] {
+                let file = dir.path().join("issue");
+                fs::write(&file, input).unwrap();
+                let cmd = CreateCommand {
+                    file: Some(file.to_str().unwrap().to_string()),
+                    format,
+                    project: Some("PROJ".to_string()),
+                    r#type: None,
+                    summary: Some("S".to_string()),
+                    set_fields: vec![],
+                    dry_run,
+                };
+                let err = cmd
+                    .dispatch(|| anyhow::bail!("no client is made"))
+                    .await
+                    .unwrap_err();
+                assert!(format!("{err:#}").contains("`attachment:a.png`"), "{err:#}");
+            }
+        }
+    }
 }

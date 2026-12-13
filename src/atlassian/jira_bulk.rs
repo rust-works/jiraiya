@@ -32,7 +32,7 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::atlassian::adf_validated::body_to_validated_adf;
+use crate::atlassian::adf_validated::{body_to_validated_adf, AdfValidationError};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::delete_target::{added_subtasks, listed_changes};
 use crate::atlassian::interrupt::{self, Cancelled, NOTHING_SUBMITTED};
@@ -1703,25 +1703,36 @@ fn in_brackets(items: &[String]) -> String {
     }
 }
 
-/// Refuses a batch with a description holding a mark Jira refuses, naming the
-/// issue, so that a dry run says so and a run creates nothing.
+/// Refuses a batch with a description holding a mark Jira refuses, or an
+/// `attachment:` image, which no new issue has a file for, naming the issue,
+/// so that a dry run says so and a run creates nothing.
 pub fn check_bulk_descriptions(issues: &[BulkIssueSpec]) -> Result<()> {
     for (index, spec) in issues.iter().enumerate() {
         let Some(markdown) = spec.description.as_deref() else {
             continue;
         };
-        // [`run_bulk_create`] reports what converting a description loses, and
-        // why one cannot be converted.
-        let Ok(adf) = warnings::discard(|| body_to_validated_adf(markdown)) else {
-            continue;
-        };
-        check_marks(&adf).with_context(|| {
+        let refused = || {
             format!(
                 "Issue {} of the batch ({:?}) cannot be created",
                 index + 1,
                 spec.summary
             )
-        })?;
+        };
+        // [`run_bulk_create`] reports what converting a description loses, and
+        // why one cannot be converted.
+        let adf = match warnings::discard(|| body_to_validated_adf(markdown)) {
+            Ok(adf) => adf,
+            Err(err) => {
+                let unembedded = err
+                    .downcast_ref::<AdfValidationError>()
+                    .is_some_and(|invalid| invalid.unembedded.is_some());
+                if unembedded {
+                    return Err(err.context(refused()));
+                }
+                continue;
+            }
+        };
+        check_marks(&adf).with_context(refused)?;
     }
     Ok(())
 }
@@ -3549,5 +3560,18 @@ mod tests {
         issues[1].description = Some("***\n{breakout=wide}\n".to_string());
         let err = format!("{:#}", check_bulk_descriptions(&issues).unwrap_err());
         assert!(err.contains("Issue 2 of the batch"), "{err}");
+    }
+
+    #[test]
+    fn a_batch_with_an_attachment_image_is_refused() {
+        // Issue rust-works/jiraiya#915.
+        let issues: Vec<BulkIssueSpec> = serde_json::from_value(serde_json::json!([
+            {"project": "P", "summary": "A", "description": "Text"},
+            {"project": "P", "summary": "B", "description": "![a](attachment:a.png)"}
+        ]))
+        .unwrap();
+        let err = format!("{:#}", check_bulk_descriptions(&issues).unwrap_err());
+        assert!(err.contains("Issue 2 of the batch (\"B\")"), "{err}");
+        assert!(err.contains("`attachment:a.png`"), "{err}");
     }
 }

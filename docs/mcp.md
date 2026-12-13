@@ -1315,6 +1315,9 @@ a Confluence upload fails part way, the error names the files already uploaded.
 `confluence_comment_reply` and `confluence_comment_edit` refuse a `page_id`
 that is not the page or blog post the comment is on before they look anything
 up there or upload to it.
+Every other write, `content_format: adf` and a raw `fields` or `edits` value
+among them, refuses an `attachment:` image the content does not already hold,
+with nothing written.
 See "Embedding attachments by name" in the JFM specification.
 
 Attachment uploads (`jira_attachment_upload`, `confluence_attachment_upload`,

@@ -6662,6 +6662,35 @@ impl ConfluenceApi {
         .await
     }
 
+    /// The body of comment `comment_id` of `kind`, as ADF; `None` when it has
+    /// none.
+    ///
+    /// `GET /wiki/api/v2/{segment}/{id}?body-format=atlas_doc_format`.
+    pub(crate) async fn comment_adf(
+        &self,
+        comment_id: &str,
+        kind: CommentKind,
+    ) -> Result<Option<serde_json::Value>> {
+        let url = format!(
+            "{}?body-format=atlas_doc_format",
+            self.comment_url(comment_id, kind)?
+        );
+        let response = self
+            .client
+            .get_json(&url)
+            .await
+            .context("Failed to fetch Confluence comment")?;
+        let comment: serde_json::Value = AtlassianClient::parse_json(
+            AtlassianClient::ensure_success(response).await?,
+            "Failed to parse Confluence comment detail",
+        )
+        .await?;
+        comment["body"]["atlas_doc_format"]["value"]
+            .as_str()
+            .map(|adf| serde_json::from_str(adf).context("Failed to parse the comment's ADF body"))
+            .transpose()
+    }
+
     /// Reads a single comment's current `version.number`, and the comment.
     ///
     /// `GET /wiki/api/v2/{segment}/{id}`. Used by
