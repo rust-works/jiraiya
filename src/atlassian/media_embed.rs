@@ -1209,8 +1209,8 @@ fn check_relative_image_path(raw: &str, base_name: &str, root_name: &str) -> Res
 }
 
 /// Decodes the `%XX` escapes of `input`. `None` when it holds no `%`, has one
-/// followed by two characters that are not hex digits, or does not decode to
-/// UTF-8.
+/// followed by two characters that are not both hex digits, or does not decode
+/// to UTF-8.
 pub(crate) fn percent_decode(input: &str) -> Option<String> {
     if !input.contains('%') {
         return None;
@@ -1232,13 +1232,16 @@ pub(crate) fn percent_decode(input: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// The path an image target means: the one written, unless only its
-/// percent-decoded form names a file. Editors often write a space as `%20`.
+/// The path an image target means. Editors often write a space as `%20`.
 ///
-/// `names_a_file` looks a path up. It is never given a rooted path, since on
-/// Windows looking a share up reaches another machine, nor a name without an
-/// image extension. A path that decodes to a rooted one is returned decoded,
-/// for the caller to refuse.
+/// It is `written` when that is not rooted, has an image extension and names
+/// something. Otherwise it is what `written` percent-decodes to, once, when
+/// that is rooted (for the caller to refuse), or has an image extension and
+/// names something. Otherwise it is `written`.
+///
+/// `names_a_file` says whether something is at a path. It is never given a
+/// rooted path, since on Windows looking a share up reaches another machine,
+/// nor a name without an image extension.
 fn image_path_meant(written: &str, mut names_a_file: impl FnMut(&str) -> bool) -> Cow<'_, str> {
     let Some(decoded) = percent_decode(written) else {
         return Cow::Borrowed(written);
@@ -1255,8 +1258,8 @@ fn image_path_meant(written: &str, mut names_a_file: impl FnMut(&str) -> bool) -
 
 /// The file the image path `written` names, if it may be uploaded.
 ///
-/// A percent-encoded path is decoded first, unless the path as written names a
-/// file, so every rule below applies to what the path decodes to.
+/// A percent-encoded path is first read as [`image_path_meant`] says, and every
+/// rule below applies to the path so read.
 ///
 /// The path comes from a document, which may be text someone else wrote (an
 /// issue read back, a pasted template, a downloaded page), so only an image
@@ -2291,6 +2294,40 @@ mod tests {
             let uploads = would_upload(dir.path(), "![s](my%20shot.png)\n").await;
             assert!(uploads.contains("my%20shot.png"), "{uploads}");
         }
+    }
+
+    /// `photo%2Epng` has no image extension as written, so it is decoded even
+    /// beside a file of that very name. With nothing to decode to, the refusal
+    /// names it as written.
+    #[tokio::test]
+    async fn embed_images_decodes_a_name_that_only_decoded_has_an_image_extension() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("photo%2Epng"), b"literal").unwrap();
+        std::fs::write(dir.path().join("photo.png"), b"png").unwrap();
+        let uploads = would_upload(dir.path(), "![s](photo%2Epng)\n").await;
+        assert!(uploads.contains("photo.png"), "{uploads}");
+        assert!(!uploads.contains("photo%2Epng"), "{uploads}");
+
+        std::fs::remove_file(dir.path().join("photo.png")).unwrap();
+        let err = refused_upload(dir.path(), "![s](photo%2Epng)\n").await;
+        assert!(
+            err.contains("Refusing to upload `photo%2Epng`")
+                && err.contains("must have one of the extensions"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn embed_images_decodes_a_path_only_once() {
+        let dir = tempfile::tempdir().unwrap();
+        // What a second decoding would find.
+        std::fs::write(dir.path().join("my shot.png"), b"png").unwrap();
+        let err = refused_upload(dir.path(), "![s](my%2520shot.png)\n").await;
+        assert!(err.contains("my%2520shot.png: it does not exist"), "{err}");
+
+        std::fs::write(dir.path().join("my%20shot.png"), b"png").unwrap();
+        let uploads = would_upload(dir.path(), "![s](my%2520shot.png)\n").await;
+        assert!(uploads.contains("my%20shot.png"), "{uploads}");
     }
 
     #[tokio::test]
