@@ -223,7 +223,8 @@ value. Store the new value in your store (or remove the `_COMMAND` line, or
 unset the exported variable) and run the command again. A `NAME_FILE` or
 `NAME_ENV` in the map it writes to is replaced by the new value.
 `auth logout` removes the `NAME`, `NAME_FILE`, `NAME_COMMAND` and `NAME_ENV`
-entries.
+entries of the API token, the PAT and an OAuth login's two tokens. It leaves the
+OAuth app's client secret.
 
 ## Not covered
 

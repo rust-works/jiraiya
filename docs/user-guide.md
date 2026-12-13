@@ -489,12 +489,12 @@ jiraiya auth logout
   it is refreshed automatically, never a token.
 - **`logout`** removes `ATLASSIAN_INSTANCE_URL`, `ATLASSIAN_EMAIL`,
   `ATLASSIAN_API_TOKEN` and `ATLASSIAN_PAT`, with the `_FILE`, `_COMMAND` and
-  `_ENV` companions of the two secrets, from the active profile's `env` map (the base
-  map when no profile is active). Other settings and other profiles are left
+  `_ENV` companions of those two secrets, from the active profile's `env` map (the
+  base map when no profile is active). Other settings and other profiles are left
   alone. Variables exported in your shell stay set. An API token or a PAT is
   not revoked at Atlassian. An OAuth login is: its refresh token is revoked
   first (as far as Atlassian allows, see [oauth.md](oauth.md#what-is-not-verified)),
-  and its tokens are removed with the rest; the app's client ID and secret stay,
+  and its tokens are removed with the rest, their companions too; the app's client ID and secret stay,
   as they are your own configuration. When the revocation cannot be done, logout
   says so and where to remove the app's access. The same command is
   `jiraiya logout`.

@@ -271,9 +271,9 @@ the OAuth login it replaces: both say so, and
 [how to end it](oauth.md#replacing-a-login).
 
 `auth logout` (also `jiraiya logout`) removes `ATLASSIAN_INSTANCE_URL`,
-`ATLASSIAN_EMAIL`, `ATLASSIAN_API_TOKEN` and `ATLASSIAN_PAT`, with the `_FILE`,
-`_COMMAND` and `_ENV` forms of the two secrets, and an OAuth login's tokens,
-site and scopes, from the active profile's map (or the base map). The OAuth app's
+`ATLASSIAN_EMAIL`, `ATLASSIAN_API_TOKEN` and `ATLASSIAN_PAT`, and an OAuth
+login's tokens, site and scopes, with the `_FILE`, `_COMMAND` and `_ENV` forms
+of the secrets among them, from the active profile's map (or the base map). The OAuth app's
 client ID and secret are yours: `logout` leaves them, and `login` does not write
 them. Other settings and maps are kept and exported variables stay set. An
 API token or a PAT is not revoked at Atlassian; an OAuth login is, as far as
@@ -383,7 +383,8 @@ jiraiya --profile self-hosted auth status
 
 ### `_FILE`, `_COMMAND` and `_ENV` companions
 
-`ATLASSIAN_API_TOKEN` and `ATLASSIAN_PAT` also accept a `<NAME>_FILE`
+Every secret jiraiya reads (`ATLASSIAN_API_TOKEN`, `ATLASSIAN_PAT`, an OAuth
+login's two tokens and `JIRAIYA_OAUTH_CLIENT_SECRET`) accepts a `<NAME>_FILE`
 companion (an absolute path to a file holding the secret), a
 `<NAME>_COMMAND` companion (a command whose output is the secret, such as
 `op read …`) and a `<NAME>_ENV` companion (the name of another environment
