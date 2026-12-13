@@ -1,0 +1,649 @@
+//! CLI commands that manage JIRA projects: creating, updating, deleting and
+//! restoring one.
+
+use std::io::{self, BufRead, Write};
+
+use anyhow::{bail, Result};
+use clap::{Parser, ValueEnum};
+
+use crate::atlassian::client::AtlassianClient;
+use crate::atlassian::delete_target::capitalised;
+use crate::atlassian::jira_project::{
+    JiraNewProject, JiraProjectAssigneeType, JiraProjectEdit, JiraProjectType,
+};
+use crate::cli::atlassian::helpers::create_client;
+use crate::cli::atlassian::pasted_url;
+use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
+use crate::utils::terminal::{self, safe_writeln};
+
+/// The kind of project to create.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+pub enum CliProjectType {
+    /// A business project.
+    Business,
+    /// A software project.
+    Software,
+    /// A Jira Service Management project.
+    #[value(alias = "service_desk")]
+    ServiceDesk,
+    /// A Jira Customer Service Management project.
+    #[value(alias = "customer_service")]
+    CustomerService,
+}
+
+impl From<CliProjectType> for JiraProjectType {
+    fn from(value: CliProjectType) -> Self {
+        match value {
+            CliProjectType::Business => Self::Business,
+            CliProjectType::Software => Self::Software,
+            CliProjectType::ServiceDesk => Self::ServiceDesk,
+            CliProjectType::CustomerService => Self::CustomerService,
+        }
+    }
+}
+
+/// Whom a project's new issues are assigned to by default.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+pub enum CliProjectAssigneeType {
+    /// The project's lead.
+    #[value(alias = "PROJECT_LEAD")]
+    ProjectLead,
+    /// Nobody.
+    #[value(alias = "UNASSIGNED")]
+    Unassigned,
+}
+
+impl From<CliProjectAssigneeType> for JiraProjectAssigneeType {
+    fn from(value: CliProjectAssigneeType) -> Self {
+        match value {
+            CliProjectAssigneeType::ProjectLead => Self::ProjectLead,
+            CliProjectAssigneeType::Unassigned => Self::Unassigned,
+        }
+    }
+}
+
+/// Creates a JIRA project.
+#[derive(Parser)]
+pub struct CreateCommand {
+    /// Key of the new project: an uppercase letter followed by uppercase
+    /// letters or digits, 10 characters at most.
+    #[arg(long)]
+    pub key: String,
+
+    /// Name of the new project.
+    #[arg(long)]
+    pub name: String,
+
+    /// Project type. May be left out when --template is given.
+    #[arg(
+        long = "type",
+        value_enum,
+        ignore_case = true,
+        required_unless_present = "template"
+    )]
+    pub project_type: Option<CliProjectType>,
+
+    /// Template key, such as
+    /// `com.pyxis.greenhopper.jira:gh-simplified-agility-scrum`. Without one,
+    /// Jira picks the default of the type.
+    #[arg(long, value_name = "TEMPLATE_KEY")]
+    pub template: Option<String>,
+
+    /// Project lead: an account ID or `me` (default: me).
+    #[arg(long, value_name = "USER")]
+    pub lead: Option<String>,
+
+    /// Project description.
+    #[arg(long)]
+    pub description: Option<String>,
+
+    /// Link to information about the project.
+    #[arg(long)]
+    pub url: Option<String>,
+
+    /// Whom new issues are assigned by default.
+    #[arg(long, value_enum, ignore_case = true)]
+    pub assignee_type: Option<CliProjectAssigneeType>,
+
+    /// Checks the key and name, and prints the request without sending it.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+impl CreateCommand {
+    /// Creates the project.
+    pub async fn execute(self) -> Result<()> {
+        let (client, _instance_url) = create_client()?;
+        self.run(&client, &mut io::stdout()).await
+    }
+
+    /// Creates the project, or with `--dry-run` shows how.
+    async fn run(&self, client: &AtlassianClient, out: &mut (dyn Write + Send)) -> Result<()> {
+        let new = JiraNewProject {
+            key: &self.key,
+            name: &self.name,
+            project_type: self.project_type.map(Into::into),
+            template: self.template.as_deref(),
+            lead: self.lead.as_deref(),
+            description: self.description.as_deref(),
+            url: self.url.as_deref(),
+            assignee_type: self.assignee_type.map(Into::into),
+        };
+        let plan = client.plan_project_create(&new).await?;
+        if self.dry_run {
+            client.check_project_create(&plan).await?;
+            safe_writeln!(
+                out,
+                "Would create project {} ({}).\n\nPOST {}\n{}\n\nNot checked: that you may \
+                 create projects, and that the site has this type and template.",
+                terminal::line(&plan.key),
+                terminal::line(&plan.name),
+                plan.path,
+                terminal::json(&serde_json::to_string_pretty(&plan.body)?),
+            )?;
+            return Ok(());
+        }
+        let created = client.send_project_create(&plan).await?;
+        safe_writeln!(
+            out,
+            "Created project {} (id: {}).",
+            terminal::line(&created.key),
+            terminal::line(&created.id)
+        )?;
+        Ok(())
+    }
+}
+
+/// Updates a JIRA project.
+#[derive(Parser)]
+pub struct UpdateCommand {
+    /// Project key (e.g., "PROJ") or ID.
+    /// Also takes the project's URL.
+    #[arg(value_parser = pasted_url::project_key)]
+    pub project: String,
+
+    /// New project name.
+    #[arg(long)]
+    pub name: Option<String>,
+
+    /// New description; "" clears it.
+    #[arg(long)]
+    pub description: Option<String>,
+
+    /// New link to information about the project; "" clears it.
+    #[arg(long)]
+    pub url: Option<String>,
+
+    /// New project lead: an account ID or `me`.
+    #[arg(long, value_name = "USER")]
+    pub lead: Option<String>,
+
+    /// Whom new issues are assigned by default.
+    #[arg(long, value_enum, ignore_case = true)]
+    pub assignee_type: Option<CliProjectAssigneeType>,
+
+    /// Reads the project and prints the request without sending it.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+impl UpdateCommand {
+    /// Updates the project.
+    pub async fn execute(self) -> Result<()> {
+        // Refused before credentials are asked for.
+        if self.edit() == JiraProjectEdit::default() {
+            bail!(
+                "Nothing to update: pass --name, --description, --url, --lead and/or \
+                 --assignee-type."
+            );
+        }
+        let (client, _instance_url) = create_client()?;
+        self.run(&client, &mut io::stdout()).await
+    }
+
+    /// The changes the flags ask for.
+    fn edit(&self) -> JiraProjectEdit<'_> {
+        JiraProjectEdit {
+            name: self.name.as_deref(),
+            description: self.description.as_deref(),
+            url: self.url.as_deref(),
+            lead: self.lead.as_deref(),
+            assignee_type: self.assignee_type.map(Into::into),
+        }
+    }
+
+    /// Updates the project, or with `--dry-run` shows how.
+    async fn run(&self, client: &AtlassianClient, out: &mut (dyn Write + Send)) -> Result<()> {
+        let plan = client
+            .plan_project_update(&self.project, &self.edit())
+            .await?;
+        let key = terminal::line(&plan.key);
+        if self.dry_run {
+            safe_writeln!(
+                out,
+                "Would update project {key} ({}).\n\nPUT {}\n{}",
+                terminal::line(&plan.name),
+                plan.path,
+                terminal::json(&serde_json::to_string_pretty(&plan.body)?),
+            )?;
+            return Ok(());
+        }
+        client.send_project_update(&plan).await?;
+        safe_writeln!(out, "Updated project {key}.")?;
+        Ok(())
+    }
+}
+
+/// Deletes a JIRA project.
+#[derive(Parser)]
+pub struct DeleteCommand {
+    /// Project key (e.g., "PROJ") or ID.
+    /// Also takes the project's URL.
+    #[arg(value_parser = pasted_url::project_key)]
+    pub project: String,
+
+    /// Deletes the project for good instead of moving it to the trash, also
+    /// one already there. This cannot be undone.
+    #[arg(long)]
+    pub permanent: bool,
+
+    /// Skips the confirmation prompt.
+    #[arg(long)]
+    pub force: bool,
+
+    /// Reads the project and prints what would be deleted without deleting it.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+impl DeleteCommand {
+    /// Deletes the project.
+    pub async fn execute(self) -> Result<()> {
+        let (client, _instance_url) = create_client()?;
+        let mut reader = io::BufReader::new(io::stdin());
+        let mut writer = io::stdout();
+        self.run_with_io(&client, &mut reader, &mut writer).await
+    }
+
+    /// Reads the project, asks, reads it again and deletes it.
+    async fn run_with_io(
+        &self,
+        client: &AtlassianClient,
+        reader: &mut (dyn BufRead + Send),
+        writer: &mut (dyn Write + Send),
+    ) -> Result<()> {
+        let mut plan = client
+            .plan_project_delete(&self.project, self.permanent)
+            .await?;
+        let action = plan.action();
+        let consequences = plan.consequences();
+        let prompt = format!("{}? {consequences} [y/N] ", capitalised(&action));
+        let dry_run_message = format!("Would {action}. {consequences}\n\nDELETE {}", plan.path);
+        let outcome = guard_destructive_with_io(
+            &GuardOptions {
+                prompt: &prompt,
+                dry_run_message: &dry_run_message,
+                force: self.force,
+                dry_run: self.dry_run,
+            },
+            reader,
+            writer,
+        )?;
+        if outcome != GuardOutcome::Proceed {
+            return Ok(());
+        }
+        if !self.force {
+            // Nothing is deleted if it changed while the question waited
+            // (rust-works/jiraiya#728).
+            let again = client
+                .plan_project_delete(&plan.project.id, self.permanent)
+                .await;
+            match again {
+                Ok(again) => {
+                    plan.recheck(Ok(again.clone()))?;
+                    plan = again;
+                }
+                Err(err) => plan.recheck(Err(err))?,
+            }
+        }
+        client.send_project_delete(&plan).await?;
+        safe_writeln!(writer, "{}", plan.done())?;
+        Ok(())
+    }
+}
+
+/// Restores a JIRA project from the trash.
+#[derive(Parser)]
+pub struct RestoreCommand {
+    /// Project key (e.g., "PROJ") or ID.
+    /// Also takes the project's URL.
+    #[arg(value_parser = pasted_url::project_key)]
+    pub project: String,
+
+    /// Reads the project and prints what would be restored without doing it.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+impl RestoreCommand {
+    /// Restores the project.
+    pub async fn execute(self) -> Result<()> {
+        let (client, _instance_url) = create_client()?;
+        self.run(&client, &mut io::stdout()).await
+    }
+
+    /// Restores the project, or with `--dry-run` shows how.
+    async fn run(&self, client: &AtlassianClient, out: &mut (dyn Write + Send)) -> Result<()> {
+        let plan = client.plan_project_restore(&self.project).await?;
+        let named = plan.project.named();
+        if self.dry_run {
+            safe_writeln!(
+                out,
+                "Would restore {named} from the trash.\n\nPOST {}",
+                plan.path
+            )?;
+            return Ok(());
+        }
+        client.send_project_restore(&plan).await?;
+        safe_writeln!(out, "Restored {named} from the trash.")?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use std::io::Cursor;
+
+    use serde_json::{json, Value};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::*;
+    use crate::test_support::atlassian_env::AtlassianEnvGuard;
+    use crate::test_support::writes_sent;
+
+    const ME: &str = "123456:00000000-0000-0000-0000-00000000000a";
+
+    fn client(server: &MockServer) -> AtlassianClient {
+        AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap()
+    }
+
+    fn parse<C: Parser>(args: &[&str]) -> C {
+        C::try_parse_from(std::iter::once("cmd").chain(args.iter().copied())).unwrap()
+    }
+
+    async fn mount(server: &MockServer, verb: &str, at: &str, status: u16, body: Value) {
+        Mock::given(method(verb))
+            .and(path(at))
+            .respond_with(ResponseTemplate::new(status).set_body_json(body))
+            .mount(server)
+            .await;
+    }
+
+    /// A server with project 10005 (NEW), live or in the trash.
+    async fn server_with_project(trashed: bool) -> MockServer {
+        let server = MockServer::start().await;
+        mount(
+            &server,
+            "GET",
+            "/rest/api/3/project/search",
+            200,
+            json!({"values": [{
+                "id": "10005", "key": "NEW", "name": "New thing",
+                "deleted": trashed, "insight": {"totalIssueCount": 1},
+            }]}),
+        )
+        .await;
+        server
+    }
+
+    /// A server that takes a create of NEW.
+    async fn server_for_create() -> MockServer {
+        let server = MockServer::start().await;
+        mount(
+            &server,
+            "GET",
+            "/rest/api/3/myself",
+            200,
+            json!({"accountId": ME, "displayName": "Alice"}),
+        )
+        .await;
+        mount(
+            &server,
+            "GET",
+            "/rest/api/3/projectvalidate/key",
+            200,
+            json!({"errorMessages": [], "errors": {}}),
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/projectvalidate/validProjectName"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("New thing"))
+            .mount(&server)
+            .await;
+        mount(
+            &server,
+            "POST",
+            "/rest/api/3/project",
+            201,
+            json!({"id": 10005, "key": "NEW"}),
+        )
+        .await;
+        server
+    }
+
+    const CREATE: [&str; 6] = ["--key", "NEW", "--name", "New thing", "--type", "business"];
+
+    #[test]
+    fn create_needs_a_type_or_a_template() {
+        let base = ["cmd", "--key", "NEW", "--name", "n"];
+        assert!(CreateCommand::try_parse_from(base).is_err());
+        for extra in [["--template", "a:b"], ["--type", "service_desk"]] {
+            CreateCommand::try_parse_from(base.iter().chain(extra.iter())).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn create_reports_the_key_and_id() {
+        let server = server_for_create().await;
+        let mut out = Vec::<u8>::new();
+        parse::<CreateCommand>(&CREATE)
+            .run(&client(&server), &mut out)
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "Created project NEW (id: 10005).\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_dry_run_shows_the_request_and_sends_nothing() {
+        let server = server_for_create().await;
+        let mut command = parse::<CreateCommand>(&CREATE);
+        command.dry_run = true;
+        let mut out = Vec::<u8>::new();
+        command.run(&client(&server), &mut out).await.unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(
+            out.starts_with("Would create project NEW (New thing).\n\nPOST /rest/api/3/project\n")
+        );
+        assert!(out.contains("\"projectTypeKey\": \"business\""), "{out}");
+        assert!(writes_sent(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn update_confirms_and_its_dry_run_sends_nothing() {
+        let server = MockServer::start().await;
+        mount(
+            &server,
+            "GET",
+            "/rest/api/3/project/NEW",
+            200,
+            json!({"id": "10005", "key": "NEW", "name": "New thing"}),
+        )
+        .await;
+        mount(&server, "PUT", "/rest/api/3/project/NEW", 200, json!({})).await;
+        let client = client(&server);
+        let mut command = parse::<UpdateCommand>(&["NEW", "--name", "Renamed"]);
+        command.dry_run = true;
+        let mut out = Vec::<u8>::new();
+        command.run(&client, &mut out).await.unwrap();
+        assert!(writes_sent(&server).await.is_empty());
+        command.dry_run = false;
+        command.run(&client, &mut out).await.unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out
+            .starts_with("Would update project NEW (New thing).\n\nPUT /rest/api/3/project/NEW\n"));
+        assert!(out.ends_with("Updated project NEW.\n"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn update_with_nothing_to_change_is_refused_before_credentials() {
+        let err = parse::<UpdateCommand>(&["NEW"])
+            .execute()
+            .await
+            .unwrap_err();
+        assert!(err.to_string().starts_with("Nothing to update"), "{err}");
+    }
+
+    /// Runs `command` against `server`, answering its question with `input`.
+    async fn delete(server: &MockServer, command: &[&str], input: &[u8]) -> (Result<()>, String) {
+        let mut reader = Cursor::new(input.to_vec());
+        let mut out = Vec::<u8>::new();
+        let result = parse::<DeleteCommand>(command)
+            .run_with_io(&client(server), &mut reader, &mut out)
+            .await;
+        (result, String::from_utf8(out).unwrap())
+    }
+
+    #[tokio::test]
+    async fn delete_asks_and_moves_to_the_trash() {
+        let server = server_with_project(false).await;
+        mount(
+            &server,
+            "DELETE",
+            "/rest/api/3/project/10005",
+            204,
+            json!(null),
+        )
+        .await;
+        // The second read is by ID.
+        let (result, out) = delete(&server, &["NEW"], b"y\n").await;
+        result.unwrap();
+        assert!(
+            out.starts_with(
+                "Move project NEW (New thing) to the trash? Jira counts 1 issue in it. Jira \
+                 keeps it in the trash for 60 days"
+            ),
+            "{out}"
+        );
+        assert!(out.ends_with(
+            "Moved project NEW (New thing) to the trash. `jira project restore NEW` brings it \
+             back.\n"
+        ));
+        assert_eq!(writes_sent(&server).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn delete_declined_or_unanswered_deletes_nothing() {
+        let server = server_with_project(false).await;
+        let (result, out) = delete(&server, &["NEW"], b"n\n").await;
+        result.unwrap();
+        assert!(out.ends_with("Cancelled.\n"), "{out}");
+        let (result, _) = delete(&server, &["NEW"], b"").await;
+        assert!(result.unwrap_err().to_string().starts_with("Not confirmed"));
+        assert!(writes_sent(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn delete_dry_run_says_what_would_go_even_with_force() {
+        let server = server_with_project(false).await;
+        let (result, out) = delete(
+            &server,
+            &["NEW", "--permanent", "--force", "--dry-run"],
+            b"",
+        )
+        .await;
+        result.unwrap();
+        assert_eq!(
+            out,
+            "Would permanently delete project NEW (New thing). Jira counts 1 issue in it. \
+             Everything in it is lost and cannot be restored.\n\nDELETE \
+             /rest/api/3/project/10005?enableUndo=false\n"
+        );
+        assert!(writes_sent(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn delete_refuses_a_project_that_changed_while_asked() {
+        let server = MockServer::start().await;
+        let found = |name: &str| {
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"values": [{"id": "10005", "key": "NEW", "name": name}]}))
+        };
+        Mock::given(method("GET"))
+            .respond_with(found("New thing"))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(found("Something else"))
+            .mount(&server)
+            .await;
+        let (result, _) = delete(&server, &["NEW"], b"y\n").await;
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.starts_with("Nothing was deleted: the name of project NEW"),
+            "{err}"
+        );
+        assert!(writes_sent(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn restore_restores_and_its_dry_run_sends_nothing() {
+        let server = server_with_project(true).await;
+        mount(
+            &server,
+            "POST",
+            "/rest/api/3/project/10005/restore",
+            200,
+            json!({}),
+        )
+        .await;
+        let client = client(&server);
+        let mut command = parse::<RestoreCommand>(&["NEW"]);
+        command.dry_run = true;
+        let mut out = Vec::<u8>::new();
+        command.run(&client, &mut out).await.unwrap();
+        assert!(writes_sent(&server).await.is_empty());
+        command.dry_run = false;
+        command.run(&client, &mut out).await.unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "Would restore project NEW (New thing) from the trash.\n\nPOST \
+             /rest/api/3/project/10005/restore\nRestored project NEW (New thing) from the \
+             trash.\n"
+        );
+    }
+
+    /// The public `execute()` wrappers resolve the credentials and reach the
+    /// API; `--force` and the dry runs read no standard input.
+    #[tokio::test]
+    async fn execute_drives_create_client() {
+        let server = server_for_create().await;
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        parse::<CreateCommand>(&CREATE).execute().await.unwrap();
+        for failing in [
+            parse::<UpdateCommand>(&["NEW", "--name", "n"])
+                .execute()
+                .await,
+            parse::<DeleteCommand>(&["NEW", "--force"]).execute().await,
+            parse::<RestoreCommand>(&["NEW"]).execute().await,
+        ] {
+            // Nothing serves a project to read.
+            failing.unwrap_err();
+        }
+    }
+}

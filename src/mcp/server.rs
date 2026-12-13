@@ -61,6 +61,7 @@ impl JiraiyaServer {
             + Self::jira_filter_share_tool_router()
             + Self::jira_group_role_tool_router()
             + Self::jira_jql_tool_router()
+            + Self::jira_project_tool_router()
             + Self::jira_property_tool_router()
             + Self::jira_time_in_status_tool_router()
             + Self::jira_timesheet_tool_router()
@@ -1346,6 +1347,10 @@ mod tests {
             "jira_dashboard_list",
             "jira_dashboard_get",
             "jira_dashboard_gadgets",
+            "jira_project_create",
+            "jira_project_update",
+            "jira_project_delete",
+            "jira_project_restore",
         ];
         for name in expected {
             assert!(server.tool_router.has_route(name), "missing route: {name}");

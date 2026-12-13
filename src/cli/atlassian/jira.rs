@@ -31,6 +31,7 @@ pub(crate) mod permissions;
 pub(crate) mod pick;
 pub(crate) mod priority;
 pub(crate) mod project;
+pub(crate) mod project_admin;
 pub(crate) mod property;
 pub(crate) mod rank;
 pub(crate) mod read;
@@ -208,7 +209,7 @@ pub enum JiraSubcommands {
     Bulk(bulk::BulkCommand),
     /// Shows development status (linked PRs, branches, repositories) for a JIRA issue (mirrors the `jira_dev` MCP tool).
     Dev(dev::DevCommand),
-    /// Lists JIRA projects and shows one project's details, issue types, statuses and create screen.
+    /// Lists and manages JIRA projects, and shows one project's details, issue types, statuses and create screen.
     Project(project::ProjectCommand),
     /// Manages JIRA entity properties on issues, projects, comments and users.
     Property(property::PropertyCommand),

@@ -94,6 +94,10 @@ fn item_definition<'a>(schema: &'a JsonObject, param: &str) -> Option<&'a str> {
 #[must_use]
 pub fn kind_of(tool: &str, param: &str) -> Option<RefKind> {
     if tool.starts_with("jira_") {
+        // The key of a project that does not exist yet.
+        if tool == "jira_project_create" && param == "key" {
+            return None;
+        }
         return match param {
             "key" | "keys" | "issue" | "issue_keys" | "current_issue_key" | "parent" | "child"
             | "inward" | "outward" | "before" | "after" => Some(RefKind::Issue),
@@ -406,8 +410,9 @@ mod tests {
 
     /// Parameters named in [`NAMES`] that hold no issue, page, blog post,
     /// space, board, sprint, filter or project.
-    const NOT_URL: [(&str, &str); 5] = [
+    const NOT_URL: [(&str, &str); 6] = [
         ("confluence_space_create", "key"),
+        ("jira_project_create", "key"),
         ("confluence_template_read", "id"),
         ("confluence_template_update", "id"),
         ("confluence_template_delete", "id"),

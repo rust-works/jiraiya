@@ -38,6 +38,9 @@ pub enum ServerDcGap {
     /// A filter's whole share or editor list is set at once, which
     /// Server/Data Center do only one share at a time.
     ShareLists,
+    /// A delete on Server/Data Center is permanent, with no trash, and a
+    /// project's lead is named there by user name.
+    ProjectAdmin,
 }
 
 impl ServerDcGap {
@@ -64,6 +67,10 @@ impl ServerDcGap {
                 "it sets a filter's whole share or editor list, and Server and Data Center \
                  change them one share at a time instead (`jira filter share add/remove`, MCP \
                  `jira_filter_share_add/remove`)"
+            }
+            Self::ProjectAdmin => {
+                "Server and Data Center have no project trash, so a delete there is permanent, \
+                 and they name a project's lead by user name"
             }
         }
     }
@@ -357,6 +364,7 @@ mod tests {
             (ServerDcGap::AccountIds, "by account ID"),
             (ServerDcGap::GroupIds, "names a group by ID"),
             (ServerDcGap::ShareLists, "one share at a time"),
+            (ServerDcGap::ProjectAdmin, "no project trash"),
         ] {
             let err = server
                 .require_jira_cloud("Reading a Jira thing", gap)

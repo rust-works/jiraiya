@@ -216,7 +216,7 @@ pub const TOOLSETS: &[Toolset] = &[
     },
     Toolset {
         name: "jira-admin",
-        description: "Project versions and components",
+        description: "Creating, updating, deleting and restoring projects, and project versions and components",
         tools: &[
             "jira_version_list",
             "jira_version_get",
@@ -235,6 +235,10 @@ pub const TOOLSETS: &[Toolset] = &[
             "jira_component_create",
             "jira_component_update",
             "jira_component_delete",
+            "jira_project_create",
+            "jira_project_update",
+            "jira_project_delete",
+            "jira_project_restore",
         ],
     },
     Toolset {

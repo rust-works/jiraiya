@@ -369,7 +369,8 @@ A few operations are listed under an administrator-level scope even though they
 only read, because that is the scope Atlassian's description gives them. The
 default set includes these:
 
-- `manage:jira-configuration`: `GET /rest/api/3/priority/search` (`jira
+- `manage:jira-configuration`: creating, deleting and restoring projects (`jira
+  project create|delete|restore`), `GET /rest/api/3/priority/search` (`jira
   priority list`), `GET /rest/api/3/field/{fieldId}/context` with its
   `/option` listing (`jira field options`), `GET /rest/api/3/group/member`
   (`jira group members`), `GET /rest/api/3/role` (`jira project roles
@@ -380,7 +381,8 @@ default set includes these:
   `GET /rest/api/3/screens/{screenId}/tabs/{tabId}/fields` (`jira screen list`
   and `jira screen show`, read-only), plus creating, changing, merging and
   deleting project components and versions, and setting or deleting project
-  entity properties (`jira property set|delete --project`). A token with it
+  entity properties (`jira property set|delete --project`) and updating a
+  project (`jira project update`). A token with it
   can also change projects beyond them.
 
 So the token the default login asks for can do more than a read-only use needs.

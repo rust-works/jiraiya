@@ -1,0 +1,1332 @@
+//! Creating, updating, deleting and restoring a Jira Cloud project
+//! (rust-works/jiraiya#472):
+//! - `POST /rest/api/3/project`
+//! - `PUT /rest/api/3/project/{projectIdOrKey}`
+//! - `DELETE /rest/api/3/project/{projectIdOrKey}?enableUndo=…`
+//! - `POST /rest/api/3/project/{projectIdOrKey}/restore`
+//!
+//! A delete moves the project to Jira's trash, which keeps it for 60 days,
+//! unless it is asked to be permanent. `GET /rest/api/3/project/{key}` answers
+//! 404 for a trashed project, so a delete and a restore read their target with
+//! `GET /rest/api/3/project/search`, which can list the trash. Jira answers a
+//! repeated move to the trash with success, so one that would do nothing is
+//! refused here.
+//!
+//! Jira Cloud answers an update naming a lead it does not know with HTTP 200,
+//! saves the rest of it and keeps the old lead. So a lead is looked up before
+//! it is sent, and the answer of an update is checked for it.
+//!
+//! Archived projects are not handled: Jira does not delete one, and restoring
+//! one needs a plan that has archiving.
+//!
+//! Server and Data Center are not supported: they have no project trash, so a
+//! delete there is permanent, and they name a lead by user name. Every method
+//! refuses a personal access token before sending anything.
+
+use anyhow::{anyhow, bail, Context, Result};
+use serde::{Deserialize, Serialize};
+
+use crate::atlassian::account_id::ACCOUNT_ID_FORMS;
+use crate::atlassian::client::AtlassianClient;
+use crate::atlassian::delete_target::UNREAD_AFTER_ANSWER;
+use crate::atlassian::error::AtlassianError;
+use crate::atlassian::jira_deployment::ServerDcGap;
+use crate::atlassian::request_url::{path_segment, query_value};
+use crate::atlassian::unconfirmed_create::Create;
+use crate::utils::terminal;
+
+/// How long Jira's trash keeps a project before deleting it permanently.
+const TRASH_DAYS: u32 = 60;
+
+/// The lengths of a project name Jira Cloud takes, in UTF-16 code units.
+const NAME_UNITS: std::ops::RangeInclusive<usize> = 2..=80;
+
+/// The kind of a project (`projectTypeKey`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JiraProjectType {
+    /// A business project.
+    Business,
+    /// A software project.
+    Software,
+    /// A Jira Service Management project.
+    ServiceDesk,
+    /// A Jira Customer Service Management project.
+    CustomerService,
+}
+
+impl JiraProjectType {
+    /// Jira's spelling.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Business => "business",
+            Self::Software => "software",
+            Self::ServiceDesk => "service_desk",
+            Self::CustomerService => "customer_service",
+        }
+    }
+}
+
+/// Whom Jira assigns a project's new issues by default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JiraProjectAssigneeType {
+    /// The project's lead.
+    ProjectLead,
+    /// Nobody.
+    Unassigned,
+}
+
+impl JiraProjectAssigneeType {
+    /// Jira's spelling.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ProjectLead => "PROJECT_LEAD",
+            Self::Unassigned => "UNASSIGNED",
+        }
+    }
+}
+
+/// A project to create.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct JiraNewProject<'a> {
+    /// Its key.
+    pub key: &'a str,
+    /// Its name.
+    pub name: &'a str,
+    /// Its type; Jira takes it from the template when there is none.
+    pub project_type: Option<JiraProjectType>,
+    /// The key of the template to make it from (`projectTemplateKey`).
+    pub template: Option<&'a str>,
+    /// Its lead: an account ID or `me`, which is also the default.
+    pub lead: Option<&'a str>,
+    /// Its description.
+    pub description: Option<&'a str>,
+    /// A link to information about it.
+    pub url: Option<&'a str>,
+    /// Whom its new issues are assigned by default.
+    pub assignee_type: Option<JiraProjectAssigneeType>,
+}
+
+/// The changes to make to a project. `None` leaves a value as it is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct JiraProjectEdit<'a> {
+    /// A new name.
+    pub name: Option<&'a str>,
+    /// A new description; empty clears it.
+    pub description: Option<&'a str>,
+    /// A new link; empty clears it.
+    pub url: Option<&'a str>,
+    /// A new lead: an account ID or `me`.
+    pub lead: Option<&'a str>,
+    /// Whom new issues are assigned by default.
+    pub assignee_type: Option<JiraProjectAssigneeType>,
+}
+
+/// A project Jira created.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct JiraCreatedProject {
+    /// Project ID.
+    pub id: String,
+    /// Project key.
+    pub key: String,
+}
+
+/// The `POST` that would create a project.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ProjectCreatePlan {
+    /// The key asked for.
+    pub key: String,
+    /// The name asked for.
+    pub name: String,
+    /// The request's path.
+    pub path: String,
+    /// The request's body.
+    pub body: serde_json::Value,
+}
+
+/// The `PUT` that would update a project, which was read to name it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ProjectUpdatePlan {
+    /// The project's key.
+    pub key: String,
+    /// The project's name before the update.
+    pub name: String,
+    /// The request's path.
+    pub path: String,
+    /// The request's body.
+    pub body: serde_json::Value,
+}
+
+/// Where a project is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ProjectState {
+    /// In use.
+    Live,
+    /// In the trash.
+    Trashed,
+    /// Archived.
+    Archived,
+}
+
+/// A project as read before a delete or a restore.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FoundProject {
+    /// Project ID, which the request names it by.
+    pub id: String,
+    /// Project key.
+    pub key: String,
+    /// Project name.
+    pub name: String,
+    /// Its description.
+    description: Option<String>,
+    /// Its lead's account ID.
+    lead: Option<String>,
+    /// Where it is.
+    pub state: ProjectState,
+    /// How many issues Jira counts in it, when it says.
+    pub issues: Option<u64>,
+}
+
+impl FoundProject {
+    /// `project KEY (Name)`.
+    pub fn named(&self) -> String {
+        format!("project {} ({})", self.key, terminal::line(&self.name))
+    }
+}
+
+/// A delete of a project that may go ahead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProjectDeletePlan {
+    /// The project.
+    pub project: FoundProject,
+    /// Whether it is deleted for good rather than moved to the trash.
+    pub permanent: bool,
+    /// The request's path.
+    pub path: String,
+}
+
+impl ProjectDeletePlan {
+    /// What the delete does, for a question or a dry run to follow with
+    /// [`Self::consequences`]: `move project KEY (Name) to the trash`.
+    pub fn action(&self) -> String {
+        let named = self.project.named();
+        match (self.permanent, &self.project.state) {
+            (false, _) => format!("move {named} to the trash"),
+            (true, ProjectState::Trashed) => {
+                format!("permanently delete {named}, which is in the trash")
+            }
+            (true, _) => format!("permanently delete {named}"),
+        }
+    }
+
+    /// What the delete takes with it, and whether it can be taken back.
+    pub fn consequences(&self) -> String {
+        let counted = match self.project.issues {
+            Some(1) => "Jira counts 1 issue in it. ".to_string(),
+            Some(count) => format!("Jira counts {count} issues in it. "),
+            None => String::new(),
+        };
+        if self.permanent {
+            format!("{counted}Everything in it is lost and cannot be restored.")
+        } else {
+            format!(
+                "{counted}Jira keeps it in the trash for {TRASH_DAYS} days, where `jira project \
+                 restore {}` can bring it back, then deletes it for good.",
+                self.project.key
+            )
+        }
+    }
+
+    /// What was done, once it is.
+    pub fn done(&self) -> String {
+        let named = self.project.named();
+        if self.permanent {
+            format!("Permanently deleted {named}.")
+        } else {
+            format!(
+                "Moved {named} to the trash. `jira project restore {}` brings it back.",
+                self.project.key
+            )
+        }
+    }
+
+    /// Checks `now`, the same read made after a question was answered,
+    /// against what the question named.
+    ///
+    /// # Errors
+    ///
+    /// When the second read failed or found something else.
+    pub fn recheck(&self, now: Result<Self>) -> Result<()> {
+        let now = now.context(UNREAD_AFTER_ANSWER)?;
+        let (asked, found) = (&self.project, &now.project);
+        let changed: Vec<&str> = [
+            ("ID", asked.id != found.id),
+            ("key", asked.key != found.key),
+            ("name", asked.name != found.name),
+            ("description", asked.description != found.description),
+            ("lead", asked.lead != found.lead),
+            ("state", asked.state != found.state),
+        ]
+        .into_iter()
+        .filter_map(|(label, changed)| changed.then_some(label))
+        .collect();
+        if changed.is_empty() {
+            return Ok(());
+        }
+        bail!(
+            "Nothing was deleted: the {} of project {} changed while you were asked. Look at it, \
+             then run the command again",
+            changed.join(", "),
+            asked.key
+        )
+    }
+}
+
+/// A restore of a project from the trash that may go ahead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProjectRestorePlan {
+    /// The project.
+    pub project: FoundProject,
+    /// The request's path.
+    pub path: String,
+}
+
+/// The wire shape of a page of `GET /rest/api/3/project/search`.
+#[derive(Deserialize)]
+struct SearchPage {
+    values: Vec<SearchEntry>,
+}
+
+#[derive(Deserialize)]
+struct SearchEntry {
+    id: String,
+    key: String,
+    name: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    lead: Option<Lead>,
+    #[serde(default)]
+    deleted: bool,
+    #[serde(default)]
+    archived: bool,
+    #[serde(default)]
+    insight: Option<Insight>,
+}
+
+#[derive(Deserialize)]
+struct Lead {
+    #[serde(rename = "accountId", default)]
+    account_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Insight {
+    #[serde(rename = "totalIssueCount", default)]
+    total_issue_count: Option<u64>,
+}
+
+impl From<SearchEntry> for FoundProject {
+    fn from(entry: SearchEntry) -> Self {
+        let state = if entry.deleted {
+            ProjectState::Trashed
+        } else if entry.archived {
+            ProjectState::Archived
+        } else {
+            ProjectState::Live
+        };
+        Self {
+            id: entry.id,
+            key: entry.key,
+            name: entry.name,
+            description: entry.description,
+            lead: entry.lead.and_then(|lead| lead.account_id),
+            state,
+            issues: entry.insight.and_then(|insight| insight.total_issue_count),
+        }
+    }
+}
+
+/// The wire shape of the `201` answer of a create.
+#[derive(Deserialize)]
+struct CreatedEntry {
+    id: serde_json::Number,
+    key: String,
+}
+
+/// What `GET /rest/api/3/projectvalidate/key` answers: empty when the key is
+/// free and well formed.
+#[derive(Deserialize)]
+struct KeyErrors {
+    #[serde(rename = "errorMessages", default)]
+    messages: Vec<String>,
+    #[serde(default)]
+    errors: std::collections::BTreeMap<String, String>,
+}
+
+/// The wire shape of the answer of an update, as far as it is checked.
+#[derive(Deserialize)]
+struct UpdatedEntry {
+    #[serde(default)]
+    lead: Option<Lead>,
+}
+
+/// Fails for a name that is blank.
+fn require_name(name: &str) -> Result<()> {
+    if name.trim().is_empty() {
+        bail!("The project name is blank, so nothing was changed");
+    }
+    Ok(())
+}
+
+/// Explains a delete or restore Jira answered with `404` for a project that
+/// was just read, which it also answers without the permission to do it.
+fn refused_for_permission(error: anyhow::Error, what: &str) -> anyhow::Error {
+    let not_found = matches!(
+        error.downcast_ref::<AtlassianError>(),
+        Some(AtlassianError::ApiRequestFailed { status: 404, .. })
+    );
+    if not_found {
+        error.context(format!(
+            "Jira would not {what}; it answers as for a missing project when you lack the \
+             Administer Jira permission"
+        ))
+    } else {
+        error
+    }
+}
+
+impl AtlassianClient {
+    fn require_cloud_project_admin(&self, what: &'static str) -> Result<()> {
+        self.require_jira_cloud(what, ServerDcGap::ProjectAdmin)
+    }
+
+    /// `/rest/api/3/project/{project}`.
+    fn project_url(&self, project: &str) -> Result<String> {
+        Ok(self.jira_api_url(&format!(
+            "project/{}",
+            path_segment("project key", project)?
+        )))
+    }
+
+    /// The account ID that `who` names as a project's lead: `me` (in any
+    /// case) is looked up as the current user; anything else must have the
+    /// form of an account ID and not be one Jira says it has no user for.
+    async fn resolve_project_lead(&self, who: &str) -> Result<String> {
+        let who = who.trim();
+        if who.eq_ignore_ascii_case("me") {
+            let me = self.get_myself().await?;
+            if me.account_id.is_empty() {
+                bail!(
+                    "Jira did not give the current user's account ID, so `me` cannot be the lead"
+                );
+            }
+            return Ok(me.account_id);
+        }
+        if !self.could_name_a_user(who) {
+            bail!(
+                "The project lead {who:?} is not an account ID or `me`: {ACCOUNT_ID_FORMS}. \
+                 `jira user search` (MCP: `jira_user_search`) finds a user's."
+            );
+        }
+        let exists = self
+            .jira_account_exists(who)
+            .await
+            .context("Failed to look up the project lead, so nothing was changed")?;
+        if exists == Some(false) {
+            bail!(
+                "Jira has no user with the account ID {who:?} that you can see, so nothing was \
+                 changed. `jira user search` (MCP: `jira_user_search`) finds users."
+            );
+        }
+        Ok(who.to_string())
+    }
+
+    /// Builds the request that would create `new`, looking its lead up.
+    ///
+    /// # Errors
+    ///
+    /// When a value is refused or the lead cannot be resolved.
+    pub(crate) async fn plan_project_create(
+        &self,
+        new: &JiraNewProject<'_>,
+    ) -> Result<ProjectCreatePlan> {
+        self.require_cloud_project_admin("Creating a project")?;
+        require_name(new.name)?;
+        if new.key.trim().is_empty() {
+            bail!("The project key is blank, so nothing was changed");
+        }
+        if new.project_type.is_none() && new.template.is_none() {
+            bail!("Give the project a type, a template, or both, so Jira knows what to create");
+        }
+        // Jira answers a template that is no module key with a 500, which
+        // would read as a project that may have been created.
+        if let Some(template) = new.template {
+            if !template.contains(':') {
+                bail!(
+                    "{template:?} is not a project template key: one has a `:`, such as \
+                     `com.pyxis.greenhopper.jira:gh-simplified-agility-scrum`, so nothing was \
+                     changed"
+                );
+            }
+        }
+        let lead = self.resolve_project_lead(new.lead.unwrap_or("me")).await?;
+        let mut body = serde_json::json!({
+            "key": new.key,
+            "name": new.name,
+            "leadAccountId": lead,
+        });
+        if let Some(project_type) = new.project_type {
+            body["projectTypeKey"] = project_type.as_str().into();
+        }
+        if let Some(template) = new.template {
+            body["projectTemplateKey"] = template.into();
+        }
+        if let Some(description) = new.description {
+            body["description"] = description.into();
+        }
+        if let Some(url) = new.url {
+            body["url"] = url.into();
+        }
+        if let Some(assignee_type) = new.assignee_type {
+            body["assigneeType"] = assignee_type.as_str().into();
+        }
+        Ok(ProjectCreatePlan {
+            key: new.key.to_string(),
+            name: new.name.to_string(),
+            path: self.jira_api_path("project"),
+            body,
+        })
+    }
+
+    /// Fails when Jira says that `plan`'s key or name cannot be used, by
+    /// reading only. For a dry run: Jira itself refuses the create. Whether
+    /// the caller may create projects, and whether the site has the type and
+    /// template, are not checked.
+    ///
+    /// # Errors
+    ///
+    /// When the key or name is refused, or a check cannot be made.
+    pub(crate) async fn check_project_create(&self, plan: &ProjectCreatePlan) -> Result<()> {
+        let mut refusals = Vec::new();
+        let url = self.jira_api_url(&format!(
+            "projectvalidate/key?key={}",
+            query_value(&plan.key)
+        ));
+        let found: KeyErrors = Self::parse_json(
+            Self::ensure_success(self.get_json(&url).await?).await?,
+            "Failed to parse the project key check",
+        )
+        .await?;
+        refusals.extend(found.messages);
+        refusals.extend(found.errors.into_values());
+
+        refusals.extend(self.project_name_refusal(&plan.name).await?);
+        if refusals.is_empty() {
+            return Ok(());
+        }
+        bail!(
+            "Creating project {} would be refused: {}",
+            plan.key,
+            refusals.join(" ")
+        )
+    }
+
+    /// Why Jira would refuse `name` for a new project, when it would.
+    async fn project_name_refusal(&self, name: &str) -> Result<Option<String>> {
+        let units = name.encode_utf16().count();
+        if !NAME_UNITS.contains(&units) {
+            return Ok(Some(format!(
+                "The name is {units} characters long; Jira takes {} to {}.",
+                NAME_UNITS.start(),
+                NAME_UNITS.end()
+            )));
+        }
+        // Answers with the name itself when it is free, and with another one,
+        // or 404 when it can make none, when it is taken.
+        let url = self.jira_api_url(&format!(
+            "projectvalidate/validProjectName?name={}",
+            query_value(name)
+        ));
+        let response = self.get_json(&url).await?;
+        let free = if response.status().as_u16() == 404 {
+            false
+        } else {
+            // The name comes back as plain text, although it is labelled JSON.
+            let body = Self::ensure_success(response)
+                .await?
+                .text()
+                .await
+                .context("Failed to read the project name check")?;
+            let same = |other: &str| other.trim().to_lowercase() == name.trim().to_lowercase();
+            same(&body) || serde_json::from_str::<String>(&body).is_ok_and(|text| same(&text))
+        };
+        Ok((!free).then(|| format!("A project named {name:?} already exists.")))
+    }
+
+    /// Creates the project of `plan` (`POST /rest/api/3/project`).
+    ///
+    /// # Errors
+    ///
+    /// When the create fails.
+    pub(crate) async fn send_project_create(
+        &self,
+        plan: &ProjectCreatePlan,
+    ) -> Result<JiraCreatedProject> {
+        let url = self.jira_api_url("project");
+        let key = &plan.key;
+        let create = Create::new(
+            format!("Project {key} may have been created"),
+            format!("with `jira project read {key}` (MCP: `jira_project_read`)"),
+        );
+        let response = self.post_create(&url, &plan.body, &create).await?;
+        let response = Self::ensure_created(response, &create).await?;
+        let entry: CreatedEntry =
+            Self::parse_created(response, "Failed to parse project create response", &create)
+                .await?;
+        Ok(JiraCreatedProject {
+            id: entry.id.to_string(),
+            key: entry.key,
+        })
+    }
+
+    /// Reads `project` and builds the request that would make `edit`'s changes
+    /// to it, looking a new lead up.
+    ///
+    /// # Errors
+    ///
+    /// When there is nothing to change, a value is refused, or the project or
+    /// lead cannot be read.
+    pub(crate) async fn plan_project_update(
+        &self,
+        project: &str,
+        edit: &JiraProjectEdit<'_>,
+    ) -> Result<ProjectUpdatePlan> {
+        self.require_cloud_project_admin("Updating a project")?;
+        if *edit == JiraProjectEdit::default() {
+            bail!("Nothing to update: give a name, description, URL, lead or assignee type");
+        }
+        if let Some(name) = edit.name {
+            require_name(name)?;
+        }
+        let url = self.project_url(project)?;
+        let current = self.get_project(project).await?;
+        let mut body = serde_json::Map::new();
+        if let Some(name) = edit.name {
+            body.insert("name".to_string(), name.into());
+        }
+        if let Some(description) = edit.description {
+            body.insert("description".to_string(), description.into());
+        }
+        if let Some(link) = edit.url {
+            body.insert("url".to_string(), link.into());
+        }
+        if let Some(who) = edit.lead {
+            let lead = self.resolve_project_lead(who).await?;
+            body.insert("leadAccountId".to_string(), lead.into());
+        }
+        if let Some(assignee_type) = edit.assignee_type {
+            body.insert("assigneeType".to_string(), assignee_type.as_str().into());
+        }
+        Ok(ProjectUpdatePlan {
+            key: current.key,
+            name: current.name,
+            path: self.path_of(&url),
+            body: body.into(),
+        })
+    }
+
+    /// Sends the `PUT` of `plan`.
+    ///
+    /// # Errors
+    ///
+    /// When the update fails, or its answer does not show a new lead.
+    pub(crate) async fn send_project_update(&self, plan: &ProjectUpdatePlan) -> Result<()> {
+        let url = format!("{}{}", self.instance_url(), plan.path);
+        let response = Self::ensure_success(self.put_json(&url, &plan.body).await?).await?;
+        if let Some(wanted) = plan.body.get("leadAccountId").and_then(|v| v.as_str()) {
+            let key = &plan.key;
+            let unshown = || {
+                anyhow!(
+                    "Jira answered the update of project {key} with success, but its answer does \
+                     not show the new lead; the rest may have been saved. Check with `jira \
+                     project read {key}` (MCP: `jira_project_read`)"
+                )
+            };
+            let saved: UpdatedEntry = response.json().await.map_err(|_| unshown())?;
+            if saved.lead.and_then(|lead| lead.account_id).as_deref() != Some(wanted) {
+                return Err(unshown());
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads the project `project` names, by key or ID, wherever it is: in
+    /// use, in the trash or archived. `nothing_done` ends the message for one
+    /// that is not found.
+    async fn find_project(&self, project: &str, nothing_done: &str) -> Result<FoundProject> {
+        // A key starts with a letter, so digits are an ID.
+        let by = if !project.is_empty() && project.bytes().all(|b| b.is_ascii_digit()) {
+            "id"
+        } else {
+            "keys"
+        };
+        let url = self.jira_api_url(&format!(
+            "project/search?{by}={}&status=live&status=archived&status=deleted\
+             &expand=description,lead,insight",
+            query_value(project)
+        ));
+        let page: SearchPage = Self::parse_json(
+            Self::ensure_success(self.get_json(&url).await?).await?,
+            "Failed to parse JIRA project search response",
+        )
+        .await?;
+        let mut found = page.values.into_iter();
+        match (found.next(), found.next()) {
+            (Some(entry), None) => Ok(FoundProject::from(entry)),
+            (None, _) => bail!(
+                "Project {project} does not exist, or you cannot see it, so nothing was \
+                 {nothing_done}"
+            ),
+            (Some(_), Some(_)) => bail!(
+                "Jira found more than one project for {project}, so nothing was {nothing_done}"
+            ),
+        }
+    }
+
+    /// Reads `project` and builds the request that would delete it, for good
+    /// when `permanent`, else into the trash.
+    ///
+    /// # Errors
+    ///
+    /// When the project is not found, is archived, or is already in the trash
+    /// and the delete is not permanent.
+    pub(crate) async fn plan_project_delete(
+        &self,
+        project: &str,
+        permanent: bool,
+    ) -> Result<ProjectDeletePlan> {
+        self.require_cloud_project_admin("Deleting a project")?;
+        let found = self.find_project(project, "deleted").await?;
+        match found.state {
+            ProjectState::Archived => bail!(
+                "Project {} is archived, and Jira does not delete an archived project; restore it \
+                 in Jira first. Nothing was deleted",
+                found.key
+            ),
+            ProjectState::Trashed if !permanent => bail!(
+                "Project {} is already in the trash, so nothing was changed. Delete it for good \
+                 with `--permanent` (MCP: `permanent: true`), or bring it back with `jira project \
+                 restore` (MCP: `jira_project_restore`)",
+                found.key
+            ),
+            ProjectState::Trashed | ProjectState::Live => {}
+        }
+        let path = format!(
+            "{}?enableUndo={}",
+            self.jira_api_path(&format!(
+                "project/{}",
+                path_segment("project ID", &found.id)?
+            )),
+            !permanent
+        );
+        Ok(ProjectDeletePlan {
+            project: found,
+            permanent,
+            path,
+        })
+    }
+
+    /// Sends the `DELETE` of `plan`.
+    ///
+    /// # Errors
+    ///
+    /// When the delete fails. A failure that may have deleted the project all
+    /// the same says so.
+    pub(crate) async fn send_project_delete(&self, plan: &ProjectDeletePlan) -> Result<()> {
+        let url = format!("{}{}", self.instance_url(), plan.path);
+        let key = &plan.project.key;
+        let delete = if plan.permanent {
+            Create::new(
+                format!("Project {key} may have been permanently deleted"),
+                format!(
+                    "with `jira project delete {key} --permanent --dry-run` (MCP: \
+                     `jira_project_delete` with `permanent` and `dry_run`), which does not find \
+                     a project that is gone"
+                ),
+            )
+        } else {
+            Create::new(
+                format!("Project {key} may have been moved to the trash"),
+                format!(
+                    "with `jira project restore {key} --dry-run` (MCP: `jira_project_restore` \
+                     with `dry_run`), which refuses a project that is not in the trash"
+                ),
+            )
+        };
+        let response = self
+            .delete(&url)
+            .await
+            .map_err(|error| delete.send_failed(error))?;
+        Self::ensure_created(response, &delete)
+            .await
+            .map_err(|error| refused_for_permission(error, "delete the project"))?;
+        Ok(())
+    }
+
+    /// Reads `project` and builds the request that would take it out of the
+    /// trash.
+    ///
+    /// # Errors
+    ///
+    /// When the project is not found or is not in the trash.
+    pub(crate) async fn plan_project_restore(&self, project: &str) -> Result<ProjectRestorePlan> {
+        self.require_cloud_project_admin("Restoring a project")?;
+        let found = self.find_project(project, "restored").await?;
+        match found.state {
+            ProjectState::Trashed => {}
+            ProjectState::Live => bail!(
+                "Project {} is not in the trash, so there is nothing to restore",
+                found.key
+            ),
+            ProjectState::Archived => bail!(
+                "Project {} is archived, not in the trash, and jiraiya does not restore archived \
+                 projects; restore it in Jira. Nothing was restored",
+                found.key
+            ),
+        }
+        let path = self.jira_api_path(&format!(
+            "project/{}/restore",
+            path_segment("project ID", &found.id)?
+        ));
+        Ok(ProjectRestorePlan {
+            project: found,
+            path,
+        })
+    }
+
+    /// Sends the `POST` of `plan`.
+    ///
+    /// # Errors
+    ///
+    /// When the restore fails.
+    pub(crate) async fn send_project_restore(&self, plan: &ProjectRestorePlan) -> Result<()> {
+        let url = format!("{}{}", self.instance_url(), plan.path);
+        let response = self.post_json(&url, &serde_json::json!({})).await?;
+        Self::ensure_success(response)
+            .await
+            .map_err(|error| refused_for_permission(error, "restore the project"))?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use serde_json::{json, Value};
+    use wiremock::matchers::{body_json, method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::*;
+
+    const ME: &str = "123456:00000000-0000-0000-0000-00000000000a";
+
+    fn client(server: &MockServer) -> AtlassianClient {
+        AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap()
+    }
+
+    fn ok(body: &Value) -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(body)
+    }
+
+    async fn mount_myself(server: &MockServer) {
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/myself"))
+            .respond_with(ok(&json!({"accountId": ME, "displayName": "Alice"})))
+            .mount(server)
+            .await;
+    }
+
+    fn entry(extra: &Value) -> Value {
+        let mut entry = json!({
+            "id": "10005", "key": "NEW", "name": "New thing",
+            "lead": {"accountId": ME}, "insight": {"totalIssueCount": 3},
+        });
+        for (name, value) in extra.as_object().unwrap() {
+            entry[name] = value.clone();
+        }
+        entry
+    }
+
+    async fn mount_found(server: &MockServer, extra: Value) {
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/search"))
+            .and(query_param("keys", "NEW"))
+            .respond_with(ok(&json!({"values": [entry(&extra)]})))
+            .mount(server)
+            .await;
+    }
+
+    fn new_project() -> JiraNewProject<'static> {
+        JiraNewProject {
+            key: "NEW",
+            name: "New thing",
+            project_type: Some(JiraProjectType::Software),
+            ..JiraNewProject::default()
+        }
+    }
+
+    // ── create ──────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn a_create_is_led_by_the_caller_unless_told_otherwise() {
+        let server = MockServer::start().await;
+        mount_myself(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/project"))
+            .and(body_json(json!({
+                "key": "NEW", "name": "New thing", "leadAccountId": ME,
+                "projectTypeKey": "software",
+                "projectTemplateKey": "com.pyxis.greenhopper.jira:gh-simplified-basic",
+                "description": "d", "url": "https://example.com", "assigneeType": "UNASSIGNED",
+            })))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(json!({"id": 10005, "key": "NEW"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = client(&server);
+        let new = JiraNewProject {
+            template: Some("com.pyxis.greenhopper.jira:gh-simplified-basic"),
+            description: Some("d"),
+            url: Some("https://example.com"),
+            assignee_type: Some(JiraProjectAssigneeType::Unassigned),
+            ..new_project()
+        };
+        let plan = client.plan_project_create(&new).await.unwrap();
+        assert_eq!(plan.path, "/rest/api/3/project");
+        let created = client.send_project_create(&plan).await.unwrap();
+        assert_eq!(
+            created,
+            JiraCreatedProject {
+                id: "10005".to_string(),
+                key: "NEW".to_string()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_create_is_refused_before_any_request_for_values_jira_cannot_take() {
+        let server = MockServer::start().await;
+        let client = client(&server);
+        for (new, why) in [
+            (
+                JiraNewProject {
+                    name: " ",
+                    ..new_project()
+                },
+                "name is blank",
+            ),
+            (
+                JiraNewProject {
+                    key: "",
+                    ..new_project()
+                },
+                "key is blank",
+            ),
+            (
+                JiraNewProject {
+                    project_type: None,
+                    ..new_project()
+                },
+                "a type, a template",
+            ),
+            (
+                JiraNewProject {
+                    template: Some("scrum"),
+                    ..new_project()
+                },
+                "not a project template key",
+            ),
+            (
+                JiraNewProject {
+                    lead: Some("alice"),
+                    ..new_project()
+                },
+                "not an account ID or `me`",
+            ),
+        ] {
+            let err = client.plan_project_create(&new).await.unwrap_err();
+            assert!(err.to_string().contains(why), "{err}");
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unknown_lead_is_refused() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/user"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        let err = client(&server)
+            .plan_project_create(&JiraNewProject {
+                lead: Some(ME),
+                ..new_project()
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Jira has no user"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn the_check_of_a_create_reports_a_taken_key_and_name() {
+        let server = MockServer::start().await;
+        mount_myself(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/projectvalidate/key"))
+            .and(query_param("key", "NEW"))
+            .respond_with(ok(&json!({
+                "errorMessages": [],
+                "errors": {"projectKey": "Project 'Old' uses this project key."}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/projectvalidate/validProjectName"))
+            .and(query_param("name", "New thing"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("New thing 1"))
+            .mount(&server)
+            .await;
+        let client = client(&server);
+        let plan = client.plan_project_create(&new_project()).await.unwrap();
+        let err = client.check_project_create(&plan).await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Creating project NEW would be refused: Project 'Old' uses this project key. A \
+             project named \"New thing\" already exists."
+        );
+    }
+
+    #[tokio::test]
+    async fn the_check_of_a_create_passes_a_free_key_and_name() {
+        let server = MockServer::start().await;
+        mount_myself(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/projectvalidate/key"))
+            .respond_with(ok(&json!({"errorMessages": [], "errors": {}})))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/projectvalidate/validProjectName"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("New thing"))
+            .mount(&server)
+            .await;
+        let client = client(&server);
+        let plan = client.plan_project_create(&new_project()).await.unwrap();
+        client.check_project_create(&plan).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_check_of_a_name_knows_its_lengths_and_quotes() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/projectvalidate/validProjectName"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("Say \"hi\""))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = client(&server);
+        assert_eq!(
+            client.project_name_refusal("Say \"hi\"").await.unwrap(),
+            None
+        );
+        for name in ["x".to_string(), "n".repeat(81)] {
+            let refusal = client.project_name_refusal(&name).await.unwrap().unwrap();
+            assert!(refusal.contains("Jira takes 2 to 80"), "{refusal}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_create_that_may_have_happened_says_so() {
+        let server = MockServer::start().await;
+        mount_myself(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/project"))
+            .respond_with(ResponseTemplate::new(502))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = client(&server);
+        let plan = client.plan_project_create(&new_project()).await.unwrap();
+        let err = client.send_project_create(&plan).await.unwrap_err();
+        let said = err.to_string();
+        assert!(
+            said.starts_with("Project NEW may have been created"),
+            "{said}"
+        );
+        assert!(said.contains("jira project read NEW"), "{said}");
+    }
+
+    // ── update ──────────────────────────────────────────────────────
+
+    async fn mount_current(server: &MockServer) {
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/NEW"))
+            .respond_with(ok(
+                &json!({"id": "10005", "key": "NEW", "name": "New thing"}),
+            ))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn an_update_sends_only_what_it_changes() {
+        let server = MockServer::start().await;
+        mount_current(&server).await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/project/NEW"))
+            .and(body_json(
+                json!({"name": "Renamed", "description": "", "url": ""}),
+            ))
+            .respond_with(ok(&json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = client(&server);
+        let edit = JiraProjectEdit {
+            name: Some("Renamed"),
+            description: Some(""),
+            url: Some(""),
+            ..JiraProjectEdit::default()
+        };
+        let plan = client.plan_project_update("NEW", &edit).await.unwrap();
+        assert_eq!(plan.name, "New thing");
+        client.send_project_update(&plan).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_update_of_the_lead_is_confirmed_by_the_answer() {
+        for (answer, saved) in [
+            (json!({"lead": {"accountId": ME}}), true),
+            (json!({"lead": {"accountId": "someone-else"}}), false),
+            (json!({}), false),
+        ] {
+            let server = MockServer::start().await;
+            mount_current(&server).await;
+            mount_myself(&server).await;
+            Mock::given(method("PUT"))
+                .and(path("/rest/api/3/project/NEW"))
+                .and(body_json(json!({"leadAccountId": ME})))
+                .respond_with(ok(&answer))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let client = client(&server);
+            let edit = JiraProjectEdit {
+                lead: Some("me"),
+                ..JiraProjectEdit::default()
+            };
+            let plan = client.plan_project_update("NEW", &edit).await.unwrap();
+            let result = client.send_project_update(&plan).await;
+            assert_eq!(result.is_ok(), saved, "{answer}");
+            if let Err(err) = result {
+                assert!(err.to_string().contains("does not show the new lead"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_update_of_nothing_or_to_a_blank_name_sends_nothing() {
+        let server = MockServer::start().await;
+        let client = client(&server);
+        for edit in [
+            JiraProjectEdit::default(),
+            JiraProjectEdit {
+                name: Some(""),
+                ..JiraProjectEdit::default()
+            },
+        ] {
+            client.plan_project_update("NEW", &edit).await.unwrap_err();
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    // ── delete ──────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn a_delete_goes_to_the_trash_unless_permanent() {
+        for (permanent, undo) in [(false, "true"), (true, "false")] {
+            let server = MockServer::start().await;
+            mount_found(&server, json!({})).await;
+            Mock::given(method("DELETE"))
+                .and(path("/rest/api/3/project/10005"))
+                .and(query_param("enableUndo", undo))
+                .respond_with(ResponseTemplate::new(204))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let client = client(&server);
+            let plan = client.plan_project_delete("NEW", permanent).await.unwrap();
+            assert_eq!(
+                plan.path,
+                format!("/rest/api/3/project/10005?enableUndo={undo}")
+            );
+            assert!(plan
+                .consequences()
+                .starts_with("Jira counts 3 issues in it."));
+            client.send_project_delete(&plan).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_project_in_the_trash_is_deleted_only_permanently() {
+        let server = MockServer::start().await;
+        mount_found(&server, json!({"deleted": true})).await;
+        let client = client(&server);
+        let err = client.plan_project_delete("NEW", false).await.unwrap_err();
+        assert!(err.to_string().contains("already in the trash"), "{err}");
+        let plan = client.plan_project_delete("NEW", true).await.unwrap();
+        assert_eq!(
+            plan.action(),
+            "permanently delete project NEW (New thing), which is in the trash"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_archived_or_missing_project_is_neither_deleted_nor_restored() {
+        let server = MockServer::start().await;
+        mount_found(&server, json!({"archived": true})).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/search"))
+            .and(query_param("id", "999"))
+            .respond_with(ok(&json!({"values": []})))
+            .mount(&server)
+            .await;
+        let client = client(&server);
+        for (project, why) in [("NEW", "is archived"), ("999", "does not exist")] {
+            let delete = client.plan_project_delete(project, true).await.unwrap_err();
+            assert!(delete.to_string().contains(why), "{delete}");
+            let restore = client.plan_project_restore(project).await.unwrap_err();
+            assert!(restore.to_string().contains(why), "{restore}");
+        }
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_delete_that_may_have_happened_says_so() {
+        for (permanent, outcome) in [
+            (false, "Project NEW may have been moved to the trash"),
+            (true, "Project NEW may have been permanently deleted"),
+        ] {
+            let server = MockServer::start().await;
+            mount_found(&server, json!({})).await;
+            Mock::given(method("DELETE"))
+                .respond_with(ResponseTemplate::new(504))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let client = client(&server);
+            let plan = client.plan_project_delete("NEW", permanent).await.unwrap();
+            let err = client.send_project_delete(&plan).await.unwrap_err();
+            assert!(err.to_string().starts_with(outcome), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_404_for_a_project_just_read_mentions_the_permission() {
+        let server = MockServer::start().await;
+        mount_found(&server, json!({})).await;
+        Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        let client = client(&server);
+        let plan = client.plan_project_delete("NEW", false).await.unwrap();
+        let err = client.send_project_delete(&plan).await.unwrap_err();
+        assert!(err.to_string().contains("Administer Jira"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_recheck_names_what_changed() {
+        let server = MockServer::start().await;
+        mount_found(&server, json!({})).await;
+        let client = client(&server);
+        let asked = client.plan_project_delete("NEW", false).await.unwrap();
+        asked.recheck(Ok(asked.clone())).unwrap();
+        let mut now = asked.clone();
+        now.project.name = "Other".to_string();
+        now.project.state = ProjectState::Archived;
+        // The count is Jira's own, and does not stop a delete.
+        now.project.issues = Some(9);
+        let err = asked.recheck(Ok(now)).unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("Nothing was deleted: the name, state of project NEW changed"),
+            "{err}"
+        );
+        let err = asked.recheck(Err(anyhow!("gone"))).unwrap_err();
+        assert_eq!(err.to_string(), UNREAD_AFTER_ANSWER);
+    }
+
+    // ── restore ─────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn a_restore_takes_a_project_out_of_the_trash() {
+        let server = MockServer::start().await;
+        mount_found(&server, json!({"deleted": true})).await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/project/10005/restore"))
+            .respond_with(ok(&json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = client(&server);
+        let plan = client.plan_project_restore("NEW").await.unwrap();
+        assert_eq!(plan.path, "/rest/api/3/project/10005/restore");
+        client.send_project_restore(&plan).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_live_project_has_nothing_to_restore() {
+        let server = MockServer::start().await;
+        mount_found(&server, json!({})).await;
+        let err = client(&server)
+            .plan_project_restore("NEW")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("nothing to restore"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn server_and_data_center_are_refused_before_any_request() {
+        let server = MockServer::start().await;
+        let client = AtlassianClient::with_auth(
+            &server.uri(),
+            &crate::atlassian::auth::AtlassianAuth::Bearer {
+                token: "pat".into(),
+            },
+        )
+        .unwrap();
+        let edit = JiraProjectEdit {
+            name: Some("x"),
+            ..JiraProjectEdit::default()
+        };
+        for err in [
+            client
+                .plan_project_create(&new_project())
+                .await
+                .unwrap_err(),
+            client.plan_project_update("NEW", &edit).await.unwrap_err(),
+            client.plan_project_delete("NEW", false).await.unwrap_err(),
+            client.plan_project_restore("NEW").await.unwrap_err(),
+        ] {
+            assert!(
+                err.to_string().contains("not supported on Jira Server"),
+                "{err}"
+            );
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+}

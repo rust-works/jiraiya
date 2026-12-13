@@ -185,6 +185,13 @@ impl CatalogueCache {
     pub async fn forget_editmeta(&self, key: &str) {
         self.editmeta.write().await.remove(key);
     }
+
+    /// Drops the cached project and board lists, which a write to a project
+    /// changes, for every instance and profile.
+    pub async fn forget_projects(&self) {
+        self.projects.write().await.clear();
+        self.boards.write().await.clear();
+    }
 }
 
 /// What a cached response is valid for: the instance `client` talks to,

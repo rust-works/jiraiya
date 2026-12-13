@@ -33,6 +33,7 @@ pub mod jira_filter_share_tools;
 pub mod jira_filter_tools;
 pub mod jira_group_role_tools;
 pub mod jira_jql_tools;
+pub mod jira_project_tools;
 pub mod jira_property_tools;
 pub mod jira_time_in_status_tools;
 pub mod jira_timesheet_tools;

@@ -363,6 +363,7 @@ These commands ask for confirmation:
 | `jira bulk delete`         |                                 |
 | `jira filter delete`       |                                 |
 | `jira filter share remove` |                                 |
+| `jira project delete`      |                                 |
 
 ```text
 Delete PROJ-123 (Fix login)? [y/N]
@@ -394,11 +395,12 @@ Delete PROJ-123 (Fix login)? [y/N]
   `jira delete` and `confluence delete` also check the sub-tasks or the status,
   and `confluence attachment delete` the status.
   `--force` without `--dry-run` skips these reads, as it skips the question,
-  except the status read of a Confluence delete, which stops a delete of what
-  is already in the trash and says what a purge has to send, and the read of a
-  label command's content that says what it is (a blog post, or a folder that
-  is refused): `confluence delete`, `blog delete` and `attachment delete`
-  always make the status read. `confluence comment delete` makes all its checks
+  except that `jira project delete` always reads the project, to stop a delete
+  of one that is archived or already in the trash, and except the status read of
+  a Confluence delete, which stops a delete of what is already in the trash and
+  says what a purge has to send, and the read of a label command's content that
+  says what it is (a blog post, or a folder that is refused): `confluence
+  delete`, `blog delete` and `attachment delete` always make the status read. `confluence comment delete` makes all its checks
   either way, and `confluence bulk` makes all its reads with or without
   `--force`.
   Dry runs of `jira write`, `confluence write` and `confluence comment
@@ -420,9 +422,9 @@ Delete PROJ-123 (Fix login)? [y/N]
   [`jira sprint close`](#closing-a-sprint) reads the sprint, its board and its
   issues whether or not it asks.
 - After a `y` to one of these deletes, or to `jira sprint close`, none of which
-  can be undone, the target is read again, and nothing is deleted or closed if
-  it changed while the question waited: run the command again to be asked about
-  it as it is.
+  can be undone (a project moved to the trash apart), the target is read again,
+  and nothing is deleted or closed if it changed while the question waited: run
+  the command again to be asked about it as it is.
 
   | Command                     | Refused after the `y` when this changed                                                       |
   |-----------------------------|-----------------------------------------------------------------------------------------------|
@@ -435,6 +437,7 @@ Delete PROJ-123 (Fix login)? [y/N]
   | `jira component delete`     | the name, description, lead or default assignee                                               |
   | `jira sprint delete`        | the name, state, goal or dates                                                                |
   | `jira sprint close`         | the name, where the open issues would go, or which issues are open, completed or sub-tasks    |
+  | `jira project delete`       | the key, name, description, lead, or whether it is in the trash                               |
   | `jira filter delete`        | the name, description or JQL                                                                  |
   | `jira link remote delete`   | the title, URL, summary or relationship                                                       |
   | `confluence comment delete` | the body (resolving or reopening alone does not stop it; replies are as [below](#comments-1)) |
@@ -1879,6 +1882,53 @@ jiraiya jira project role PROJ Developers
 
 Use `-o yaml` or `-o json` for the full records.
 
+### Managing projects
+
+```bash
+jiraiya jira project create --key SHOP --name "Web shop" --type software --dry-run
+jiraiya jira project create --key SHOP --name "Web shop" --type software
+jiraiya jira project create --key OPS --name "Operations" \
+  --template com.pyxis.greenhopper.jira:gh-simplified-agility-kanban
+jiraiya jira project update SHOP --name "Online shop" --lead me
+jiraiya jira project delete SHOP                # to the trash
+jiraiya jira project restore SHOP
+jiraiya jira project delete SHOP --permanent    # for good, also from the trash
+```
+
+Jira Cloud only. Creating, deleting and restoring need the *Administer Jira*
+global permission (restoring a team-managed project also allows its
+administrators), and updating needs *Administer Projects* in the project. With
+an [OAuth login](oauth.md) all four work with the default scopes.
+
+- `create` takes `--type` (`business`, `software`, `service-desk` or
+  `customer-service`), a `--template` key, or both; the site must have the
+  product the type needs. Without a template Jira picks the type's default: a
+  company-managed project for `software` and `business`. The `simplified-agility`
+  templates make team-managed software projects. Jira lists the template keys in
+  [its REST API reference](https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-projects/#api-rest-api-3-project-post).
+- The lead is you unless `--lead` names another account ID. `--description`,
+  `--url` and `--assignee-type` (`project-lead` or `unassigned`) are optional.
+- `create --dry-run` asks Jira whether the key and name are free, a key held by
+  a project in the trash included, and prints the request. It does not check
+  your permission, or that the site has the type and template.
+- `update` changes only what you pass; `--description ""` and `--url ""` clear
+  those. A new lead is looked up first and the answer checked, because Jira
+  answers an update naming an unknown lead with success and keeps the old one.
+  Changing the key, category, avatar or schemes is not supported.
+- `delete` moves the project, with all its issues, to the trash, which keeps it
+  for 60 days; `restore` brings it back. `--permanent` deletes it for good,
+  whether it is in use or already in the trash, and cannot be undone. The
+  question and `--dry-run` give the number of issues Jira counts in it, and the
+  project is read again after a `y`.
+- Deleting a company-managed project, even permanently, leaves behind the
+  schemes, screens and workflows Jira made for it, named after its key. jiraiya
+  does not remove them; an administrator can, in Jira's settings.
+- A project in the trash keeps its key and name, so neither can be reused until
+  it is deleted permanently.
+- An archived project is refused by `delete` and `restore`: jiraiya neither
+  archives projects nor restores archived ones (archiving needs a Jira Premium
+  or Enterprise plan).
+
 ### Priorities and resolutions
 
 ```bash
@@ -2741,6 +2791,8 @@ These are refused until each gets its Server/Data Center form:
   `bulk` command (the bulk endpoints are
   Cloud-only, even when the issues are picked with `--jql`).
 - **A field only Cloud lets an edit set**: `link parent`.
+- **Managing projects**: `project create/update/delete/restore` (Server and
+  Data Center have no project trash, and name leads by user name).
 - **Account and group IDs**: `assign`, a user field set on `transition
   execute`, `notify --user`, and `filter share add --group-id` (groups have
   only names there).
