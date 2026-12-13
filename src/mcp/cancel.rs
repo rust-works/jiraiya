@@ -555,6 +555,7 @@ mod server_tests {
     use crate::atlassian::jira_clone::test_mocks::mount_plain_clone;
     use crate::mcp::JiraiyaServer;
     use crate::request_log::{test_sink, LogRecord, RecordKind};
+    use crate::utils::http::ABANDONED;
 
     /// A client that keeps the messages of the progress notifications it
     /// hears.
@@ -1164,6 +1165,8 @@ mod server_tests {
         let endpoint = "/rest/api/3/issueLink/10";
         // Longer than the test waits for the record.
         mount(&site, "GET", endpoint, json!({}), Duration::from_secs(120)).await;
+        let url = format!("{}{endpoint}", site.uri());
+        let this_call = next_invocation("jira_link_remove", &url);
         let (client, _server) = Box::pin(connect(ProgressClient::default())).await;
         let params = call(
             "jira_link_remove",
@@ -1173,19 +1176,20 @@ mod server_tests {
             result = client.call_tool(params) => panic!("finished first: {result:?}"),
             () = asked(&site, endpoint, 1) => {}
         }
-        // The request was never answered, so it is in no log record to find
-        // the invocation by.
-        until("the invocation record", || {
-            !test_sink::records_matching(|r| {
-                r.mcp_tool.as_deref() == Some("jira_link_remove")
-                    && r.exit_code == Some(130)
-                    && r.error
-                        .as_deref()
-                        .is_some_and(|e| e.contains("stopped reading"))
-            })
-            .is_empty()
-        })
-        .await;
+        // The request was never answered: the record of it as abandoned is
+        // what the invocation is found by (rust-works/jiraiya#583).
+        until("the invocation record", || this_call().is_some()).await;
+        let record = this_call().unwrap();
+        assert_eq!(record.exit_code, Some(130));
+        let error = record.error.unwrap();
+        assert!(error.contains("stopped reading"), "{error}");
+        let logged = test_sink::records_for(&record.invocation_id);
+        let kinds: Vec<_> = logged.iter().map(|r| r.kind).collect();
+        assert_eq!(kinds, [RecordKind::Http, RecordKind::Invocation]);
+        assert_eq!(logged[0].url.as_deref(), Some(url.as_str()));
+        assert_eq!(logged[0].mcp_tool.as_deref(), Some("jira_link_remove"));
+        assert_eq!(logged[0].status_code, None);
+        assert_eq!(logged[0].error.as_deref(), Some(ABANDONED));
     }
 
     /// A change is not dropped: cancelled while it reads, it still goes

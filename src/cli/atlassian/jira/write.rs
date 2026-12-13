@@ -2843,14 +2843,14 @@ mod tests {
         };
         let mut questions = Vec::new();
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
-        let (result, warnings, notes) = warnings::collect_with_notes(c.dispatch_asking(
+        let (result, warnings, notes) = warnings::collect_with_notes(Box::pin(c.dispatch_asking(
             || Ok(client),
             &approve,
             |question| {
                 questions.push(question.to_string());
                 Ok(answer.unwrap_or(false))
             },
-        ))
+        )))
         .await;
         Uploading {
             result,

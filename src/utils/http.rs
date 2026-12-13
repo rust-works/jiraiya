@@ -2,10 +2,11 @@
 //!
 //! [`send_with_retry`] is the driver behind the Atlassian client; it retries a
 //! 429, and a 503 (or, for a read, a 502 or 504) carrying `Retry-After`.
-//! It rebuilds the request per attempt, logs every attempt, and on a
-//! retryable response waits per `Retry-After`, then
-//! `X-RateLimit-Reset`, then jittered exponential backoff, never longer than
-//! [`max_retry_wait`]: a `Retry-After` asking for more is not waited for.
+//! It rebuilds the request per attempt, logs every attempt, also one whose
+//! future is dropped before it finishes, and on a retryable response waits per
+//! `Retry-After`, then `X-RateLimit-Reset`, then jittered exponential backoff,
+//! never longer than [`max_retry_wait`]: a `Retry-After` asking for more is
+//! not waited for.
 //! Once a stop is requested ([`interrupt`]), a request that changes the site
 //! is not sent again, and the wait before it ends there
 //! (rust-works/jiraiya#624).
@@ -209,7 +210,14 @@ pub(crate) enum AttemptError<'a> {
     /// reqwest could not make the request (an invalid URL), send it, or read
     /// its response.
     Send(&'a reqwest::Error),
+    /// The future sending it was dropped before it finished, as when an MCP
+    /// call is cancelled (rust-works/jiraiya#583). The request may or may not
+    /// have reached the server.
+    Abandoned,
 }
+
+/// What the request log says of an [`AttemptError::Abandoned`] attempt.
+pub(crate) const ABANDONED: &str = "abandoned before the response was complete";
 
 impl std::fmt::Display for AttemptError<'_> {
     /// A build error is written with its context chain, so the record keeps
@@ -219,6 +227,7 @@ impl std::fmt::Display for AttemptError<'_> {
         match self {
             Self::Build(error) => write!(f, "{error:#}"),
             Self::Send(error) => error.fmt(f),
+            Self::Abandoned => f.write_str(ABANDONED),
         }
     }
 }
@@ -232,7 +241,8 @@ pub(crate) struct Attempt<'a> {
     pub(crate) started: Instant,
     /// The response status, if a response arrived.
     pub(crate) status: Option<u16>,
-    /// Why building the request, sending it or reading its response failed.
+    /// Why building the request, sending it or reading its response failed,
+    /// or that it was abandoned.
     pub(crate) error: Option<AttemptError<'a>>,
     /// The request headers as built, credentials included: redact them.
     pub(crate) request_headers: Option<&'a HeaderMap>,
@@ -350,6 +360,40 @@ impl SentParts {
     }
 }
 
+/// Logs an attempt that is not yet logged as [`AttemptError::Abandoned`] if it
+/// is dropped before [`Self::finished`]: nothing else runs when the future
+/// around a request is dropped.
+struct LogIfAbandoned<'a, L: Fn(&Attempt<'_>)> {
+    log: &'a L,
+    attempt: Option<Attempt<'a>>,
+}
+
+impl<'a, L: Fn(&Attempt<'_>)> LogIfAbandoned<'a, L> {
+    /// Watches over `attempt`, as much as is known of it.
+    fn new(log: &'a L, attempt: Attempt<'a>) -> Self {
+        Self {
+            log,
+            attempt: Some(attempt),
+        }
+    }
+
+    /// The wait is over, so the caller logs what came of it.
+    fn finished(mut self) {
+        self.attempt = None;
+    }
+}
+
+impl<L: Fn(&Attempt<'_>)> Drop for LogIfAbandoned<'_, L> {
+    fn drop(&mut self) {
+        if let Some(attempt) = self.attempt.take() {
+            (self.log)(&Attempt {
+                error: Some(AttemptError::Abandoned),
+                ..attempt
+            });
+        }
+    }
+}
+
 /// The loop behind [`send_with_retry`] and [`send_with_retry_rebuilt`], and
 /// the one place a REST request is sent.
 ///
@@ -357,8 +401,10 @@ impl SentParts {
 /// so bodies are always replayable; `log` is told about every attempt for
 /// the request log, with its headers, as soon as they arrive; when `capture`
 /// asks for bodies, only once the response body has been read, with both
-/// bodies. A request that cannot be built is logged with its error and
-/// returned as [`RetryError::Build`], unsent.
+/// bodies. If this future is dropped while an attempt not yet logged is
+/// waited for, it is logged as [`AttemptError::Abandoned`]. A request that
+/// cannot be built is logged with its error and returned as
+/// [`RetryError::Build`], unsent.
 /// Transport errors are returned to the caller without retry. A successful
 /// response is returned untouched, without ever reading its body, unless
 /// `capture` asks for bodies. Otherwise the body is buffered once (every
@@ -415,10 +461,12 @@ where
             return Err(RetryError::NotResent(NotResent { status }));
         }
         let started = Instant::now();
+        let unanswered = LogIfAbandoned::new(&log, sent.attempt(started));
         let result = match request {
             Ok(request) => RequestBuilder::from_parts(client, request).send().await,
             Err(error) => Err(error),
         };
+        unanswered.finished();
         let response = match result {
             Ok(response) => response,
             Err(error) => {
@@ -451,7 +499,14 @@ where
             response_headers: Some(&headers),
             ..sent.attempt(started)
         };
-        let body = match response.bytes().await {
+        // With bodies captured, the attempt is logged only once the body is
+        // read; without, it already has been.
+        let unread = capture.bodies.then(|| LogIfAbandoned::new(&log, answered));
+        let body = response.bytes().await;
+        if let Some(unread) = unread {
+            unread.finished();
+        }
+        let body = match body {
             Ok(body) => body,
             Err(error) => {
                 if capture.bodies {
@@ -1555,12 +1610,124 @@ mod tests {
             .expect("the test timed out");
     }
 
-    // ── a form that cannot be built (rust-works/jiraiya#239) ────────────────────
+    // ── an abandoned attempt (rust-works/jiraiya#583) ───────────────────
 
     /// What one attempt showed the log: its status and its error's text.
     fn status_and_error(attempt: &Attempt<'_>) -> (Option<u16>, Option<String>) {
         (attempt.status, attempt.error.map(|error| error.to_string()))
     }
+
+    #[tokio::test]
+    async fn an_attempt_dropped_before_its_response_is_logged_as_abandoned() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(120)))
+            .mount(&server)
+            .await;
+        let client = reqwest::Client::new();
+        let seen = std::sync::Mutex::new(Vec::new());
+        let sending = send_with_retry(
+            || client.get(server.uri()).header("x-sent", "yes"),
+            Capture::default(),
+            |attempt| {
+                let header = attempt
+                    .request_headers
+                    .and_then(|headers| header_str(headers, "x-sent"))
+                    .map(str::to_string);
+                seen.lock()
+                    .unwrap()
+                    .push((status_and_error(attempt), header));
+            },
+        );
+        // The timeout polls the request before it looks at the time.
+        let dropped = tokio::time::timeout(Duration::from_millis(50), sending).await;
+        assert!(dropped.is_err(), "{dropped:?}");
+        assert_eq!(
+            seen.into_inner().unwrap(),
+            [((None, Some(ABANDONED.to_string())), Some("yes".to_string()))]
+        );
+    }
+
+    /// With bodies captured, an attempt is not logged until its body is read,
+    /// so one dropped meanwhile is abandoned, with its status. Without, it was
+    /// logged when its headers arrived, and is not logged again.
+    #[tokio::test]
+    async fn an_attempt_dropped_while_its_body_is_read_is_logged_once() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        for (status, capture, error) in [(200, true, Some(ABANDONED)), (404, false, None)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/x", listener.local_addr().unwrap());
+            // Sends part of each body and holds the connection open.
+            let server = tokio::spawn(async move {
+                loop {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut request = [0u8; 1024];
+                    let _ = socket.read(&mut request).await.unwrap();
+                    let head = format!("HTTP/1.1 {status} X\r\ncontent-length: 100\r\n\r\nshort");
+                    socket.write_all(head.as_bytes()).await.unwrap();
+                    tokio::spawn(async move {
+                        let _open = socket;
+                        std::future::pending::<()>().await;
+                    });
+                }
+            });
+            let client = reqwest::Client::new();
+            // How long it takes the headers to arrive is not observable, so
+            // the request is given longer until it has had them.
+            let mut wait = Duration::from_millis(100);
+            loop {
+                let seen = std::sync::Mutex::new(Vec::new());
+                let sending = send_with_retry(
+                    || client.get(&url),
+                    Capture { bodies: capture },
+                    |attempt| seen.lock().unwrap().push(status_and_error(attempt)),
+                );
+                let dropped = tokio::time::timeout(wait, sending).await;
+                assert!(dropped.is_err(), "{dropped:?}");
+                let seen = seen.into_inner().unwrap();
+                assert_eq!(seen.len(), 1, "{seen:?}");
+                if seen[0].0.is_some() {
+                    assert_eq!(seen[0], (Some(status), error.map(str::to_string)));
+                    break;
+                }
+                wait *= 2;
+                assert!(wait < Duration::from_secs(60), "no headers arrived");
+            }
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_dropped_while_it_waits_to_retry_is_logged_once() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "30"))
+            .mount(&server)
+            .await;
+        for bodies in [false, true] {
+            let client = reqwest::Client::new();
+            let seen = std::sync::Mutex::new(Vec::new());
+            let logged = tokio::sync::Notify::new();
+            let sending = send_with_retry(
+                || client.get(server.uri()),
+                Capture { bodies },
+                |attempt| {
+                    seen.lock().unwrap().push(status_and_error(attempt));
+                    logged.notify_one();
+                },
+            );
+            // Dropped once the answer is logged, which is as the wait starts.
+            tokio::select! {
+                biased;
+                result = sending => panic!("finished first: {result:?}"),
+                () = logged.notified() => {}
+            }
+            assert_eq!(seen.into_inner().unwrap(), [(Some(429), None)]);
+        }
+    }
+
+    // ── a form that cannot be built (rust-works/jiraiya#239) ────────────────────
 
     /// How [`unreadable_file`] reads in the log: its context, then its cause.
     const UNREADABLE: &str = "Failed to open /no/such/file: entity not found";
