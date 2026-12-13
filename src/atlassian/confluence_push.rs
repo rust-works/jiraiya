@@ -480,6 +480,12 @@ fn read_manifest_in(
             path.display()
         );
     }
+    if !meta.is_file() {
+        bail!(
+            "Refusing to read {}: it is not a regular file",
+            path.display()
+        );
+    }
     // The name as the file system spells it, which may differ in case.
     let resolved = std::fs::canonicalize(&in_root)
         .with_context(|| format!("Failed to resolve {}", path.display()))?;
@@ -2664,16 +2670,14 @@ where
         }
 
         if interrupt::requested() {
-            if mutated {
-                let _ = write_pushed_manifest(&plan.canonical_root, &live_manifest);
-            }
-            return Err(Cancelled(cancelled_summary(
+            return Err(cancel_push(
                 &plan.manifest_path,
+                &plan.canonical_root,
+                &live_manifest,
+                mutated,
                 &created_ids,
                 &updated_ids,
-                mutated,
-            ))
-            .into());
+            ));
         }
 
         let needs_pass2 = !page.images.is_empty()
@@ -2703,11 +2707,15 @@ where
         ) {
             Ok(v) => v,
             Err(err) => {
-                if mutated {
-                    let _ = write_pushed_manifest(&plan.canonical_root, &live_manifest);
-                }
-                return Err(anyhow::Error::from(err)
-                    .context(format!("in {}", page.parsed.discovered.rel_path)));
+                return Err(stop_push(
+                    anyhow::Error::from(err)
+                        .context(format!("in {}", page.parsed.discovered.rel_path)),
+                    &plan.canonical_root,
+                    &live_manifest,
+                    mutated,
+                    &created_ids,
+                    &updated_ids,
+                ));
             }
         };
 
@@ -2726,10 +2734,14 @@ where
         {
             Ok(id) => id,
             Err(err) => {
-                if mutated {
-                    let _ = write_pushed_manifest(&plan.canonical_root, &live_manifest);
-                }
-                return Err(err.context(format!("creating {}", page.parsed.discovered.rel_path)));
+                return Err(stop_push(
+                    err.context(format!("creating {}", page.parsed.discovered.rel_path)),
+                    &plan.canonical_root,
+                    &live_manifest,
+                    mutated,
+                    &created_ids,
+                    &updated_ids,
+                ));
             }
         };
 
@@ -2866,16 +2878,14 @@ where
                 }
                 ImagePlan::Upload | ImagePlan::Update { .. } => {
                     if interrupt::requested() {
-                        if mutated {
-                            let _ = write_pushed_manifest(&plan.canonical_root, &live_manifest);
-                        }
-                        return Err(Cancelled(cancelled_summary(
+                        return Err(cancel_push(
                             &plan.manifest_path,
+                            &plan.canonical_root,
+                            &live_manifest,
+                            mutated,
                             &created_ids,
                             &updated_ids,
-                            mutated,
-                        ))
-                        .into());
+                        ));
                     }
                     // A file that is no longer what was checked fails here,
                     // before anything of it is sent.
@@ -2907,13 +2917,17 @@ where
                     let att = match att_res {
                         Ok(att) => att,
                         Err(err) => {
-                            if mutated {
-                                let _ = write_pushed_manifest(&plan.canonical_root, &live_manifest);
-                            }
-                            return Err(err.context(format!(
-                                "uploading attachment {:?} to page {page_id} ({})",
-                                img.image.filename, page.parsed.discovered.rel_path
-                            )));
+                            return Err(stop_push(
+                                err.context(format!(
+                                    "uploading attachment {:?} to page {page_id} ({})",
+                                    img.image.filename, page.parsed.discovered.rel_path
+                                )),
+                                &plan.canonical_root,
+                                &live_manifest,
+                                mutated,
+                                &created_ids,
+                                &updated_ids,
+                            ));
                         }
                     };
                     mutated = true;
@@ -2947,16 +2961,14 @@ where
         }
 
         if interrupt::requested() {
-            if mutated {
-                let _ = write_pushed_manifest(&plan.canonical_root, &live_manifest);
-            }
-            return Err(Cancelled(cancelled_summary(
+            return Err(cancel_push(
                 &plan.manifest_path,
+                &plan.canonical_root,
+                &live_manifest,
+                mutated,
                 &created_ids,
                 &updated_ids,
-                mutated,
-            ))
-            .into());
+            ));
         }
 
         let mut final_adf = materialize_adf(
@@ -2975,11 +2987,15 @@ where
         ) {
             Ok(v) => v,
             Err(err) => {
-                if mutated {
-                    let _ = write_pushed_manifest(&plan.canonical_root, &live_manifest);
-                }
-                return Err(anyhow::Error::from(err)
-                    .context(format!("in {}", page.parsed.discovered.rel_path)));
+                return Err(stop_push(
+                    anyhow::Error::from(err)
+                        .context(format!("in {}", page.parsed.discovered.rel_path)),
+                    &plan.canonical_root,
+                    &live_manifest,
+                    mutated,
+                    &created_ids,
+                    &updated_ids,
+                ));
             }
         };
 
@@ -3016,13 +3032,17 @@ where
             {
                 Ok(kept) => kept,
                 Err(err) => {
-                    if mutated {
-                        let _ = write_pushed_manifest(&plan.canonical_root, &live_manifest);
-                    }
-                    return Err(err.context(format!(
-                        "updating page {page_id} ({})",
-                        page.parsed.discovered.rel_path
-                    )));
+                    return Err(stop_push(
+                        err.context(format!(
+                            "updating page {page_id} ({})",
+                            page.parsed.discovered.rel_path
+                        )),
+                        &plan.canonical_root,
+                        &live_manifest,
+                        mutated,
+                        &created_ids,
+                        &updated_ids,
+                    ));
                 }
             };
             mutated = true;
@@ -3075,7 +3095,13 @@ where
     }
 
     if mutated || !plan.manifest_path.exists() || live_manifest != plan.loaded_manifest {
-        write_pushed_manifest(&plan.canonical_root, &live_manifest)?;
+        if let Err(not_saved) = write_pushed_manifest(&plan.canonical_root, &live_manifest) {
+            return Err(if mutated {
+                not_saved.context(unrecorded(&created_ids, &updated_ids))
+            } else {
+                not_saved
+            });
+        }
     }
 
     Ok(PushReport {
@@ -3103,27 +3129,86 @@ async fn lookup_file_id(api: &ConfluenceApi, page_id: &str, attachment_id: &str)
         .filter(|fid| !fid.is_empty())
 }
 
+/// `error`, which ends a push part way, once the manifest is saved if anything
+/// was written to Confluence. When it cannot be saved, the error says so.
+fn stop_push(
+    error: anyhow::Error,
+    canonical_root: &Path,
+    manifest: &BTreeMap<String, PushManifestEntry>,
+    mutated: bool,
+    created_ids: &[String],
+    updated_ids: &[String],
+) -> anyhow::Error {
+    if mutated {
+        if let Err(not_saved) = write_pushed_manifest(canonical_root, manifest) {
+            let unrecorded = unrecorded(created_ids, updated_ids);
+            return error.context(format!("{unrecorded} ({not_saved:#})"));
+        }
+    }
+    error
+}
+
+/// The error for a push that is cancelled, once the manifest is saved if
+/// anything was written to Confluence.
+fn cancel_push(
+    manifest_path: &Path,
+    canonical_root: &Path,
+    manifest: &BTreeMap<String, PushManifestEntry>,
+    mutated: bool,
+    created_ids: &[String],
+    updated_ids: &[String],
+) -> anyhow::Error {
+    let not_saved = if mutated {
+        write_pushed_manifest(canonical_root, manifest).err()
+    } else {
+        None
+    };
+    Cancelled(cancelled_summary(
+        manifest_path,
+        created_ids,
+        updated_ids,
+        mutated,
+        not_saved.as_ref(),
+    ))
+    .into()
+}
+
+fn listed(ids: &[String]) -> String {
+    if ids.is_empty() {
+        "none".to_string()
+    } else {
+        ids.join(", ")
+    }
+}
+
+/// What is said of a push whose manifest could not be saved.
+fn unrecorded(created_ids: &[String], updated_ids: &[String]) -> String {
+    format!(
+        "{MANIFEST_FILE} was not written, so what this push wrote on Confluence is not recorded. \
+         Created: {}. Updated: {}",
+        listed(created_ids),
+        listed(updated_ids)
+    )
+}
+
 fn cancelled_summary(
     manifest_path: &Path,
     created_ids: &[String],
     updated_ids: &[String],
-    manifest_saved: bool,
+    mutated: bool,
+    not_saved: Option<&anyhow::Error>,
 ) -> String {
-    if created_ids.is_empty() && updated_ids.is_empty() && !manifest_saved {
+    if created_ids.is_empty() && updated_ids.is_empty() && !mutated {
         return crate::atlassian::interrupt::NOTHING_SUBMITTED.to_string();
     }
-    let created = if created_ids.is_empty() {
-        "none".to_string()
-    } else {
-        created_ids.join(", ")
-    };
-    let updated = if updated_ids.is_empty() {
-        "none".to_string()
-    } else {
-        updated_ids.join(", ")
-    };
+    if let Some(not_saved) = not_saved {
+        let unrecorded = unrecorded(created_ids, updated_ids);
+        return format!("Push cancelled. {unrecorded} ({not_saved:#})");
+    }
     format!(
-        "Push cancelled. Created: {created}. Updated: {updated}. {} records the completed changes",
+        "Push cancelled. Created: {}. Updated: {}. {} records the completed changes",
+        listed(created_ids),
+        listed(updated_ids),
         manifest_path.display()
     )
 }
@@ -3727,12 +3812,111 @@ mod tests {
 
         let err = apply_push(&api, plan, |_| {}).await.unwrap_err();
 
-        assert!(
-            err.to_string()
-                .contains("the pushed directory is no longer"),
-            "{err:#}"
-        );
+        assert_unrecorded(&format!("{err:#}"));
         assert!(!dir.path().join("outside").join(MANIFEST_FILE).exists());
+    }
+
+    #[test]
+    fn push_refuses_a_manifest_that_is_not_a_regular_file() {
+        let refused = |dir: &Path| {
+            let err = read_manifest(dir).unwrap_err().to_string();
+            assert!(err.contains("it is not a regular file"), "{err}");
+        };
+        let dir = TempDir::new().unwrap();
+        fs::create_dir(dir.path().join(MANIFEST_FILE)).unwrap();
+        refused(dir.path());
+
+        // Nothing opens the other end of the pipe, so a read would not return.
+        #[cfg(unix)]
+        {
+            let dir = TempDir::new().unwrap();
+            let made = std::process::Command::new("mkfifo")
+                .arg(dir.path().join(MANIFEST_FILE))
+                .status();
+            assert!(made.unwrap().success());
+            refused(dir.path());
+        }
+    }
+
+    /// Applies a push of two new pages after the pushed directory is replaced
+    /// by a link, answering the first page creation with `first` and any later
+    /// one with an error, and returns the error.
+    async fn stopped_with_no_manifest(
+        token: CancellationToken,
+        first: impl Respond + 'static,
+    ) -> String {
+        let server = MockServer::start().await;
+        mount_space(&server, "ENG", "100").await;
+        mount_free_titles(&server, "100").await;
+        Mock::given(method("POST"))
+            .and(path("/wiki/api/v2/pages"))
+            .respond_with(first)
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/wiki/api/v2/pages"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("create failed"))
+            .mount(&server)
+            .await;
+
+        let dir = TempDir::new().unwrap();
+        write_file_in(dir.path(), "pushed/a.md", "# Page A\n");
+        write_file_in(dir.path(), "pushed/b.md", "# Page B\n");
+        fs::create_dir(dir.path().join("outside")).unwrap();
+        let api = test_api(&server);
+        let pushed = dir.path().join("pushed");
+        let plan = plan_push(Some(&api), default_options(&pushed))
+            .await
+            .unwrap();
+        put_directory_link(&dir.path().join("outside"), &pushed);
+
+        let err = interrupt::scope(token, apply_push(&api, plan, |_| {}))
+            .await
+            .unwrap_err();
+
+        assert!(!dir.path().join("outside").join(MANIFEST_FILE).exists());
+        format!("{err:#}")
+    }
+
+    fn page_a_created() -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(json!({
+            "id": "1001",
+            "title": "Page A",
+            "status": "current",
+            "spaceId": "100",
+            "version": { "number": 1 }
+        }))
+    }
+
+    fn assert_unrecorded(err: &str) {
+        for part in [
+            "manifest.json was not written",
+            "is not recorded. Created: 1001. Updated: none",
+            "the pushed directory is no longer",
+        ] {
+            assert!(err.contains(part), "{err}");
+        }
+        assert!(!err.contains("records the completed changes"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_push_that_fails_says_when_its_manifest_was_not_written() {
+        let err = stopped_with_no_manifest(CancellationToken::new(), page_a_created()).await;
+        assert_unrecorded(&err);
+        assert!(err.contains("creating b.md"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_push_says_when_its_manifest_was_not_written() {
+        let token = CancellationToken::new();
+        let cancel = crate::atlassian::interrupt::test_support::CancelOnRequest {
+            token: token.clone(),
+            response: page_a_created(),
+        };
+        let err = stopped_with_no_manifest(token, cancel).await;
+        assert_unrecorded(&err);
+        assert!(err.starts_with("Push cancelled."), "{err}");
     }
 
     // ── Which files a page may name as an image ─────────────────────────────
