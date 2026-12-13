@@ -535,8 +535,9 @@ fn visit_documents(
 ///
 /// `held` is what the value is written over, such as what its field holds now;
 /// none for new content. A site can hold documents the schema refuses, so a
-/// held document may be sent back as it is, and an edited one may break the
-/// schema in the ways the held ones do, no more often.
+/// held document may be sent back, as it is held or with its `localId`s filled
+/// in, and an edited one may break the schema in the ways the held ones do, no
+/// more often.
 ///
 /// `attachment:` references are not looked at: see [`AttachmentRefs`].
 ///
@@ -558,8 +559,18 @@ pub(crate) fn check_value_schema(value: &Value, held: &[Value]) -> Result<()> {
         .flat_map(|document| validate_document(&document))
         .map(|violation| violation.without_place())
         .collect();
+    // The held documents as they are sent back: a document that is not ADF
+    // passes only for being one of them.
+    let filled: Vec<Value> = held_documents
+        .iter()
+        .map(|document| {
+            let mut document = document.clone();
+            fill_value_local_ids(&mut document);
+            document
+        })
+        .collect();
     for_each_document(value, &mut |field, document| {
-        if held_documents.contains(document) {
+        if held_documents.contains(document) || filled.contains(document) {
             return Ok(());
         }
         let checked = parse_for_validation(document)
