@@ -54,7 +54,7 @@ use crate::atlassian::jira_types::{
     JiraVisibility, JiraVisibilityChange, JiraVisibilityType,
 };
 use crate::atlassian::jira_write::{
-    check_field_refs, compare_description_field, plan_document_fields, DescriptionEffect,
+    check_field_values, compare_description_field, plan_document_fields, DescriptionEffect,
     FieldPlan, JiraDocument,
 };
 use crate::atlassian::media_embed::{embed_body, has_embeddable_images, JiraAttachmentStore};
@@ -348,7 +348,8 @@ pub struct JiraWriteParams {
     /// `{"customfield_10088": "- bullet\n- bullet"}`) is auto-converted
     /// from JFM markdown to ADF, and the empty string `""` clears such a
     /// field. Pass a JSON object instead of a string to bypass conversion
-    /// (raw ADF). Setting `assignee` or `reporter` here collides with the
+    /// (raw ADF); one that breaks the ADF schema is refused, unless the
+    /// field holds it already or breaks it the same way. Setting `assignee` or `reporter` here collides with the
     /// typed parameters and is rejected — pass the typed parameter instead.
     /// Likewise the description belongs in `content`: `description` here
     /// together with `content` (or `content_path`) is rejected.
@@ -1439,7 +1440,7 @@ async fn run_jira_edit(
     if resolved.is_empty() {
         return report(Vec::new(), unchanged_fields);
     }
-    check_field_refs(client, key, &resolved).await?;
+    check_field_values(client, key, &resolved).await?;
 
     if dry_run {
         check_new_parent(client, key, &resolved).await?;
@@ -1694,7 +1695,7 @@ async fn run_jira_write(
     if effect.is_some_and(|effect| !effect.sends()) {
         adf = None;
     }
-    check_field_refs(client, key, &merged).await?;
+    check_field_values(client, key, &merged).await?;
 
     // Something was supplied, so nothing left means it is all unchanged.
     if adf.is_none() && merged.is_empty() {
@@ -13808,5 +13809,204 @@ mod tests {
         assert!(message.contains("Issue 2 of the batch"), "{message}");
         assert!(message.contains("`attachment:a.png`"), "{message}");
         assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    // ── documents inside field values (rust-works/jiraiya#914) ──
+
+    /// An issue whose edit screen has a text field, `customfield_1`, and a
+    /// rich-text one, `customfield_2`, both holding `held`.
+    async fn mount_issue_holding_documents(held: &serde_json::Value) -> MockServer {
+        let server = MockServer::start().await;
+        let textarea = "com.atlassian.jira.plugin.system.customfieldtypes:textarea";
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/editmeta"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"fields": {
+                    "customfield_1": {"name": "Code", "schema": {"type": "string"}},
+                    "customfield_2": {"name": "Notes",
+                        "schema": {"type": "string", "custom": textarea}}
+                }})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "key": "PROJ-1",
+                "fields": {"summary": "T", "customfield_1": held, "customfield_2": held},
+                "names": {"customfield_1": "Code", "customfield_2": "Notes"},
+                "schema": {"customfield_1": {"type": "string"},
+                    "customfield_2": {"type": "string", "custom": textarea}}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/PROJ-1"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// A `jira_write` of `fields` alone.
+    async fn write_raw_fields(
+        server: &MockServer,
+        fields: serde_json::Value,
+        dry_run: bool,
+    ) -> Result<String> {
+        let fields = serde_json::from_value(fields).unwrap();
+        run_jira_write(
+            &mock_client(&server.uri()),
+            &mock_cache(),
+            "PROJ-1",
+            None,
+            ReadFormat::Jfm,
+            None,
+            None,
+            Some(&fields),
+            dry_run,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn run_jira_write_refuses_an_invalid_document_in_fields() {
+        let server = mount_issue_holding_documents(&serde_json::Value::Null).await;
+        let invalid = crate::test_support::expand_in_panel_body("a");
+        for field in ["customfield_1", "customfield_2", "description"] {
+            for dry_run in [true, false] {
+                let err = write_raw_fields(&server, serde_json::json!({ field: invalid }), dry_run)
+                    .await
+                    .unwrap_err();
+                let message = format!("{err:#}");
+                assert!(
+                    message.starts_with(&format!(
+                        "The field `{field}` cannot be sent: invalid ADF nesting"
+                    )),
+                    "{message}"
+                );
+            }
+        }
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn run_jira_write_sends_a_valid_document_in_fields_unchanged() {
+        let server = mount_issue_holding_documents(&serde_json::Value::Null).await;
+        // What a parsed document would not keep is sent too.
+        let mut valid = crate::test_support::paragraph_body("a");
+        valid["extra"] = serde_json::json!(true);
+        write_raw_fields(&server, serde_json::json!({"customfield_2": valid}), false)
+            .await
+            .unwrap();
+        assert_eq!(
+            sent_fields(&server).await,
+            vec![serde_json::json!({"customfield_2": valid})]
+        );
+    }
+
+    #[tokio::test]
+    async fn run_jira_write_and_edit_send_back_the_invalid_document_a_field_holds() {
+        let held = crate::test_support::expand_in_panel_body("a");
+        let server = mount_issue_holding_documents(&held).await;
+        let edited = crate::test_support::expand_in_panel_body("changed");
+        let mut further = edited.clone();
+        further["content"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"type": "bulletList", "content": []}));
+        for document in [&held, &edited] {
+            for field in ["customfield_1", "customfield_2"] {
+                write_raw_fields(&server, serde_json::json!({ field: document }), false)
+                    .await
+                    .unwrap();
+            }
+            let fields = serde_json::from_value(serde_json::json!({"Code": document})).unwrap();
+            run_jira_edit(
+                &mock_client(&server.uri()),
+                &mock_cache(),
+                "PROJ-1",
+                &fields,
+                false,
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(sent_fields(&server).await.len(), 6);
+
+        let fields = serde_json::from_value(serde_json::json!({"Code": further})).unwrap();
+        for err in [
+            write_raw_fields(
+                &server,
+                serde_json::json!({"customfield_1": further}),
+                false,
+            )
+            .await
+            .unwrap_err(),
+            run_jira_edit(
+                &mock_client(&server.uri()),
+                &mock_cache(),
+                "PROJ-1",
+                &fields,
+                false,
+            )
+            .await
+            .unwrap_err(),
+        ] {
+            let message = format!("{err:#}");
+            assert!(message.contains("customfield_1"), "{message}");
+            assert!(message.contains("bulletList"), "{message}");
+        }
+        assert_eq!(sent_fields(&server).await.len(), 6);
+    }
+
+    /// A transition's fields are new to it, so what the issue holds does not
+    /// excuse them; the dry run refuses them too.
+    #[tokio::test]
+    async fn run_jira_transition_and_its_dry_run_refuse_an_invalid_document() {
+        let fields = std::collections::BTreeMap::from([(
+            "Code".to_string(),
+            crate::test_support::expand_in_panel_body("a"),
+        )]);
+        let server = MockServer::start().await;
+        mount_resolve_transition(
+            &server,
+            true,
+            serde_json::json!({"customfield_1": {"name": "Code", "schema": {"type": "string"}}}),
+        )
+        .await;
+        let client = mock_client(&server.uri());
+        let real = run_jira_transition(
+            &client,
+            "PROJ-1",
+            Some("Resolve"),
+            None,
+            None,
+            None,
+            Some(&fields),
+            false,
+        )
+        .await
+        .unwrap_err();
+        let dry = run_jira_transition_dry_run(
+            &client,
+            "PROJ-1",
+            Some("Resolve"),
+            None,
+            None,
+            None,
+            Some(&fields),
+            false,
+        )
+        .await
+        .unwrap_err();
+
+        let message = format!("{real:#}");
+        assert!(
+            message.contains("Field 'Code' (customfield_1) cannot be sent: invalid ADF nesting"),
+            "{message}"
+        );
+        assert_eq!(format!("{dry:#}"), message);
+        assert!(crate::test_support::writes_sent(&server).await.is_empty());
     }
 }

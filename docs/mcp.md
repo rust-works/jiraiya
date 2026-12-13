@@ -1945,7 +1945,9 @@ them, are of the issues so named.
   up among the issues' project's components and versions. Instead of the maps, `edits` takes the API's `editedFieldsInput`
   object, for example
   `{"labelsFields": [{"fieldId": "labels", "bulkEditMultiSelectFieldOption": "ADD", "labels": [{"name": "triaged"}]}]}`,
-  with the fields to change (`actions`) taken from it unless given. Version IDs
+  with the fields to change (`actions`) taken from it unless given. An ADF
+  document in it that breaks the ADF schema is refused before anything is read,
+  naming its field. Version IDs
   given there for Fix versions, Affects versions or a version picker custom
   field, and component IDs, are checked against the first issue's project, in a
   dry run too: an unknown version ID is refused, as are component IDs of which
@@ -2177,6 +2179,12 @@ it for an issue with no description. A description given as a field is compared
 the same way, in `jira_write`'s `fields` and in `jira_edit`'s; `jira_edit`
 lists one it leaves out under `unchanged_fields`, and answers with an empty
 `updated_fields` when there was nothing else to send, on a dry run too.
+
+A raw ADF document given as an object in `fields` is checked against the ADF
+schema, whatever the field, and one that breaks it is refused with nothing
+written, naming the field. A valid one is sent unchanged. A site can hold
+documents the schema refuses, so the one the field holds may be sent back, and
+edited as long as it breaks the schema in no new way.
 
 ### Notes
 

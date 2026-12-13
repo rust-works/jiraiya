@@ -20,9 +20,11 @@
 use std::collections::BTreeMap;
 
 use anyhow::{bail, Context, Result};
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::atlassian::adf::{AdfDocument, AdfNode};
+use crate::atlassian::adf_validated::for_each_document;
 
 /// A mark Jira refuses.
 struct Refused {
@@ -168,17 +170,13 @@ pub fn check_marks(doc: &AdfDocument) -> Result<()> {
 /// edit given as Jira's own `editedFieldsInput`. Anything else is left for Jira
 /// to judge.
 pub(crate) fn check_documents(value: &Value) -> Result<()> {
-    match value {
-        Value::Object(members) if members.get("type").and_then(Value::as_str) == Some("doc") => {
-            match serde_json::from_value::<AdfDocument>(value.clone()) {
-                Ok(doc) => check_marks(&doc),
-                Err(_) => Ok(()),
-            }
+    for_each_document(value, &mut |_, document| {
+        match AdfDocument::deserialize(document) {
+            Ok(doc) => check_marks(&doc),
+            // Left to `check_value_schema`, or to Jira.
+            Err(_) => Ok(()),
         }
-        Value::Object(members) => members.values().try_for_each(check_documents),
-        Value::Array(items) => items.iter().try_for_each(check_documents),
-        _ => Ok(()),
-    }
+    })
 }
 
 /// [`check_documents`] for each of `fields`, Jira field values keyed by field

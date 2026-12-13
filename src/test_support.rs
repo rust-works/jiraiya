@@ -618,6 +618,24 @@ pub(crate) fn broken_image_body() -> serde_json::Value {
     body
 }
 
+/// A document the ADF schema refuses for one thing alone, an `expand` in a
+/// `panel` (issue rust-works/jiraiya#914), after a paragraph of `text`.
+pub(crate) fn expand_in_panel_body(text: &str) -> serde_json::Value {
+    let mut body = paragraph_body(text);
+    body["content"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "type": "panel", "attrs": {"panelType": "info"}, "content": [
+                {"type": "paragraph", "content": [{"type": "text", "text": "In"}]},
+                {"type": "expand", "attrs": {"title": "More"}, "content": [
+                    {"type": "paragraph", "content": [{"type": "text", "text": "x"}]}
+                ]}
+            ]
+        }));
+    body
+}
+
 /// A body holding one paragraph of `text`.
 pub(crate) fn paragraph_body(text: &str) -> serde_json::Value {
     serde_json::json!({"version": 1, "type": "doc", "content": [
