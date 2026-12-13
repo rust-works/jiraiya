@@ -1287,11 +1287,6 @@ and warns and refuses as the real call does.
 
 #### Comments on a Service Management project
 
-> **Not verified on a Service Management project.** What this section says about
-> one comes from Atlassian's published API descriptions and tests against mock
-> servers. No part of it has been tried on a service project, so check the first
-> comments you add to one in Jira.
-
 In a Jira Service Management project an ordinary comment is **public**: the
 request's customers can see it. Before it adds a comment, jiraiya reads the
 type of the issue's project (one more request):
@@ -1320,8 +1315,15 @@ This covers every way jiraiya adds a comment to an issue:
   `jira_bulk_edit`.
 
 A `--visibility-type` restriction does not silence the warning: whether it
-hides a comment from customers is not known. `comment edit` adds no comment and
-is not checked.
+hides a comment from customers is not known, and Jira's API still marks a
+restricted comment as public (`jsdPublic`).
+
+`comment edit` and `comment patch` add no comment and are not checked. They do
+not change whether a comment is internal: an internal comment stays internal
+when it is edited, restricted or unrestricted, and customers can see the new
+text of a public one. Setting or deleting the `sd.public.comment` property with
+[`jira property`](#entity-properties) does not change who sees an existing
+comment either, so it is no way to hide one.
 
 For a note to the team only, add an **internal** comment:
 
@@ -1334,8 +1336,8 @@ comment](https://developer.atlassian.com/cloud/jira/service-desk/rest/api-group-
 operation with `public: false`, and only that way:
 
 - **It never falls back to a public comment.** If Jira refuses the request (an
-  issue that is not a customer request, a missing permission or OAuth scope),
-  nothing is posted. If Jira does not answer, or answers with a server error,
+  issue that is not a customer request, such as one made with `jira create`, a
+  missing permission or OAuth scope), nothing is posted. If Jira does not answer, or answers with a server error,
   the message says to check the issue before adding the comment again. If its
   answer does not say the comment is internal, the command fails, naming the
   comment to check; it deletes nothing.
@@ -1343,11 +1345,14 @@ operation with `public: false`, and only that way:
   ADF: paragraphs, line breaks, bare URLs and `:emoji:` names. Headings, lists,
   bold text, code, mentions, links with their own text and anything else are
   refused before anything is sent.
-- **Jira may read that string as wiki markup**; this is not verified. A `[~`
-  mention and a macro such as `{code}` or `{color:red}` are refused. Other wiki
-  markup, such as `*bold*`, `-struck-`, `[text|address]` or `!image!`, is sent
-  as written and may be formatted. A backslash keeps a character as text for
-  jiraiya's Markdown, and is not sent to Jira.
+- **Jira reads that string as wiki markup.** A `[~` mention and a macro such as
+  `{code}` or `{color:red}` are refused. Other wiki markup is sent as written
+  and Jira formats it: `*bold*`, `-struck-`, `_italic_`, `h1.` and `bq.` at the
+  start of a paragraph, lines starting `#` or `||`, `[text|address]`, smilies
+  such as `:)`, two backslashes as a line break, and `!name!` as an embedded
+  file, which shows as missing when the issue has no such attachment. In JFM, a
+  backslash keeps a character as text for jiraiya's Markdown and is not sent to
+  Jira. jiraiya adds no wiki escapes, since Jira honours only some of them.
 - It takes no visibility restriction, and is refused for an issue of a
   `software`, `business` or `product_discovery` project, which has no
   customers.

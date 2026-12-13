@@ -71,10 +71,11 @@ pub enum CommentSubcommands {
     /// type cannot be read.
     ///
     /// `--internal` adds an internal comment through the Service Management
-    /// API instead, as plain text: formatting is refused. It never falls back
-    /// to an ordinary comment. It has not been tried on a Service Management
-    /// project. With an OAuth login it needs the `write:servicedesk-request`
-    /// scope, which `jiraiya login` asks for only when `--scope` names it.
+    /// API instead, as plain text: formatting is refused, and Jira formats any
+    /// wiki markup in the text. It never falls back to an ordinary comment,
+    /// and an issue that is not a customer request takes none. With an OAuth
+    /// login it needs the `write:servicedesk-request` scope, which `jiraiya
+    /// login` asks for only when `--scope` names it.
     Add(AddCommand),
     /// Edits an existing comment on a JIRA issue (mirrors the `jira_comment_edit` MCP tool).
     Edit(EditCommand),

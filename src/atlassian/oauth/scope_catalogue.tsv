@@ -2,8 +2,6 @@
 # whose document names it: those its OAuth security scheme defines and those its
 # operations list.
 # Nothing compares this file with the published documents automatically; docs/oauth.md says when it was read.
-# The jira-service-management row is the one scope of the table that comes from Atlassian's
-# Jira Service Management scope reference instead (the rest of that API's scopes are not listed).
 #
 # Columns, separated by tabs: API, scope.
 jira-platform	delete:async-task:jira
@@ -243,7 +241,70 @@ jira-software	write:remote-link:jira-software
 jira-software	write:security:jira
 jira-software	write:source-code:jira-software
 jira-software	write:sprint:jira-software
+jira-service-management	delete:organization.property:jira-service-management
+jira-service-management	delete:organization.user:jira-service-management
+jira-service-management	delete:organization:jira-service-management
+jira-service-management	delete:request.feedback:jira-service-management
+jira-service-management	delete:request.notification:jira-service-management
+jira-service-management	delete:request.participant:jira-service-management
+jira-service-management	delete:requesttype.property:jira-service-management
+jira-service-management	delete:servicedesk.customer:jira-service-management
+jira-service-management	delete:servicedesk.organization:jira-service-management
+jira-service-management	delete:servicedesk.property:jira-service-management
+jira-service-management	manage:jira-configuration
+jira-service-management	manage:jira-project
+jira-service-management	manage:jira-webhook
+jira-service-management	manage:servicedesk-customer
+jira-service-management	read:customer:jira-service-management
+jira-service-management	read:issue:jira
+jira-service-management	read:jira-user
+jira-service-management	read:jira-work
+jira-service-management	read:jql:jira
+jira-service-management	read:knowledgebase:jira-service-management
+jira-service-management	read:mail-logs.connectivity:jira-service-management
+jira-service-management	read:mail-logs.processing:jira-service-management
+jira-service-management	read:organization.property:jira-service-management
+jira-service-management	read:organization.user:jira-service-management
+jira-service-management	read:organization:jira-service-management
+jira-service-management	read:queue:jira-service-management
+jira-service-management	read:request.action:jira-service-management
+jira-service-management	read:request.approval:jira-service-management
+jira-service-management	read:request.attachment:jira-service-management
+jira-service-management	read:request.comment:jira-service-management
+jira-service-management	read:request.feedback:jira-service-management
+jira-service-management	read:request.notification:jira-service-management
+jira-service-management	read:request.participant:jira-service-management
+jira-service-management	read:request.sla:jira-service-management
+jira-service-management	read:request.status:jira-service-management
+jira-service-management	read:request:jira-service-management
+jira-service-management	read:requesttype.property:jira-service-management
+jira-service-management	read:requesttype:jira-service-management
+jira-service-management	read:servicedesk-request
+jira-service-management	read:servicedesk.customer:jira-service-management
+jira-service-management	read:servicedesk.organization:jira-service-management
+jira-service-management	read:servicedesk.property:jira-service-management
+jira-service-management	read:servicedesk:jira-service-management
+jira-service-management	read:user:jira
+jira-service-management	write:customer:jira-service-management
+jira-service-management	write:jira-work
+jira-service-management	write:organization.property:jira-service-management
+jira-service-management	write:organization.user:jira-service-management
+jira-service-management	write:organization:jira-service-management
+jira-service-management	write:request.approval:jira-service-management
+jira-service-management	write:request.attachment:jira-service-management
+jira-service-management	write:request.comment:jira-service-management
+jira-service-management	write:request.feedback:jira-service-management
+jira-service-management	write:request.notification:jira-service-management
+jira-service-management	write:request.participant:jira-service-management
+jira-service-management	write:request.status:jira-service-management
+jira-service-management	write:request:jira-service-management
+jira-service-management	write:requesttype.property:jira-service-management
+jira-service-management	write:requesttype:jira-service-management
 jira-service-management	write:servicedesk-request
+jira-service-management	write:servicedesk.customer:jira-service-management
+jira-service-management	write:servicedesk.organization:jira-service-management
+jira-service-management	write:servicedesk.property:jira-service-management
+jira-service-management	write:servicedesk:jira-service-management
 confluence-v1	delete:attachment:confluence
 confluence-v1	delete:blogpost:confluence
 confluence-v1	delete:comment:confluence

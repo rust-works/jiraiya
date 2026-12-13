@@ -357,9 +357,7 @@ jiraiya login --scope "<the scopes auth status shows> write:servicedesk-request"
 ```
 
 Without the scope the internal comment is refused with an error naming it, and
-nothing is posted in its place. An API token needs none of this. The scope is
-taken from Atlassian's Jira Service Management scope reference; none of this
-has been tried with an OAuth login or on a Service Management project.
+nothing is posted in its place. An API token needs none of this.
 
 ### Admin-level scopes
 
@@ -486,17 +484,15 @@ The scopes were read on 2026-12-03, and those of rows added since on 2026-12-05,
 from the `security` entry of each operation in Atlassian's published
 descriptions:
 
-| API                  | Description                                                                |
-|----------------------|----------------------------------------------------------------------------|
-| Jira platform v3     | `https://dac-static.atlassian.com/cloud/jira/platform/swagger-v3.v3.json`  |
-| Jira Software        | `https://dac-static.atlassian.com/cloud/jira/software/swagger.v3.json`     |
-| Confluence v1        | `https://dac-static.atlassian.com/cloud/confluence/swagger.v3.json`        |
-| Confluence v2        | `https://dac-static.atlassian.com/cloud/confluence/openapi-v2.v3.json`     |
+| API                     | Description                                                               |
+|-------------------------|---------------------------------------------------------------------------|
+| Jira platform v3        | `https://dac-static.atlassian.com/cloud/jira/platform/swagger-v3.v3.json` |
+| Jira Software           | `https://dac-static.atlassian.com/cloud/jira/software/swagger.v3.json`    |
+| Confluence v1           | `https://dac-static.atlassian.com/cloud/confluence/swagger.v3.json`       |
+| Confluence v2           | `https://dac-static.atlassian.com/cloud/confluence/openapi-v2.v3.json`    |
+| Jira Service Management | `https://developer.atlassian.com/cloud/jira/service-desk/swagger.v3.json` |
 
-The one Jira Service Management row is not from these: its scope is the one
-Atlassian's [Jira Service Management scope
-reference](https://developer.atlassian.com/cloud/jira/service-desk/scopes-for-oauth-2-3LO-and-forge-apps/),
-read on 2026-12-05, gives for adding request comments.
+The Jira Service Management description was read on 2026-12-13.
 
 Some rows are assumptions, marked as such in the table's last column: the
 published Confluence v1 description is a trimmed subset that leaves out the
@@ -555,6 +551,10 @@ these worked:
   `401` and whose refresh token is no longer accepted, and another saved login of
   the same app keeps working. `jiraiya login` over an OAuth login runs the same
   revocation and has only been tried against mock servers.
+- **`jira comment add --internal`** (2026-12-13), with a login whose scopes
+  include `write:servicedesk-request`, on a Service Management project: the
+  comment is added as an internal one, and an issue that is not a customer
+  request is answered `404`. No login without the scope has tried it.
 - **Default OAuth login on whiteboards, databases, Smart Links, slides and v1
   content reads**: `GET /wiki/api/v2/{whiteboards,databases,embeds,slides}/{id}`
   and `GET /wiki/api/v2/slides/{id}/direct-children` return `401` (with scope
@@ -571,9 +571,8 @@ Not settled:
 
 - Whether the published descriptions **match what the live gateway enforces** for
   the operations that were not tried, including the remaining assumed rows
-  (`PUT` and `DELETE /wiki/rest/api/content/{id}`, the Jira Service Management
-  scope `write:servicedesk-request`, and the opt-in whiteboard, database, Smart
-  Link and space write/delete scopes when granted).
+  (`PUT` and `DELETE /wiki/rest/api/content/{id}`, and the opt-in whiteboard,
+  database, Smart Link and space write/delete scopes when granted).
 - Whether an app that is not shared may be authorized by accounts other than its
   owner (the console's **Distribution** page).
 - **PKCE** is not used. Atlassian does not document it for 3LO, and the app is a

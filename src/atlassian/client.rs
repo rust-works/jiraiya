@@ -4579,6 +4579,39 @@ mod tests {
         );
     }
 
+    /// Issue rust-works/jiraiya#779: an edit must not change who sees a
+    /// comment in a Service Management project. Jira keeps an internal comment
+    /// internal when it is edited with a `body` and `visibility`, but a
+    /// `properties` list in the same request can make it public, so the
+    /// request holds nothing else.
+    #[tokio::test]
+    async fn update_comment_sends_nothing_that_could_change_who_sees_it() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/SD-1/comment/100",
+            ))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "body": {"type": "doc", "version": 1, "content": []}
+            })))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "100",
+                    "author": {"displayName": "Me"},
+                    "created": "2026-04-01T10:00:00.000+0000"
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        client
+            .update_comment("SD-1", "100", &ValidatedAdfDocument::empty(), None)
+            .await
+            .unwrap();
+    }
+
     /// A group named by its name goes out as `value`: Jira reads an
     /// `identifier` as a group ID, so a name sent there is an unknown group.
     #[tokio::test]
