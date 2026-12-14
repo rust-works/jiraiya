@@ -2262,12 +2262,12 @@ each issue type, which the other formats include.
 
 A team-managed project keeps its configuration in the project rather than in
 schemes, so it is refused; use `jira project read` and `jira workflow show
---project`. A scheme Jira does not report is shown as `-` with a note saying
-why. Two cases are expected: a project may have no notification scheme, and
-Jira's default workflow scheme has no ID, so its workflows are given by name
-only. Field schemes are read through an API Atlassian marks experimental, and
-where a site does not serve it, a note says so (the older field configuration
-schemes are not read).
+--project`. A scheme or screen Jira does not report is shown as `-` with a note
+saying why; a project may simply have no notification scheme. Jira's default
+workflow scheme has no ID, which no note mentions: the scheme and its workflows
+are given by name only. Field schemes are read through an API Atlassian marks
+experimental, and where a site does not serve it, a note says so (the older
+field configuration schemes are not read).
 
 All of these need the *Administer Jira* global permission and only read.
 
