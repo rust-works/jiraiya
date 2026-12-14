@@ -354,6 +354,9 @@ The notification about PROJ-1 may have been sent: the request was sent, but no r
 | `jira sprint swap`                             | Swaps them back            | The order in `jira sprint list`                          |
 | `jira project delete`                          | Finds nothing more to do   | `jira project restore --dry-run`, or `delete --dry-run`  |
 | `jira board delete`                            | Finds no board once done   | `jira board config`, which no longer finds it            |
+| `jira archive` and `unarchive` by key          | Archived ones may be named | The issues in Jira                                       |
+| `jira archive --jql`                           | May start another task     | The same command with `--dry-run`, which counts the rest |
+| `jira export-archived`                         | Sends a second email       | Your email; jiraiya cannot look it up                    |
 
 A lost answer to the close of a sprint leaves its open issues unmoved, so the
 error also gives the command that moves them. A lost answer, or a server or

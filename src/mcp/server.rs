@@ -65,6 +65,7 @@ impl JiraiyaServer {
             + Self::jira_group_role_tool_router()
             + Self::jira_jql_tool_router()
             + Self::jira_project_tool_router()
+            + Self::jira_archive_tool_router()
             + Self::jira_property_tool_router()
             + Self::jira_scheme_tool_router()
             + Self::jira_screen_tool_router()
@@ -1386,6 +1387,10 @@ mod tests {
             "jira_project_update",
             "jira_project_delete",
             "jira_project_restore",
+            "jira_archive",
+            "jira_unarchive",
+            "jira_archive_status",
+            "jira_export_archived",
         ];
         for name in expected {
             assert!(server.tool_router.has_route(name), "missing route: {name}");

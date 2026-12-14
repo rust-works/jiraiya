@@ -63,10 +63,13 @@ jira-platform	DELETE	/rest/api/3/filter/{id}/permission/{permissionId}	write:jir
 jira-platform	GET	/rest/api/3/group/member	manage:jira-configuration	spec
 jira-platform	GET	/rest/api/3/groups/picker	read:jira-user	spec
 jira-platform	POST	/rest/api/3/issue	write:jira-work	spec
+jira-platform	POST	/rest/api/3/issue/archive	write:jira-work	spec
+jira-platform	PUT	/rest/api/3/issue/archive	write:jira-work	spec
 jira-platform	POST	/rest/api/3/issue/bulkfetch	read:jira-work	spec
 jira-platform	GET	/rest/api/3/issue/createmeta/{projectIdOrKey}/issuetypes	read:jira-work	spec
 jira-platform	GET	/rest/api/3/issue/createmeta/{projectIdOrKey}/issuetypes/{issueTypeId}	read:jira-work	spec
 jira-platform	GET	/rest/api/3/issue/picker	read:jira-work	spec
+jira-platform	PUT	/rest/api/3/issue/unarchive	write:jira-work	spec
 jira-platform	GET	/rest/api/3/issue/{issueIdOrKey}	read:jira-work	spec
 jira-platform	PUT	/rest/api/3/issue/{issueIdOrKey}	write:jira-work	spec
 jira-platform	DELETE	/rest/api/3/issue/{issueIdOrKey}	write:jira-work	spec
@@ -105,6 +108,7 @@ jira-platform	POST	/rest/api/3/issueLink	write:jira-work	spec
 jira-platform	GET	/rest/api/3/issueLink/{linkId}	read:jira-work	spec
 jira-platform	DELETE	/rest/api/3/issueLink/{linkId}	write:jira-work	spec
 jira-platform	GET	/rest/api/3/issueLinkType	read:jira-work	spec
+jira-platform	PUT	/rest/api/3/issues/archive/export	read:jira-work	spec
 jira-platform	GET	/rest/api/3/issuetype	read:jira-work	spec
 jira-platform	GET	/rest/api/3/issuetypescheme/project	manage:jira-configuration	spec
 jira-platform	GET	/rest/api/3/issuetypescreenscheme	manage:jira-configuration	spec

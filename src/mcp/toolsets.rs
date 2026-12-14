@@ -243,7 +243,7 @@ pub const TOOLSETS: &[Toolset] = &[
     },
     Toolset {
         name: "jira-admin",
-        description: "Project create, update, delete and restore; versions and components; writing workflows, screens and screen schemes",
+        description: "Project create, update, delete and restore; issue archiving and export; versions and components; writing workflows, screens and screen schemes",
         tools: &[
             "jira_version_list",
             "jira_version_get",
@@ -291,6 +291,10 @@ pub const TOOLSETS: &[Toolset] = &[
             "jira_issue_type_screen_scheme_unmap",
             "jira_issue_type_screen_scheme_delete",
             "jira_issue_type_screen_scheme_assign",
+            "jira_archive",
+            "jira_unarchive",
+            "jira_archive_status",
+            "jira_export_archived",
         ],
     },
     Toolset {

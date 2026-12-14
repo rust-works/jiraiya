@@ -2837,6 +2837,10 @@ Commands:
   comment                   Manages comments on a JIRA issue
   notify                    Emails people about a JIRA issue without adding a comment (mirrors the `jira_notify` MCP tool)
   delete                    Deletes a JIRA issue (mirrors the `jira_delete` MCP tool)
+  archive                   Archives issues, by key or by JQL (mirrors the `jira_archive` MCP tool)
+  unarchive                 Brings archived issues back, by key (mirrors the `jira_unarchive` MCP tool)
+  archive-status            Shows how an archiving or export task went (mirrors the `jira_archive_status` MCP tool)
+  export-archived           Has Jira email a CSV file of archived issues (mirrors the `jira_export_archived` MCP tool)
   move                      Moves issues to another project, issue type or parent (mirrors the `jira_move` MCP tool)
   bulk                      Applies one transition or field edit to many issues, and creates issues in bulk
   dev                       Shows development status (linked PRs, branches, repositories) for a JIRA issue (mirrors the `jira_dev` MCP tool)
@@ -2876,6 +2880,41 @@ Commands:
 Options:
       --instance <URL>  Overrides the Atlassian instance URL (e.g. `https://org.atlassian.net`) for this JIRA/Confluence command
   -h, --help            Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira archive - Archives issues, by key or by JQL (mirrors the `jira_archive` MCP tool)
+
+Archives issues, by key or by JQL (mirrors the `jira_archive` MCP tool)
+
+Usage: archive [OPTIONS] [KEY]...
+
+Arguments:
+  [KEY]...  Issue keys or IDs, at most 1,000. Each also takes the issue's URL
+
+Options:
+      --jql <JQL>  Archives the issues a JQL query matches, at most 100,000
+      --wait       With --jql, waits for Jira's task and prints its result
+      --force      Skips the confirmation prompt
+      --dry-run    Prints what would be sent without archiving anything. It still runs --jql
+  -h, --help       Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira archive-status - Shows how an archiving or export task went (mirrors the `jira_archive_status` MCP tool)
+
+Shows how an archiving or export task went (mirrors the `jira_archive_status` MCP tool)
+
+Usage: archive-status [OPTIONS] <TASK_ID>
+
+Arguments:
+  <TASK_ID>  The task ID that `jira archive --jql` or `jira export-archived` printed
+
+Options:
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help             Print help (see more with '--help')
 
 
 ================================================================================
@@ -4007,6 +4046,26 @@ Options:
       --limit <LIMIT>         Maximum number of epics for `--project` or `--board-id`, 0 for unlimited (default: 50) [default: 50]
   -o, --output <OUTPUT>       Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help                  Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira export-archived - Has Jira email a CSV file of archived issues (mirrors the `jira_export_archived` MCP tool)
+
+Has Jira email a CSV file of archived issues (mirrors the `jira_export_archived` MCP tool)
+
+Usage: export-archived [OPTIONS]
+
+Options:
+      --project <KEY>             Only issues of these projects, by key. Also takes a project's URL
+      --archived-by <ACCOUNT_ID>  Only issues archived by these users, by account ID
+      --reporter <ACCOUNT_ID>     Only issues reported by these users, by account ID
+      --issue-type <ID>           Only issues of these types, by issue type ID
+      --archived-after <DATE>     Only issues archived after this date (YYYY-MM-DD)
+      --archived-before <DATE>    Only issues archived before this date (YYYY-MM-DD)
+      --force                     Skips the confirmation prompt
+      --dry-run                   Prints the request without sending it
+  -h, --help                      Print help (see more with '--help')
 
 
 ================================================================================
@@ -6261,6 +6320,23 @@ Options:
       --include-fields   Include each transition's screen fields, required flags, and allowed values (`expand=transitions.fields`)
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira unarchive - Brings archived issues back, by key (mirrors the `jira_unarchive` MCP tool)
+
+Brings archived issues back, by key (mirrors the `jira_unarchive` MCP tool)
+
+Usage: unarchive [OPTIONS] <KEY>...
+
+Arguments:
+  <KEY>...  Issue keys or IDs, at most 1,000. Each also takes the issue's URL
+
+Options:
+      --force    Skips the confirmation prompt
+      --dry-run  Prints what would be sent without unarchiving anything
+  -h, --help     Print help (see more with '--help')
 
 
 ================================================================================
