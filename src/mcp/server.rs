@@ -1387,6 +1387,7 @@ mod tests {
             "jira_project_update",
             "jira_project_delete",
             "jira_project_restore",
+            "jira_project_archive",
             "jira_archive",
             "jira_unarchive",
             "jira_archive_status",

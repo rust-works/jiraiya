@@ -20,7 +20,7 @@ use crate::cli::atlassian::format::{
 };
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::jira::project_admin::{
-    CreateCommand, DeleteCommand, RestoreCommand, UpdateCommand,
+    ArchiveProjectCommand, CreateCommand, DeleteCommand, RestoreCommand, UpdateCommand,
 };
 use crate::cli::atlassian::jira::scheme::SchemesCommand;
 use crate::cli::atlassian::pasted_url;
@@ -96,12 +96,20 @@ pub enum ProjectSubcommands {
     /// The trash keeps a project for 60 days, during which `jira project
     /// restore` brings it back; `--permanent` deletes it and everything in it
     /// at once, which cannot be undone. Asks first unless `--force`. An
-    /// archived project is refused. Requires the Administer Jira global
+    /// archived project is refused; restore it first. Requires the Administer Jira global
     /// permission. Jira Cloud only.
     Delete(DeleteCommand),
-    /// Restores a project from the trash (mirrors the `jira_project_restore` MCP tool).
+    /// Archives a project (mirrors the `jira_project_archive` MCP tool).
     ///
-    /// Archived projects are not restored by this command. Jira Cloud only.
+    /// The project and its issues are taken out of use until `jira project
+    /// restore` brings them back. Asks first unless `--force`. Requires the
+    /// Administer Jira global permission and, for archiving, a Premium or
+    /// Enterprise plan. Jira Cloud only. Not tested against a site.
+    Archive(ArchiveProjectCommand),
+    /// Restores a project from the trash or the archive (mirrors the `jira_project_restore` MCP tool).
+    ///
+    /// An archived project is asked about first, unless `--force`; restoring
+    /// one is not tested against a site. Jira Cloud only.
     Restore(RestoreCommand),
 }
 
@@ -120,6 +128,7 @@ impl ProjectCommand {
             ProjectSubcommands::Create(cmd) => cmd.execute().await,
             ProjectSubcommands::Update(cmd) => cmd.execute().await,
             ProjectSubcommands::Delete(cmd) => cmd.execute().await,
+            ProjectSubcommands::Archive(cmd) => cmd.execute().await,
             ProjectSubcommands::Restore(cmd) => cmd.execute().await,
         }
     }

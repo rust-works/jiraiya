@@ -1,5 +1,5 @@
-//! CLI commands that manage JIRA projects: creating, updating, deleting and
-//! restoring one.
+//! CLI commands that manage JIRA projects: creating, updating, deleting,
+//! archiving and restoring one.
 
 use std::io::{self, BufRead, Write};
 
@@ -10,7 +10,7 @@ use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::delete_target::capitalised;
 use crate::atlassian::jira_project::{
     JiraNewProject, JiraNewProjectSchemes, JiraProjectAssigneeType, JiraProjectEdit,
-    JiraProjectType, ProjectSchemesPlan, SHARING_IS_NOT_COPYING,
+    JiraProjectType, ProjectSchemesPlan, ProjectState, SHARING_IS_NOT_COPYING,
 };
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
@@ -392,13 +392,90 @@ impl DeleteCommand {
     }
 }
 
-/// Restores a JIRA project from the trash.
+/// Archives a JIRA project.
+#[derive(Parser)]
+pub struct ArchiveProjectCommand {
+    /// Project key (e.g., "PROJ") or ID.
+    /// Also takes the project's own URL, not one of something inside it.
+    #[arg(value_parser = pasted_url::own_project_key)]
+    pub project: String,
+
+    /// Skips the confirmation prompt.
+    #[arg(long)]
+    pub force: bool,
+
+    /// Reads the project and prints what would be archived without doing it.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+impl ArchiveProjectCommand {
+    /// Archives the project.
+    pub async fn execute(self) -> Result<()> {
+        let (client, _instance_url) = create_client()?;
+        let mut reader = io::BufReader::new(io::stdin());
+        self.run_with_io(&client, &mut reader, &mut io::stdout())
+            .await
+    }
+
+    /// Reads the project, asks, reads it again and archives it.
+    async fn run_with_io(
+        &self,
+        client: &AtlassianClient,
+        reader: &mut (dyn BufRead + Send),
+        writer: &mut (dyn Write + Send),
+    ) -> Result<()> {
+        let mut plan = client.plan_project_archive(&self.project).await?;
+        let action = format!("archive {}", plan.project.named());
+        let consequences =
+            plan.consequences(&format!("`jira project restore {}`", plan.project.key));
+        let prompt = format!("{}? {consequences} [y/N] ", capitalised(&action));
+        let dry_run_message = format!("Would {action}. {consequences}\n\nPOST {}", plan.path);
+        let outcome = guard_destructive_with_io(
+            &GuardOptions {
+                prompt: &prompt,
+                dry_run_message: &dry_run_message,
+                force: self.force,
+                dry_run: self.dry_run,
+            },
+            reader,
+            writer,
+        )?;
+        if outcome != GuardOutcome::Proceed {
+            return Ok(());
+        }
+        if !self.force {
+            match client.plan_project_archive(&plan.project.id).await {
+                Ok(again) => {
+                    plan.recheck(Ok(again.clone()))?;
+                    plan = again;
+                }
+                Err(err) => plan.recheck(Err(err))?,
+            }
+        }
+        client.send_project_archive(&plan).await?;
+        safe_writeln!(
+            writer,
+            "Archived {}. `jira project restore {}` brings it back.",
+            plan.project.named(),
+            plan.project.key
+        )?;
+        Ok(())
+    }
+}
+
+/// Restores a JIRA project from the trash or the archive.
 #[derive(Parser)]
 pub struct RestoreCommand {
     /// Project key (e.g., "PROJ") or ID.
     /// Also takes the project's URL.
     #[arg(value_parser = pasted_url::project_key)]
     pub project: String,
+
+    /// Skips the confirmation prompt, which restoring an archived project
+    /// asks.
+    #[arg(long)]
+    pub force: bool,
 
     /// Reads the project and prints what would be restored without doing it.
     #[arg(long)]
@@ -409,23 +486,43 @@ impl RestoreCommand {
     /// Restores the project.
     pub async fn execute(self) -> Result<()> {
         let (client, _instance_url) = create_client()?;
-        self.run(&client, &mut io::stdout()).await
+        let mut reader = io::BufReader::new(io::stdin());
+        self.run_with_io(&client, &mut reader, &mut io::stdout())
+            .await
     }
 
-    /// Restores the project, or with `--dry-run` shows how.
-    async fn run(&self, client: &AtlassianClient, out: &mut (dyn Write + Send)) -> Result<()> {
+    /// Restores the project, or with `--dry-run` shows how. An archived one is
+    /// asked about first; one in the trash is not.
+    async fn run_with_io(
+        &self,
+        client: &AtlassianClient,
+        reader: &mut (dyn BufRead + Send),
+        out: &mut (dyn Write + Send),
+    ) -> Result<()> {
         let plan = client.plan_project_restore(&self.project).await?;
         let named = plan.project.named();
-        if self.dry_run {
-            safe_writeln!(
-                out,
-                "Would restore {named} from the trash.\n\nPOST {}",
-                plan.path
-            )?;
+        let archived = plan.project.state == ProjectState::Archived;
+        let from = if archived { "archive" } else { "trash" };
+        let prompt = format!("Restore {named} from the archive, back into use? [y/N] ");
+        let dry_run_message = format!(
+            "Would restore {named} from the {from}.\n\nPOST {}",
+            plan.path
+        );
+        let outcome = guard_destructive_with_io(
+            &GuardOptions {
+                prompt: &prompt,
+                dry_run_message: &dry_run_message,
+                force: self.force || !archived,
+                dry_run: self.dry_run,
+            },
+            reader,
+            out,
+        )?;
+        if outcome != GuardOutcome::Proceed {
             return Ok(());
         }
         client.send_project_restore(&plan).await?;
-        safe_writeln!(out, "Restored {named} from the trash.")?;
+        safe_writeln!(out, "Restored {named} from the {from}.")?;
         Ok(())
     }
 }
@@ -859,13 +956,146 @@ mod tests {
         for blank in ["", "  "] {
             let (result, _) = delete(&server, &[blank, "--permanent", "--force"], b"").await;
             assert!(result.unwrap_err().to_string().contains("is blank"));
-            let err = parse::<RestoreCommand>(&[blank])
-                .run(&client(&server), &mut Vec::<u8>::new())
-                .await
-                .unwrap_err();
+            let err = restore(&server, &[blank], b"").await.0.unwrap_err();
             assert!(err.to_string().contains("is blank"), "{err}");
         }
         assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    /// Runs a restore against `server`, answering its question with `input`.
+    async fn restore(server: &MockServer, args: &[&str], input: &[u8]) -> (Result<()>, String) {
+        let mut reader = Cursor::new(input.to_vec());
+        let mut out = Vec::<u8>::new();
+        let result = parse::<RestoreCommand>(args)
+            .run_with_io(&client(server), &mut reader, &mut out)
+            .await;
+        (result, String::from_utf8(out).unwrap())
+    }
+
+    /// Runs an archive against `server`, answering its question with `input`.
+    async fn archive(server: &MockServer, args: &[&str], input: &[u8]) -> (Result<()>, String) {
+        let mut reader = Cursor::new(input.to_vec());
+        let mut out = Vec::<u8>::new();
+        let result = parse::<ArchiveProjectCommand>(args)
+            .run_with_io(&client(server), &mut reader, &mut out)
+            .await;
+        (result, String::from_utf8(out).unwrap())
+    }
+
+    /// A server with the archived project 10005 (NEW), which it restores.
+    async fn server_with_archived() -> MockServer {
+        let server = MockServer::start().await;
+        mount(
+            &server,
+            "GET",
+            "/rest/api/3/project/search",
+            200,
+            json!({"values": [{"id": "10005", "key": "NEW", "name": "New thing",
+                               "archived": true}]}),
+        )
+        .await;
+        mount(
+            &server,
+            "POST",
+            "/rest/api/3/project/10005/restore",
+            200,
+            json!({}),
+        )
+        .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn archive_asks_and_archives() {
+        let server = server_with_project(false).await;
+        mount(
+            &server,
+            "POST",
+            "/rest/api/3/project/10005/archive",
+            204,
+            json!(null),
+        )
+        .await;
+        let (result, out) = archive(&server, &["NEW"], b"y\n").await;
+        result.unwrap();
+        assert!(
+            out.starts_with(
+                "Archive project NEW (New thing)? Jira counts 1 issue in it. The project"
+            ),
+            "{out}"
+        );
+        assert!(out.ends_with(
+            "Archived project NEW (New thing). `jira project restore NEW` brings it back.\n"
+        ));
+        assert_eq!(
+            writes_sent(&server).await,
+            ["POST /rest/api/3/project/10005/archive"]
+        );
+    }
+
+    #[tokio::test]
+    async fn archive_declined_or_previewed_archives_nothing() {
+        let server = server_with_project(false).await;
+        let (result, out) = archive(&server, &["NEW"], b"n\n").await;
+        result.unwrap();
+        assert!(out.ends_with("Cancelled.\n"), "{out}");
+        let (result, _) = archive(&server, &["NEW"], b"").await;
+        assert!(result.unwrap_err().to_string().starts_with("Not confirmed"));
+        let (result, out) = archive(&server, &["NEW", "--force", "--dry-run"], b"").await;
+        result.unwrap();
+        assert!(
+            out.ends_with("POST /rest/api/3/project/10005/archive\n"),
+            "{out}"
+        );
+        let (result, _) = archive(&server, &["  ", "--force"], b"").await;
+        assert!(result.unwrap_err().to_string().contains("is blank"));
+        assert!(writes_sent(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn archive_refuses_a_project_that_changed_while_asked() {
+        let server = MockServer::start().await;
+        let found = |archived: bool| {
+            ResponseTemplate::new(200).set_body_json(json!({"values": [
+                {"id": "10005", "key": "NEW", "name": "New thing", "archived": archived}
+            ]}))
+        };
+        Mock::given(method("GET"))
+            .respond_with(found(false))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(found(true))
+            .mount(&server)
+            .await;
+        let (result, _) = archive(&server, &["NEW"], b"y\n").await;
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(err.starts_with("Nothing was archived"), "{err}");
+        assert!(writes_sent(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn restoring_an_archived_project_asks_first() {
+        let server = server_with_archived().await;
+        let (result, out) = restore(&server, &["NEW"], b"n\n").await;
+        result.unwrap();
+        assert!(
+            out.starts_with("Restore project NEW (New thing) from the archive, back into use?"),
+            "{out}"
+        );
+        let (result, _) = restore(&server, &["NEW"], b"").await;
+        assert!(result.unwrap_err().to_string().starts_with("Not confirmed"));
+        let (result, out) = restore(&server, &["NEW", "--dry-run"], b"").await;
+        result.unwrap();
+        assert!(out.starts_with("Would restore project NEW (New thing) from the archive."));
+        assert!(writes_sent(&server).await.is_empty());
+        for args in [&["NEW"][..], &["NEW", "--force"]] {
+            let (result, out) = restore(&server, args, b"y\n").await;
+            result.unwrap();
+            assert!(out.ends_with("Restored project NEW (New thing) from the archive.\n"));
+        }
+        assert_eq!(writes_sent(&server).await.len(), 2);
     }
 
     #[test]
@@ -896,16 +1126,14 @@ mod tests {
             json!({}),
         )
         .await;
-        let client = client(&server);
-        let mut command = parse::<RestoreCommand>(&["NEW"]);
-        command.dry_run = true;
-        let mut out = Vec::<u8>::new();
-        command.run(&client, &mut out).await.unwrap();
+        let (result, preview) = restore(&server, &["NEW", "--dry-run"], b"").await;
+        result.unwrap();
         assert!(writes_sent(&server).await.is_empty());
-        command.dry_run = false;
-        command.run(&client, &mut out).await.unwrap();
+        // A project in the trash is restored without a question.
+        let (result, out) = restore(&server, &["NEW"], b"").await;
+        result.unwrap();
         assert_eq!(
-            String::from_utf8(out).unwrap(),
+            format!("{preview}{out}"),
             "Would restore project NEW (New thing) from the trash.\n\nPOST \
              /rest/api/3/project/10005/restore\nRestored project NEW (New thing) from the \
              trash.\n"
@@ -925,6 +1153,9 @@ mod tests {
                 .await,
             parse::<DeleteCommand>(&["NEW", "--force"]).execute().await,
             parse::<RestoreCommand>(&["NEW"]).execute().await,
+            parse::<ArchiveProjectCommand>(&["NEW", "--force"])
+                .execute()
+                .await,
         ] {
             // Nothing serves a project to read.
             failing.unwrap_err();

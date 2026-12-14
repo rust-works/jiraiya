@@ -134,6 +134,7 @@ jira-platform	GET	/rest/api/3/project/search	read:jira-work	spec
 jira-platform	GET	/rest/api/3/project/{projectIdOrKey}	read:jira-work	spec
 jira-platform	PUT	/rest/api/3/project/{projectIdOrKey}	manage:jira-project	spec
 jira-platform	DELETE	/rest/api/3/project/{projectIdOrKey}	manage:jira-configuration	spec
+jira-platform	POST	/rest/api/3/project/{projectIdOrKey}/archive	manage:jira-project	spec
 jira-platform	GET	/rest/api/3/project/{projectIdOrKey}/components	read:jira-work	spec
 jira-platform	GET	/rest/api/3/project/{projectIdOrKey}/properties	read:jira-work	spec
 jira-platform	GET	/rest/api/3/project/{projectIdOrKey}/properties/{propertyKey}	read:jira-work	spec

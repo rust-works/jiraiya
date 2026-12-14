@@ -332,7 +332,7 @@ Every tool is in at least one toolset.
 | `jira-worklogs`           | 5     | Work logged on issues                                                                                                  |
 | `jira-watchers`           | 6     | Issue watchers and votes                                                                                               |
 | `jira-projects`           | 25    | Projects, roles, schemes, workflows, screens, issue types, statuses, fields, priorities and resolutions                |
-| `jira-admin`              | 50    | Project create, update, delete, restore; issue archiving, export; versions; components; workflows; screens             |
+| `jira-admin`              | 51    | Project create, update, delete, archive, restore; issue archiving, export; versions; components; workflows; screens    |
 | `jira-filters`            | 10    | Saved filters and their sharing                                                                                        |
 | `jira-dashboards`         | 3     | Dashboards and their gadgets                                                                                           |
 | `jira-bulk`               | 10    | Create, move, transition, edit, watch and delete many issues at once                                                   |
@@ -402,13 +402,13 @@ the query with Jira's JQL parser first, so a query that names an unknown field,
 project or value is an error with Jira's message (`Jira rejected the JQL query:
 ...`), not an empty result. See [Searching](user-guide.md#searching).
 
-### Jira: everything else (169 tools)
+### Jira: everything else (170 tools)
 
 | Family      | Tools                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 |-------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | Delete      | `jira_delete`                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | Archiving   | `jira_archive` (`keys` or `jql`), `jira_unarchive`, `jira_archive_status`, `jira_export_archived` (emails the file). See [Archiving issues](user-guide.md#archiving-issues)                                                                                                                                                                                                                                                                                                         |
-| Projects    | `jira_project_list`, `jira_project_read`, `jira_project_issue_types`, `jira_project_statuses`, `jira_project_create_meta`, `jira_project_roles` (`project` or `global: true`), `jira_project_role_get` (`role` by ID or name, `exclude_inactive`; Cloud only), `jira_project_create`, `jira_project_update`, `jira_project_delete` (`permanent`, `confirm`), `jira_project_restore` (all four take `dry_run`; Cloud only). See [Managing projects](user-guide.md#managing-projects) |
+| Projects    | `jira_project_list`, `jira_project_read`, `jira_project_issue_types`, `jira_project_statuses`, `jira_project_create_meta`, `jira_project_roles` (`project` or `global: true`), `jira_project_role_get` (`role` by ID or name, `exclude_inactive`; Cloud only), `jira_project_create`, `jira_project_update`, `jira_project_delete` (`permanent`, `confirm`), `jira_project_archive` (`confirm`), `jira_project_restore` (`allow_unarchive` for an archived one) (all five take `dry_run`; Cloud only). See [Managing projects](user-guide.md#managing-projects) |
 | Groups      | `jira_group_search` (`query`, `limit`; Cloud only), `jira_group_members` (`group` or `group_id`, `include_inactive`, `limit`; Administer Jira; Cloud only)                                                                                                                                                                                                                                                                                                                          |
 | Priorities  | `jira_priority_list` (all, or one `project`'s)                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | Resolutions | `jira_resolution_list`                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
@@ -1564,7 +1564,7 @@ These tools accept `dry_run`, mirroring the CLI's `--dry-run`: `jira_create`,
 `jira_sprint_delete`, `jira_sprint_close`, `jira_version_release`,
 `jira_version_merge`, `jira_version_delete`, `jira_component_delete`,
 `jira_project_create`, `jira_project_update`, `jira_project_delete`,
-`jira_project_restore`,
+`jira_project_archive`, `jira_project_restore`,
 `jira_workflow_copy`, `jira_workflow_create`, `jira_workflow_update`,
 `jira_workflow_delete`, `jira_archive`, `jira_unarchive`,
 `jira_export_archived`,
@@ -1615,8 +1615,8 @@ list of what it could not check, each left out when empty.
 The dry run of `jira_project_create` checks that the key and name are free and
 lists under `not_checked` what it does not check; with `shared_with` or a
 `*_scheme` parameter it also warns that sharing is not copying. Those of
-`jira_project_update`, `jira_project_delete` and `jira_project_restore` read
-the project, return an `outcome` that names it, and fail as the call would.
+`jira_project_update`, `jira_project_delete`, `jira_project_archive` and
+`jira_project_restore` read the project, return an `outcome` that names it, and fail as the call would.
 That of `jira_archive` by `jql` runs the query and returns `issue_count`, which
 the confirmed call takes as `expected_issue_count`, and an `outcome` naming the
 first issues.
@@ -1756,6 +1756,7 @@ where that call would fail before writing. These read from the site:
 | `jira_project_create`           | the current user, for `me`, or the lead; the `shared_with` project's schemes; whether the key and name are free                                                                                                   |
 | `jira_project_update`           | the project; the current user, for `me`, or the new lead                                                                                                                                                          |
 | `jira_project_delete`           | the project, wherever it is, with its issue count                                                                                                                                                                 |
+| `jira_project_archive`          | the project, wherever it is, with its issue count                                                                                                                                                                 |
 | `jira_project_restore`          | the project, wherever it is                                                                                                                                                                                       |
 | `jira_workflow_copy`            | the source workflow; whether the new name is free                                                                                                                                                                 |
 | `jira_workflow_create`          | the statuses the definition names by ID                                                                                                                                                                           |
@@ -1846,10 +1847,11 @@ which needs none:
   `confluence_status_clear`, `confluence_access_revoke`,
   `confluence_property_delete`
 
-The archiving tools `jira_archive`, `jira_unarchive` and
-`jira_export_archived` require it too, except for a dry run.
+The archiving tools `jira_archive`, `jira_unarchive`, `jira_export_archived`
+and `jira_project_archive` require it too, except for a dry run.
 `jira_archive` by `jql` also requires `expected_issue_count`, the `issue_count`
-its dry run returned.
+its dry run returned. `jira_project_restore` takes no `confirm`; restoring an
+archived project needs `allow_unarchive: true`.
 
 `confluence_archive` requires it too, as jiraiya cannot unarchive a page, and so
 do `confluence_access_set`, which changes who may reach a piece of content, and

@@ -1,5 +1,5 @@
 //! MCP tool handlers that manage JIRA Cloud projects: creating, updating,
-//! deleting and restoring one. The tools that read projects are in
+//! deleting, archiving and restoring one. The tools that read projects are in
 //! [`super::jira_tools`].
 //!
 //! Each tool builds a client with `create_client` and delegates to a `*_yaml`
@@ -21,7 +21,7 @@ use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::delete_target::capitalised;
 use crate::atlassian::jira_project::{
     JiraCreatedProject, JiraNewProject, JiraNewProjectSchemes, JiraProjectAssigneeType,
-    JiraProjectEdit, JiraProjectType, SHARING_IS_NOT_COPYING,
+    JiraProjectEdit, JiraProjectType, ProjectState, SHARING_IS_NOT_COPYING,
 };
 use crate::cli::atlassian::helpers::create_client;
 
@@ -177,11 +177,29 @@ pub struct ProjectDeleteParams {
     pub dry_run: bool,
 }
 
+/// Parameters for the `jira_project_archive` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ProjectArchiveParams {
+    /// Project key or ID (e.g. `PROJ`).
+    pub project: String,
+    /// Must be `true` to authorise archiving. Not needed with `dry_run`.
+    #[serde(default)]
+    pub confirm: bool,
+    /// Read the project and return the request that would be sent without
+    /// archiving it. Defaults to `false`.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
 /// Parameters for the `jira_project_restore` tool.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ProjectRestoreParams {
-    /// Key or ID of a project in the trash (e.g. `PROJ`).
+    /// Key or ID of a project in the trash or archived (e.g. `PROJ`).
     pub project: String,
+    /// Must be `true` to restore an archived project; not needed for one in
+    /// the trash, or with `dry_run`.
+    #[serde(default)]
+    pub allow_unarchive: bool,
     /// Read the project and return the request that would be sent without
     /// restoring it. Defaults to `false`.
     #[serde(default)]
@@ -373,17 +391,65 @@ pub(crate) async fn project_delete_yaml(
     .yaml()
 }
 
+/// Fails unless `jira_project_archive` was confirmed or is a dry run.
+fn check_archive_confirmed(params: &ProjectArchiveParams) -> Result<()> {
+    if !params.confirm && !params.dry_run {
+        bail!(
+            "Refusing to archive project {}: pass `confirm: true` to authorise it. `dry_run: \
+             true` previews what would be archived.",
+            params.project
+        );
+    }
+    Ok(())
+}
+
+pub(crate) async fn project_archive_yaml(
+    client: &AtlassianClient,
+    params: &ProjectArchiveParams,
+) -> Result<String> {
+    check_archive_confirmed(params)?;
+    let plan = client.plan_project_archive(&params.project).await?;
+    if params.dry_run {
+        return dry_run_outcome_yaml(
+            format!(
+                "Would archive {}. {}",
+                plan.project.named(),
+                plan.consequences("`jira_project_restore`")
+            ),
+            "POST",
+            plan.path,
+            None,
+        );
+    }
+    client.send_project_archive(&plan).await?;
+    ProjectWritten {
+        name: Some(&plan.project.name),
+        id: Some(&plan.project.id),
+        ..ProjectWritten::new(&plan.project.key)
+    }
+    .yaml()
+}
+
 pub(crate) async fn project_restore_yaml(
     client: &AtlassianClient,
     params: &ProjectRestoreParams,
 ) -> Result<String> {
     let plan = client.plan_project_restore(&params.project).await?;
+    let archived = plan.project.state == ProjectState::Archived;
     if params.dry_run {
+        let from = if archived { "archive" } else { "trash" };
         return dry_run_outcome_yaml(
-            format!("Would restore {} from the trash.", plan.project.named()),
+            format!("Would restore {} from the {from}.", plan.project.named()),
             "POST",
             plan.path,
             None,
+        );
+    }
+    if archived && !params.allow_unarchive {
+        bail!(
+            "Project {} is archived: pass `allow_unarchive: true` to authorise bringing it back \
+             into use, or `dry_run: true` to preview it. Nothing was restored.",
+            plan.project.key
         );
     }
     client.send_project_restore(&plan).await?;
@@ -504,11 +570,47 @@ impl JiraiyaServer {
         Ok(write_result(params.dry_run, yaml))
     }
 
-    /// Tool: restore a project from the trash.
+    /// Tool: archive a project.
     #[tool(
-        description = "Restore a JIRA project from the trash, by key or ID. A project that is \
-                       not in the trash is refused; archived projects are not restored by this \
-                       tool. Requires the Administer Jira permission, or for a team-managed \
+        description = "Archive a JIRA project, which takes it and its issues out of use until \
+                       `jira_project_restore` brings them back. Ask the user before \
+                       archiving. Requires `confirm: true`. Set `dry_run: true` (no `confirm` \
+                       needed) first to read the project and return what would be archived, \
+                       with Jira's count of its issues. A project that is archived or in the \
+                       trash is refused. Requires the Administer Jira permission and a \
+                       Premium or Enterprise plan. Returns YAML `{status, key, name, id}`. \
+                       Jira Cloud only; not tested against a site. Mirrors `jiraiya jira \
+                       project archive` (and `--dry-run`).",
+        annotations(
+            title = "Archive Jira project",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    pub async fn jira_project_archive(
+        &self,
+        Parameters(params): Parameters<ProjectArchiveParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let yaml = (async {
+            // Refused before credentials are asked for.
+            check_archive_confirmed(&params)?;
+            let (client, _) = create_client()?;
+            project_archive_yaml(&client, &params).await
+        })
+        .await;
+        self.forget_project_lists(params.dry_run).await;
+        let yaml = yaml.map_err(tool_error)?;
+        Ok(write_result(params.dry_run, yaml))
+    }
+
+    /// Tool: restore a project from the trash or the archive.
+    #[tool(
+        description = "Restore a JIRA project from the trash or the archive, by key or ID. A \
+                       project that is in neither is refused. An archived project also needs \
+                       `allow_unarchive: true`; restoring one is not tested against a site. \
+                       Requires the Administer Jira permission, or for a team-managed \
                        project its Administer Projects permission. Returns YAML `{status, key, name, id}`. Set `dry_run: true` to \
                        read the project and return the request without restoring it. Jira \
                        Cloud only. Mirrors `jiraiya jira project restore` (and `--dry-run`).",
@@ -813,6 +915,7 @@ mod tests {
             assert!(err.to_string().contains("is blank"), "{err}");
             let params = ProjectRestoreParams {
                 project: blank.to_string(),
+                allow_unarchive: true,
                 dry_run: false,
             };
             let err = project_restore_yaml(&client, &params).await.unwrap_err();
@@ -835,6 +938,7 @@ mod tests {
         let client = client(&server);
         let params = |dry_run| ProjectRestoreParams {
             project: "NEW".to_string(),
+            allow_unarchive: false,
             dry_run,
         };
         let preview = project_restore_yaml(&client, &params(true)).await.unwrap();
@@ -842,6 +946,108 @@ mod tests {
         assert!(writes_sent(&server).await.is_empty());
         let restored = project_restore_yaml(&client, &params(false)).await.unwrap();
         assert!(restored.starts_with("status: ok\nkey: NEW\n"), "{restored}");
+    }
+
+    #[tokio::test]
+    async fn archive_needs_confirmation_then_previews_and_archives() {
+        let server = server_with_project(false).await;
+        mount(
+            &server,
+            "POST",
+            "/rest/api/3/project/10005/archive",
+            204,
+            json!(null),
+        )
+        .await;
+        let client = client(&server);
+        let params = |confirm, dry_run| ProjectArchiveParams {
+            project: "NEW".to_string(),
+            confirm,
+            dry_run,
+        };
+        let err = project_archive_yaml(&client, &params(false, false))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("confirm: true"), "{err}");
+        assert!(server.received_requests().await.unwrap().is_empty());
+        let preview = project_archive_yaml(&client, &params(false, true))
+            .await
+            .unwrap();
+        assert!(
+            preview.contains("Would archive project NEW (New thing). The project and its"),
+            "{preview}"
+        );
+        assert!(writes_sent(&server).await.is_empty());
+        let archived = project_archive_yaml(&client, &params(true, false))
+            .await
+            .unwrap();
+        assert_eq!(
+            archived,
+            "status: ok\nkey: NEW\nname: New thing\nid: '10005'\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn restoring_an_archived_project_needs_confirmation() {
+        let server = MockServer::start().await;
+        mount(
+            &server,
+            "GET",
+            "/rest/api/3/project/search",
+            200,
+            json!({"values": [{"id": "10005", "key": "NEW", "name": "New thing",
+                               "archived": true}]}),
+        )
+        .await;
+        mount(
+            &server,
+            "POST",
+            "/rest/api/3/project/10005/restore",
+            200,
+            json!({}),
+        )
+        .await;
+        let client = client(&server);
+        let params = |allow_unarchive, dry_run| ProjectRestoreParams {
+            project: "NEW".to_string(),
+            allow_unarchive,
+            dry_run,
+        };
+        let preview = project_restore_yaml(&client, &params(false, true))
+            .await
+            .unwrap();
+        assert!(preview.contains("from the archive."), "{preview}");
+        let err = project_restore_yaml(&client, &params(false, false))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Nothing was restored"), "{err}");
+        assert!(writes_sent(&server).await.is_empty());
+        project_restore_yaml(&client, &params(true, false))
+            .await
+            .unwrap();
+        assert_eq!(writes_sent(&server).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_archive_handler_refuses_before_credentials_and_reaches_the_api() {
+        let server = server_with_project(false).await;
+        let handler = JiraiyaServer::new();
+        let params = |confirm, dry_run| {
+            Parameters(ProjectArchiveParams {
+                project: "NEW".to_string(),
+                confirm,
+                dry_run,
+            })
+        };
+        handler
+            .jira_project_archive(params(false, false))
+            .await
+            .unwrap_err();
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        handler
+            .jira_project_archive(params(false, true))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -871,6 +1077,7 @@ mod tests {
         let restore = |dry_run| {
             Parameters(ProjectRestoreParams {
                 project: "NEW".to_string(),
+                allow_unarchive: false,
                 dry_run,
             })
         };

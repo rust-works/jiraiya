@@ -357,6 +357,7 @@ The notification about PROJ-1 may have been sent: the request was sent, but no r
 | `jira archive` and `unarchive` by key          | Archived ones may be named | The issues in Jira                                       |
 | `jira archive --jql`                           | May start another task     | The same command with `--dry-run`, which counts the rest |
 | `jira export-archived`                         | Sends a second email       | Your email; jiraiya cannot look it up                    |
+| `jira project archive`                         | Refused once archived      | `jira project archive --dry-run`                         |
 
 A lost answer to the close of a sprint leaves its open issues unmoved, so the
 error also gives the command that moves them. A lost answer, or a server or
