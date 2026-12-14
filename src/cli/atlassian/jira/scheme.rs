@@ -6,6 +6,9 @@ use std::io::{self, Write};
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
+use super::scheme_write::{
+    SchemeAssignCommand, SchemeCreateCommand, SchemeDeleteCommand, SchemeUpdateCommand,
+};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_scheme::{
     JiraProjectSchemes, JiraSchemeRef, JiraWorkflowRef, JiraWorkflowScheme, JiraWorkflowSchemeList,
@@ -38,7 +41,7 @@ impl SchemesCommand {
     }
 }
 
-/// Lists and shows JIRA Cloud workflow schemes.
+/// Lists, shows, writes and assigns JIRA Cloud workflow schemes.
 #[derive(Parser)]
 pub struct WorkflowSchemeCommand {
     /// The workflow scheme subcommand to execute.
@@ -61,6 +64,44 @@ pub enum WorkflowSchemeSubcommands {
     /// Issue types that are not listed use the default workflow. Requires the
     /// Administer Jira global permission. Jira Cloud only.
     Show(ShowCommand),
+    /// Creates a workflow scheme (mirrors the `jira_workflow_scheme_create` MCP tool).
+    ///
+    /// Without `--default-workflow`, issue types that are not mapped follow
+    /// Jira's own `jira` workflow. A new scheme does nothing until `assign`
+    /// gives it to a project. `--dry-run` reads the workflows and issue types
+    /// and prints the request without sending it. Requires the Administer Jira
+    /// global permission. Jira Cloud only.
+    Create(Box<SchemeCreateCommand>),
+    /// Changes a workflow scheme (mirrors the `jira_workflow_scheme_update` MCP tool).
+    ///
+    /// Only what is given changes; the rest of the scheme is kept. There is no
+    /// draft: the change applies at once to every project using the scheme, so
+    /// they are named before you are asked, and `--dry-run` shows them too.
+    ///
+    /// When an issue type's new workflow lacks a status of its old one, Jira
+    /// asks where that status's issues go, whether or not there are any: give
+    /// `--move-status OLD=NEW` for each, as the refusal and `--dry-run` list
+    /// them. Jira may then move issues in a task, which is waited for unless
+    /// `--no-wait`; the command fails when the task fails or has not finished
+    /// in time. For a scheme no project uses Jira refuses those moves, so such
+    /// a change is refused there: delete the scheme and create it anew.
+    /// Requires the Administer Jira global permission. Jira Cloud only,
+    /// company-managed schemes.
+    Update(Box<SchemeUpdateCommand>),
+    /// Deletes a workflow scheme no project uses (mirrors the `jira_workflow_scheme_delete` MCP tool).
+    ///
+    /// A scheme in use is refused, naming the projects. Asks for confirmation.
+    /// Requires the Administer Jira global permission. Jira Cloud only.
+    Delete(SchemeDeleteCommand),
+    /// Gives a project a workflow scheme (mirrors the `jira_workflow_scheme_assign` MCP tool).
+    ///
+    /// Jira does this only while the project has no issues, so assign the
+    /// scheme before creating any. A project that has issues is refused:
+    /// jiraiya does not move issues to another scheme (Jira's project
+    /// settings do). Replaces the project's scheme, so asks for confirmation.
+    /// Requires the Administer Jira global permission. Jira Cloud only,
+    /// company-managed projects.
+    Assign(SchemeAssignCommand),
 }
 
 impl WorkflowSchemeCommand {
@@ -69,6 +110,10 @@ impl WorkflowSchemeCommand {
         match self.command {
             WorkflowSchemeSubcommands::List(cmd) => cmd.execute().await,
             WorkflowSchemeSubcommands::Show(cmd) => cmd.execute().await,
+            WorkflowSchemeSubcommands::Create(cmd) => cmd.execute().await,
+            WorkflowSchemeSubcommands::Update(cmd) => cmd.execute().await,
+            WorkflowSchemeSubcommands::Delete(cmd) => cmd.execute().await,
+            WorkflowSchemeSubcommands::Assign(cmd) => cmd.execute().await,
         }
     }
 }

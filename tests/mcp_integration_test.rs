@@ -668,10 +668,14 @@ async fn every_confirm_tool_runs_without_confirm() -> Result<()> {
             }
             // A dry run may read (the delete dry runs read the item's status,
             // which gets the 404 here), but it never writes. Jira reads
-            // workflows with a POST.
+            // workflows and workflow schemes with a POST.
             let sent = mock.received_requests().await.unwrap_or_default();
             if let Some(write) = sent.iter().find(|request| {
-                request.method.as_str() != "GET" && request.url.path() != "/rest/api/3/workflows"
+                request.method.as_str() != "GET"
+                    && !matches!(
+                        request.url.path(),
+                        "/rest/api/3/workflows" | "/rest/api/3/workflowscheme/read"
+                    )
             }) {
                 problems.push(format!(
                     "{name} dry run sent {} {}",

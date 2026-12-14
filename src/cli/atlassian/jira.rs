@@ -39,6 +39,7 @@ pub(crate) mod rank;
 pub(crate) mod read;
 pub(crate) mod resolution;
 pub(crate) mod scheme;
+pub(crate) mod scheme_write;
 pub(crate) mod screen;
 pub(crate) mod screen_admin;
 pub(crate) mod screen_scheme;
@@ -267,7 +268,7 @@ pub enum JiraSubcommands {
     Field(field::FieldCommand),
     /// Lists, inspects, exports and writes JIRA Cloud workflows, and lists the rules they may use.
     Workflow(workflow::WorkflowCommand),
-    /// Lists and shows the workflow schemes of company-managed JIRA Cloud projects.
+    /// Lists, shows, writes and assigns the workflow schemes of company-managed JIRA Cloud projects.
     WorkflowScheme(scheme::WorkflowSchemeCommand),
     /// Lists, inspects and changes JIRA Cloud screens (tabs and fields).
     Screen(screen::ScreenCommand),

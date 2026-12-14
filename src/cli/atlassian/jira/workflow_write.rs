@@ -23,7 +23,11 @@ fn read_definition(file: &str) -> Result<WorkflowDefinition> {
 }
 
 /// Writes `heading` and `lines` as a list, when there are any lines.
-fn write_list(out: &mut (dyn Write + Send), heading: &str, lines: &[String]) -> Result<()> {
+pub(super) fn write_list(
+    out: &mut (dyn Write + Send),
+    heading: &str,
+    lines: &[String],
+) -> Result<()> {
     if lines.is_empty() {
         return Ok(());
     }
@@ -35,10 +39,15 @@ fn write_list(out: &mut (dyn Write + Send), heading: &str, lines: &[String]) -> 
 }
 
 /// Writes the request a dry run would have sent.
-fn write_request(out: &mut (dyn Write + Send), path: &str, body: &serde_json::Value) -> Result<()> {
+pub(super) fn write_request(
+    out: &mut (dyn Write + Send),
+    method: &str,
+    path: &str,
+    body: &serde_json::Value,
+) -> Result<()> {
     safe_writeln!(
         out,
-        "\nPOST {path}\n{}",
+        "\n{method} {path}\n{}",
         terminal::json(&serde_json::to_string_pretty(body)?)
     )?;
     Ok(())
@@ -121,7 +130,7 @@ impl WorkflowCopyCommand {
         );
         if self.dry_run {
             safe_writeln!(out, "Would copy workflow \"{source}\" to \"{name}\".")?;
-            return write_request(out, WorkflowCopyPlan::PATH, &plan.body);
+            return write_request(out, "POST", WorkflowCopyPlan::PATH, &plan.body);
         }
         let created = client.send_workflow_copy(&plan).await?;
         safe_writeln!(
@@ -183,7 +192,7 @@ impl WorkflowCreateCommand {
                 &plan.new_statuses,
             )?;
             write_findings(out, &plan.problems, &issues)?;
-            write_request(out, WorkflowWrite::Create.path(), &plan.body)?;
+            write_request(out, "POST", WorkflowWrite::Create.path(), &plan.body)?;
             return would_be_refused(&plan.problems, &issues);
         }
         let warnings = client.check_workflow_create(&plan).await?;
@@ -351,7 +360,7 @@ impl WorkflowUpdateCommand {
         write_list(out, "Changes:", &plan.changes)?;
         write_findings(out, &plan.problems, &issues)?;
         if !plan.changes.is_empty() {
-            write_request(out, WorkflowWrite::Update.path(), &plan.body)?;
+            write_request(out, "POST", WorkflowWrite::Update.path(), &plan.body)?;
         }
         would_be_refused(&plan.problems, &issues)
     }

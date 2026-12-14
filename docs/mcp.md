@@ -332,7 +332,7 @@ Every tool is in at least one toolset.
 | `jira-worklogs`           | 5     | Work logged on issues                                                                                                  |
 | `jira-watchers`           | 6     | Issue watchers and votes                                                                                               |
 | `jira-projects`           | 25    | Projects, roles, schemes, workflows, screens, issue types, statuses, fields, priorities and resolutions                |
-| `jira-admin`              | 51    | Project create, update, delete, archive, restore; issue archiving, export; versions; components; workflows; screens    |
+| `jira-admin`              | 55    | Project create, update, delete, archive, restore; issue archiving, export; versions; components; workflows; screens    |
 | `jira-filters`            | 10    | Saved filters and their sharing                                                                                        |
 | `jira-dashboards`         | 3     | Dashboards and their gadgets                                                                                           |
 | `jira-bulk`               | 10    | Create, move, transition, edit, watch and delete many issues at once                                                   |
@@ -402,7 +402,7 @@ the query with Jira's JQL parser first, so a query that names an unknown field,
 project or value is an error with Jira's message (`Jira rejected the JQL query:
 ...`), not an empty result. See [Searching](user-guide.md#searching).
 
-### Jira: everything else (170 tools)
+### Jira: everything else (174 tools)
 
 | Family      | Tools                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 |-------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -417,6 +417,7 @@ project or value is an error with Jira's message (`Jira rejected the JQL query:
 |             | `jira_workflow_export` and `jira_workflow_export_to_file` (the same selector; the workflow as Jira returns it, as JSON), `jira_workflow_capabilities` (the same selector; the rules the workflow may use); all Cloud only                                                                                                                                                                                                                                                           |
 |             | `jira_workflow_copy` (`name`, `dry_run`), `jira_workflow_create` (`definition` or `definition_path`, `name`, `dry_run`), `jira_workflow_update` (the same definition; `confirm`, `dry_run`, `wait`, `timeout_seconds`), `jira_workflow_validate` (`for`), `jira_workflow_delete` (`confirm`, `dry_run`); all Cloud only. See [Writing workflows](user-guide.md#writing-workflows)                                                                                                   |
 | Schemes     | `jira_project_schemes` (`project`; schemes by ID and each issue type's workflow and screens), `jira_workflow_scheme_list` (`limit`), `jira_workflow_scheme_get` (`scheme_id`). Company-managed projects; Administer Jira; Cloud only                                                                                                                                                                                                                                                |
+|             | `jira_workflow_scheme_create` (`name`, `default_workflow`, `mappings`, `dry_run`), `jira_workflow_scheme_update` (`scheme_id`, `mappings`, `unmap`, `status_moves`, `confirm`, `dry_run`, `wait`, `timeout_seconds`), `jira_workflow_scheme_delete` and `jira_workflow_scheme_assign` (`scheme_id`; `confirm`, `dry_run`); all Cloud only. See [Writing workflow schemes](user-guide.md#writing-workflow-schemes)                                                                   |
 | Screens     | `jira_screen_list` (`query`, `scope`, `limit`; Administer Jira; Cloud only), `jira_screen_get` (`screen_id`, optional `project` and `tab`; tabs and ordered fields; Cloud only), `jira_screen_available_fields`, `jira_screen_create`, `jira_screen_update`, `jira_screen_delete`, `jira_screen_tab_add`, `jira_screen_tab_rename`, `jira_screen_tab_move`, `jira_screen_tab_delete`, `jira_screen_field_add`, `jira_screen_field_remove`, `jira_screen_field_move` (`to`, or `after_field_id`). Writes take `dry_run`; Administer Jira; Cloud only. See [Changing screens](user-guide.md#changing-screens-and-screen-schemes) |
 | Screen schemes | `jira_screen_scheme_list`, `jira_screen_scheme_create`, `jira_screen_scheme_update` (`use_default_for`), `jira_screen_scheme_delete`, `jira_issue_type_screen_scheme_list`, `jira_issue_type_screen_scheme_get`, `jira_issue_type_screen_scheme_create`, `_update`, `_set_default`, `_map`, `_unmap`, `_delete` and `_assign` (`project`). Writes take `dry_run`; company-managed projects; Administer Jira; Cloud only                                                             |
 | JQL         | `jira_jql_check` (`valid`, `errors`, `warnings`), `jira_jql_fields` (`search`; `total`, `has_more`), `jira_jql_functions`, `jira_jql_suggest`. See [Writing JQL](user-guide.md#writing-jql)                                                                                                                                                                                                                                                                                         |
@@ -1566,7 +1567,9 @@ These tools accept `dry_run`, mirroring the CLI's `--dry-run`: `jira_create`,
 `jira_project_create`, `jira_project_update`, `jira_project_delete`,
 `jira_project_archive`, `jira_project_restore`,
 `jira_workflow_copy`, `jira_workflow_create`, `jira_workflow_update`,
-`jira_workflow_delete`, `jira_archive`, `jira_unarchive`,
+`jira_workflow_delete`, `jira_workflow_scheme_create`,
+`jira_workflow_scheme_update`, `jira_workflow_scheme_delete`,
+`jira_workflow_scheme_assign`, `jira_archive`, `jira_unarchive`,
 `jira_export_archived`,
 `jira_filter_create`, `jira_filter_delete`, `jira_filter_share_remove`, `jira_label_remove`,
 `jira_worklog_delete`, `jira_watcher_remove`, `jira_vote_remove`, `jira_move`,
@@ -1763,6 +1766,10 @@ where that call would fail before writing. These read from the site:
 | `jira_workflow_create`          | the statuses the definition names by ID                                                                                                                                                                           |
 | `jira_workflow_update`          | the workflow, its statuses, the projects using it                                                                                                                                                                 |
 | `jira_workflow_delete`          | the workflow, and that no project or scheme uses it                                                                                                                                                               |
+| `jira_workflow_scheme_create`   | the workflows and issue types                                                                                                                                                                                     |
+| `jira_workflow_scheme_update`   | the scheme, the projects using it, the status moves Jira needs                                                                                                                                                    |
+| `jira_workflow_scheme_delete`   | the scheme, and that no project uses it                                                                                                                                                                           |
+| `jira_workflow_scheme_assign`   | the project, both schemes, and that the project has no issues                                                                                                                                                     |
 | `jira_archive`                  | with `jql`, the count of what it matches and the first ten issues; nothing for `keys`                                                                                                                             |
 | `jira_filter_delete`            | the filter                                                                                                                                                                                                        |
 | `jira_filter_share_remove`      | the filter's share or edit permissions                                                                                                                                                                            |
@@ -1834,7 +1841,7 @@ which needs none:
 - Jira: `jira_delete`, `jira_comment_delete`, `jira_attachment_delete`,
   `jira_board_delete`, `jira_sprint_delete`, `jira_sprint_close`,
   `jira_version_merge`, `jira_version_delete`, `jira_component_delete`,
-  `jira_project_delete`, `jira_workflow_delete`,
+  `jira_project_delete`, `jira_workflow_delete`, `jira_workflow_scheme_delete`,
   `jira_filter_delete`, `jira_filter_share_remove`, `jira_watcher_remove`,
   `jira_vote_remove`, `jira_label_remove`, `jira_link_remove`,
   `jira_link_remote_delete`, `jira_worklog_delete`
@@ -1856,7 +1863,9 @@ archived project needs `allow_unarchive: true`.
 
 `confluence_archive` requires it too, as jiraiya cannot unarchive a page, and so
 do `confluence_access_set`, which changes who may reach a piece of content, and
-`jira_workflow_update`, which replaces a workflow for every project using it.
+`jira_workflow_update`, which replaces a workflow for every project using it,
+`jira_workflow_scheme_update`, which changes a scheme for every project using
+it, and `jira_workflow_scheme_assign`, which replaces a project's scheme.
 
 `confluence_set_owner` requires it too: once a page is another account's, only
 that account or an administrator can change its owner back.

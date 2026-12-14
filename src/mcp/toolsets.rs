@@ -243,7 +243,7 @@ pub const TOOLSETS: &[Toolset] = &[
     },
     Toolset {
         name: "jira-admin",
-        description: "Project create, update, delete, archive and restore; issue archiving and export; versions and components; writing workflows, screens and screen schemes",
+        description: "Project create, update, delete, archive and restore; issue archiving and export; versions and components; writing workflows, screens and their schemes",
         tools: &[
             "jira_version_list",
             "jira_version_get",
@@ -296,6 +296,10 @@ pub const TOOLSETS: &[Toolset] = &[
             "jira_unarchive",
             "jira_archive_status",
             "jira_export_archived",
+            "jira_workflow_scheme_create",
+            "jira_workflow_scheme_update",
+            "jira_workflow_scheme_delete",
+            "jira_workflow_scheme_assign",
         ],
     },
     Toolset {

@@ -25,6 +25,7 @@
 //! Server and Data Center are not supported; every method refuses a personal
 //! access token before sending anything.
 
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::Duration;
 
@@ -880,7 +881,7 @@ impl AtlassianClient {
     }
 
     /// GETs `path`, parsing the answer.
-    async fn workflow_get<T: serde::de::DeserializeOwned>(
+    pub(crate) async fn workflow_get<T: serde::de::DeserializeOwned>(
         &self,
         path: &str,
         context: &'static str,
@@ -1230,13 +1231,6 @@ impl AtlassianClient {
         Ok(wire.errors.into_iter().map(Into::into).collect())
     }
 
-    /// Reads the task `task_id`.
-    pub(crate) async fn workflow_task(&self, task_id: &str) -> Result<WorkflowTask> {
-        let path = format!("/rest/api/3/task/{}", path_segment("task ID", task_id)?);
-        self.workflow_get(&path, "Failed to parse Jira task response")
-            .await
-    }
-
     /// Reads the task every `interval` until it has finished.
     ///
     /// # Errors
@@ -1249,12 +1243,30 @@ impl AtlassianClient {
         interval: Duration,
         timeout: Duration,
     ) -> Result<WorkflowTask> {
+        self.wait_for_jira_task(task_id, interval, timeout).await
+    }
+
+    /// [`Self::wait_for_workflow_task`] for a caller that reads more of the
+    /// task than [`WorkflowTask`] holds.
+    pub(crate) async fn wait_for_jira_task<T>(
+        &self,
+        task_id: &str,
+        interval: Duration,
+        timeout: Duration,
+    ) -> Result<T>
+    where
+        T: serde::de::DeserializeOwned + Borrow<WorkflowTask>,
+    {
         // A timeout too long to add to the clock is no deadline.
         let deadline = tokio::time::Instant::now().checked_add(timeout);
+        let path = format!("/rest/api/3/task/{}", path_segment("task ID", task_id)?);
         loop {
-            let task = self.workflow_task(task_id).await?;
+            let read: T = self
+                .workflow_get(&path, "Failed to parse Jira task response")
+                .await?;
+            let task = read.borrow();
             if task.is_finished() {
-                return Ok(task);
+                return Ok(read);
             }
             if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
                 bail!(
@@ -1280,10 +1292,16 @@ impl AtlassianClient {
     /// Every ID of the `kind` usages (`projectUsages` or `workflowSchemes`) of
     /// workflow `id`, whose page is under `field`.
     async fn workflow_usages(&self, id: &str, kind: &str, field: &str) -> Result<Vec<String>> {
-        let base = format!(
-            "/rest/api/3/workflow/{}/{kind}?maxResults={USAGE_PAGE_SIZE}",
+        let path = format!(
+            "/rest/api/3/workflow/{}/{kind}",
             path_segment("workflow ID", id)?
         );
+        self.usage_ids(&path, field).await
+    }
+
+    /// Every ID of the usage listing at `path`, whose page is under `field`.
+    pub(crate) async fn usage_ids(&self, path: &str, field: &str) -> Result<Vec<String>> {
+        let base = format!("{path}?maxResults={USAGE_PAGE_SIZE}");
         let mut ids = Vec::new();
         let mut token: Option<String> = None;
         let mut seen = HashSet::new();
@@ -1293,7 +1311,7 @@ impl AtlassianClient {
                 None => base.clone(),
             };
             let mut answer: Value = self
-                .workflow_get(&path, "Failed to parse Jira workflow usages")
+                .workflow_get(&path, "Failed to parse Jira usages")
                 .await?;
             // A list that is missing must not read as "used by nothing".
             let page = answer
@@ -1301,12 +1319,12 @@ impl AtlassianClient {
                 .map(Value::take)
                 .with_context(|| format!("Jira's answer has no `{field}`"))?;
             let page: UsagePage =
-                serde_json::from_value(page).context("Failed to parse Jira workflow usages")?;
+                serde_json::from_value(page).context("Failed to parse Jira usages")?;
             ids.extend(page.values.into_iter().map(|value| value.id));
             token = page.next_page_token.filter(|token| !token.is_empty());
             match &token {
                 Some(token) if seen.insert(token.clone()) => {}
-                Some(_) => bail!("Jira repeated a page of the workflow's usages"),
+                Some(_) => bail!("Jira repeated a page of the usages"),
                 None => return Ok(ids),
             }
         }
@@ -1317,6 +1335,11 @@ impl AtlassianClient {
         let ids = self
             .workflow_usages(id, "projectUsages", "projects")
             .await?;
+        self.name_projects(ids).await
+    }
+
+    /// The projects `ids`, named where Jira shows them.
+    pub(crate) async fn name_projects(&self, ids: Vec<String>) -> Result<Vec<WorkflowProject>> {
         let mut found = Vec::new();
         for batch in ids.chunks(PROJECT_BATCH) {
             let query = batch

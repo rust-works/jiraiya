@@ -2851,7 +2851,7 @@ Commands:
   resolution                Lists JIRA issue resolutions
   field                     Manages JIRA field definitions and options
   workflow                  Lists, inspects, exports and writes JIRA Cloud workflows, and lists the rules they may use
-  workflow-scheme           Lists and shows the workflow schemes of company-managed JIRA Cloud projects
+  workflow-scheme           Lists, shows, writes and assigns the workflow schemes of company-managed JIRA Cloud projects
   screen                    Lists, inspects and changes JIRA Cloud screens (tabs and fields)
   screen-scheme             Lists and manages the screen schemes of company-managed JIRA Cloud projects
   issue-type-screen-scheme  Lists, manages and assigns the issue type screen schemes of company-managed JIRA Cloud projects
@@ -7016,19 +7016,75 @@ Options:
 
 ================================================================================
 
-jiraiya jira workflow-scheme - Lists and shows the workflow schemes of company-managed JIRA Cloud projects
+jiraiya jira workflow-scheme - Lists, shows, writes and assigns the workflow schemes of company-managed JIRA Cloud projects
 
-Lists and shows the workflow schemes of company-managed JIRA Cloud projects
+Lists, shows, writes and assigns the workflow schemes of company-managed JIRA Cloud projects
 
 Usage: workflow-scheme <COMMAND>
 
 Commands:
-  list  Lists the workflow schemes of company-managed projects (mirrors the `jira_workflow_scheme_list` MCP tool)
-  show  Shows one workflow scheme's default workflow and issue type mappings (mirrors the `jira_workflow_scheme_get` MCP tool)
-  help  Print this message or the help of the given subcommand(s)
+  list    Lists the workflow schemes of company-managed projects (mirrors the `jira_workflow_scheme_list` MCP tool)
+  show    Shows one workflow scheme's default workflow and issue type mappings (mirrors the `jira_workflow_scheme_get` MCP tool)
+  create  Creates a workflow scheme (mirrors the `jira_workflow_scheme_create` MCP tool)
+  update  Changes a workflow scheme (mirrors the `jira_workflow_scheme_update` MCP tool)
+  delete  Deletes a workflow scheme no project uses (mirrors the `jira_workflow_scheme_delete` MCP tool)
+  assign  Gives a project a workflow scheme (mirrors the `jira_workflow_scheme_assign` MCP tool)
+  help    Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help  Print help
+
+
+================================================================================
+
+jiraiya jira workflow-scheme assign - Gives a project a workflow scheme (mirrors the `jira_workflow_scheme_assign` MCP tool)
+
+Gives a project a workflow scheme (mirrors the `jira_workflow_scheme_assign` MCP tool)
+
+Usage: assign [OPTIONS] --scheme <ID> <PROJECT>
+
+Arguments:
+  <PROJECT>  Project key, numeric ID, or URL
+
+Options:
+      --scheme <ID>  Numeric ID of the workflow scheme to assign
+      --dry-run      Reads the project and the scheme, and prints the request without sending it
+      --force        Skips the confirmation prompt
+  -h, --help         Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira workflow-scheme create - Creates a workflow scheme (mirrors the `jira_workflow_scheme_create` MCP tool)
+
+Creates a workflow scheme (mirrors the `jira_workflow_scheme_create` MCP tool)
+
+Usage: create [OPTIONS] --name <NAME>
+
+Options:
+      --name <NAME>                  Name of the new scheme
+      --description <TEXT>           Description of the new scheme
+      --default-workflow <WORKFLOW>  Workflow (name or ID) of every issue type not mapped
+      --map <ISSUETYPE=WORKFLOW>     Gives an issue type (name or ID) a workflow (name or ID) of its own; repeat for more
+      --dry-run                      Looks the workflows and issue types up and prints the request without sending it
+  -h, --help                         Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira workflow-scheme delete - Deletes a workflow scheme no project uses (mirrors the `jira_workflow_scheme_delete` MCP tool)
+
+Deletes a workflow scheme no project uses (mirrors the `jira_workflow_scheme_delete` MCP tool)
+
+Usage: delete [OPTIONS] <ID>
+
+Arguments:
+  <ID>  Numeric workflow scheme ID
+
+Options:
+      --dry-run  Reads the scheme and its projects, and prints what would be deleted without deleting it
+      --force    Skips the confirmation prompt
+  -h, --help     Print help (see more with '--help')
 
 
 ================================================================================
@@ -7059,6 +7115,42 @@ Arguments:
 Options:
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira workflow-scheme update - Changes a workflow scheme (mirrors the `jira_workflow_scheme_update` MCP tool)
+
+Changes a workflow scheme (mirrors the `jira_workflow_scheme_update` MCP tool)
+
+Usage: update [OPTIONS] <ID>
+
+Arguments:
+  <ID>  Numeric workflow scheme ID
+
+Options:
+      --name <NAME>
+          A new name
+      --description <TEXT>
+          A new description (`""` clears it)
+      --default-workflow <WORKFLOW>
+          A new workflow (name or ID) for every issue type not mapped
+      --map <ISSUETYPE=WORKFLOW>
+          Gives an issue type (name or ID) a workflow (name or ID) of its own; repeat for more
+      --unmap <ISSUETYPE>
+          Puts an issue type (name or ID) back on the default workflow; repeat for more
+      --move-status <[ISSUETYPE:]OLD=NEW>
+          Moves issues from a status their new workflow lacks to one it has (names or IDs), for every issue type or for one; repeat for more. A status whose name holds `:` or `=` is given by ID
+      --dry-run
+          Prints what would change, the projects it reaches and the request, without updating
+      --force
+          Skips the confirmation prompt
+      --no-wait
+          Returns without waiting for Jira to move issues between statuses
+      --timeout <SECONDS>
+          Seconds to wait for Jira to move issues between statuses [default: 600]
+  -h, --help
+          Print help (see more with '--help')
 
 
 ================================================================================
