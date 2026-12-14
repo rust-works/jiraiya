@@ -13,6 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::ops::Range;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -1003,6 +1004,53 @@ pub struct CustomFieldSection {
 /// section whose content runs up to the next separator (or end of input).
 /// Lines inside a fenced code block are never separators.
 pub(crate) fn split_custom_sections(body: &str) -> (String, Vec<CustomFieldSection>) {
+    let markers = section_markers(body);
+    if markers.is_empty() {
+        return (body.to_string(), Vec::new());
+    }
+
+    let first_marker = markers[0].0;
+    let main_body = trim_section_end(&body[..first_marker], true);
+
+    let ranges = custom_section_ranges(body);
+    let count = ranges.len();
+    let sections = markers
+        .into_iter()
+        .zip(ranges)
+        .enumerate()
+        .map(|(i, ((_, _, name, id), range))| {
+            let raw = body[range].trim_start_matches(['\r', '\n']);
+            CustomFieldSection {
+                name,
+                id,
+                body: trim_section_end(raw, i + 1 < count),
+            }
+        })
+        .collect();
+
+    (main_body, sections)
+}
+
+/// Where in `body` the content of each of its custom-field sections is, in the
+/// order of [`split_custom_sections`]. What precedes the first is the primary
+/// body, and its separator.
+pub(crate) fn custom_section_ranges(body: &str) -> Vec<Range<usize>> {
+    let markers = section_markers(body);
+    let ends = markers
+        .iter()
+        .skip(1)
+        .map(|marker| marker.0)
+        .chain([body.len()]);
+    markers
+        .iter()
+        .zip(ends)
+        .map(|(marker, end)| marker.1..end)
+        .collect()
+}
+
+/// The section separators of `body`, each with where it starts, where the
+/// content of its section starts, and the name and ID of the field.
+fn section_markers(body: &str) -> Vec<(usize, usize, String, String)> {
     // (marker_start, content_start, name, id)
     let mut markers: Vec<(usize, usize, String, String)> = Vec::new();
     let mut cursor = 0;
@@ -1042,27 +1090,7 @@ pub(crate) fn split_custom_sections(body: &str) -> (String, Vec<CustomFieldSecti
         }
     }
 
-    if markers.is_empty() {
-        return (body.to_string(), Vec::new());
-    }
-
-    let first_marker = markers[0].0;
-    let main_body = trim_section_end(&body[..first_marker], true);
-
-    let mut sections = Vec::with_capacity(markers.len());
-    for i in 0..markers.len() {
-        let (_marker, content_start, name, id) = &markers[i];
-        let next = markers.get(i + 1);
-        let content_end = next.map_or(body.len(), |next| next.0);
-        let raw = body[*content_start..content_end].trim_start_matches(['\r', '\n']);
-        sections.push(CustomFieldSection {
-            name: name.clone(),
-            id: id.clone(),
-            body: trim_section_end(raw, next.is_some()),
-        });
-    }
-
-    (main_body, sections)
+    markers
 }
 
 /// The text of the main body or of a section, without the line breaks that end

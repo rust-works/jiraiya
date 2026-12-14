@@ -34,7 +34,7 @@ use crate::atlassian::error::AtlassianError;
 use crate::atlassian::inline_comment::{check_write_anchors, OnDetach};
 use crate::atlassian::jira_marks::check_marks;
 use crate::atlassian::media_embed::{
-    embed_body_over, has_embeddable_images, ApproveUploads, AttachmentStore,
+    embed_body_over, has_embeddable_images, ApproveUploads, AttachmentStore, LeftAsIs,
 };
 use crate::atlassian::recheck::recheck_write_with_media;
 use crate::atlassian::section_view::{
@@ -215,7 +215,10 @@ pub async fn embed_patch_images<S: AttachmentStore>(
             images.upload_images,
             images.dry_run,
             images.approve_uploads,
-            &held,
+            &LeftAsIs {
+                held,
+                ..LeftAsIs::default()
+            },
             |preview| {
                 let preview = with_body(&preview);
                 async move { plan_patch(api, current, &preview?, checks).await.map(drop) }

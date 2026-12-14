@@ -3436,6 +3436,14 @@ is sent as
   the file and accepting the same text repairs the image. An interactive `edit`
   that leaves the body as it was embeds nothing and sends the body as it was
   read.
+- An `attachment:` reference is matched as the link is read: its backslash
+  escapes are resolved, so `attachment:shot \(1\).png` names `shot (1).png`,
+  and a title on it is dropped, with a warning.
+- Nothing is embedded in, or uploaded for, a part of a document that is not
+  written: the body section of a field the edit screen lacks, or one that
+  `--set-field` or `fields` replaces, in `jira write`, `jira_write` and
+  `jira edit`, and in an interactive `jira edit` also a description or section
+  left as it was.
 - With `upload_images` (MCP) or `--upload-images` (CLI), an image whose target
   is a local path, `![shot](img/shot.png)`, is uploaded as an attachment and
   embedded the same way. The path is relative to the directory of the body

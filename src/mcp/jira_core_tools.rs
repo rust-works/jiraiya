@@ -57,10 +57,12 @@ use crate::atlassian::jira_types::{
     JiraVisibility, JiraVisibilityChange, JiraVisibilityType,
 };
 use crate::atlassian::jira_write::{
-    check_field_values, compare_description_field, plan_document_fields, DescriptionEffect,
-    FieldPlan, JiraDocument,
+    check_field_values, compare_description_field, plan_document_fields, unwritten_parts,
+    DescriptionEffect, FieldPlan, JiraDocument,
 };
-use crate::atlassian::media_embed::{embed_body, has_embeddable_images, JiraAttachmentStore};
+use crate::atlassian::media_embed::{
+    embed_body_over, has_embeddable_images, JiraAttachmentStore, LeftAsIs,
+};
 use crate::atlassian::section_view::{section_document, section_document_for, JiraSectionTarget};
 use crate::atlassian::transition_fields::{resolve_transition_fields, ResolvedTransitionFields};
 use crate::cli::atlassian::helpers::{create_client, issue_fields_json};
@@ -812,11 +814,12 @@ pub struct JiraUserGetParams {
 // ── image embedding ───────────────────────────────────────────────────────
 
 /// Embeds the `attachment:` references (and, with `upload_images`, the local
-/// images) of the JFM `body` bound for issue `key` ([`embed_body`]).
+/// images) of the JFM `body` bound for issue `key` ([`embed_body_over`]).
 ///
 /// `body_path` is the value of the `param` parameter the body was read from,
 /// if any: relative image paths resolve against its directory. `check` makes
-/// the checks of the write before anything is uploaded ([`embed_body`]).
+/// the checks of the write before anything is uploaded ([`embed_body_over`]).
+#[allow(clippy::too_many_arguments)]
 async fn embed_issue_images<F, Fut>(
     client: &AtlassianClient,
     key: &str,
@@ -824,6 +827,7 @@ async fn embed_issue_images<F, Fut>(
     (param, body_path): (&str, Option<&str>),
     upload_images: bool,
     dry_run: bool,
+    left: &LeftAsIs,
     check: F,
 ) -> Result<Option<String>>
 where
@@ -840,17 +844,40 @@ where
         .map(|path| resolve_local_path(path, param))
         .transpose()?;
     let store = JiraAttachmentStore::new(client, key);
-    embed_body(
+    embed_body_over(
         &store,
         body,
         body_path.as_deref(),
         upload_images,
         dry_run,
         None,
+        left,
         check,
     )
     .await
     .map(|embedded| Some(embedded.markdown))
+}
+
+/// What a `jira_write` of `content` leaves as it is: the sections of a
+/// document it sends nothing from, so that nothing is uploaded for them.
+async fn unwritten_in_write(
+    client: &AtlassianClient,
+    params: &JiraWriteParams,
+    content: Option<&str>,
+) -> Result<LeftAsIs> {
+    let Some(content) = content.filter(|content| opens_frontmatter(content)) else {
+        return Ok(LeftAsIs::default());
+    };
+    let explicit = || async {
+        let fields = params.fields.iter().flatten();
+        Ok(fields.map(|(k, v)| (k.clone(), v.clone())).collect())
+    };
+    let unwritten =
+        unwritten_parts(client, &params.key, content, explicit, params.upload_images).await?;
+    Ok(LeftAsIs {
+        unwritten,
+        ..LeftAsIs::default()
+    })
 }
 
 // ── format helpers ─────────────────────────────────────────────────────────
@@ -2658,6 +2685,9 @@ impl JiraiyaServer {
         let client = client.with_edit_notifications(params.notify_users);
         let content = match format {
             ReadFormat::Jfm => {
+                let left = unwritten_in_write(&client, &params, content.as_deref())
+                    .await
+                    .map_err(tool_error)?;
                 let (client, cache, params_ref) = (&client, &self.catalogue_cache, &params);
                 embed_issue_images(
                     client,
@@ -2666,6 +2696,7 @@ impl JiraiyaServer {
                     ("content_path", params.content_path.as_deref()),
                     params.upload_images,
                     params.dry_run,
+                    &left,
                     // The dry run of the write makes every check of it.
                     |preview| async move {
                         run_jira_write(
@@ -2989,6 +3020,7 @@ impl JiraiyaServer {
                 ("body_path", params.body_path.as_deref()),
                 params.upload_images,
                 params.dry_run,
+                &LeftAsIs::default(),
                 // The dry run of the comment makes every check of it.
                 |preview| async move {
                     run_jira_comment(
@@ -3138,6 +3170,7 @@ impl JiraiyaServer {
                 ("body_path", params.body_path.as_deref()),
                 params.upload_images,
                 false,
+                &LeftAsIs::default(),
                 |preview| async move {
                     visibility_change(
                         "comment",
@@ -13311,6 +13344,34 @@ mod tests {
             }
         };
         (result.is_err(), image_upload::writes(&server).await)
+    }
+
+    #[tokio::test]
+    async fn jira_write_uploads_nothing_for_a_section_it_declines() {
+        use crate::test_support::image_upload;
+
+        let server = image_upload::jira().await;
+        image_upload::add_unscreened_field(&server).await;
+        let content = format!(
+            "---\ntype: jira\ninstance: ''\nkey: PROJ-1\nsummary: T\n---\n\nText.\n\n{}",
+            image_upload::UNSCREENED_SECTION
+        );
+        let (_dir, file) = image_upload::body_file(&content);
+        let _env = crate::test_support::atlassian_env::AtlassianEnvGuard::new(
+            &server.uri(),
+            "u@t.com",
+            "tok",
+        );
+        let params =
+            serde_json::json!({"key": "PROJ-1", "content_path": file, "upload_images": true});
+        JiraiyaServer::new()
+            .jira_write(Parameters(serde_json::from_value(params).unwrap()))
+            .await
+            .unwrap();
+        assert_eq!(
+            image_upload::writes(&server).await,
+            ["PUT /rest/api/3/issue/PROJ-1"]
+        );
     }
 
     #[tokio::test]

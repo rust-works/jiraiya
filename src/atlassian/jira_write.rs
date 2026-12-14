@@ -17,6 +17,8 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
+use std::ops::Range;
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Serialize;
@@ -37,8 +39,9 @@ use crate::atlassian::custom_fields::{
     FieldClaims, FieldSource, OptionSelector, UserWithoutAccountId, TIMETRACKING_READ_ONLY_KEYS,
 };
 use crate::atlassian::document::{
-    extract_custom_field_scalar, is_adf_document, split_frontmatter, user_account,
-    CustomFieldSection, JfmDocument, JfmFrontmatter, JiraFrontmatter, NamedItem,
+    custom_section_ranges, extract_custom_field_scalar, is_adf_document, split_delimited,
+    split_frontmatter, user_account, CustomFieldSection, JfmDocument, JfmFrontmatter,
+    JiraFrontmatter, NamedItem,
 };
 use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_hierarchy::{check_parent_text, TypeChange};
@@ -54,6 +57,7 @@ use crate::atlassian::jira_types::{
     AssignableScope, EditMeta, EditMetaField, FieldSelection, JiraField, JiraIssue,
     JiraUserSearchResult,
 };
+use crate::atlassian::media_embed::has_embeddable_images;
 use crate::atlassian::warnings;
 
 /// Frontmatter keys a `type: jira` document may carry.
@@ -1431,26 +1435,17 @@ async fn plan_custom_fields(
     }
 
     for (index, existing) in sections {
-        let section = match &places[index] {
-            SectionPlace::Screen(section) => section.as_ref(),
-            SectionPlace::OffScreen(field) => {
+        let section = match section_target(editmeta, &places[index], &existing, explicit)? {
+            SectionTarget::Field(section) => section,
+            SectionTarget::ReadOnly(field) => {
                 plan.decline(read_only_warning(field));
                 continue;
             }
+            SectionTarget::Overridden(field) => {
+                plan.overridden(field);
+                continue;
+            }
         };
-        let known_to_editmeta = editmeta.fields.contains_key(&section.id)
-            || !matching_ids(editmeta, &section.name).is_empty();
-        if !known_to_editmeta && !existing.is_empty() {
-            plan.decline(read_only_warning(&section.name));
-            continue;
-        }
-        // The field is found first: a section that an explicit value replaces
-        // is not converted, so its Markdown cannot fail the write.
-        let (id, _) = resolve_section_field(editmeta, section).map_err(on_edit_screen)?;
-        if explicit.contains_key(&id) {
-            plan.overridden(&section.name);
-            continue;
-        }
         let one = std::slice::from_ref(section);
         let (resolved, warned) =
             warnings::observe(|| resolve_custom_fields_over(&BTreeMap::new(), one, editmeta));
@@ -1477,6 +1472,158 @@ async fn plan_custom_fields(
     }
 
     Ok(())
+}
+
+/// What a write does with a body section.
+enum SectionTarget<'a> {
+    /// Its field is planned from it.
+    Field(&'a CustomFieldSection),
+    /// The edit screen lacks its field, named here.
+    ReadOnly(&'a str),
+    /// An explicit value replaces what its field, named here, is given.
+    Overridden(&'a str),
+}
+
+/// What a write does with the body section at `place`, whose field holds
+/// `existing`.
+fn section_target<'a>(
+    editmeta: &EditMeta,
+    place: &'a SectionPlace<'_>,
+    existing: &[serde_json::Value],
+    explicit: &BTreeMap<String, serde_json::Value>,
+) -> Result<SectionTarget<'a>> {
+    let section = match place {
+        SectionPlace::Screen(section) => section.as_ref(),
+        SectionPlace::OffScreen(field) => return Ok(SectionTarget::ReadOnly(field)),
+    };
+    let known_to_editmeta = editmeta.fields.contains_key(&section.id)
+        || !matching_ids(editmeta, &section.name).is_empty();
+    if !known_to_editmeta && !existing.is_empty() {
+        return Ok(SectionTarget::ReadOnly(&section.name));
+    }
+    // The field is found first: a section that an explicit value replaces
+    // is not converted, so its Markdown cannot fail the write.
+    let (id, _) = resolve_section_field(editmeta, section).map_err(on_edit_screen)?;
+    Ok(if explicit.contains_key(&id) {
+        SectionTarget::Overridden(&section.name)
+    } else {
+        SectionTarget::Field(section)
+    })
+}
+
+/// The body sections of `document`, by their place among them, that a write of
+/// issue `key` sends nothing from, as far as can be told before their images
+/// are embedded: those of a field the edit screen lacks or that an `explicit`
+/// value replaces, and with `unchanged` those that say what their field holds.
+/// `current` is the issue with every field.
+///
+/// # Errors
+///
+/// Fails when the edit screen or the site's fields cannot be read.
+pub(crate) async fn unwritten_sections(
+    client: &AtlassianClient,
+    key: &str,
+    document: &JiraDocument,
+    current: &JiraIssue,
+    explicit: &BTreeMap<String, serde_json::Value>,
+    unchanged: bool,
+) -> Result<Vec<usize>> {
+    if document.sections.is_empty() {
+        return Ok(Vec::new());
+    }
+    let instance = document.frontmatter.instance.trim();
+    let of_this_site = instance.is_empty() || same_site(instance, client.instance_url());
+    let editmeta = client.get_editmeta(key).await?;
+    let places = place_sections(client, document, current, &editmeta, of_this_site).await?;
+    let mut unwritten = Vec::new();
+    for (index, (section, place)) in document.sections.iter().zip(&places).enumerate() {
+        if is_other_sites_id(&section.name, of_this_site) {
+            unwritten.push(index);
+            continue;
+        }
+        let existing = section_values(current, section, of_this_site);
+        let says_held = || {
+            let body = serde_norway::Value::String(section.body.clone());
+            existing.iter().any(|raw| same_value(&body, raw))
+        };
+        let left = match section_target(&editmeta, place, &existing, explicit) {
+            Ok(SectionTarget::Field(section)) => {
+                unchanged && (says_held() || converts_to_held(section, current, &editmeta))
+            }
+            Ok(SectionTarget::ReadOnly(_) | SectionTarget::Overridden(_)) => true,
+            // The check of the write says why, before anything is uploaded.
+            Err(_) => unchanged && says_held(),
+        };
+        if left {
+            unwritten.push(index);
+        }
+    }
+    Ok(unwritten)
+}
+
+/// Whether `section`, converted, changes nothing of what its field holds
+/// ([`says_what_is_held`]).
+fn converts_to_held(
+    section: &CustomFieldSection,
+    current: &JiraIssue,
+    editmeta: &EditMeta,
+) -> bool {
+    let one = std::slice::from_ref(section);
+    // Only asked about, so nothing is said here.
+    let (resolved, warned) =
+        warnings::probe(|| resolve_custom_fields_over(&BTreeMap::new(), one, editmeta));
+    resolved
+        .and_then(|resolved| single(resolved, &section.name))
+        .is_ok_and(|(id, payload)| says_what_is_held(&payload, current, &id, &warned))
+}
+
+/// The parts of `input`, a document about to be written to issue `key`, whose
+/// images need no embedding: the body sections the write sends nothing from
+/// ([`unwritten_sections`]), as byte ranges. `explicit` gives the fields set
+/// outside the document.
+///
+/// Nothing is read unless a section holds an image to embed. A document that
+/// does not parse has no such part: the check of the write says why.
+///
+/// # Errors
+///
+/// Fails when the issue, its edit screen or the site's fields cannot be read,
+/// or on a site whose issues cannot be edited.
+pub(crate) async fn unwritten_parts<F, Fut>(
+    client: &AtlassianClient,
+    key: &str,
+    input: &str,
+    explicit: F,
+    upload_images: bool,
+) -> Result<Vec<Range<usize>>>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<BTreeMap<String, serde_json::Value>>>,
+{
+    let (Ok(document), Ok((_, body))) = (JiraDocument::parse(input), split_delimited(input)) else {
+        return Ok(Vec::new());
+    };
+    let head = input.len() - body.len();
+    let sections: Vec<Range<usize>> = custom_section_ranges(&body)
+        .into_iter()
+        .map(|range| head + range.start..head + range.end)
+        .collect();
+    if !sections
+        .iter()
+        .any(|range| has_embeddable_images(&input[range.clone()], upload_images))
+    {
+        return Ok(Vec::new());
+    }
+    client.require_jira_cloud("Editing a Jira issue", ServerDcGap::RichText)?;
+    let current = client
+        .get_issue_with_fields(key, FieldSelection::All)
+        .await?;
+    let explicit = explicit().await?;
+    let unwritten = unwritten_sections(client, key, &document, &current, &explicit, false).await?;
+    Ok(unwritten
+        .into_iter()
+        .filter_map(|index| sections.get(index).cloned())
+        .collect())
 }
 
 /// Those of `warned`, the warnings of converting a document's value for a

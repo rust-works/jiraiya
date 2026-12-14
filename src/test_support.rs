@@ -3532,6 +3532,44 @@ pub(crate) mod image_upload {
             .await;
     }
 
+    /// A body section for the field [`add_unscreened_field`] adds, holding the
+    /// local image `shot.png`.
+    pub(crate) const UNSCREENED_SECTION: &str =
+        "---\n<!-- field: Hidden (customfield_2) -->\n\n![s](shot.png)\n";
+
+    /// Gives `PROJ-1` of [`jira`] a rich-text field `Hidden` that its edit
+    /// screen lacks.
+    pub(crate) async fn add_unscreened_field(server: &MockServer) {
+        let held = serde_json::json!({"version": 1, "type": "doc", "content": [
+            {"type": "paragraph", "content": [{"type": "text", "text": "Old."}]}
+        ]});
+        let read = serde_json::json!({
+            "id": "1",
+            "key": "PROJ-1",
+            "fields": {
+                "summary": "T",
+                "attachment": [],
+                "customfield_2": held,
+                "project": {"key": "PROJ", "projectTypeKey": "software"}
+            },
+            "names": {"customfield_2": "Hidden"}
+        });
+        for (at, body) in [
+            ("/rest/api/3/issue/PROJ-1", read),
+            (
+                "/rest/api/3/issue/PROJ-1/editmeta",
+                serde_json::json!({"fields": {}}),
+            ),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(at))
+                .respond_with(ok(&body))
+                .with_priority(1)
+                .mount(server)
+                .await;
+        }
+    }
+
     /// The media ID of the attachment `old.png` that [`set_description`] lists.
     pub(crate) const OLD_ISSUE_MEDIA_ID: &str = "1c1c1c1c-2222-3333-4444-555555555555";
 

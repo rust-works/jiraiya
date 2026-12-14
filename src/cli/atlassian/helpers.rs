@@ -29,21 +29,23 @@ use crate::atlassian::confluence_write::{
 use crate::atlassian::convert::markdown_to_adf;
 use crate::atlassian::custom_fields::ids_to_key_by;
 use crate::atlassian::document::{
-    content_item_to_document, issue_to_jfm_document, issue_to_jfm_document_keyed, split_delimited,
-    CustomFieldSection, JfmDocument, JfmFrontmatter,
+    content_item_to_document, custom_section_ranges, issue_to_jfm_document,
+    issue_to_jfm_document_keyed, split_delimited, CustomFieldSection, JfmDocument, JfmFrontmatter,
 };
 use crate::atlassian::editor_draft::OnEditorDraft;
 use crate::atlassian::inline_comment::OnDetach;
 use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_marks::check_marks;
 use crate::atlassian::jira_types::{FieldSelection, JiraIssue};
+use crate::atlassian::jira_write::unwritten_sections;
 use crate::atlassian::jira_write::{
     check_field_values, compare_description_field, plan_document_fields, DescriptionEffect,
     FieldPlan, JiraDocument,
 };
 use crate::atlassian::media_embed::{
-    embed_body, embed_body_over, has_embeddable_images, ApproveUploads, AttachmentStore,
-    ConfluenceAttachmentStore, EmbeddedBody, JiraAttachmentStore,
+    embed_body, embed_body_over, has_embeddable_images, has_embeddable_images_outside,
+    ApproveUploads, AttachmentStore, ConfluenceAttachmentStore, EmbeddedBody, JiraAttachmentStore,
+    LeftAsIs,
 };
 use crate::atlassian::recheck::{check_write_of, reread_for_write, Replaced};
 use crate::atlassian::warnings;
@@ -836,7 +838,10 @@ async fn embed_page_edit(
     let content_type = content_type_of(original);
     let store = ConfluenceAttachmentStore::new(confluence, id).of_type(content_type);
     let (head, body) = split_document(&edited)?;
-    let held = AttachmentRefs::of_stored(original.body_adf.as_ref());
+    let left = LeftAsIs {
+        held: AttachmentRefs::of_stored(original.body_adf.as_ref()),
+        ..LeftAsIs::default()
+    };
     let embedded = embed_body_over(
         &store,
         body.to_string(),
@@ -844,7 +849,7 @@ async fn embed_page_edit(
         images.upload_images,
         false,
         Some(images.approve),
-        &held,
+        &left,
         |preview| {
             let preview = format!("{head}{preview}");
             async move {
@@ -1186,10 +1191,10 @@ async fn run_jira_edit_with(
         read_line,
         editor,
         |edited, file| async move {
-            let (edited, untouched) =
+            let edited =
                 embed_jira_edit(key, client, issue, original, edited, &file, images).await?;
             let mode = JiraEdit::Send;
-            jira_edit(key, client, issue, original, &edited, untouched, mode).await
+            jira_edit(key, client, issue, original, &edited, mode).await
         },
     )
     .await
@@ -1198,12 +1203,12 @@ async fn run_jira_edit_with(
 /// `edited`, the document the editor returned in `file`, with the
 /// `attachment:` references of its description and custom field sections
 /// embedded from the attachments of issue `key`, and with `--upload-images`
-/// their local images uploaded and embedded. Also returns whether its
-/// description is left as `original_content` showed it, which is then not
-/// sent, whatever was embedded in it.
+/// their local images uploaded and embedded.
 ///
-/// Nothing is uploaded for an edit [`jira_edit`] would refuse for a reason
-/// known by then.
+/// Nothing is embedded in, or uploaded for, what [`jira_edit`] does not write:
+/// a description or section left as it was, and the section of a field the
+/// edit screen lacks. Nor is anything uploaded for an edit it would refuse for
+/// a reason known by then.
 async fn embed_jira_edit(
     key: &str,
     client: &AtlassianClient,
@@ -1212,16 +1217,20 @@ async fn embed_jira_edit(
     edited: String,
     file: &Path,
     images: EditImages<'_>,
-) -> Result<(String, bool)> {
+) -> Result<String> {
     if !has_embeddable_images(&edited, images.upload_images) {
-        return Ok((edited, false));
+        return Ok(edited);
     }
     let before = JiraDocument::parse(original_content)?;
     let after = JiraDocument::parse(&edited)?;
-    let untouched = after.body.trim_end() == before.body.trim_end()
-        || only_respelt(&markdown_to_adf(&after.body)?, &before.body);
-    if untouched && !after.has_custom_values() {
-        return Ok((edited, true));
+    let (head, body) = split_document(&edited)?;
+    let sections = custom_section_ranges(body);
+    let mut unwritten = Vec::new();
+    if !sends_description(original, &before, &after)? {
+        unwritten.push(0..sections.first().map_or(body.len(), |section| section.start));
+    }
+    if !has_embeddable_images_outside(body, images.upload_images, &unwritten) {
+        return Ok(edited);
     }
     client.require_jira_cloud("Editing a Jira issue", ServerDcGap::RichText)?;
     // What the description, and any field the document gives, hold already may
@@ -1234,9 +1243,15 @@ async fn embed_jira_edit(
         for field in &current.custom_fields {
             held.add(AttachmentRefs::of_value(&field.value));
         }
+        let none = std::collections::BTreeMap::new();
+        let left = unwritten_sections(client, key, &after, &current, &none, true).await?;
+        unwritten.extend(
+            left.into_iter()
+                .filter_map(|index| sections.get(index).cloned()),
+        );
     }
     let store = JiraAttachmentStore::new(client, key);
-    let (head, body) = split_document(&edited)?;
+    let left = LeftAsIs { held, unwritten };
     let embedded = embed_body_over(
         &store,
         body.to_string(),
@@ -1244,27 +1259,35 @@ async fn embed_jira_edit(
         images.upload_images,
         false,
         Some(images.approve),
-        &held,
+        &left,
         |preview| {
             let preview = format!("{head}{preview}");
             async move {
                 let mode = JiraEdit::Check;
-                jira_edit(
-                    key,
-                    client,
-                    original,
-                    original_content,
-                    &preview,
-                    untouched,
-                    mode,
-                )
-                .await
-                .map(drop)
+                jira_edit(key, client, original, original_content, &preview, mode)
+                    .await
+                    .map(drop)
             }
         },
     )
     .await?;
-    Ok((format!("{head}{}", embedded.markdown), untouched))
+    Ok(format!("{head}{}", embedded.markdown))
+}
+
+/// Whether the write of `after`, edited from `before`, sends the description of
+/// `original`: a body left as it was, only respelt, or saying what the
+/// description says is not sent.
+fn sends_description(
+    original: &JiraIssue,
+    before: &JiraDocument,
+    after: &JiraDocument,
+) -> Result<bool> {
+    if after.body.trim_end() == before.body.trim_end() {
+        return Ok(false);
+    }
+    // The write converts the body again, and warns then.
+    let adf = warnings::discard(|| markdown_to_adf(&after.body))?;
+    Ok(!only_respelt(&adf, &before.body) && DescriptionEffect::of(original, &adf)?.sends())
 }
 
 /// [`jira_edit`] of a document nothing was embedded in, writing it.
@@ -1277,16 +1300,7 @@ async fn apply_jira_edit(
     final_content: &str,
 ) -> Result<Applied> {
     let mode = JiraEdit::Send;
-    jira_edit(
-        key,
-        client,
-        original,
-        original_content,
-        final_content,
-        false,
-        mode,
-    )
-    .await
+    jira_edit(key, client, original, original_content, final_content, mode).await
 }
 
 /// What [`jira_edit`] does with a document that passes its checks.
@@ -1305,16 +1319,13 @@ enum JiraEdit {
 /// answers [`Applied::InPart`]. Finding nothing to send is an error, so that
 /// the document is kept, when part of the edit is not applied.
 ///
-/// With [`JiraEdit::Check`] only the checks are made. `description_untouched`
-/// says that the description is left as it was, though images may have been
-/// embedded in it since.
+/// With [`JiraEdit::Check`] only the checks are made.
 async fn jira_edit(
     key: &str,
     client: &AtlassianClient,
     original: &JiraIssue,
     original_content: &str,
     final_content: &str,
-    description_untouched: bool,
     mode: JiraEdit,
 ) -> Result<Applied> {
     let before = JiraDocument::parse(original_content)?;
@@ -1323,7 +1334,7 @@ async fn jira_edit(
     // An untouched body is not sent: converting it back could only lose detail.
     // Nor is one only respelt, or edited into the description's own content,
     // as for `jira write`.
-    let unchanged = description_untouched || after.body.trim_end() == before.body.trim_end();
+    let unchanged = after.body.trim_end() == before.body.trim_end();
     let (description, effect) = if unchanged {
         (None, DescriptionEffect::Unchanged)
     } else {
@@ -5132,6 +5143,155 @@ mod tests {
         assert!(done.result.is_err());
         assert!(!done.asked_to_upload && done.kept);
         assert!(done.writes.is_empty(), "{:?}", done.writes);
+    }
+
+    /// Names JFM writes with escapes.
+    const ESCAPED: [&str; 3] = [
+        "attachment:screenshot (1).png",
+        "attachment:a)b.png",
+        "attachment:say \"x\".png",
+    ];
+
+    /// A document holding an image of each of `urls`, and the text "Old.".
+    fn holding_images(urls: &[&str]) -> serde_json::Value {
+        let mut content: Vec<_> = urls
+            .iter()
+            .map(|url| {
+                serde_json::json!({"type": "mediaSingle", "attrs": {"layout": "center"},
+                    "content": [{"type": "media", "attrs": {"type": "external", "url": url}}]})
+            })
+            .collect();
+        content.push(serde_json::json!(
+            {"type": "paragraph", "content": [{"type": "text", "text": "Old."}]}
+        ));
+        serde_json::json!({"version": 1, "type": "doc", "content": content})
+    }
+
+    #[tokio::test]
+    async fn an_edit_writes_back_held_references_jfm_writes_with_escapes() {
+        let held = holding_images(&ESCAPED);
+        let expected = AttachmentRefs::of_value(&held);
+
+        let server = image_upload::confluence().await;
+        image_upload::set_page_body(&server, &held).await;
+        let done = edit_page(&server, false, true, appending("More.")).await;
+        done.result.unwrap();
+        let sent = image_upload::sent_adf(&server, PAGE_UPDATE).await;
+        let sent = serde_json::from_str(&sent).unwrap();
+        assert_eq!(AttachmentRefs::of_value(&sent), expected, "{sent}");
+
+        let server = image_upload::jira().await;
+        image_upload::set_description(&server, &held, true).await;
+        let done = edit_issue_with_images(&server, false, true, appending("More.")).await;
+        done.result.unwrap();
+        let sent = crate::test_support::put_bodies(&server).await[0].clone();
+        assert_eq!(AttachmentRefs::of_value(&sent), expected, "{sent}");
+    }
+
+    /// Gives `PROJ-1` of [`image_upload::jira`] the description `description`, a
+    /// rich-text field `Notes` on its edit screen holding `notes`, and a field
+    /// `Hidden` that the screen lacks.
+    async fn set_fields(
+        server: &wiremock::MockServer,
+        description: &serde_json::Value,
+        notes: &serde_json::Value,
+    ) {
+        let read = serde_json::json!({
+            "id": "1",
+            "key": "PROJ-1",
+            "fields": {
+                "summary": "T",
+                "description": description,
+                "attachment": [],
+                "customfield_1": notes,
+                "customfield_2": holding_images(&[]),
+                "project": {"key": "PROJ", "projectTypeKey": "software"}
+            },
+            "names": {"customfield_1": "Notes", "customfield_2": "Hidden"}
+        });
+        let textarea = "com.atlassian.jira.plugin.system.customfieldtypes:textarea";
+        let screen = serde_json::json!({"fields": {"customfield_1": {
+            "name": "Notes", "schema": {"type": "string", "custom": textarea}
+        }}});
+        for (path, body) in [
+            ("/rest/api/3/issue/PROJ-1", read),
+            ("/rest/api/3/issue/PROJ-1/editmeta", screen),
+        ] {
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(path))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(body))
+                .with_priority(1)
+                .mount(server)
+                .await;
+        }
+    }
+
+    const NOTES: (&str, &str) = ("Notes", "customfield_1");
+    const HIDDEN: (&str, &str) = ("Hidden", "customfield_2");
+
+    /// Adds a body section holding `body` for `field`, and renames the issue
+    /// when `renamed`.
+    fn adding_section(
+        field: (&'static str, &'static str),
+        body: &'static str,
+        renamed: bool,
+    ) -> impl Fn(&str) -> String + Sync {
+        move |document| {
+            let document = if renamed {
+                document.replace("summary: T", "summary: Renamed")
+            } else {
+                document.to_string()
+            };
+            with_section(&document, field.0, field.1, body)
+        }
+    }
+
+    #[tokio::test]
+    async fn an_issue_edit_of_a_field_uploads_nothing_for_the_description() {
+        // The file is beside the document, and missing.
+        for theirs in ["shot.png", "missing.png"] {
+            let server = image_upload::jira().await;
+            let none = holding_images(&[]);
+            set_fields(&server, &holding_images(&[theirs]), &none).await;
+            let change = adding_section(NOTES, "New.", false);
+            let done = edit_issue_with_images(&server, true, true, change).await;
+            done.result.unwrap();
+            assert!(!done.asked_to_upload, "{theirs}");
+            assert_eq!(done.writes, [ISSUE_UPDATE], "{theirs}");
+        }
+
+        // Nor for a section that says what its field holds.
+        let server = image_upload::jira().await;
+        let held = holding_images(&["shot.png"]);
+        set_fields(&server, &holding_images(&[]), &held).await;
+        let change = adding_section(NOTES, "![](shot.png)\n\nOld.", true);
+        let done = edit_issue_with_images(&server, true, true, change).await;
+        done.result.unwrap();
+        assert!(!done.asked_to_upload);
+        assert_eq!(done.writes, [ISSUE_UPDATE]);
+
+        // An image added to the field is uploaded.
+        let server = image_upload::jira().await;
+        set_fields(&server, &holding_images(&["missing.png"]), &held).await;
+        let change = adding_section(NOTES, "![s](shot.png)\n\nNew.", false);
+        let done = edit_issue_with_images(&server, true, true, change).await;
+        done.result.unwrap();
+        assert_eq!(done.writes, [ISSUE_UPLOAD, ISSUE_UPDATE]);
+    }
+
+    #[tokio::test]
+    async fn an_issue_edit_uploads_nothing_for_a_field_it_does_not_write() {
+        let server = image_upload::jira().await;
+        let none = holding_images(&[]);
+        set_fields(&server, &none, &none).await;
+        let change = adding_section(HIDDEN, "![s](shot.png)", true);
+        let done = edit_issue_with_images(&server, true, true, change).await;
+        // Applied in part, so the document is kept.
+        assert!(done.result.is_err() && done.kept);
+        assert!(!done.asked_to_upload);
+        assert_eq!(done.writes, [ISSUE_UPDATE]);
+        let sent = crate::test_support::put_bodies(&server).await;
+        assert_eq!(sent[0]["fields"], serde_json::json!({"summary": "Renamed"}));
     }
 
     #[tokio::test]
