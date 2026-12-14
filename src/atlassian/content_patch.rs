@@ -194,17 +194,13 @@ pub async fn embed_patch_images<S: AttachmentStore>(
         .split_at(section_frontmatter_len(images.input)?);
     let with_body = |body: &str| -> Result<PatchEdit> {
         let fragment = parse_fragment(&format!("{frontmatter}{body}"), false, product)?;
-        Ok(match &edit {
-            PatchEdit::ReplaceSection { section, .. } => PatchEdit::ReplaceSection {
-                section: section.clone(),
-                content: fragment.content,
-            },
-            PatchEdit::AppendToSection { section, .. } => PatchEdit::AppendToSection {
-                section: section.clone(),
-                content: fragment.content,
-            },
-            PatchEdit::FindReplace { .. } => edit.clone(),
-        })
+        let mut edit = edit.clone();
+        if let PatchEdit::ReplaceSection { content, .. }
+        | PatchEdit::AppendToSection { content, .. } = &mut edit
+        {
+            *content = fragment.content;
+        }
+        Ok(edit)
     };
     let embedded = {
         let (current, with_body) = (&current, &with_body);

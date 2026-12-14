@@ -2971,6 +2971,65 @@ mod tests {
         assert_eq!(writes(&server).await, ["PUT /rest/api/3/issue/PROJ-1"]);
     }
 
+    /// Writes `content` with `--upload-images --force`, and `set_field` when
+    /// given, to an issue whose edit screen has the field `Notes`, and returns
+    /// whether it failed and the writes it made.
+    async fn write_sections(content: &str, set_field: Option<&str>) -> (bool, Vec<String>) {
+        let server = image_upload::jira().await;
+        let textarea = "com.atlassian.jira.plugin.system.customfieldtypes:textarea";
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/editmeta",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "fields": {"customfield_1": {"name": "Notes",
+                        "schema": {"type": "string", "custom": textarea}}}
+                })),
+            )
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        image_upload::add_unscreened_field(&server).await;
+        let (_dir, file) = body_file(content);
+        let mut c = cmd("PROJ-1");
+        c.file = Some(file);
+        c.upload_images = true;
+        c.force = true;
+        c.set_fields = set_field.into_iter().map(str::to_string).collect();
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let failed = c.dispatch(|| Ok(client)).await.is_err();
+        (failed, writes(&server).await)
+    }
+
+    #[tokio::test]
+    async fn nothing_is_uploaded_for_a_section_an_explicit_or_other_value_replaces() {
+        let section = |name: &str, id: &str| {
+            format!("Text.\n\n---\n<!-- field: {name} ({id}) -->\n\n![s](shot.png)\n")
+        };
+        let update = ["PUT /rest/api/3/issue/PROJ-1"];
+
+        // `--set-field` gives the field another value.
+        let content = format!("{FRONTMATTER}{}", section("Notes", "customfield_1"));
+        let (failed, sent) = write_sections(&content, Some("Notes=Typed.")).await;
+        assert!(!failed);
+        assert_eq!(sent, update);
+
+        // A field known only by another site's ID.
+        let elsewhere = FRONTMATTER.replace("instance: ''", "instance: https://other.example");
+        let elsewhere = elsewhere.replace("key: PROJ-1", "key: ''");
+        let content = format!("{elsewhere}{}", section("customfield_7", "customfield_7"));
+        let (failed, sent) = write_sections(&content, None).await;
+        assert!(!failed);
+        assert_eq!(sent, update);
+
+        // A field that is nowhere fails the write, with nothing uploaded.
+        let content = format!("{FRONTMATTER}{}", section("Nope", "customfield_9"));
+        let (failed, sent) = write_sections(&content, None).await;
+        assert!(failed);
+        assert!(sent.is_empty(), "{sent:?}");
+    }
+
     #[tokio::test]
     async fn no_notify_is_asked_of_the_edit_and_not_of_the_upload() {
         let server = image_upload::jira().await;

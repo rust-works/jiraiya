@@ -5169,7 +5169,8 @@ mod tests {
 
     #[tokio::test]
     async fn an_edit_writes_back_held_references_jfm_writes_with_escapes() {
-        let held = holding_images(&ESCAPED);
+        // One of them twice, as each occurrence is counted.
+        let held = holding_images(&[ESCAPED[0], ESCAPED[1], ESCAPED[2], ESCAPED[1]]);
         let expected = AttachmentRefs::of_value(&held);
 
         let server = image_upload::confluence().await;
@@ -5275,6 +5276,33 @@ mod tests {
         set_fields(&server, &holding_images(&["missing.png"]), &held).await;
         let change = adding_section(NOTES, "![s](shot.png)\n\nNew.", false);
         let done = edit_issue_with_images(&server, true, true, change).await;
+        done.result.unwrap();
+        assert_eq!(done.writes, [ISSUE_UPLOAD, ISSUE_UPDATE]);
+    }
+
+    #[tokio::test]
+    async fn an_issue_edit_writes_back_the_broken_image_its_field_holds() {
+        let server = image_upload::jira().await;
+        let held = holding_images(&["attachment:gone.png"]);
+        set_fields(&server, &holding_images(&[]), &held).await;
+        let change = adding_section(NOTES, "![](attachment:gone.png)\n\nNew.", false);
+        let done = edit_issue_with_images(&server, false, true, change).await;
+        done.result.unwrap();
+        let sent = crate::test_support::put_bodies(&server).await[0].to_string();
+        assert!(sent.contains("attachment:gone.png"), "{sent}");
+    }
+
+    /// A field given in the frontmatter, beside an image in the description.
+    #[tokio::test]
+    async fn an_issue_edit_embeds_in_the_description_beside_a_frontmatter_field() {
+        let server = image_upload::jira().await;
+        set_fields(&server, &holding_images(&[]), &holding_images(&[])).await;
+        let done = edit_issue_with_images(&server, true, true, |document| {
+            let document =
+                document.replace("summary: T", "summary: T\ncustom_fields:\n  Notes: New.");
+            format!("{document}\n![s](shot.png)\n")
+        })
+        .await;
         done.result.unwrap();
         assert_eq!(done.writes, [ISSUE_UPLOAD, ISSUE_UPDATE]);
     }
