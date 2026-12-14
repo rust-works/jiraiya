@@ -582,7 +582,8 @@ pub struct ConfluenceWatchParams {
     /// Name of a label, instead of a page.
     #[serde(default)]
     pub label: Option<String>,
-    /// Atlassian `accountId` of the user. Defaults to the authenticated user.
+    /// Atlassian `accountId` of the user; on Server and Data Center a user
+    /// name, or `key:` and a user key. Defaults to the authenticated user.
     #[serde(default)]
     pub account_id: Option<String>,
 }
@@ -1250,7 +1251,8 @@ pub struct ConfluenceGroupSearchParams {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ConfluenceUserGetParams {
     /// One or more Atlassian account IDs to resolve
-    /// (e.g. `557058:00ce7e71-9edc-47da-a0c6-f796533ae2cd`).
+    /// (e.g. `557058:00ce7e71-9edc-47da-a0c6-f796533ae2cd`). On Server and
+    /// Data Center, user names, or `key:` followed by a user key.
     pub account_ids: Vec<String>,
 }
 
@@ -3783,7 +3785,9 @@ impl JiraiyaServer {
                        `excerpt` (`excerpt`: `highlight`, `indexed` or `none`), \
                        `last_modified`, and `parent_id`/`parent_title`; then `total` (returned), \
                        `total_size` (every match) and `has_more`. Feed a page ID into \
-                       `confluence_read` for the body. Use \
+                       `confluence_read` for the body. On Server and Data Center a user hit's \
+                       `id` is the user name, and excerpts and titles come as the server sends \
+                       them, which may hold HTML entities. Use \
                        `confluence_children`/`confluence_space_pages` instead when you want to \
                        enumerate a known page tree or space rather than query by text. \
                        Mirrors `jiraiya confluence search`.",
@@ -4253,7 +4257,10 @@ impl JiraiyaServer {
                        or the archive `confluence_archive` starts. \
                        Returns YAML {id, name, status, finished, successful, \
                        percentage_complete, elapsed_ms, destination_id (a tree copy's new \
-                       root page), pages_to_copy, messages, errors}. Mirrors `jiraiya \
+                       root page), pages_to_copy, messages, errors}. Server and Data Center \
+                       do not say whether a task has finished, so `finished` is left out there \
+                       (read `percentage_complete` and `successful`), as are `status`, \
+                       `destination_id` and `pages_to_copy`. Mirrors `jiraiya \
                        confluence long-task status`.",
         annotations(
             title = "Show Confluence long-running task",
@@ -4316,8 +4323,9 @@ impl JiraiyaServer {
     #[tool(
         description = "Report whether a user watches a Confluence page (`content_id`), space \
                        (`space`, a key) or label (`label`, a name); give exactly one. \
-                       `account_id` defaults to the authenticated user. Returns YAML \
-                       `{watching: bool}`. Mirrors `jiraiya confluence watcher status`.",
+                       `account_id` defaults to the authenticated user; on Server and Data \
+                       Center it is a user name or `key:` and a user key, and labels cannot \
+                       be watched. Returns YAML `{watching: bool}`. Mirrors `jiraiya confluence watcher status`.",
         annotations(
             title = "Check Confluence watcher",
             read_only_hint = true,
@@ -4348,7 +4356,8 @@ impl JiraiyaServer {
         description = "Add a watcher to a Confluence page (`content_id`), space (`space`, a \
                        key; notifies of every new or changed page there) or label (`label`, a \
                        name); give exactly one. `account_id` defaults to the authenticated \
-                       user. Returns YAML `{watching: true}`. Mirrors \
+                       user; on Server and Data Center it is a user name or `key:` and a user \
+                       key, and labels cannot be watched. Returns YAML `{watching: true}`. Mirrors \
                        `jiraiya confluence watcher add`.",
         annotations(
             title = "Add Confluence watcher",
@@ -4378,7 +4387,8 @@ impl JiraiyaServer {
     #[tool(
         description = "Remove a watcher from a Confluence page (`content_id`), space \
                        (`space`, a key) or label (`label`, a name); give exactly one. \
-                       `account_id` defaults to the authenticated user. Requires \
+                       `account_id` defaults to the authenticated user (on Server and Data \
+                       Center a user name or `key:` and a user key). Requires \
                        `confirm: true`. Returns YAML `{watching: false}`. Set `dry_run: true` \
                        (no `confirm` needed) to read the watch and return the request that \
                        would be sent (`outcome`, method, path), or `changed: false` when there \
@@ -5672,7 +5682,9 @@ impl JiraiyaServer {
                        `account_id`, `display_name`, `email` (when accessible), and \
                        `account_type`. Pass every distinct author ID from a batch in one call. \
                        Unknown, anonymised, or permission-denied IDs come back as a stub record \
-                       with an `error` field (the batch never fails). Mirrors \
+                       with an `error` field (the batch never fails). On Server and Data \
+                       Center pass user names, or `key:` and a user key; each entry then has \
+                       `name` and `key` instead of `account_id`, and `display_name`. Mirrors \
                        `jiraiya confluence user get`.",
         annotations(
             title = "Get Confluence users",
@@ -10884,6 +10896,63 @@ mod tests {
         assert!(yaml.contains("Home"), "{yaml}");
         assert!(yaml.contains("authorId: alice"), "{yaml}");
         assert!(yaml.contains("next_cursor: \"6\""), "{yaml}");
+    }
+
+    /// The user lookup and the watcher dry run under a PAT name users by user
+    /// name at the v1 paths.
+    #[tokio::test]
+    async fn server_dc_users_are_named_by_user_name() {
+        let srv = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/user"))
+            .and(wiremock::matchers::query_param("username", "jsmith"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "username": "jsmith", "userKey": "k1", "displayName": "Joe Smith"
+                })),
+            )
+            .expect(1)
+            .mount(&srv)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/user/watch/space/ENG"))
+            .and(wiremock::matchers::query_param("key", "k1"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"watching": true})),
+            )
+            .expect(1)
+            .mount(&srv)
+            .await;
+        let client = AtlassianClient::with_auth(
+            &srv.uri(),
+            &crate::atlassian::auth::AtlassianAuth::Bearer {
+                token: "pat".into(),
+            },
+        )
+        .unwrap();
+
+        let yaml = get_users_yaml(&client, &["jsmith".to_string()])
+            .await
+            .unwrap();
+        assert!(yaml.contains("name: jsmith"), "{yaml}");
+        assert!(yaml.contains("key: k1"), "{yaml}");
+        assert!(!yaml.contains("account_id"), "{yaml}");
+
+        let yaml = remove_watcher_result(
+            &ConfluenceApi::new(client),
+            WatchTarget::Space("ENG"),
+            Some("key:k1"),
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(
+            yaml.contains("/rest/api/user/watch/space/ENG?key=k1"),
+            "{yaml}"
+        );
+        assert!(crate::test_support::writes_sent(&srv).await.is_empty());
     }
 
     #[tokio::test(flavor = "current_thread")]

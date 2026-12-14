@@ -1463,7 +1463,7 @@ mod tests {
             id: "555".to_string(),
             name: None,
             status: None,
-            finished: true,
+            finished: Some(true),
             successful,
             percentage_complete: 100,
             elapsed_ms: None,

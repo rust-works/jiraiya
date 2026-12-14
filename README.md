@@ -133,8 +133,9 @@ name where Cloud takes an account ID; those that need rich text (ADF),
 Cloud-only endpoints or account IDs are refused before anything is sent. See
 [what works on Jira Server and Data Center](docs/user-guide.md#jira-server-and-data-center).
 Confluence commands use the v1 REST API (`/rest/api`), in its own form where it
-differs from Cloud's (listings, attachments, deletes); those that need bodies
-(ADF), Cloud-only endpoints or account IDs are refused the same way: see
+differs from Cloud's (search, listings, attachments, deletes, users); those that
+need bodies (ADF), Cloud-only endpoints or account IDs are refused the same way:
+see
 [what works on Confluence Server and Data Center](docs/user-guide.md#confluence-server-and-data-center).
 
 ### Profiles and instance override

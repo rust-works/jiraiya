@@ -2506,7 +2506,7 @@ Usage: user <COMMAND>
 
 Commands:
   search  Searches Confluence users by display name (mirrors the `confluence_user_search` MCP tool)
-  get     Resolves account IDs to user records — the reverse of `search` (mirrors the `confluence_user_get` MCP tool)
+  get     Resolves account IDs (user names or keys on Server/Data Center) to user records — the reverse of `search` (mirrors the `confluence_user_get` MCP tool)
   help    Print this message or the help of the given subcommand(s)
 
 Options:
@@ -2515,14 +2515,14 @@ Options:
 
 ================================================================================
 
-jiraiya confluence user get - Resolves account IDs to user records — the reverse of `search` (mirrors the `confluence_user_get` MCP tool)
+jiraiya confluence user get - Resolves account IDs (user names or keys on Server/Data Center) to user records — the reverse of `search` (mirrors the `confluence_user_get` MCP tool)
 
-Resolves account IDs to user records — the reverse of `search` (mirrors the `confluence_user_get` MCP tool)
+Resolves account IDs (user names or keys on Server/Data Center) to user records — the reverse of `search` (mirrors the `confluence_user_get` MCP tool)
 
 Usage: get [OPTIONS] --account-id <ACCOUNT_ID>
 
 Options:
-      --account-id <ACCOUNT_ID>  Account ID to resolve (repeat for a bulk lookup). Unknown or deactivated IDs are returned as a stub record with an `error` field rather than failing the whole batch
+      --account-id <ACCOUNT_ID>  Account ID to resolve (repeat for a bulk lookup). On Server/Data Center, give a user name, or `key:` and a user key. Unknown or deactivated IDs are returned as a stub record with an `error` field rather than failing the whole batch
   -o, --output <OUTPUT>          Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help                     Print help (see more with '--help')
 
@@ -2592,7 +2592,7 @@ Arguments:
 Options:
       --space <SPACE>            Key of a space (e.g. `ENG`), instead of a page. Also takes a URL in the space
       --label <LABEL>            Name of a label, instead of a page
-      --account-id <ACCOUNT_ID>  Atlassian `accountId` of the user. Defaults to the authenticated user
+      --account-id <ACCOUNT_ID>  Atlassian `accountId` of the user. On Server/Data Center, give a user name, or `key:` and a user key. Defaults to the authenticated user
   -h, --help                     Print help
 
 
@@ -2629,7 +2629,7 @@ Arguments:
 Options:
       --space <SPACE>            Key of a space (e.g. `ENG`), instead of a page. Also takes a URL in the space
       --label <LABEL>            Name of a label, instead of a page
-      --account-id <ACCOUNT_ID>  Atlassian `accountId` of the user. Defaults to the authenticated user
+      --account-id <ACCOUNT_ID>  Atlassian `accountId` of the user. On Server/Data Center, give a user name, or `key:` and a user key. Defaults to the authenticated user
       --force                    Skips the confirmation prompt
       --dry-run                  Prints what would be removed without removing it. Reads whether the user is watching
   -h, --help                     Print help (see more with '--help')
@@ -2649,7 +2649,7 @@ Arguments:
 Options:
       --space <SPACE>            Key of a space (e.g. `ENG`), instead of a page. Also takes a URL in the space
       --label <LABEL>            Name of a label, instead of a page
-      --account-id <ACCOUNT_ID>  Atlassian `accountId` of the user. Defaults to the authenticated user
+      --account-id <ACCOUNT_ID>  Atlassian `accountId` of the user. On Server/Data Center, give a user name, or `key:` and a user key. Defaults to the authenticated user
   -h, --help                     Print help
 
 

@@ -333,7 +333,8 @@ jiraiya --profile self-hosted auth status
   The user guide lists
   [what works on Jira Server and Data Center](user-guide.md#jira-server-and-data-center).
   Confluence commands call the v1 REST API (`/rest/api`), in its own form
-  where it differs from Cloud's (listings, attachments, deletes). Those that
+  where it differs from Cloud's (search, listings, attachments, deletes, users).
+  Those that
   carry bodies (ADF on Cloud, storage format there), use Cloud-only endpoints
   or name users by account ID are refused the same way: see
   [what works on Confluence Server and Data Center](user-guide.md#confluence-server-and-data-center).

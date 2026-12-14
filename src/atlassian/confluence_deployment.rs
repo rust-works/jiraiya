@@ -40,6 +40,9 @@ pub enum ConfluenceServerDcGap {
     /// Users are named by Cloud account ID, which Server and Data Center do
     /// not have.
     AccountIds,
+    /// The call deletes a draft, and the Server/Data Center REST reference does
+    /// not say what that deletes when the page has been published.
+    DraftDelete,
 }
 
 impl ConfluenceServerDcGap {
@@ -61,6 +64,10 @@ impl ConfluenceServerDcGap {
             Self::AccountIds => {
                 "it names users by account ID, and Server and Data Center name them by user \
                  name instead"
+            }
+            Self::DraftDelete => {
+                "their REST API reference does not say that deleting a draft leaves a \
+                 published page alone (discard the draft in Confluence itself)"
             }
         }
     }
@@ -149,7 +156,9 @@ mod tests {
     use crate::atlassian::editor_draft::OnEditorDraft;
 
     use ConfluenceContentType::{BlogPost, Page};
-    use ConfluenceServerDcGap::{AccountIds, CloudOnly, ResponseShape, RichText, V1Form};
+    use ConfluenceServerDcGap::{
+        AccountIds, CloudOnly, DraftDelete, ResponseShape, RichText, V1Form,
+    };
 
     fn cloud(server: &MockServer) -> ConfluenceApi {
         ConfluenceApi::new(
@@ -330,6 +339,19 @@ mod tests {
         }};
     }
 
+    /// Runs `$call` against a PAT API and a server that answers 404 to
+    /// everything: it must fail without being refused, after sending exactly
+    /// `$expected`.
+    macro_rules! v1 {
+        ($server:ident, $api:ident, $call:expr, $expected:literal) => {{
+            $server.reset().await;
+            let $api = pat(&$server);
+            let error = $call.await.err().expect($expected);
+            assert_eq!(refusal::<()>(&Err(error)), None, "{}", $expected);
+            assert_eq!(sent(&$server).await, vec![$expected.to_string()]);
+        }};
+    }
+
     #[test]
     fn the_rest_url_follows_the_auth_mode() {
         let cloud = AtlassianClient::new("https://example.atlassian.net/", "a@b.c", "t").unwrap();
@@ -369,6 +391,7 @@ mod tests {
             (V1Form, "REST API v2"),
             (ResponseShape, "in a form jiraiya does not handle"),
             (AccountIds, "by account ID"),
+            (DraftDelete, "discard the draft in Confluence itself"),
         ] {
             let err = server
                 .require_confluence_cloud("Reading a Confluence thing", gap)
@@ -530,25 +553,48 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn watchers_by_account_id_and_label_watches_are_refused() {
+    async fn watchers_of_another_user_route_by_user_name_or_key() {
         let s = MockServer::start().await;
         let page = WatchTarget::Content("12345");
+        let space = WatchTarget::Space("SPACE");
+        v1!(
+            s,
+            c,
+            c.watch_status(page, Some("jblogs")),
+            "GET /rest/api/user/watch/content/12345?username=jblogs"
+        );
+        v1!(
+            s,
+            c,
+            c.add_watcher(page, Some("j blogs&x=1")),
+            "POST /rest/api/user/watch/content/12345?username=j%20blogs%26x%3D1"
+        );
+        v1!(
+            s,
+            c,
+            c.remove_watcher(space, Some("key:ff8080815a58e24c")),
+            "DELETE /rest/api/user/watch/space/SPACE?key=ff8080815a58e24c"
+        );
+
+        // A blank name or key is never sent: without a user the request would
+        // act on the caller.
+        for blank in ["", "  ", "key:", "key:  "] {
+            for label_or_page in [page, space] {
+                s.reset().await;
+                let error = pat(&s)
+                    .remove_watcher(label_or_page, Some(blank))
+                    .await
+                    .unwrap_err();
+                assert!(error.to_string().contains("must not be blank"), "{error:#}");
+                assert!(sent(&s).await.is_empty(), "{blank:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn label_watches_are_refused() {
+        let s = MockServer::start().await;
         let label = WatchTarget::Label("release");
-        refused!(
-            s,
-            |c| c.watch_status(page, Some("0123456789abcdef01234567")),
-            AccountIds
-        );
-        refused!(
-            s,
-            |c| c.add_watcher(page, Some("0123456789abcdef01234567")),
-            AccountIds
-        );
-        refused!(
-            s,
-            |c| c.remove_watcher(page, Some("0123456789abcdef01234567")),
-            AccountIds
-        );
         refused!(s, |c| c.watch_status(label, None), CloudOnly);
         refused!(s, |c| c.add_watcher(label, None), CloudOnly);
         refused!(s, |c| c.remove_watcher(label, None), CloudOnly);
@@ -608,13 +654,18 @@ mod tests {
         refused!(s, |c| c.body_at_version_of(Page, "12345", 1), RichText);
         refused!(s, |c| c.send_version_restore(&version_restore()), CloudOnly);
         refused!(s, |c| c.get_content_at_version(Page, "12345", 1), RichText);
-        refused!(s, |c| c.plan_removal(Page, "12345", false, true), V1Form);
+        refused!(
+            s,
+            |c| c.plan_removal(Page, "12345", false, true),
+            DraftDelete
+        );
         refused!(
             s,
             |c| c.send_removal(Page, "12345", ContentRemoval::Discard, None),
-            V1Form
+            DraftDelete
         );
-        refused!(s, |c| c.discard_draft("12345"), V1Form);
+        refused!(s, |c| c.discard_draft("12345"), DraftDelete);
+        refused!(s, |c| c.discard_content(BlogPost, "12345"), DraftDelete);
     }
 
     #[tokio::test]
@@ -666,19 +717,6 @@ mod tests {
         refused!(s, |c| c.list_blog_posts(None, None, None, None, 10), V1Form);
         refused!(s, |c| c.find_container("12345", &not_a_page), V1Form);
         refused!(s, |c| c.get_space_root_pages("1"), V1Form);
-    }
-
-    /// Runs `$call` against a PAT API and a server that answers 404 to
-    /// everything: it must fail without being refused, after sending exactly
-    /// `$expected`.
-    macro_rules! v1 {
-        ($server:ident, $api:ident, $call:expr, $expected:literal) => {{
-            $server.reset().await;
-            let $api = pat(&$server);
-            let error = $call.await.err().expect($expected);
-            assert_eq!(refusal::<()>(&Err(error)), None, "{}", $expected);
-            assert_eq!(sent(&$server).await, vec![$expected.to_string()]);
-        }};
     }
 
     #[tokio::test]
@@ -741,7 +779,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn moves_copies_and_long_tasks_are_refused() {
+    async fn moves_and_copies_are_refused() {
         let s = MockServer::start().await;
         let destination = CopyDestination::ParentPage("2".to_string());
         refused!(
@@ -767,7 +805,17 @@ mod tests {
             ),
             CloudOnly
         );
-        refused!(s, |c| c.get_long_task("t1"), ResponseShape);
+        refused!(
+            s,
+            |c| c.wait_for_long_task("t1", std::time::Duration::ZERO, std::time::Duration::ZERO),
+            ResponseShape
+        );
+    }
+
+    #[tokio::test]
+    async fn long_task_status_routes_to_v1() {
+        let s = MockServer::start().await;
+        v1!(s, c, c.get_long_task("t1"), "GET /rest/api/longtask/t1");
     }
 
     #[tokio::test]
@@ -1106,40 +1154,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn searches_and_user_look_ups_are_refused() {
+    async fn user_searches_are_refused() {
         let s = MockServer::start().await;
-        let ids = ["abc".to_string()];
         let cloud = AtlassianClient::new(&s.uri(), "user@example.com", "token").unwrap();
         let pat = pat_client(&s);
         for (client, refused) in [(&pat, true), (&cloud, false)] {
             s.reset().await;
-            let results = [
-                (
-                    refusal(
-                        &client
-                            .search_confluence("type=page", 10, SearchExcerpt::Highlight)
-                            .await,
-                    ),
-                    ResponseShape,
-                ),
-                (
-                    refusal(&client.search_confluence_users("al", 10).await),
-                    CloudOnly,
-                ),
-                (
-                    refusal(&client.get_confluence_user("abc").await),
-                    AccountIds,
-                ),
-                (
-                    refusal(&client.get_confluence_users(&ids).await),
-                    AccountIds,
-                ),
-                (refusal(&client.get_confluence_users(&[]).await), AccountIds),
-            ];
-            for (found, gap) in results {
-                assert_eq!(found.map(|r| r.gap), refused.then_some(gap));
-            }
+            let found = refusal(&client.search_confluence_users("al", 10).await);
+            assert_eq!(found.map(|r| r.gap), refused.then_some(CloudOnly));
             assert_eq!(sent(&s).await.is_empty(), refused);
+        }
+    }
+
+    #[tokio::test]
+    async fn searches_and_user_look_ups_route_by_auth_mode() {
+        let s = MockServer::start().await;
+        let id = "0123456789abcdef01234567";
+        let cloud = AtlassianClient::new(&s.uri(), "user@example.com", "token").unwrap();
+        for (client, search, user) in [
+            (
+                &cloud,
+                "GET /wiki/rest/api/search?cql=type%3Dpage&limit=10\
+                 &excerpt=highlight_unescaped\
+                 &expand=content.space%2Ccontent.ancestors%2Ccontent.container"
+                    .to_string(),
+                format!("GET /wiki/rest/api/user?accountId={id}"),
+            ),
+            (
+                &pat_client(&s),
+                "GET /rest/api/search?cql=type%3Dpage&limit=10&excerpt=highlight\
+                 &expand=content.space%2Ccontent.ancestors%2Ccontent.container"
+                    .to_string(),
+                format!("GET /rest/api/user?username={id}"),
+            ),
+        ] {
+            s.reset().await;
+            let result = client
+                .search_confluence("type=page", 10, SearchExcerpt::Highlight)
+                .await;
+            assert_eq!(refusal(&result), None);
+            client.get_confluence_user(id).await.unwrap();
+            assert_eq!(sent(&s).await, vec![search, user]);
         }
     }
 }

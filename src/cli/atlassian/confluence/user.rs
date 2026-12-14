@@ -5,6 +5,7 @@ use clap::{Parser, Subcommand};
 
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_types::{ConfluenceUserGetResults, ConfluenceUserSearchResults};
+use crate::atlassian::jira_types::named_by_user_name;
 use crate::cli::atlassian::format::{print_listing, Cell, Column, Listing, OutputFormat, Table};
 use crate::cli::atlassian::helpers::create_client;
 
@@ -21,7 +22,7 @@ pub struct UserCommand {
 pub enum UserSubcommands {
     /// Searches Confluence users by display name (mirrors the `confluence_user_search` MCP tool).
     Search(UserSearchCommand),
-    /// Resolves account IDs to user records — the reverse of `search` (mirrors the `confluence_user_get` MCP tool).
+    /// Resolves account IDs (user names or keys on Server/Data Center) to user records — the reverse of `search` (mirrors the `confluence_user_get` MCP tool).
     Get(UserGetCommand),
 }
 
@@ -70,10 +71,10 @@ async fn run_search(
     print_listing(&result, output, || users_listing(&result))
 }
 
-/// An empty table of Confluence users.
-fn user_columns() -> Table {
+/// An empty table of Confluence users, whose ID column is headed `id`.
+fn user_columns(id: &'static str) -> Table {
     Table::new([
-        Column::new("ACCOUNT_ID").min_width(10),
+        Column::new(id).min_width(10),
         Column::new("NAME"),
         Column::new("EMAIL"),
     ])
@@ -91,7 +92,7 @@ fn users_listing(result: &ConfluenceUserSearchResults) -> Listing {
     let shown = result.users.len();
     let more = (result.total > shown as u32)
         .then(|| format!("Showing {shown} of {} results.", result.total));
-    Listing::new(user_columns().rows(rows))
+    Listing::new(user_columns("ACCOUNT_ID").rows(rows))
         .empty_text("No users found.")
         .maybe_note(more)
 }
@@ -99,9 +100,10 @@ fn users_listing(result: &ConfluenceUserSearchResults) -> Listing {
 /// Resolves Confluence account IDs to user records (the reverse of `search`).
 #[derive(Parser)]
 pub struct UserGetCommand {
-    /// Account ID to resolve (repeat for a bulk lookup). Unknown or deactivated
-    /// IDs are returned as a stub record with an `error` field rather than
-    /// failing the whole batch.
+    /// Account ID to resolve (repeat for a bulk lookup). On Server/Data Center,
+    /// give a user name, or `key:` and a user key. Unknown or deactivated IDs
+    /// are returned as a stub record with an `error` field rather than failing
+    /// the whole batch.
     #[arg(long = "account-id", required = true)]
     pub account_id: Vec<String>,
 
@@ -139,12 +141,21 @@ fn user_records_listing(result: &ConfluenceUserGetResults) -> Listing {
             (None, None) => Cell::optional(None::<String>),
         };
         vec![
-            Cell::new(&user.account_id),
+            Cell::new(user.id()),
             name,
             Cell::optional(user.email.as_deref()),
         ]
     });
-    Listing::new(user_columns().rows(rows)).empty_text("No users resolved.")
+    let ids = result.users.iter().map(|user| {
+        let name = user.name.as_deref().or(user.key.as_deref());
+        (user.account_id.as_str(), name)
+    });
+    let heading = if named_by_user_name(ids) {
+        "USERNAME"
+    } else {
+        "ACCOUNT_ID"
+    };
+    Listing::new(user_columns(heading).rows(rows)).empty_text("No users resolved.")
 }
 
 #[cfg(test)]
@@ -351,6 +362,8 @@ mod tests {
     ) -> ConfluenceUserRecord {
         ConfluenceUserRecord {
             account_id: account_id.to_string(),
+            name: None,
+            key: None,
             display_name: display_name.map(String::from),
             email: None,
             account_type: Some("atlassian".to_string()),
@@ -519,5 +532,26 @@ mod tests {
             }),
         };
         cmd.execute().await.unwrap();
+    }
+
+    #[test]
+    fn server_dc_user_records_are_listed_by_user_name() {
+        let user = |name: Option<&str>, key: Option<&str>| ConfluenceUserRecord {
+            account_id: String::new(),
+            name: name.map(String::from),
+            key: key.map(String::from),
+            display_name: Some("Joe".to_string()),
+            email: None,
+            account_type: None,
+            active: None,
+            error: None,
+        };
+        let result = ConfluenceUserGetResults {
+            users: vec![user(Some("jsmith"), Some("k1")), user(None, Some("k2"))],
+        };
+        assert_eq!(
+            user_records_listing(&result).csv_view(),
+            "USERNAME,NAME,EMAIL\r\njsmith,Joe,\r\nkey:k2,Joe,\r\n"
+        );
     }
 }

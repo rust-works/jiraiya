@@ -47,7 +47,8 @@ pub struct ConfluenceSearchResult {
 }
 
 /// Paginated wrapper around [`ConfluenceSearchResult`] hits from
-/// `GET /wiki/rest/api/search`.
+/// `GET /wiki/rest/api/search` (`/rest/api/search` on Server and Data
+/// Center).
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ConfluenceSearchResults {
     /// Matching content.
@@ -83,6 +84,16 @@ impl SearchExcerpt {
         match self {
             Self::Highlight => "highlight_unescaped",
             Self::Indexed => "indexed_unescaped",
+            Self::None => "none",
+        }
+    }
+
+    /// [`Self::api_value`] on Server and Data Center, whose REST reference
+    /// lists only `highlight`, `indexed` and `none`.
+    pub(crate) fn server_dc_value(self) -> &'static str {
+        match self {
+            Self::Highlight => "highlight",
+            Self::Indexed => "indexed",
             Self::None => "none",
         }
     }
@@ -129,15 +140,24 @@ pub struct ConfluenceUserSearchResults {
     pub total: u32,
 }
 
-/// A single user resolved by account ID via `GET /wiki/rest/api/user?accountId=`.
+/// A single user resolved by account ID via `GET /wiki/rest/api/user?accountId=`,
+/// or on Server and Data Center by user name or key via `GET /rest/api/user`.
 ///
 /// The Confluence v1 user object does not report an `active` flag, so `active`
 /// is always `None` here. Failure-tolerant in the same way as
 /// [`JiraUserRecord`](crate::atlassian::jira_types::JiraUserRecord). See [`ConfluenceUserGetResults`] for the batch wrapper.
 #[derive(Debug, Clone, Serialize)]
 pub struct ConfluenceUserRecord {
-    /// Account ID (always present — echoed back even when the lookup failed).
+    /// Account ID (always present on Confluence Cloud — echoed back even when
+    /// the lookup failed); empty on Server and Data Center.
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub account_id: String,
+    /// User name (Server and Data Center; a failed lookup by name echoes it).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// User key (Server and Data Center; a failed lookup by key echoes it).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
     /// Display name (falls back to `publicName` when `displayName` is absent).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
@@ -155,6 +175,19 @@ pub struct ConfluenceUserRecord {
     /// success.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+impl ConfluenceUserRecord {
+    /// What names the user in requests: the account ID on Confluence Cloud,
+    /// the user name (else `key:` and the user key) on Server and Data Center.
+    #[must_use]
+    pub fn id(&self) -> std::borrow::Cow<'_, str> {
+        match (self.account_id.as_str(), &self.name, &self.key) {
+            ("", Some(name), _) => name.into(),
+            ("", None, Some(key)) => format!("key:{key}").into(),
+            (account_id, _, _) => account_id.into(),
+        }
+    }
 }
 
 /// Batch wrapper around [`ConfluenceUserRecord`] from resolving one or more
@@ -403,13 +436,17 @@ pub(crate) struct ConfluenceCqlSearchLinks {
 }
 
 /// One result of `GET /wiki/rest/api/search`. Content hits carry `content`,
-/// space hits `space`, and user hits `user`.
+/// space hits `space`, and user hits `user`. The Server and Data Center
+/// reference also describes a hit that carries `entity`, whatever it is.
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub(crate) struct ConfluenceCqlSearchEntry {
     pub(crate) content: Option<ConfluenceCqlSearchContent>,
     pub(crate) space: Option<ConfluenceCqlSearchSpace>,
     pub(crate) user: Option<ConfluenceCqlSearchUser>,
+    /// What `content`, `space` or `user` hold, when none of them is there
+    /// (Server and Data Center).
+    pub(crate) entity: Option<serde_json::Value>,
     /// The hit's title; may hold `@@@hl@@@` highlight markers.
     pub(crate) title: Option<String>,
     pub(crate) excerpt: Option<String>,
@@ -462,6 +499,10 @@ pub(crate) struct ConfluenceCqlSearchSpace {
 #[serde(rename_all = "camelCase", default)]
 pub(crate) struct ConfluenceCqlSearchUser {
     pub(crate) account_id: Option<String>,
+    /// The user name (Server and Data Center).
+    pub(crate) username: Option<String>,
+    /// The user key (Server and Data Center).
+    pub(crate) user_key: Option<String>,
     pub(crate) display_name: Option<String>,
 }
 
@@ -3086,7 +3127,8 @@ impl TitleOptions {
 }
 
 /// A Confluence long-running task, such as a page hierarchy copy, from
-/// `GET /wiki/rest/api/longtask/{id}`.
+/// `GET /wiki/rest/api/longtask/{id}` (`/rest/api/longtask/{id}` on Server and
+/// Data Center).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ConfluenceLongTask {
     /// The task ID.
@@ -3097,8 +3139,10 @@ pub struct ConfluenceLongTask {
     /// Confluence's status key, such as `STATUS_COPIED_PAGES`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
-    /// Whether the task has stopped.
-    pub finished: bool,
+    /// Whether the task has stopped. `None` on Server and Data Center, which
+    /// do not say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finished: Option<bool>,
     /// Whether it succeeded (meaningful once finished).
     pub successful: bool,
     /// How far it has got, 0 to 100.
@@ -3122,10 +3166,10 @@ pub struct ConfluenceLongTask {
 
 impl ConfluenceLongTask {
     /// Why a finished task did not succeed, or `None` when it has not finished
-    /// or succeeded.
+    /// (or does not say) or succeeded.
     #[must_use]
     pub fn failure(&self) -> Option<String> {
-        if !self.finished || self.successful {
+        if self.finished != Some(true) || self.successful {
             return None;
         }
         let mut message = format!("Confluence task {} failed", self.id);
@@ -3226,7 +3270,7 @@ impl From<ConfluenceLongTaskRaw> for ConfluenceLongTask {
             id: raw.id,
             name: raw.name.and_then(|name| name.key),
             status: raw.status,
-            finished: raw.finished,
+            finished: Some(raw.finished),
             successful: raw.successful,
             percentage_complete: long_task_count(&raw.percentage_complete)
                 .map_or(0, |percent| u32::try_from(percent.min(100)).unwrap_or(100)),
@@ -3237,6 +3281,41 @@ impl From<ConfluenceLongTaskRaw> for ConfluenceLongTask {
             pages_to_copy: details.and_then(|d| long_task_count(&d.total_page_need_to_copy)),
             messages: raw.messages.iter().map(long_task_text).collect(),
             errors: raw.errors.iter().map(long_task_text).collect(),
+        }
+    }
+}
+
+/// `GET /rest/api/longtask/{id}` on Server and Data Center, as their REST
+/// reference describes it. It has no `finished` field, and its `id` is not
+/// read: the reference does not settle whether it is a string or an object.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ServerDcLongTaskRaw {
+    #[serde(default)]
+    name: Option<ConfluenceLongTaskName>,
+    percentage_complete: u32,
+    successful: bool,
+    #[serde(default)]
+    elapsed_time: Option<u64>,
+    #[serde(default)]
+    messages: Vec<serde_json::Value>,
+}
+
+impl ServerDcLongTaskRaw {
+    /// The task, under the `id` that was asked for.
+    pub(crate) fn into_task(self, id: &str) -> ConfluenceLongTask {
+        ConfluenceLongTask {
+            id: id.to_string(),
+            name: self.name.and_then(|name| name.key),
+            status: None,
+            finished: None,
+            successful: self.successful,
+            percentage_complete: self.percentage_complete.min(100),
+            elapsed_ms: self.elapsed_time,
+            destination_id: None,
+            pages_to_copy: None,
+            messages: self.messages.iter().map(long_task_text).collect(),
+            errors: Vec::new(),
         }
     }
 }
