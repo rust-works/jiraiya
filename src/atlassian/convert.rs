@@ -66,6 +66,10 @@ thread_local! {
     /// fails with it once the blocks are parsed.
     static INLINE_ERROR: std::cell::RefCell<Option<InlineError>> =
         const { std::cell::RefCell::new(None) };
+
+    /// Whether the inline parser on this thread is reading a caption, which
+    /// holds no picture of a file ([`media::CaptionImage`]).
+    static IN_CAPTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Records `message` about the construct `written` as the conversion's error,
@@ -1716,7 +1720,9 @@ fn parse_caption(text: &str, dir_attrs: &Option<Attrs>) -> AdfNode {
             report_old_final_hard_break(before);
         }
     }
-    let mut caption = AdfNode::caption(parse_inline(&media::caption_text(text)));
+    IN_CAPTION.set(true);
+    let mut caption = AdfNode::caption(parse_inline(text));
+    IN_CAPTION.set(false);
     if caption.content.as_ref().is_some_and(Vec::is_empty) {
         caption.content = None;
     }
@@ -2821,6 +2827,20 @@ fn parse_inline_impl(text: &str, auto_inline_card: bool, depth: usize) -> Vec<Ad
                     continue;
                 }
                 chars.next();
+            }
+            // An image of a file in a caption, which cannot hold one. It is
+            // read here, so that only what reads as an image is replaced.
+            '!' if IN_CAPTION.get() && media::CaptionImage::read(&text[i..]).is_some() => {
+                if let Some(image) = media::CaptionImage::read(&text[i..]) {
+                    let end = i + image.len;
+                    flush_plain(text, plain_start, i, &mut nodes);
+                    nodes.extend(image.into_node());
+                    while chars.peek().is_some_and(|&(idx, _)| idx < end) {
+                        chars.next();
+                    }
+                    bounds.mark(i, end);
+                    plain_start = end;
+                }
             }
             // A file image among other text.
             '!' if media::InlineImage::read(&text[i..]).is_some() => {
@@ -4212,8 +4232,12 @@ fn images_as_link_text(link_text: &str) -> Cow<'_, str> {
                 }
             }
             '!' => {
-                let image = try_parse_inline_image(link_text, i)
-                    .filter(|_| media::InlineImage::read(&link_text[i..]).is_none());
+                // In a caption, one of a file is left for the parser too.
+                let image = try_parse_inline_image(link_text, i).filter(|_| {
+                    media::InlineImage::read(&link_text[i..]).is_none()
+                        && !(IN_CAPTION.get()
+                            && media::CaptionImage::read(&link_text[i..]).is_some())
+                });
                 if let Some((end, alt, written)) = image {
                     out.push_str(&link_text[copied..i]);
                     let url = unescape_destination(split_destination(written).0);

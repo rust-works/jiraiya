@@ -1239,6 +1239,73 @@ fn adjacent_and_overlapping_spans_survive() {
     report.assert_clean();
 }
 
+/// Text that reads like an image a caption cannot hold, in every span and
+/// directive of a caption: only what the conversion reads as an image there is
+/// replaced by its alt text (rust-works/jiraiya#947).
+#[test]
+fn image_shaped_text_survives_in_captions() {
+    let images = [
+        "![a](b)",
+        "![a](b.png)",
+        "![a](attachment:b.png)",
+        "![a](){type=file id=1}",
+        "![](b)",
+    ];
+    let wrappers = [
+        None,
+        Some(AdfMark::underline()),
+        Some(AdfMark::annotation("id-1", "inlineComment")),
+        Some(AdfMark::text_color("#ff5630")),
+        Some(AdfMark::background_color("#deebff")),
+        Some(AdfMark::subsup("sup")),
+        Some(AdfMark::link("https://example.com")),
+        Some(AdfMark::strong()),
+        Some(AdfMark::em()),
+        Some(AdfMark::strike()),
+    ];
+    let places = line_places();
+    let mut report = Report::default();
+    for image in images {
+        let texts = [
+            image.to_string(),
+            format!("see {image} here"),
+            format!("``{image}"),
+            format!("\\{image}"),
+            format!("[{image}]"),
+            format!("{image}]{{underline}}"),
+        ];
+        for text in &texts {
+            let mut runs: Vec<Vec<AdfNode>> = wrappers
+                .iter()
+                .map(|mark| {
+                    let marks = mark.iter().cloned().collect::<Vec<_>>();
+                    if marks.is_empty() {
+                        vec![AdfNode::text(text)]
+                    } else {
+                        vec![AdfNode::text_with_marks(text, marks)]
+                    }
+                })
+                .collect();
+            runs.push(vec![AdfNode::text_with_marks(text, vec![AdfMark::code()])]);
+            for mut node in [
+                AdfNode::mention("id-1", text),
+                AdfNode::placeholder(text),
+                AdfNode::status(text, "green"),
+            ] {
+                runs.push(vec![node.clone(), AdfNode::text(" x] ")]);
+                node.marks = Some(vec![AdfMark::annotation("id-3", "inlineComment")]);
+                runs.push(vec![AdfNode::text("[ "), node]);
+            }
+            for run in runs {
+                for (name, place) in places.iter().filter(|(n, _)| n.starts_with("caption")) {
+                    report.check(name, &document(place(run.clone())));
+                }
+            }
+        }
+    }
+    report.assert_clean();
+}
+
 /// Every awkward text under every wrapper and in every directive.
 #[test]
 fn awkward_text_survives_in_every_span_and_directive() {
