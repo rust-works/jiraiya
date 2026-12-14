@@ -126,13 +126,38 @@ fn share(nodes: &mut [Option<Vec<AdfMark>>], depth: usize) {
             i += 1;
             continue;
         };
-        for marks in nodes[i..i + count].iter_mut().flatten() {
-            if let Some(at) = place(marks, &mark, depth) {
-                marks[depth..=at].rotate_right(1);
+        let moved: Vec<Vec<AdfMark>> = nodes[i..i + count]
+            .iter()
+            .flatten()
+            .map(|marks| {
+                let mut marks = marks.clone();
+                if let Some(at) = place(&marks, &mark, depth) {
+                    marks[depth..=at].rotate_right(1);
+                }
+                marks
+            })
+            .collect();
+        // The writer gives a pair each to two texts with the same marks and no
+        // further emphasis, so they gain nothing from being moved.
+        let apart = |k: usize| {
+            moved[k] == moved[k - 1] && !moved[k].get(depth + 1).is_some_and(is_emphasis)
+        };
+        let mut start = 0;
+        let mut alone = false;
+        while start < count {
+            let end = (start + 1..count).find(|&k| apart(k)).unwrap_or(count);
+            alone = end - start == 1;
+            if !alone {
+                for (node, marks) in nodes[i + start..i + end].iter_mut().zip(&moved[start..end]) {
+                    *node = Some(marks.clone());
+                }
+                share(&mut nodes[i + start..i + end], depth + 1);
             }
+            start = end;
         }
-        share(&mut nodes[i..i + count], depth + 1);
-        i += count;
+        // A last text left as it was may yet share another mark with what
+        // follows.
+        i += if alone { count - 1 } else { count };
     }
 }
 
@@ -283,6 +308,22 @@ mod tests {
             (&[("a", "le")], "[*a*](https://example.com)"),
             (&[("a", "el")], "*[a](https://example.com)*"),
             (&[("a", ""), ("b", "ls")], "a[**b**](https://example.com)"),
+        ]);
+    }
+
+    /// Two texts which would get a pair each keep their order, as moving a
+    /// mark would gain nothing.
+    #[test]
+    fn marks_stay_where_no_pair_would_be_shared() {
+        check(&[
+            (
+                &[("x ", "ls"), ("y", "ls")],
+                r"[**x\ **](https://example.com)[**y**](https://example.com)",
+            ),
+            (
+                &[("x", "ls"), ("y", "ls"), ("z", "s")],
+                "[**x**](https://example.com)**[y](https://example.com)z**",
+            ),
         ]);
     }
 

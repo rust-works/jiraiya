@@ -184,15 +184,7 @@ impl InlineBuf {
                         })
                     }
                     b']' => in_brackets,
-                    b'[' => {
-                        in_brackets
-                            || (closer_follows
-                                && (try_parse_link(text, i).is_some()
-                                    || warnings::discard(|| {
-                                        try_parse_bracketed_span(text, i, MAX_NESTING_DEPTH)
-                                            .is_some()
-                                    })))
-                    }
+                    b'[' => in_brackets || (closer_follows && opens_link_or_span(text, i)),
                     // Read as the attributes of the syntax that ends just
                     // before: if they do not parse, neither does it.
                     b'{' => i > 0 && text.as_bytes()[i - 1] == b']' && !literal[i - 1],
@@ -234,6 +226,13 @@ impl InlineBuf {
         // the escapes beside it.
         rendered.settle()
     }
+}
+
+/// Whether the `[` at byte `i` of rendered text starts a link or a bracketed
+/// span.
+pub(super) fn opens_link_or_span(text: &str, i: usize) -> bool {
+    try_parse_link(text, i).is_some()
+        || warnings::discard(|| try_parse_bracketed_span(text, i, MAX_NESTING_DEPTH).is_some())
 }
 
 /// Whether the character before byte `i` is an escaped one.
