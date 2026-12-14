@@ -54,6 +54,9 @@ pub(crate) struct Reach {
     pub(crate) unknown: Vec<String>,
     /// Whether the default issue type screen scheme leads here.
     pub(crate) through_default: bool,
+    /// Whether this is what a screen reaches, which workflows are part of:
+    /// their drafts are not read.
+    of_screen: bool,
 }
 
 /// `"Name" (ID)` of each, joined.
@@ -101,7 +104,9 @@ impl Reach {
         }
         let keys = self.project_keys().join(", ");
         if self.unknown.is_empty() {
-            notes.push(if self.projects.is_empty() {
+            notes.push(if self.projects.is_empty() && self.of_screen {
+                "No project uses it (workflow drafts are not read).".to_string()
+            } else if self.projects.is_empty() {
                 "No project uses it.".to_string()
             } else if self.projects.len() == 1 {
                 format!("It reaches project {keys}.")
@@ -126,6 +131,9 @@ impl Reach {
                  projects use unless given another, including projects made later."
                     .to_string(),
             );
+        }
+        if self.through_default {
+            notes.push("Archived projects on the default scheme are not listed.".to_string());
         }
         notes
     }
@@ -346,7 +354,10 @@ impl AtlassianClient {
     /// What screen `id` reaches, through screen schemes and through the
     /// transitions of workflows.
     pub(crate) async fn screen_reach(&self, id: u64) -> Reach {
-        let mut reach = Reach::default();
+        let mut reach = Reach {
+            of_screen: true,
+            ..Reach::default()
+        };
 
         let screen_schemes: Result<Vec<ScreenSchemeWire>> =
             self.get_whole_listing("/rest/api/3/screenscheme").await;
@@ -381,14 +392,21 @@ impl AtlassianClient {
     /// Adds the workflows that show screen `screen` on a transition, and their
     /// projects, to `reach`.
     async fn add_workflow_projects(&self, screen: u64, reach: &mut Reach) -> Result<()> {
-        let list = self
-            .list_jira_workflows(&WorkflowListOptions {
+        let (list, ended_short) = self
+            .list_jira_workflows_counted(&WorkflowListOptions {
                 scope: Some(WorkflowScopeFilter::Global),
                 include_transitions: true,
                 limit: 0,
                 ..WorkflowListOptions::default()
             })
             .await?;
+        // Those listed are still followed, so that the projects found are named.
+        if let Some(total) = ended_short {
+            reach.not_read(
+                "which workflows show it on a transition",
+                &anyhow!("Jira listed only {} of {total} workflows", list.total),
+            );
+        }
         let wanted = screen.to_string();
         for workflow in list.workflows {
             let shows_it = workflow
@@ -759,7 +777,10 @@ pub(crate) mod tests {
         let none = client(&server).screen_reach(12).await;
         assert!(none.project_keys().is_empty());
         assert!(!none.is_broad());
-        assert_eq!(none.notes().last().unwrap(), "No project uses it.");
+        assert_eq!(
+            none.notes().last().unwrap(),
+            "No project uses it (workflow drafts are not read)."
+        );
 
         let scheme = client(&server).screen_scheme_reach(50).await;
         assert_eq!(scheme.project_keys(), ["WEB"]);
@@ -817,6 +838,31 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_workflow_listing_cut_short_is_unknown() {
+        for values in [
+            json!([{ "id": "wf-1", "name": "Plain", "transitions": [] }]),
+            json!([]),
+        ] {
+            let server = site().await;
+            mount_get_for(
+                &server,
+                "/rest/api/3/workflows/search",
+                "startAt",
+                "0",
+                json!({ "isLast": true, "total": 5, "statuses": [], "values": values }),
+            )
+            .await;
+            // Screen 12, which nothing listed uses.
+            let reach = client(&server).screen_reach(12).await;
+            assert!(reach.is_broad());
+            let notes = reach.notes().join("\n");
+            assert!(notes.contains("NOT known"), "{notes}");
+            assert!(notes.contains("of 5 workflows"), "{notes}");
+            assert!(!notes.contains("No project uses it"), "{notes}");
+        }
+    }
+
+    #[tokio::test]
     async fn workflow_usages_that_cannot_be_read_are_unknown() {
         let looping = json!({ "projects": { "values": [], "nextPageToken": "same" } });
         for (body, why) in [
@@ -859,8 +905,15 @@ pub(crate) mod tests {
         assert_eq!(reach.project_keys(), ["OLD"]);
         assert!(reach.through_default);
         assert!(reach.is_broad());
-        // The note about the default scheme is for what it leads to.
-        assert_eq!(reach.notes().len(), 1, "{:?}", reach.notes());
+        // The note about the default scheme leading to it is for what it
+        // leads to; a change to it says that where it is planned.
+        assert_eq!(
+            reach.notes(),
+            [
+                "It reaches project OLD.",
+                "Archived projects on the default scheme are not listed.",
+            ]
+        );
     }
 
     #[tokio::test]

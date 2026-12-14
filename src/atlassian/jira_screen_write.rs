@@ -849,7 +849,13 @@ impl AtlassianClient {
         let reach = self.screen_reach(screen.id).await;
         let mut write = ScreenWrite::new(
             "POST",
-            format!("{}/tabs/{}/fields", screen.path(), target.id),
+            // Jira's default changes the field configuration of every project
+            // the screen reaches, one shared with others included.
+            format!(
+                "{}/tabs/{}/fields?skipFieldAssociation=true",
+                screen.path(),
+                target.id
+            ),
             Some(json!({ "fieldId": field })),
             format!(
                 "add field {field}{name} to tab {:?} of {}",
@@ -873,6 +879,12 @@ impl AtlassianClient {
                  and may refuse it."
             ));
         }
+        write.notes.push(
+            "It goes on the screen only, and no project's field configuration is changed: \
+             issue views do not show it until it is associated there (a field already \
+             associated stays so)."
+                .to_string(),
+        );
         write.notes.extend(screen.notes());
         write.confirm = screen.id == DEFAULT_ID;
         Ok(write.reaching(&reach))
@@ -923,7 +935,7 @@ impl AtlassianClient {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 pub(crate) mod tests {
     use serde_json::json;
-    use wiremock::matchers::{body_json, method, path};
+    use wiremock::matchers::{body_json, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
@@ -1051,7 +1063,10 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert!(!one.confirm);
-        assert_eq!(one.path, "/rest/api/3/screens/10/tabs/101/fields");
+        assert_eq!(
+            one.path,
+            "/rest/api/3/screens/10/tabs/101/fields?skipFieldAssociation=true"
+        );
         assert_eq!(one.body, Some(json!({ "fieldId": "environment" })));
         assert!(one.action.contains("(Environment)"), "{}", one.action);
         // Two projects, the only tab.
@@ -1059,7 +1074,10 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert!(two.confirm);
-        assert_eq!(two.path, "/rest/api/3/screens/11/tabs/110/fields");
+        assert_eq!(
+            two.path,
+            "/rest/api/3/screens/11/tabs/110/fields?skipFieldAssociation=true"
+        );
         // The Default Screen.
         let default = plan(&server, add_field(1, None, "environment"))
             .await
@@ -1105,6 +1123,7 @@ pub(crate) mod tests {
         );
         Mock::given(method("POST"))
             .and(path("/rest/api/3/screens/10/tabs/101/fields"))
+            .and(query_param("skipFieldAssociation", "true"))
             .respond_with(ResponseTemplate::new(400).set_body_string("Invalid Field Id"))
             .mount(&server)
             .await;
@@ -1112,11 +1131,40 @@ pub(crate) mod tests {
         assert!(format!("{error:#}").contains("Invalid Field Id"));
     }
 
+    /// Jira's default associates the field with every project of the screen,
+    /// changing field configuration that other projects may share.
+    #[tokio::test]
+    async fn a_field_add_leaves_field_configuration_alone_and_says_so() {
+        let server = site().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/screens/10/tabs/101/fields"))
+            .and(query_param("skipFieldAssociation", "true"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": "environment" })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let write = plan(&server, add_field(10, Some("101"), "environment"))
+            .await
+            .unwrap();
+        let notes = write.notes.join("\n");
+        assert!(notes.contains("on the screen only"), "{notes}");
+        assert!(notes.contains("issue views do not show it"), "{notes}");
+        client(&server).send_screen_write(&write).await.unwrap();
+        let sent = server.received_requests().await.unwrap();
+        let posts: Vec<_> = sent
+            .iter()
+            .filter(|r| r.method.as_str() == "POST")
+            .collect();
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0].url.query(), Some("skipFieldAssociation=true"));
+    }
+
     #[tokio::test]
     async fn a_field_add_answers_with_no_id_of_its_own() {
         let server = site().await;
         Mock::given(method("POST"))
             .and(path("/rest/api/3/screens/10/tabs/101/fields"))
+            .and(query_param("skipFieldAssociation", "true"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": "environment" })))
             .mount(&server)
             .await;
@@ -1132,6 +1180,7 @@ pub(crate) mod tests {
         let server = site().await;
         Mock::given(method("POST"))
             .and(path("/rest/api/3/screens/10/tabs/101/fields"))
+            .and(query_param("skipFieldAssociation", "true"))
             .respond_with(ResponseTemplate::new(502))
             .mount(&server)
             .await;

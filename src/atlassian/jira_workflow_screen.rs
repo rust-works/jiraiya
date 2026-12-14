@@ -987,6 +987,16 @@ impl AtlassianClient {
         &self,
         options: &WorkflowListOptions,
     ) -> Result<JiraWorkflowList> {
+        Ok(self.list_jira_workflows_counted(options).await?.0)
+    }
+
+    /// [`Self::list_jira_workflows`], also giving the total Jira counts where
+    /// it ended the listing short of it, so that a caller which needs every
+    /// workflow can tell that it has not got them.
+    pub(crate) async fn list_jira_workflows_counted(
+        &self,
+        options: &WorkflowListOptions,
+    ) -> Result<(JiraWorkflowList, Option<u64>)> {
         self.require_jira_cloud("Listing Jira workflows", ServerDcGap::CloudOnly)?;
 
         let project_id = match options.project.as_deref() {
@@ -1002,6 +1012,7 @@ impl AtlassianClient {
         let mut workflows = Vec::new();
         let mut start_at: u64 = 0;
         let mut has_more = false;
+        let mut ended_short = None;
 
         loop {
             let remaining = effective_limit.saturating_sub(workflows.len() as u32);
@@ -1057,6 +1068,7 @@ impl AtlassianClient {
 
             let more_in_jira = !page.is_last && (page.total == 0 || start_at < page.total);
             if page_count == 0 || !more_in_jira {
+                ended_short = (page.total > start_at).then_some(page.total);
                 has_more = false;
                 break;
             }
@@ -1071,11 +1083,12 @@ impl AtlassianClient {
             workflows.truncate(effective_limit as usize);
         }
         let total = workflows.len() as u32;
-        Ok(JiraWorkflowList {
+        let list = JiraWorkflowList {
             workflows,
             total,
             has_more,
-        })
+        };
+        Ok((list, ended_short))
     }
 
     /// Posts a `POST /rest/api/3/workflows` bulk-get request and returns the

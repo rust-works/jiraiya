@@ -809,12 +809,12 @@ impl JiraiyaServer {
     /// Tool: put a field on a screen.
     #[tool(
         description = "Add a field (`field_id`, e.g. `duedate` or `customfield_10001`) to a tab of \
-                       a JIRA screen, so that it can be set where the screen is shown. Where the \
-                       screen reaches more than one project, or is the Default Screen, this is \
-                       refused without `allow_broad_reach: true`, naming what it reaches: ask the \
-                       user first. A custom field must also be in the projects' field schemes. \
-                       Requires Administer Jira. `dry_run: true` previews. Jira Cloud only. Mirrors \
-                       `jiraiya jira screen field add`.",
+                       a JIRA screen. It goes on the screen only: no project's field configuration \
+                       is changed, so issue views do not show it until it is associated there. \
+                       Where the screen reaches more than one project, or is the Default Screen, \
+                       this is refused without `allow_broad_reach: true`, naming what it reaches: \
+                       ask the user first. Requires Administer Jira. `dry_run: true` previews. Jira \
+                       Cloud only. Mirrors `jiraiya jira screen field add`.",
         annotations(
             title = "Add field to Jira screen",
             read_only_hint = false,
@@ -1129,9 +1129,9 @@ impl JiraiyaServer {
         description = "Give issue types screen schemes of their own in a JIRA issue type screen \
                        scheme (`mappings: {\"10001\": 10002}`, issue type ID to screen scheme ID), \
                        in every project it serves: ask the user first. A type already mapped is \
-                       unmapped first. Requires `confirm: true`; `dry_run: true` first names the \
-                       projects. Requires Administer Jira. Jira Cloud only. Mirrors `jiraiya jira \
-                       issue-type-screen-scheme map`.",
+                       refused: unmap it first. Requires `confirm: true`; `dry_run: true` first \
+                       names the projects. Requires Administer Jira. Jira Cloud only. Mirrors \
+                       `jiraiya jira issue-type-screen-scheme map`.",
         annotations(
             title = "Map issue types to Jira screen schemes",
             read_only_hint = false,

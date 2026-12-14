@@ -2432,9 +2432,16 @@ printed.
   schemes can be deleted only once it is gone for good.
 - Workflow drafts are not read, so a screen that only a draft shows is named as
   unused; Jira then refuses to delete it.
-- `map` adds mappings only. An issue type already mapped is unmapped first.
-- Adding a custom field to a screen does not add it to a project's field
-  schemes; a field hidden there is not shown.
+- Where the default issue type screen scheme leads to a screen or scheme, the
+  archived projects on it are not listed.
+- `map` adds mappings only. It refuses an issue type that is already mapped:
+  unmap it first.
+- `screen field add` puts the field on the screen only, and issue views do not
+  show it until it is associated with the projects' field configuration (a field
+  already associated stays so); do that in Jira's field settings. Jira's own
+  default also changes that configuration for every project the screen reaches,
+  one shared with other projects included, so jiraiya sends the add with
+  `skipFieldAssociation=true`.
 - Atlassian marks creating, updating and deleting screens experimental.
 
 All of these need the *Administer Jira* global permission.

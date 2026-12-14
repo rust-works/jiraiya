@@ -352,8 +352,9 @@ pub enum ScreenFieldSubcommands {
     ///
     /// The screen may serve several projects: they are named first, and it
     /// asks where there is more than one, where they are not known, and for
-    /// the Default Screen. A custom field also has to be in the projects'
-    /// field schemes to be shown.
+    /// the Default Screen. The field goes on the screen only: no project's
+    /// field configuration is changed, so issue views do not show it until it
+    /// is associated there.
     Add(FieldAddCommand),
     /// Takes a field off a screen (mirrors the `jira_screen_field_remove` MCP tool).
     Remove(FieldRemoveCommand),
