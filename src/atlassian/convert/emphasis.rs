@@ -1003,6 +1003,7 @@ impl Joined {
 mod tests {
     use super::*;
     use crate::atlassian::adf::AdfDocument;
+    use crate::atlassian::convert::mark_order::in_one_order;
     use crate::atlassian::convert::{adf_to_markdown, markdown_to_adf};
     use crate::atlassian::warnings;
 
@@ -1408,13 +1409,13 @@ mod tests {
             (&[("a", "es"), (" b", "e")], "***a** b*"),
             (&[("a", "se"), (" b", "s")], "***a* b**"),
             (&[("a", "se")], "***a***"),
-            (&[("a", "es")], "_**a**_"),
-            // Beside a letter an `_` cannot open or close.
-            (&[("x", ""), ("a", "es")], "x*__a__*"),
-            (&[("a", "es"), ("y", "")], "*__a__*y"),
-            // As Confluence stores `**a *b***`, with italic outside bold.
-            (&[("a ", "s"), ("b", "es")], r"**a\ **_**b**_"),
-            (&[("x", ""), ("a", "es"), ("y", "")], "x*__a__*y"),
+            // As Confluence stores them, with italic outside bold, which is
+            // written the other way round (rust-works/jiraiya#567).
+            (&[("a", "es")], "***a***"),
+            (&[("x", ""), ("a", "es")], "x***a***"),
+            (&[("a", "es"), ("y", "")], "***a***y"),
+            (&[("a ", "s"), ("b", "es")], "**a *b***"),
+            (&[("x", ""), ("a", "es"), ("y", "")], "x***a***y"),
             (&[("indented", ""), (" bold", "s")], r"indented**\ bold**"),
             (&[("Note: ", "s"), ("text", "")], r"**Note:\ **text"),
             (&[("Note:", "s"), (" text", "")], "**Note:** text"),
@@ -1433,7 +1434,7 @@ mod tests {
             // Two texts with the same marks stay two.
             (&[("a", "s"), ("b", "s")], "**a**__b__"),
             (&[("a", "e"), ("b", "e"), ("c", "e")], "*a*_b_*c*"),
-            (&[("a", "es"), ("b", "es")], "***a**__b__*"),
+            (&[("a", "es"), ("b", "es")], "***a*_b_**"),
         ];
         for (content, md) in cases {
             let content = content
@@ -1453,7 +1454,8 @@ mod tests {
             doc.content = vec![AdfNode::paragraph(content)];
             let written = adf_to_markdown(&doc).unwrap();
             assert_eq!(written.trim_end(), *md);
-            assert_eq!(markdown_to_adf(&written).unwrap(), doc, "{md}");
+            let read = markdown_to_adf(&written).unwrap();
+            assert_eq!(in_one_order(&read), in_one_order(&doc), "{md}");
         }
     }
 

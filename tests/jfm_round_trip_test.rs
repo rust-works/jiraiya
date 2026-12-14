@@ -3,7 +3,8 @@
 //! An unchanged read followed by a write must store the document that was read.
 //! These tests build documents out of every piece of syntax JFM gives a meaning
 //! to, put them everywhere ADF allows, and require that rendering and parsing
-//! them again gives back exactly what went in.
+//! them again gives back exactly what went in, but for the order of the marks
+//! in [`in_one_order`].
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -153,6 +154,26 @@ fn document(content: Vec<AdfNode>) -> AdfDocument {
     doc
 }
 
+/// `doc` with each run of neighbouring `strong`, `em` and `link` marks on text
+/// in one order.  The order of these says nothing of the document, and the
+/// writer chooses it (rust-works/jiraiya#567).  Every other mark stays in its
+/// place.
+fn in_one_order(doc: &AdfDocument) -> AdfDocument {
+    fn visit(node: &mut AdfNode) {
+        if let Some(marks) = node.marks.as_mut().filter(|_| node.text.is_some()) {
+            let movable =
+                |mark: &AdfMark| matches!(mark.mark_type.as_str(), "strong" | "em" | "link");
+            for run in marks.split_mut(|mark| !movable(mark)) {
+                run.sort_by(|a, b| a.mark_type.cmp(&b.mark_type));
+            }
+        }
+        node.content.iter_mut().flatten().for_each(visit);
+    }
+    let mut doc = doc.clone();
+    doc.content.iter_mut().for_each(visit);
+    doc
+}
+
 /// Renders and re-parses `doc`, returning a description of any difference, or
 /// of any warning: what the writer writes loses nothing, and none of it is a
 /// delimiter left as text that looks meant as formatting (rust-works/jiraiya#564).
@@ -169,7 +190,7 @@ fn round_trip_difference(doc: &AdfDocument) -> Option<String> {
     if !warned.is_empty() {
         return Some(format!("JFM:\n{jfm}\nwarned: {warned:?}"));
     }
-    (parsed != *doc).then(|| {
+    (in_one_order(&parsed) != in_one_order(doc)).then(|| {
         format!(
             "JFM:\n{jfm}\nexpected: {}\n     got: {}",
             serde_json::to_string(doc).unwrap(),
