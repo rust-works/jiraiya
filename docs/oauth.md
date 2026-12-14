@@ -375,13 +375,16 @@ default set includes these:
   priority list`), `GET /rest/api/3/field/{fieldId}/context` with its
   `/option` listing (`jira field options`), `GET /rest/api/3/group/member`
   (`jira group members`), `GET /rest/api/3/role` (`jira project roles
-  --global`), and `GET /rest/api/3/workflows/search` with
+  --global`), `GET /rest/api/3/workflows/search` with
   `POST /rest/api/3/workflows` and `GET /rest/api/3/workflows/capabilities`
-  (`jira workflow list`, `show`, `export` and `capabilities`);
+  (`jira workflow list`, `show`, `export` and `capabilities`), and the
+  workflow, issue type, issue type screen and field scheme reads (`jira project
+  schemes` and `jira workflow-scheme list|show`);
 - `manage:jira-project`: `GET /rest/api/3/screens`,
   `GET /rest/api/3/screens/{screenId}/tabs` and
   `GET /rest/api/3/screens/{screenId}/tabs/{tabId}/fields` (`jira screen list`
-  and `jira screen show`, read-only), plus creating, changing, merging and
+  and `jira screen show`, read-only), `GET /rest/api/3/screenscheme` (`jira
+  project schemes`), plus creating, changing, merging and
   deleting project components and versions, and setting or deleting project
   entity properties (`jira property set|delete --project`) and updating a
   project (`jira project update`). A token with it

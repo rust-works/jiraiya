@@ -22,6 +22,7 @@ use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::jira::project_admin::{
     CreateCommand, DeleteCommand, RestoreCommand, UpdateCommand,
 };
+use crate::cli::atlassian::jira::scheme::SchemesCommand;
 use crate::cli::atlassian::pasted_url;
 use crate::utils::terminal;
 
@@ -50,6 +51,14 @@ pub enum ProjectSubcommands {
     /// the pre-flight alternative to attempting a create and recovering from the
     /// HTTP 400.
     CreateMeta(CreateMetaCommand),
+    /// Shows the schemes a company-managed project uses (mirrors the `jira_project_schemes` MCP tool).
+    ///
+    /// Names the workflow, issue type, issue type screen, field, permission
+    /// and notification schemes by ID, and the workflow and the create, edit
+    /// and view screens of each issue type. A team-managed project has no such
+    /// schemes and is refused. Requires the Administer Jira global permission.
+    /// Jira Cloud only.
+    Schemes(SchemesCommand),
     /// Lists a project's roles or all global project roles (mirrors the `jira_project_roles` MCP tool).
     ///
     /// Pass a project key/URL to list the roles available in that project, or
@@ -97,6 +106,7 @@ impl ProjectCommand {
             ProjectSubcommands::IssueTypes(cmd) => cmd.execute().await,
             ProjectSubcommands::Statuses(cmd) => cmd.execute().await,
             ProjectSubcommands::CreateMeta(cmd) => cmd.execute().await,
+            ProjectSubcommands::Schemes(cmd) => cmd.execute().await,
             ProjectSubcommands::Roles(cmd) => cmd.execute().await,
             ProjectSubcommands::Role(cmd) => cmd.execute().await,
             ProjectSubcommands::Create(cmd) => cmd.execute().await,

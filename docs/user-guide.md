@@ -97,7 +97,7 @@ Formulas are not neutralised, so open `csv`, not `plain`, in a spreadsheet. Spli
 `read` merges the tabs around an empty field.
 
 Where the table view is not one table, the rows are as below. A single item is
-what `jira project read`, `jira project role`, `jira workflow show`, `jira screen show`, `jira sprint read`, `jira version show`, `jira filter
+what `jira project read`, `jira project role`, `jira workflow show`, `jira workflow-scheme show`, `jira screen show`, `jira sprint read`, `jira version show`, `jira filter
 show`, `jira bulk status`, `confluence space get`, `confluence space create`,
 `confluence space update`, `confluence folder get`, `confluence whiteboard get`,
 `confluence database get`, `confluence smart-link get`,
@@ -114,6 +114,7 @@ show.
 | `jira sprint report`                                                 | A row for each issue; the summary is in `table` and the serialized formats only                                  |
 | `jira comment list`, `confluence comment list` and `replies`         | A row for each comment, with its whole body                                                                      |
 | `confluence comment audit`                                           | A row for each inline comment                                                                                    |
+| `jira project schemes`                                               | `KIND`, `ISSUE TYPE`, `ID`, `NAME`: a row for each scheme, then for each issue type's workflow and screens       |
 | `jira changelog`                                                     | `KEY`, `DATE`, `AUTHOR`, `FIELD`, `FROM`, `TO`: a row for each changed field                                                                        |
 | `jira time-in-status`                                                | `KEY`, `CURRENT_STATUS`, `LEAD_TIME_SECONDS`, `CYCLE_TIME_SECONDS`, `STATUS`, `CATEGORY`, `DURATION`, `SECONDS`, `VISITS`, `CURRENT`: one row per issue and status |
 | `jira board config`                                                  | The board's columns: `COLUMN`, `MIN`, `MAX`, `STATUSES`. The other settings are in `json` and `yaml`             |
@@ -328,7 +329,7 @@ results left, the table ends with a line saying so, and YAML or JSON output has
 | `jira time-in-status --jql`                                                         | 50                |
 | `jira filter list`, `jira dashboard list`, `jira epic progress`, `jira label list`  | 50                |
 | `jira group search`, `jira group members`                                           | 50                |
-| `jira workflow list`, `jira screen list`                                            | 50                |
+| `jira workflow list`, `jira workflow-scheme list`, `jira screen list`               | 50                |
 | `jira comment list`                                                                 | 0 (everything)    |
 | `jira user search`, `jira user assignable`                                          | 25                |
 | `confluence search`, `confluence user search`, `confluence group search`            | 25                |
@@ -2239,6 +2240,36 @@ project and issue type together, not for a project alone. The
 projects* (without global *Administer Jira*) can inspect tabs and fields on a
 project-associated screen; metadata lookup degrades gracefully on `403`.
 Global workflow and screen listings require *Administer Jira*.
+
+### Schemes of a project
+
+Say which schemes a company-managed Jira Cloud project uses, and so which
+workflow and screens each of its issue types has:
+
+```bash
+jiraiya jira project schemes PROJ               # schemes, then workflow and screens by issue type
+jiraiya jira project schemes PROJ -o yaml       # every ID and name
+jiraiya jira workflow-scheme list               # the site's workflow schemes
+jiraiya jira workflow-scheme show 10000         # default workflow and issue type mappings
+```
+
+`project schemes` names the workflow, issue type, issue type screen, field,
+permission and notification schemes by ID. For each issue type it gives the
+workflow and the create, edit and view screens: a screen scheme with no screen
+of its own for an operation uses its default screen, and an issue type no
+scheme maps uses the scheme's default. `table` leaves out the screen scheme of
+each issue type, which the other formats include.
+
+A team-managed project keeps its configuration in the project rather than in
+schemes, so it is refused; use `jira project read` and `jira workflow show
+--project`. A scheme Jira does not report is shown as `-` with a note saying
+why. Two cases are expected: a project may have no notification scheme, and
+Jira's default workflow scheme has no ID, so its workflows are given by name
+only. Field schemes are read through an API Atlassian marks experimental, and
+where a site does not serve it, a note says so (the older field configuration
+schemes are not read).
+
+All of these need the *Administer Jira* global permission and only read.
 
 ### Boards and sprints
 
