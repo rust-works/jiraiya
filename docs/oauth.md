@@ -376,7 +376,8 @@ default set includes these:
   `/option` listing (`jira field options`), `GET /rest/api/3/group/member`
   (`jira group members`), `GET /rest/api/3/role` (`jira project roles
   --global`), and `GET /rest/api/3/workflows/search` with
-  `POST /rest/api/3/workflows` (`jira workflow list` and `jira workflow show`);
+  `POST /rest/api/3/workflows` and `GET /rest/api/3/workflows/capabilities`
+  (`jira workflow list`, `show`, `export` and `capabilities`);
 - `manage:jira-project`: `GET /rest/api/3/screens`,
   `GET /rest/api/3/screens/{screenId}/tabs` and
   `GET /rest/api/3/screens/{screenId}/tabs/{tabId}/fields` (`jira screen list`

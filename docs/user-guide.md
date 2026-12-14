@@ -2173,7 +2173,8 @@ jiraiya jira write PROJ-123 --set-field "Severity=High"        # 2. set it
 ### Workflows and screens
 
 Inspect JIRA Cloud workflow graphs (statuses, transitions, transition screens,
-and transition rules) and screen layouts (tabs and ordered fields):
+and transition rules) and screen layouts (tabs and ordered fields), and export a
+workflow:
 
 ```bash
 jiraiya jira workflow list                                          # list workflows (up to --limit)
@@ -2181,6 +2182,8 @@ jiraiya jira workflow list --project PROJ --scope global --active
 jiraiya jira workflow list --query "Software" --transitions
 jiraiya jira workflow show "Software Simplified Workflow"           # by name or UUID
 jiraiya jira workflow show --project PROJ --issue-type Task         # mapped workflow for project + type
+jiraiya jira workflow export "Gate Workflow" --out-file gate.json   # everything Jira returns, as JSON
+jiraiya jira workflow capabilities --project PROJ --issue-type Task # the rules that workflow may use
 
 jiraiya jira screen list                                            # list screens (up to --limit)
 jiraiya jira screen list --query "Default" --scope global
@@ -2195,6 +2198,43 @@ single workflow's full transition graph); the `TRANSITIONS` column is always
 present in `csv` and `plain` (empty unless `--transitions` is set) and shown in
 `table` only when populated. `workflow show` resolves status references to
 their display names, IDs, and categories and omits visual diagram coordinates.
+
+`workflow show` gives each rule with its parameters, so a validator says which
+field it checks and what value passes:
+
+```text
+Rules:
+Done (#41)
+  Validators:
+    system:validate-field-value
+      errorMessage: Sign off before closing.
+      fieldKey: customfield_10001
+      regexp: ^Approved$
+      ruleType: fieldMatchesRegularExpression
+```
+
+Conditions are shown as the tree Jira evaluates (`ALL of:` and `ANY of:`), and
+`csv` and `plain` give it on one row as `ALL(rule {...}, ANY(rule, rule))`, with
+each rule's parameters as a JSON object. Post-functions, triggers, screen rules,
+transition properties and custom events are listed too. In `json`, `yaml` and
+`jsonl`, `validators`, `actions` and `triggers` are lists of `id`, `rule_key` and
+`parameters`, and `conditions` is a tree of `operation`, `conditions` and
+`condition_groups`.
+
+`workflow export` writes what `POST /rest/api/3/workflows` returns for one
+workflow (`statuses` and `workflows`) as JSON, with every field Jira sent,
+including layouts, transition ports and the version. Rule parameters hold IDs of
+one site (fields, screens, groups, accounts), so an export is directly reusable
+only on the site it came from. For some workflows Jira gives the rules new IDs
+on every read, so two exports of an unchanged workflow can differ in rule IDs.
+
+`workflow capabilities` lists the conditions, validators, post-functions, screen
+rules and triggers a workflow may use. Jira answers for a workflow, or for a
+project and issue type together, not for a project alone. The
+`system:validate-field-value` validator says what it checks in `ruleType`:
+`fieldRequired`, `fieldChanged`, `fieldHasSingleValue`,
+`fieldMatchesRegularExpression`, `dateFieldComparison` or
+`windowDateComparison`.
 `screen show` passes `--project` as `projectKey` so callers with *Administer
 projects* (without global *Administer Jira*) can inspect tabs and fields on a
 project-associated screen; metadata lookup degrades gracefully on `403`.

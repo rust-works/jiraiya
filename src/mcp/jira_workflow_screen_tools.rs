@@ -12,12 +12,13 @@ use rmcp::{
 use serde::Deserialize;
 
 use super::error::tool_error;
+use super::output_file::{prepare_output_file, OutputFile};
 use super::server::JiraiyaServer;
-use super::truncate::build_truncated_result;
+use super::truncate::{build_truncated_result, whole_document_result};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_workflow_screen::{
-    ScreenListOptions, ScreenScopeFilter, WorkflowListOptions, WorkflowScopeFilter,
-    WorkflowSelector,
+    workflow_export_json, ScreenListOptions, ScreenScopeFilter, WorkflowListOptions,
+    WorkflowScopeFilter, WorkflowSelector,
 };
 use crate::cli::atlassian::helpers::create_client;
 
@@ -54,7 +55,8 @@ pub struct JiraWorkflowListParams {
     pub limit: u32,
 }
 
-/// Parameters for the `jira_workflow_get` tool.
+/// Names one workflow: the parameters of `jira_workflow_get`,
+/// `jira_workflow_export` and `jira_workflow_capabilities`.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct JiraWorkflowGetParams {
     /// Workflow name (e.g. `"jira"`) or entity UUID (from `jira_workflow_list`).
@@ -69,6 +71,24 @@ pub struct JiraWorkflowGetParams {
     /// be paired with `project`.
     #[serde(default)]
     pub issue_type: Option<String>,
+}
+
+/// Parameters for the `jira_workflow_export_to_file` tool: those of
+/// `jira_workflow_export`, plus where to write the workflow.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct JiraWorkflowExportToFileParams {
+    /// The workflow to export, as for `jira_workflow_export`.
+    #[serde(flatten)]
+    pub target: JiraWorkflowGetParams,
+    /// The file to write the JSON to (e.g. `~/workflow.json`). A relative path
+    /// resolves against the MCP server's working directory and a leading `~`
+    /// against the home directory; the summary's `path` is the absolute path
+    /// written. Fails, before fetching, if a file is already there, unless
+    /// `overwrite` is true.
+    pub output_file: String,
+    /// Replaces a file already at `output_file`. Defaults to false.
+    #[serde(default)]
+    pub overwrite: Option<bool>,
 }
 
 /// Parameters for the `jira_screen_list` tool.
@@ -143,20 +163,53 @@ pub(crate) async fn workflow_list_yaml(
     serde_norway::to_string(&result).context("Failed to serialize Jira workflows as YAML")
 }
 
+/// The workflow `params` names.
+fn workflow_selector(params: &JiraWorkflowGetParams) -> Result<WorkflowSelector> {
+    Ok(
+        match (&params.workflow, &params.project, &params.issue_type) {
+            (Some(wf), None, None) => WorkflowSelector::NameOrId(wf.clone()),
+            (None, Some(project), Some(issue_type)) => WorkflowSelector::ProjectAndIssueType {
+                project: project.clone(),
+                issue_type: issue_type.clone(),
+            },
+            _ => bail!("Pass either `workflow` or both `project` and `issue_type`."),
+        },
+    )
+}
+
 pub(crate) async fn workflow_get_yaml(
     client: &AtlassianClient,
     params: &JiraWorkflowGetParams,
 ) -> Result<String> {
-    let selector = match (&params.workflow, &params.project, &params.issue_type) {
-        (Some(wf), None, None) => WorkflowSelector::NameOrId(wf.clone()),
-        (None, Some(project), Some(issue_type)) => WorkflowSelector::ProjectAndIssueType {
-            project: project.clone(),
-            issue_type: issue_type.clone(),
-        },
-        _ => bail!("Pass either `workflow` or both `project` and `issue_type`."),
-    };
+    let selector = workflow_selector(params)?;
     let result = client.get_jira_workflow(&selector).await?;
     serde_norway::to_string(&result).context("Failed to serialize Jira workflow as YAML")
+}
+
+/// The export as JSON, or, with `output_file`, the summary of the file it was
+/// written to.
+pub(crate) async fn workflow_export(
+    client: &AtlassianClient,
+    params: &JiraWorkflowGetParams,
+    output_file: Option<&OutputFile>,
+) -> Result<String> {
+    let selector = workflow_selector(params)?;
+    let export = client.export_jira_workflow(&selector).await?;
+    let json = workflow_export_json(&export)?;
+    match output_file {
+        Some(file) => file.write_yaml(&json, "json"),
+        None => Ok(json),
+    }
+}
+
+pub(crate) async fn workflow_capabilities_yaml(
+    client: &AtlassianClient,
+    params: &JiraWorkflowGetParams,
+) -> Result<String> {
+    let selector = workflow_selector(params)?;
+    let result = client.get_jira_workflow_capabilities(&selector).await?;
+    serde_norway::to_string(&result)
+        .context("Failed to serialize Jira workflow capabilities as YAML")
 }
 
 pub(crate) async fn screen_list_yaml(
@@ -221,7 +274,10 @@ impl JiraiyaServer {
     /// Tool: read one JIRA Cloud workflow's full graph.
     #[tool(
         description = "Read one JIRA Cloud workflow with its resolved statuses, transitions \
-                       (`INITIAL`, `GLOBAL`, `DIRECTED`), transition screen IDs, and rule keys. \
+                       (`INITIAL`, `GLOBAL`, `DIRECTED`), transition screen IDs, and each \
+                       rule with its `parameters` (conditions as a tree of `ALL`/`ANY` \
+                       groups; validators, post-functions, triggers, screen rules). Use \
+                       `jira_workflow_export` for every field Jira returns. \
                        Pass `workflow` (name like `\"jira\"` or UUID) OR both `project` (e.g. \
                        `\"PROJ\"`) and `issue_type` (e.g. `\"Task\"`). Use `jira_workflow_list` \
                        to discover workflows, and `jira_transition_list` for transitions currently \
@@ -241,6 +297,96 @@ impl JiraiyaServer {
     ) -> Result<CallToolResult, McpError> {
         let (client, _) = create_client().map_err(tool_error)?;
         let yaml = workflow_get_yaml(&client, &params)
+            .await
+            .map_err(tool_error)?;
+        Ok(build_truncated_result(yaml))
+    }
+
+    /// Tool: export one JIRA Cloud workflow as Jira returns it.
+    #[tool(
+        description = "Export one JIRA Cloud workflow as JSON: its `statuses` and `workflows` \
+                       as `POST /rest/api/3/workflows` returns them, with every field (rule IDs \
+                       and parameters, condition groups, properties, layouts, transition ports, \
+                       version). Pass `workflow` (name like `\"jira\"` or UUID) OR both `project` \
+                       and `issue_type`. Rule parameters hold IDs of one site, so an export is \
+                       directly reusable only on that site. It is returned whole; use \
+                       `jira_workflow_export_to_file` to keep a large one out of the context, \
+                       and `jira_workflow_get` to read rules with status names resolved. Jira \
+                       Cloud only. Mirrors `jiraiya jira workflow export`.",
+        annotations(
+            title = "Export Jira workflow",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    pub async fn jira_workflow_export(
+        &self,
+        Parameters(params): Parameters<JiraWorkflowGetParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let (client, _) = create_client().map_err(tool_error)?;
+        let json = workflow_export(&client, &params, None)
+            .await
+            .map_err(tool_error)?;
+        Ok(whole_document_result(json))
+    }
+
+    /// Tool: export one JIRA Cloud workflow into a local file.
+    #[tool(
+        description = "Export one JIRA Cloud workflow as `jira_workflow_export` does (same \
+                       `workflow`, or `project` and `issue_type`) and write the JSON to the \
+                       local file `output_file` instead of returning it. Returns a short YAML \
+                       summary (path/bytes/format, with the absolute path written). A leading \
+                       `~` in `output_file` names the home directory and a relative path \
+                       resolves against the server's working directory. An existing file is \
+                       refused, before fetching, unless `overwrite` is true. Mirrors `jiraiya \
+                       jira workflow export --out-file`.",
+        annotations(
+            title = "Export Jira workflow to a file",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    pub async fn jira_workflow_export_to_file(
+        &self,
+        Parameters(params): Parameters<JiraWorkflowExportToFileParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let output_file =
+            prepare_output_file(&params.output_file, params.overwrite).map_err(tool_error)?;
+        let (client, _) = create_client().map_err(tool_error)?;
+        let summary = workflow_export(&client, &params.target, Some(&output_file))
+            .await
+            .map_err(tool_error)?;
+        Ok(build_truncated_result(summary))
+    }
+
+    /// Tool: list the rules a JIRA Cloud workflow may use.
+    #[tool(
+        description = "List the rules a JIRA Cloud workflow may use (`systemRules`, \
+                       `connectRules`, `forgeRules`, `triggerRules`), each with its `ruleKey`. \
+                       Pass `workflow` (name or UUID) OR both `project` and `issue_type`; Jira \
+                       does not answer for a project alone. The `ruleType` parameter of \
+                       `system:validate-field-value` is one of `fieldRequired`, `fieldChanged`, \
+                       `fieldHasSingleValue`, `fieldMatchesRegularExpression`, \
+                       `dateFieldComparison` or `windowDateComparison`. Jira Cloud only. Returns \
+                       YAML. Mirrors `jiraiya jira workflow capabilities`.",
+        annotations(
+            title = "List Jira workflow rules available",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    pub async fn jira_workflow_capabilities(
+        &self,
+        Parameters(params): Parameters<JiraWorkflowGetParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let (client, _) = create_client().map_err(tool_error)?;
+        let yaml = workflow_capabilities_yaml(&client, &params)
             .await
             .map_err(tool_error)?;
         Ok(build_truncated_result(yaml))
@@ -310,6 +456,58 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
+
+    #[tokio::test]
+    async fn workflow_export_and_capabilities_answer_or_write_a_file() {
+        let server = MockServer::start().await;
+        let response = serde_json::json!({
+            "statuses": [],
+            "workflows": [{ "id": "wf-1", "name": "jira", "futureField": [null] }]
+        });
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/workflows"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(response.clone()))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/workflows/capabilities"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "editorScope": "GLOBAL",
+                "systemRules": [{ "ruleKey": "system:update-field" }]
+            })))
+            .mount(&server)
+            .await;
+        let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
+        let params = JiraWorkflowGetParams {
+            workflow: Some("jira".to_string()),
+            project: None,
+            issue_type: None,
+        };
+
+        let inline = workflow_export(&client, &params, None).await.unwrap();
+        let exported: serde_json::Value = serde_json::from_str(&inline).unwrap();
+        assert_eq!(exported, response);
+
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("workflow.json");
+        let file = OutputFile::prepare(out.to_str().unwrap(), false).unwrap();
+        let summary = workflow_export(&client, &params, Some(&file))
+            .await
+            .unwrap();
+        assert!(summary.contains("format: json"), "{summary}");
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), inline);
+
+        let yaml = workflow_capabilities_yaml(&client, &params).await.unwrap();
+        assert!(yaml.contains("ruleKey: system:update-field"), "{yaml}");
+
+        let neither = JiraWorkflowGetParams {
+            workflow: None,
+            project: None,
+            issue_type: None,
+        };
+        assert!(workflow_export(&client, &neither, None).await.is_err());
+        assert!(workflow_capabilities_yaml(&client, &neither).await.is_err());
+    }
 
     #[tokio::test]
     async fn workflow_list_yaml_handles_scopes_and_validation() {
