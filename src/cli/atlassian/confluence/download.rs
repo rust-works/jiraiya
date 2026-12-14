@@ -110,8 +110,8 @@ pub struct DownloadCommand {
     ///
     /// `html` writes each page as `index.html`, to open in a browser, with an
     /// `index.html` listing them in the output directory. Links between the
-    /// exported pages work offline, and so do images with
-    /// `--include-attachments`. Scripts, forms and frames are left out and
+    /// exported pages work offline, and so do attached raster images (not SVG)
+    /// with `--include-attachments`. Scripts, forms and frames are left out and
     /// nothing is loaded from elsewhere. Nothing reads these pages back.
     #[arg(long, value_enum, default_value_t = DownloadFormat::Jfm)]
     pub format: DownloadFormat,
@@ -574,20 +574,32 @@ pub async fn run_download_until(
                 .to_string_lossy(),
         );
 
+        // Resume: check manifest for ID-based skip
+        let previous = old_manifest.get(&task.id).filter(|_| params.resume);
+        let mut in_place = previous.is_some_and(|entry| entry.path == relative_path)
+            && params.output_dir.join(&relative_path).is_file()
+            && task.dir.join(META_FILE).is_file();
+        // An export's page that a failure left without a file or a link it
+        // should have is written again.
+        let rewrite = in_place
+            && exporting
+            && !matches!(config.on_conflict, OnConflict::Skip)
+            && html::is_incomplete(
+                &params.output_dir.join(&relative_path),
+                config.include_attachments,
+            );
+        in_place &= !rewrite;
+
         if exporting {
             exported.push(html::ExportedPage {
                 id: task.id.clone(),
                 title: task.title.clone(),
                 content_type: body_type,
                 path: relative_path.clone(),
+                kept: in_place,
             });
         }
 
-        // Resume: check manifest for ID-based skip
-        let previous = old_manifest.get(&task.id).filter(|_| params.resume);
-        let in_place = previous.is_some_and(|entry| entry.path == relative_path)
-            && params.output_dir.join(&relative_path).is_file()
-            && task.dir.join(META_FILE).is_file();
         if in_place {
             resumed.insert(task.id.clone());
             stats.skipped.fetch_add(1, Ordering::Relaxed);
@@ -607,7 +619,8 @@ pub async fn run_download_until(
                 .lock()
                 .await
                 .insert(task.id.clone(), task.manifest_entry(&relative_path));
-            if config.include_attachments {
+            // An export does this once its pages are listed.
+            if config.include_attachments && !exporting {
                 spawn_attachment_restore(
                     &mut handles,
                     api,
@@ -636,6 +649,18 @@ pub async fn run_download_until(
                         id: task.id.clone(),
                         path: relative_path.clone(),
                         detail: format!("was: {}", entry.path),
+                    });
+                } else if rewrite {
+                    safe_eprintln!(
+                        "  Incomplete: {} - {}",
+                        task.id,
+                        terminal::line(&task.title)
+                    );
+                    log_entries.lock().await.push(LogEntry {
+                        action: "incomplete".to_string(),
+                        id: task.id.clone(),
+                        path: relative_path.clone(),
+                        detail: "written again".to_string(),
                     });
                 } else {
                     safe_eprintln!("  Restoring: {} - {}", task.id, terminal::line(&task.title));
@@ -668,7 +693,7 @@ pub async fn run_download_until(
         {
             record_unlisted(&task, &problem, &stats, &log_entries, &mut unlisted).await;
         }
-        if exporting && !resumed.contains(&task.id) {
+        if exporting {
             deferred.push((task, body_type, relative_path));
         }
     }
@@ -677,18 +702,31 @@ pub async fn run_download_until(
         // The set is this run's, so it cannot have been set.
         let _ = config.export.set(html::ExportSet::new(exported));
         for (task, body_type, relative_path) in deferred {
-            spawn_download(
-                &mut handles,
-                api,
-                &semaphore,
-                &stats,
-                &config,
-                &log_entries,
-                &manifest_entries,
-                &task,
-                body_type,
-                &relative_path,
-            );
+            if !resumed.contains(&task.id) {
+                spawn_download(
+                    &mut handles,
+                    api,
+                    &semaphore,
+                    &stats,
+                    &config,
+                    &log_entries,
+                    &manifest_entries,
+                    &task,
+                    body_type,
+                    &relative_path,
+                );
+            } else if config.include_attachments {
+                spawn_attachment_restore(
+                    &mut handles,
+                    api,
+                    &semaphore,
+                    &stats,
+                    &config,
+                    &log_entries,
+                    &task,
+                    body_type,
+                );
+            }
         }
     }
 
@@ -718,6 +756,9 @@ pub async fn run_download_until(
         }
     }
 
+    // A cancelled run, too, leaves no link to a page it did not write.
+    let relink_error = html::relink_missing(&config).err();
+
     // Write manifest
     let manifest = manifest_entries.lock().await.clone();
     let saved_manifest = save_manifest(
@@ -731,8 +772,20 @@ pub async fn run_download_until(
     let mut contents_path = None;
     let mut contents_error = None;
     if let (true, Ok(saved), Some(set)) = (write_contents, &saved_manifest, config.export.get()) {
-        match html::write_contents(&params.output_dir, saved, set) {
-            Ok(path) => contents_path = Some(path),
+        let backup_dir =
+            matches!(config.on_conflict, OnConflict::Backup).then_some(config.backup_dir.as_path());
+        match html::write_contents(&params.output_dir, backup_dir, saved, set) {
+            Ok(written) => {
+                if let Some(copy) = written.backup {
+                    log_entries.lock().await.push(LogEntry {
+                        action: "clobbered".to_string(),
+                        id: "contents".to_string(),
+                        path: html::HTML_FILE.to_string(),
+                        detail: format!("backup: {}", copy.display()),
+                    });
+                }
+                contents_path = Some(written.path);
+            }
             Err(error) => contents_error = Some(error),
         }
     } else if exporting && !contents {
@@ -783,8 +836,8 @@ pub async fn run_download_until(
             " Pass --include-attachments to save the images attached to pages."
         };
         safe_eprintln!(
-            "{images_left_out} image(s) are not in the export, and are shown as a link or a \
-             name.{how}"
+            "{images_left_out} image(s) are not shown from the export, and are a link or a \
+             name instead.{how}"
         );
     }
 
@@ -813,6 +866,11 @@ pub async fn run_download_until(
     }
     if let Some(error) = contents_error {
         problems.push(format!("the contents page could not be written: {error:#}"));
+    }
+    if let Some(error) = relink_error {
+        problems.push(format!(
+            "links to pages that are not there could not be pointed at the site: {error:#}"
+        ));
     }
     if attachments_failed > 0 {
         problems.push(format!(
@@ -1177,6 +1235,18 @@ fn spawn_download(
         // against the run.
         // An HTML export has saved them already, to link to what it saved.
         if config_clone.include_attachments && outcome != PageOutcome::Exported {
+            if config_clone.format == DownloadFormat::Html {
+                // A page that shows one of them may have saved them already.
+                html::attachments_of(
+                    &api_clone,
+                    &config_clone,
+                    &task_id,
+                    &stats_clone,
+                    &log_clone,
+                )
+                .await;
+                return;
+            }
             let attachments = download_page_attachments(
                 &api_clone,
                 content_type,
@@ -1221,6 +1291,10 @@ fn spawn_attachment_restore(
         let Ok(_permit) = semaphore.acquire().await else {
             return;
         };
+        if config.format == DownloadFormat::Html {
+            html::attachments_of(&api, &config, &id, &stats, &log_entries).await;
+            return;
+        }
         let attachments = download_page_attachments(
             &api,
             content_type,
@@ -1329,19 +1403,14 @@ async fn download_page(
     }
 
     let content = match config.format {
-        DownloadFormat::Html => {
-            html::compose(api, content_type, id, title, dir, config, log_entries)
-                .await
-                .map(|page| {
-                    stats
-                        .images_left_out
-                        .fetch_add(page.images_left_out, Ordering::Relaxed);
-                    stats
-                        .attachments_failed
-                        .fetch_add(page.attachments_failed, Ordering::Relaxed);
-                    page.html
-                })
-        }
+        DownloadFormat::Html => html::compose(api, content_type, id, config, stats, log_entries)
+            .await
+            .map(|page| {
+                stats
+                    .images_left_out
+                    .fetch_add(page.images_left_out, Ordering::Relaxed);
+                page.html
+            }),
         DownloadFormat::Jfm | DownloadFormat::Adf => {
             source_content(api, content_type, id, config).await
         }
@@ -1373,6 +1442,11 @@ async fn download_page(
         stats.failed.fetch_add(1, Ordering::Relaxed);
         safe_eprintln!("  FAILED: {id} - {shown}: {e}");
         return PageOutcome::Failed;
+    }
+    // Recorded with no `.await` since the write, so a cancelled run knows of
+    // every page it wrote.
+    if let Some(set) = config.export.get() {
+        set.wrote(id);
     }
 
     // Write meta.json

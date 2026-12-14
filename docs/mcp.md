@@ -1296,7 +1296,7 @@ place.
 `confluence_download` with `format: "html"` writes pages to open in a browser,
 as [the CLI's HTML export](user-guide.md#export-to-html) does. The result's
 `contents` is the page to open, and `images_not_exported` counts the images the
-pages link to instead of showing. Jira issues are filled in only on a server
+pages show as a link or a name instead. Jira issues are filled in only on a server
 that exposes `jira_read`. PDF and Word are not offered, as Confluence Cloud has
 no API for them.
 

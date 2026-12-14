@@ -5110,29 +5110,38 @@ What works offline:
 
 - Links between exported pages, each page's links up to the pages above it and
   down to those below it, and the list of pages.
-- With `--include-attachments`, images attached to the exported pages, and links
-  to attachment files a browser only shows or saves: images other than SVG,
-  PDF, text, office documents, zip, audio and video.
+- With `--include-attachments`, the PNG, JPEG, GIF, WebP, AVIF and BMP images
+  attached to the exported pages.
+- With `--include-attachments`, links to attachment files of these types:
+  `.avif`, `.bmp`, `.csv`, `.doc`, `.docx`, `.gif`, `.gz`, `.jpeg`, `.jpg`,
+  `.json`, `.md`, `.mov`, `.mp3`, `.mp4`, `.odp`, `.ods`, `.odt`, `.pdf`,
+  `.png`, `.pptx`, `.txt`, `.webp`, `.xlsx` and `.zip`.
 
 What does not:
 
-- Without `--include-attachments`, no image is shown: each is a link to it.
-- An image that is not an attachment of an exported page (one on another web
-  site, or on a page outside the export) is a link to it too, so that opening a
-  page loads nothing. So are embedded frames.
+- Any other image is not shown, so that opening a page loads nothing: one on
+  another web site, one attached to a page outside the export, an SVG (which can
+  hold script), and every image without `--include-attachments`. The page has a
+  link to where the image is instead, or only its name where no link can be
+  made. Emoji and small icons become their text.
+- An embedded frame is a link to what it showed.
 - A link to anything outside the export goes to the site, or wherever it led. So
-  does a link to an HTML, SVG or other attachment a browser could run: the file
-  is saved in `attachments/`, and is not linked. Treat what is in that folder as
-  you would any download.
+  does a link to an attachment of a type not listed above, such as HTML or SVG:
+  the file is saved in `attachments/`, and is not linked. Treat what is in that
+  folder as you would any download. A link that is not an `http`, `https` or
+  `mailto` one, or is over 2048 bytes, is only its text.
+- A link to a page that could not be exported goes to that page on the site, or
+  to the copy an earlier run left.
 - Emoji with no character of their own show as `:name:`.
 - What Confluence leaves to the browser is missing, as in a rendered read;
   single Jira issues and page trees are filled in the same way.
 
 The pages are written from a list of what they may hold, so no script, event
-handler, form field, frame or `javascript:` or `data:` address of a page's is in
-them, and of a page's own styling only text and background colours and
-alignment are kept. Each also carries a Content-Security-Policy that stops
-scripts, frames, forms and loading from anywhere but the export.
+handler, form or form field, frame or `javascript:` or `data:` address of a
+page's is in them, and of a page's own styling only text and background colours
+and alignment are kept. Each also carries a Content-Security-Policy that allows
+only its style sheet, inline styles, and images from local files (or, if the
+export is put on a web server, from that server), should anything get past.
 
 - An export needs its own directory: one holding pages downloaded as JFM or ADF
   is refused, since `manifest.json` would then no longer list those files for
@@ -5142,10 +5151,16 @@ scripts, frames, forms and loading from anywhere but the export.
 - The list of pages covers every page `manifest.json` records, so exporting a
   second tree into the same directory adds it. Links are only made between the
   pages of one run.
+- A list of pages that changes is copied under `.backups/` first, unless
+  `--on-conflict` is `overwrite`. With `skip` it is left as it was, so it does
+  not list pages that are new.
 - `--resume` and `--on-conflict skip` leave a page that is there as it is, so
-  its links and images are those of the run that wrote it. To add the images to
-  an export made without `--include-attachments`, run it again without
-  `--resume`.
+  its links and images are those of the run that wrote it. The exception:
+  `--resume` writes a page again if an attachment it may show could not be
+  saved, or a page it links to could not be exported (not with `--on-conflict
+  skip`, and not without `--include-attachments` where the page was written
+  with it). To add the images to an export made without
+  `--include-attachments`, run it again without `--resume`.
 - Pages are written once all of them are listed, so a cancelled export may have
   none.
 

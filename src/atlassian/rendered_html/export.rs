@@ -6,12 +6,13 @@
 //! into a tree and written again, from a list of what may be kept.
 //!
 //! - Only the elements of [`KEPT_ELEMENTS`], links and images are written; any
-//!   other element is dropped, keeping its text. Scripts, styles, `svg`, forms'
+//!   other element is dropped, keeping its text. Scripts, styles, `svg`, form
 //!   fields and frames are dropped with their content.
 //! - No attribute is copied without being checked: there are no event handlers,
 //!   and a `style` keeps its colours and alignment only.
-//! - Nothing is loaded from elsewhere. An image is shown only from a file of the
-//!   export; any other becomes a link to it, which only a click follows.
+//! - Nothing is loaded from elsewhere. An image is shown only from a raster
+//!   image file of the export ([`SHOWN_EXTENSIONS`]); any other becomes a link
+//!   to it, which only a click follows.
 //! - A link is kept only when it is an `http`, `https` or `mailto` one, or leads
 //!   to a page or a file of the export.
 //! - The document also carries a Content-Security-Policy that stops scripts,
@@ -127,6 +128,11 @@ const READ_ATTRIBUTES: [&str; 22] = [
     "title",
     "width",
 ];
+
+/// The file names an image of the export may be shown from: raster images,
+/// which hold nothing to run. An SVG is a document that can hold script, which
+/// opening the image on its own would run, outside the page's policy.
+const SHOWN_EXTENSIONS: [&str; 7] = ["avif", "bmp", "gif", "jpeg", "jpg", "png", "webp"];
 
 /// The file names a link of the export may open: what a browser shows or saves
 /// without running anything in it. A link to another file, such as an HTML or
@@ -568,20 +574,25 @@ impl Cleaner<'_> {
             .parse(address.trim())
             .ok();
         if let Some(attachment) = self.shown_attachment(image, source.as_ref()) {
-            if let Some(file) = self.files.attachment(&attachment) {
-                self.body.html.push_str("<img");
-                self.attributes(image, "img");
-                self.attribute("src", &file.href);
-                self.attribute("alt", alt);
-                for size in ["width", "height"] {
-                    if let Some(value) = image.attribute(size).filter(|v| is_number(v)) {
-                        self.attribute(size, value);
+            match self.files.attachment(&attachment) {
+                Some(file) if may_be_shown(&file.name) => {
+                    self.body.html.push_str("<img");
+                    self.attributes(image, "img");
+                    self.attribute("src", &file.href);
+                    self.attribute("alt", alt);
+                    for size in ["width", "height"] {
+                        if let Some(value) = image.attribute(size).filter(|v| is_number(v)) {
+                            self.attribute(size, value);
+                        }
                     }
+                    self.body.html.push('>');
+                    return;
                 }
-                self.body.html.push('>');
-                return;
+                Some(_) => {}
+                None => {
+                    self.body.missing_from.insert(attachment.container);
+                }
             }
-            self.body.missing_from.insert(attachment.container);
         }
         // A small picture beside a name, such as an issue type's, is no loss.
         if image.has_class("icon") {
@@ -666,9 +677,17 @@ fn linked_page(url: &Url) -> Option<String> {
 
 /// Whether a link of the export may open a file named `name`.
 pub(crate) fn may_be_linked(name: &str) -> bool {
-    name.rsplit_once('.').is_some_and(|(_, extension)| {
-        LINKED_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str())
-    })
+    has_extension(name, &LINKED_EXTENSIONS)
+}
+
+/// Whether an image of the export may be shown from a file named `name`.
+fn may_be_shown(name: &str) -> bool {
+    has_extension(name, &SHOWN_EXTENSIONS)
+}
+
+fn has_extension(name: &str, extensions: &[&str]) -> bool {
+    name.rsplit_once('.')
+        .is_some_and(|(_, extension)| extensions.contains(&extension.to_ascii_lowercase().as_str()))
 }
 
 fn is_number(value: &str) -> bool {
@@ -761,6 +780,9 @@ pub(crate) struct PageDocument<'a> {
     pub(crate) below: Vec<NavLink>,
     /// The attachment files saved with the page, each with its path from it.
     pub(crate) attachments: Vec<LocalFile>,
+    /// Whether an attachment the page may show could not be saved, so that a
+    /// resume writes the page again.
+    pub(crate) incomplete: bool,
 }
 
 impl PageDocument<'_> {
@@ -813,8 +835,8 @@ impl PageDocument<'_> {
                 } else {
                     let _ = write!(
                         html,
-                        "<li>{} <span class=\"jiraiya-missing\">(saved in the attachments folder; \
-                         not linked, as a browser could run it)</span></li>",
+                        "<li>{} <span class=\"jiraiya-missing\">(saved in the attachments folder \
+                         and not linked: an export links only to some types of file)</span></li>",
                         escape(&file.name)
                     );
                 }
@@ -822,8 +844,67 @@ impl PageDocument<'_> {
             html.push_str("</ul></div>\n");
         }
         html.push_str(END);
-        html
+        if self.incomplete {
+            mark_incomplete(&html, true)
+        } else {
+            html
+        }
     }
+}
+
+/// What a page holds when a resume is to write it again: one written by a run
+/// that saved attachments, and one by a run that did not.
+const INCOMPLETE_MARKS: [&str; 2] = [
+    "<meta name=\"jiraiya-export-incomplete\" content=\"attachments\">",
+    "<meta name=\"jiraiya-export-incomplete\" content=\"pages\">",
+];
+
+/// The exported page `document`, saying that a resume is to write it again.
+pub(crate) fn mark_incomplete(document: &str, with_attachments: bool) -> String {
+    if INCOMPLETE_MARKS.iter().any(|mark| document.contains(mark)) {
+        return document.to_string();
+    }
+    let mark = INCOMPLETE_MARKS[usize::from(!with_attachments)];
+    document.replacen("</head>", &format!("{mark}\n</head>"), 1)
+}
+
+/// Whether a resume is to write the exported page `document` again. A run that
+/// saves no attachments leaves a page written with them as it is, which it
+/// could only write with fewer.
+pub(crate) fn is_to_be_rewritten(document: &str, with_attachments: bool) -> bool {
+    let [had_attachments, had_none] = INCOMPLETE_MARKS.map(|mark| document.contains(mark));
+    had_none || (had_attachments && with_attachments)
+}
+
+/// The exported page `document` with each link that `elsewhere` gives another
+/// address for, from its own without the fragment, leading there instead.
+/// `None` when it has no such link.
+pub(crate) fn relink(document: &str, elsewhere: impl Fn(&str) -> Option<String>) -> Option<String> {
+    // Quotes are escaped in text and in values, so this is only ever an
+    // attribute.
+    const HREF: &str = " href=\"";
+    let mut parts = document.split(HREF);
+    let mut relinked = parts.next()?.to_string();
+    let mut changed = false;
+    for part in parts {
+        relinked.push_str(HREF);
+        let (address, rest) = part.split_once('"')?;
+        let path_end = address.find('#').unwrap_or(address.len());
+        let (path, fragment) = address.split_at(path_end);
+        if let Some(target) = elsewhere(path) {
+            changed = true;
+            let _ = write!(
+                relinked,
+                "{}{fragment}\" rel=\"noopener noreferrer\"",
+                escape(&target)
+            );
+        } else {
+            relinked.push_str(address);
+            relinked.push('"');
+        }
+        relinked.push_str(rest);
+    }
+    changed.then_some(relinked)
 }
 
 fn anchor(link: &NavLink) -> String {
@@ -897,6 +978,7 @@ mod tests {
             ) {
                 (Some("a b.png"), ..) | (_, Some("att7"), _) | (.., Some("f-7")) => "a b.png",
                 (Some("run.html"), ..) => "run.html",
+                (Some("s.svg"), ..) => "s.svg",
                 _ => return None,
             };
             Some(LocalFile {
@@ -1094,6 +1176,64 @@ mod tests {
     }
 
     #[test]
+    fn only_a_raster_image_is_shown() {
+        for name in ["s.svg", "run.html"] {
+            let body = cleaned(&format!(
+                "<img src=\"/wiki/download/attachments/1/{name}\" alt=\"a\">"
+            ));
+            assert!(!body.html.contains("<img"), "{}", body.html);
+            assert!(
+                body.html.contains("image not in this export"),
+                "{}",
+                body.html
+            );
+            assert!(body.html.contains(&format!("/attachments/1/{name}\" rel=")));
+            assert_eq!(body.images_left_out, 1);
+            assert!(body.missing_from.is_empty());
+        }
+        for name in [
+            "a.PNG", "a.jpeg", "a.jpg", "a.gif", "a.webp", "a.avif", "a.bmp",
+        ] {
+            assert!(may_be_shown(name), "{name}");
+        }
+        for name in [
+            "a.svg", "a.svgz", "a.html", "a.xml", "a.pdf", "png", "a.png ",
+        ] {
+            assert!(!may_be_shown(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_link_is_pointed_elsewhere_and_keeps_its_fragment() {
+        let document = "<head></head><a title=\"x href=&quot;a\" href=\"a#f\">a</a> \
+                        <a href=\"b\">b</a> href=a";
+        let elsewhere = |address: &str| (address == "a").then(|| "https://x/?p=1&q".to_string());
+
+        assert_eq!(
+            relink(document, elsewhere).unwrap(),
+            "<head></head><a title=\"x href=&quot;a\" href=\"https://x/?p=1&amp;q#f\" \
+             rel=\"noopener noreferrer\">a</a> <a href=\"b\">b</a> href=a"
+        );
+        assert_eq!(relink(document, |_| None), None);
+    }
+
+    #[test]
+    fn a_resume_rewrites_a_marked_page_unless_it_would_lose_images() {
+        let document = "<head>\n</head>\n<body></body>";
+        assert!(!is_to_be_rewritten(document, true));
+        for (marked_with, run_with, rewritten) in [
+            (true, true, true),
+            (true, false, false),
+            (false, true, true),
+            (false, false, true),
+        ] {
+            let marked = mark_incomplete(document, marked_with);
+            assert_eq!(is_to_be_rewritten(&marked, run_with), rewritten);
+            assert_eq!(mark_incomplete(&marked, !marked_with), marked);
+        }
+    }
+
+    #[test]
     fn any_other_image_is_named_and_linked_but_not_loaded() {
         let written = cleaned("<img src=\"https://tracker.example/p.png\" alt=chart>");
         assert_eq!(
@@ -1236,6 +1376,7 @@ mod tests {
             cut: true,
             below: vec![link(title)],
             attachments: vec![file("a.pdf"), file("<b>.html")],
+            incomplete: false,
         }
         .render();
 
