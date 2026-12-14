@@ -1,14 +1,12 @@
 //! `mediaSingle` ↔ an image on a line of its own, `![alt](url){…}`, with an
 //! optional `:::caption` under it, and `mediaInline` ↔ `:media-inline`. A file
 //! image among other text is read as a `mediaInline` too ([`InlineImage`]),
-//! except in a caption, which holds none ([`caption_text`]).
+//! except in a caption, which holds none ([`CaptionImage`]).
 //!
 //! The `{…}` block holds what the image syntax cannot: the attributes of the
 //! `mediaSingle` and of its `media`, and their marks.  An image that carries
 //! something the block has no key for is preserved as JSON, so that nothing of
 //! it is lost.
-
-use std::borrow::Cow;
 
 use serde_json::{json, Map, Value};
 
@@ -18,8 +16,8 @@ use super::escape::{
 use super::{
     excerpt, find_link_end, fmt_numeric_attr, image_alt_end, link_mark, maybe_push_local_id,
     parse_image_syntax, parse_numeric_attr, read_image, render_caption_content,
-    report_ignored_attrs, try_parse_inline_code, try_parse_link, unescape_destination,
-    unless_number, AttrsRead, ReadImage, RenderOptions,
+    report_ignored_attrs, try_parse_link, unescape_destination, unless_number, AttrsRead,
+    ReadImage, RenderOptions,
 };
 use crate::atlassian::adf::{is_editor_attr, AdfMark, AdfNode};
 use crate::atlassian::attrs::{format_kv, format_quoted, parse_attrs, Attrs};
@@ -475,91 +473,54 @@ pub(super) fn report_unembedded_attachment(written: &str) {
     }
 }
 
-/// A caption's text with each image a caption cannot hold replaced by its alt
-/// text, with a warning.
-///
-/// A caption holds no `mediaInline`, so that is a file image, and one of an
-/// `attachment:` or a local path, which show a file as well. An image with any
-/// other address stays, to be read as the link it is among text.
-pub(super) fn caption_text(text: &str) -> Cow<'_, str> {
-    if !text.contains("![") {
-        return Cow::Borrowed(text);
-    }
-    let mut out = String::new();
-    let mut copied = 0;
-    let mut i = 0;
-    while let Some(ch) = text[i..].chars().next() {
-        match ch {
-            '\\' => {
-                i += 1;
-                i += text[i..].chars().next().map_or(0, char::len_utf8);
-                continue;
-            }
-            '`' => {
-                if let Some((end, _)) = try_parse_inline_code(text, i) {
-                    i = end;
-                    continue;
-                }
-            }
-            // The attributes of a directive or a span are not text.
-            '{' if text[..i].ends_with(']') => {
-                if let Some((end, _)) = parse_attrs(text, i) {
-                    i = end;
-                    continue;
-                }
-            }
-            '!' => {
-                if let Some((len, alt)) = replace_in_caption(&text[i..]) {
-                    out.push_str(&text[copied..i]);
-                    // Escaped, so that it is read as the text it is.
-                    for ch in alt.chars() {
-                        if ch.is_ascii_punctuation() {
-                            out.push('\\');
-                        }
-                        out.push(ch);
-                    }
-                    i += len;
-                    copied = i;
-                    continue;
-                }
-            }
-            _ => {}
-        }
-        i += ch.len_utf8();
-    }
-    out.push_str(&text[copied..]);
-    Cow::Owned(out)
+/// An image among the text of a caption that shows a file: a file image, or one
+/// of an `attachment:` or a local path. A caption holds no `mediaInline`, so it
+/// is its alt text there (rust-works/jiraiya#947). An image with any other
+/// address is read as the link it is among text.
+pub(super) struct CaptionImage {
+    /// How many bytes of the text the image and its attributes take.
+    pub(super) len: usize,
+    alt: String,
+    /// What the warning says to show outside the caption.
+    shown: String,
 }
 
-/// The length and alt text of the image `text` starts with, if a caption
-/// cannot hold it ([`caption_text`]), with the warning for that.
-fn replace_in_caption(text: &str) -> Option<(usize, String)> {
-    let found = AmongText::read(text)?;
-    let url = found.image.url.trim();
-    let file = is_file_image(&found.attrs);
-    let path = matches!(classify_target(url), ImageTarget::LocalPath(_));
-    if !(file || path || attachment_spec(url).is_some()) {
-        return None;
+impl CaptionImage {
+    /// The image that `text` starts with, if it is one of these. It reports
+    /// nothing.
+    pub(super) fn read(text: &str) -> Option<Self> {
+        let found = AmongText::read(text)?;
+        let url = found.image.url.trim();
+        let file = is_file_image(&found.attrs);
+        let path = matches!(classify_target(url), ImageTarget::LocalPath(_));
+        (file || path || attachment_spec(url).is_some()).then(|| Self {
+            len: found.len,
+            alt: unescape_directive_text(found.image.alt).into_owned(),
+            shown: if file {
+                "it".to_string()
+            } else {
+                format!("`{url}`")
+            },
+        })
     }
-    let alt = unescape_directive_text(found.image.alt);
-    let (named, instead) = if alt.is_empty() {
-        ("An image with no alt text".to_string(), "it is left out")
-    } else {
-        (
-            format!("The image {:?}", excerpt(&alt)),
-            "it is replaced by its alt text",
-        )
-    };
-    let shown = if file {
-        "it".to_string()
-    } else {
-        format!("`{url}`")
-    };
-    warnings::report(format!(
-        "{named} is in a caption, and a caption cannot hold an image, so {instead}; to show \
-         {shown}, put the image outside the caption"
-    ));
-    Some((found.len, alt.into_owned()))
+
+    /// The text for the image, or `None` without any. Warns of the image.
+    pub(super) fn into_node(self) -> Option<AdfNode> {
+        let Self { alt, shown, .. } = self;
+        let (named, instead) = if alt.is_empty() {
+            ("An image with no alt text".to_string(), "it is left out")
+        } else {
+            (
+                format!("The image {:?}", excerpt(&alt)),
+                "it is replaced by its alt text",
+            )
+        };
+        warnings::report(format!(
+            "{named} is in a caption, and a caption cannot hold an image, so {instead}; to show \
+             {shown}, put the image outside the caption"
+        ));
+        (!alt.is_empty()).then(|| AdfNode::text(&alt))
+    }
 }
 
 // ── ADF → JFM ───────────────────────────────────────────────────────
@@ -1193,6 +1154,7 @@ mod tests {
             ("**![a](attachment:x.png)**", "a"),
             ("[![a](){type=file id=y collection=}](https://e.com)", "a"),
             ("x ![](attachment:x.png)", "x "),
+            ("[see ![a](img/x.png)](https://e.com)", "see a"),
         ] {
             let md = format!("{BLOCK}\n:::caption\n{caption}\n:::\n");
             let (doc, warnings) = warnings::collect_sync(|| markdown_to_adf(&md).unwrap());
@@ -1228,6 +1190,10 @@ mod tests {
             "\\![a](x.png)",
             "![a](https://example.com/a.png) c",
             "Wow![ see",
+            // A directive's text is not read as markdown.
+            ":mention[![a](x.png)]{id=1}",
+            ":placeholder[![a](){type=file id=y}]",
+            ":status[![a](attachment:x.png)]{color=green}",
         ] {
             let md = format!("![b](){{type=file id=y collection=}}\n:::caption\n{caption}\n:::\n");
             let (_, warnings) =
