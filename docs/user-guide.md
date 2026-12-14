@@ -5030,6 +5030,7 @@ jiraiya confluence download --space ENG --title-filter auth
 jiraiya confluence download --space ENG --include-attachments
 jiraiya confluence download --space ENG --output-dir ./eng --resume
 jiraiya confluence download --space ENG --output-dir ./eng --on-conflict skip
+jiraiya confluence download --space ENG --format html --include-attachments --output-dir ./eng-html
 ```
 
 Each item has its own directory, `<id>-<title>`, inside its parent's:
@@ -5039,7 +5040,7 @@ eng/
 ├── manifest.json            # pages downloaded here, by ID
 ├── download.log             # what each run did
 └── 12345678-architecture/
-    ├── index.md             # index.json with --format adf
+    ├── index.md             # index.json with --format adf, index.html with html
     ├── meta.json
     ├── attachments/         # with --include-attachments
     └── 23456789-storage/
@@ -5090,6 +5091,67 @@ These lines, and the `[old-moved]` and `[old-left]` entries in `download.log`,
 appear only in the run that wrote the new copy: `manifest.json` then records
 the new path. A run that ends in an error says how many pages' old files it
 moved.
+
+### Export to HTML
+
+`confluence download --format html` (MCP: `confluence_download` with `format:
+"html"`) writes a page tree, a space or a blog post to read in a browser. Each
+page is an `index.html` in the directory it would have as JFM, holding what the
+page shows (its [rendered view](#reading-a-page-as-it-shows), with macros
+expanded), and the output directory gets an `index.html` listing the pages. Open
+that one. The export is read-only: like a rendered read, it is refused as a
+body.
+
+```bash
+jiraiya confluence download 12345678 --format html --include-attachments --output-dir ./export
+```
+
+What works offline:
+
+- Links between exported pages, each page's links up to the pages above it and
+  down to those below it, and the list of pages.
+- With `--include-attachments`, images attached to the exported pages, and links
+  to attachment files a browser only shows or saves: images other than SVG,
+  PDF, text, office documents, zip, audio and video.
+
+What does not:
+
+- Without `--include-attachments`, no image is shown: each is a link to it.
+- An image that is not an attachment of an exported page (one on another web
+  site, or on a page outside the export) is a link to it too, so that opening a
+  page loads nothing. So are embedded frames.
+- A link to anything outside the export goes to the site, or wherever it led. So
+  does a link to an HTML, SVG or other attachment a browser could run: the file
+  is saved in `attachments/`, and is not linked. Treat what is in that folder as
+  you would any download.
+- Emoji with no character of their own show as `:name:`.
+- What Confluence leaves to the browser is missing, as in a rendered read;
+  single Jira issues and page trees are filled in the same way.
+
+The pages are written from a list of what they may hold, so no script, event
+handler, form field, frame or `javascript:` or `data:` address of a page's is in
+them, and of a page's own styling only text and background colours and
+alignment are kept. Each also carries a Content-Security-Policy that stops
+scripts, frames, forms and loading from anywhere but the export.
+
+- An export needs its own directory: one holding pages downloaded as JFM or ADF
+  is refused, since `manifest.json` would then no longer list those files for
+  `confluence push`.
+- An `index.html` in the output directory that is not an export's list of pages
+  is left as it is, and no list is written.
+- The list of pages covers every page `manifest.json` records, so exporting a
+  second tree into the same directory adds it. Links are only made between the
+  pages of one run.
+- `--resume` and `--on-conflict skip` leave a page that is there as it is, so
+  its links and images are those of the run that wrote it. To add the images to
+  an export made without `--include-attachments`, run it again without
+  `--resume`.
+- Pages are written once all of them are listed, so a cancelled export may have
+  none.
+
+There is no PDF or Word export: the published Confluence Cloud REST APIs (v1
+and v2) have no operation for either. Confluence's own export menu does both,
+and a browser can print a page of the HTML export to PDF.
 
 ### Publishing a folder
 

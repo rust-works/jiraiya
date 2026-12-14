@@ -1293,6 +1293,13 @@ before replacing it, `skip` leaves it and `overwrite` replaces it. Without an
 output path, these tools write to a new temporary directory, which is left in
 place.
 
+`confluence_download` with `format: "html"` writes pages to open in a browser,
+as [the CLI's HTML export](user-guide.md#export-to-html) does. The result's
+`contents` is the page to open, and `images_not_exported` counts the images the
+pages link to instead of showing. Jira issues are filled in only on a server
+that exposes `jira_read`. PDF and Word are not offered, as Confluence Cloud has
+no API for them.
+
 `confluence_download` with `resume: true` takes up an earlier download, as
 [`--resume`](user-guide.md#bulk-download) does: it skips the pages whose files
 are already in `output_dir`, without fetching the changes made to them since,

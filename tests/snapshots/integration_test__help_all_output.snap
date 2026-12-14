@@ -1279,7 +1279,7 @@ Options:
       --blog                         The ID is a blog post's
       --space <SPACE>                Space key — downloads every top-level page in the space. Also takes a URL in the space
       --output-dir <OUTPUT_DIR>      Output directory [default: .]
-      --format <FORMAT>              Output format per page [default: jfm] [possible values: jfm, adf]
+      --format <FORMAT>              Output format per page [default: jfm] [possible values: jfm, adf, html]
       --concurrency <CONCURRENCY>    Maximum concurrent downloads, at least 1 [default: 8]
       --max-depth <MAX_DEPTH>        Maximum tree depth (0 = unlimited) [default: 0]
       --title-filter <TITLE_FILTER>  Only download pages whose title contains this substring (case-insensitive). Children of non-matching pages are still traversed

@@ -249,6 +249,9 @@ jiraiya confluence download 12345678 --output-dir ./docs
 jiraiya confluence download --space ENG --output-dir ./eng
 jiraiya confluence download --space ENG --output-dir ./eng --resume
 
+# Export a page tree or a space to HTML, to open in a browser and read offline
+jiraiya confluence download --space ENG --format html --include-attachments --output-dir ./eng-html
+
 # Compare two versions
 jiraiya confluence compare run 12345678 --from previous --to latest
 

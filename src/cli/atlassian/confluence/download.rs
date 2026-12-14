@@ -1,6 +1,7 @@
 //! CLI command for recursively downloading Confluence page trees, and single
 //! blog posts.
 
+mod html;
 mod old_copies;
 
 pub use old_copies::OldCopy;
@@ -8,7 +9,7 @@ pub use old_copies::OldCopy;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, Result};
 use clap::{ArgGroup, Parser, ValueEnum};
@@ -35,6 +36,38 @@ use crate::utils::checked_file::read_resolved_to_string;
 use crate::utils::download::{holds_a_file, replace_file, unwritten_destination};
 use crate::utils::path::{attachment_destinations, id_component};
 use crate::utils::terminal::{self, safe_eprintln, safe_write, safe_writeln};
+
+/// What a download writes for each page.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum DownloadFormat {
+    /// JFM markdown (default).
+    #[default]
+    Jfm,
+    /// Raw ADF JSON.
+    Adf,
+    /// HTML to open in a browser, as the page shows. Read-only.
+    Html,
+}
+
+impl From<ContentFormat> for DownloadFormat {
+    fn from(format: ContentFormat) -> Self {
+        match format {
+            ContentFormat::Jfm => Self::Jfm,
+            ContentFormat::Adf => Self::Adf,
+        }
+    }
+}
+
+impl DownloadFormat {
+    /// The extension of a page's content file.
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Jfm => "md",
+            Self::Adf => "json",
+            Self::Html => "html",
+        }
+    }
+}
 
 /// Behavior when a file already exists at the download target.
 #[derive(Clone, Debug, Default, ValueEnum)]
@@ -74,8 +107,14 @@ pub struct DownloadCommand {
     pub output_dir: PathBuf,
 
     /// Output format per page.
-    #[arg(long, value_enum, default_value_t = ContentFormat::Jfm)]
-    pub format: ContentFormat,
+    ///
+    /// `html` writes each page as `index.html`, to open in a browser, with an
+    /// `index.html` listing them in the output directory. Links between the
+    /// exported pages work offline, and so do images with
+    /// `--include-attachments`. Scripts, forms and frames are left out and
+    /// nothing is loaded from elsewhere. Nothing reads these pages back.
+    #[arg(long, value_enum, default_value_t = DownloadFormat::Jfm)]
+    pub format: DownloadFormat,
 
     /// Maximum concurrent downloads, at least 1.
     #[arg(long, default_value_t = 8)]
@@ -136,13 +175,19 @@ impl PageTask {
 
 /// Shared download configuration.
 struct DownloadConfig {
-    format: ContentFormat,
+    format: DownloadFormat,
     ext: String,
     instance_url: String,
     on_conflict: OnConflict,
     output_dir: PathBuf,
     backup_dir: PathBuf,
     include_attachments: bool,
+    /// Whether an HTML export may look up the Jira issues a page shows.
+    read_jira: bool,
+    /// Whether an HTML export has a contents page for its pages to link to.
+    contents: bool,
+    /// The pages of an HTML export, set once the tree is listed.
+    export: OnceLock<html::ExportSet>,
 }
 
 /// Download statistics.
@@ -154,6 +199,8 @@ struct DownloadStats {
     /// Items whose children could not be listed.
     unlisted: AtomicUsize,
     attachments_failed: AtomicUsize,
+    /// Images an HTML export shows as a link or a name.
+    images_left_out: AtomicUsize,
 }
 
 impl DownloadStats {
@@ -165,6 +212,7 @@ impl DownloadStats {
             failed: AtomicUsize::new(0),
             unlisted: AtomicUsize::new(0),
             attachments_failed: AtomicUsize::new(0),
+            images_left_out: AtomicUsize::new(0),
         }
     }
 }
@@ -225,7 +273,10 @@ pub struct DownloadParams {
     /// Target directory for downloaded files.
     pub output_dir: PathBuf,
     /// Per-page output format.
-    pub format: ContentFormat,
+    pub format: DownloadFormat,
+    /// Whether an HTML export may look up the Jira issues a page shows. An MCP
+    /// server whose tool selection hides `jira_read` does not.
+    pub read_jira: bool,
     /// Maximum concurrent fetches.
     pub concurrency: usize,
     /// Maximum tree depth (0 = unlimited).
@@ -252,6 +303,7 @@ impl DownloadParams {
             space: cmd.space,
             output_dir: cmd.output_dir,
             format: cmd.format,
+            read_jira: true,
             concurrency: cmd.concurrency,
             max_depth: cmd.max_depth,
             title_filter: cmd.title_filter,
@@ -326,6 +378,11 @@ pub struct Downloaded {
     /// The IDs of the pages `resume` skipped: they are among `pages`, and were
     /// not read again.
     pub resumed: BTreeSet<String>,
+    /// The contents page of an HTML export, if this run wrote it.
+    pub contents: Option<PathBuf>,
+    /// The images the pages of an HTML export written by this run show as a
+    /// link or a name, having no file of them.
+    pub images_left_out: usize,
 }
 
 /// Recursively downloads a Confluence page tree.
@@ -373,19 +430,29 @@ pub async fn run_download_until(
 
     let title_filter = params.title_filter.as_ref().map(|s| s.to_lowercase());
 
+    // What earlier runs downloaded here: it steers a resume, and stays in the
+    // manifest this run writes.
+    let old_manifest = load_manifest(&params.output_dir)?;
+    let exporting = params.format == DownloadFormat::Html;
+    let (contents, write_contents) = if exporting {
+        check_exportable(&params.output_dir, &old_manifest)?;
+        html::contents_page(&params.output_dir, &params.on_conflict)
+    } else {
+        (false, false)
+    };
+
     let config = Arc::new(DownloadConfig {
-        ext: file_extension(&params.format),
-        format: params.format.clone(),
+        ext: params.format.extension().to_string(),
+        format: params.format,
         instance_url: params.instance_url.clone(),
         on_conflict: params.on_conflict.clone(),
         output_dir: params.output_dir.clone(),
         backup_dir,
         include_attachments: params.include_attachments,
+        read_jira: params.read_jira,
+        contents,
+        export: OnceLock::new(),
     });
-
-    // What earlier runs downloaded here: it steers a resume, and stays in the
-    // manifest this run writes.
-    let old_manifest = load_manifest(&params.output_dir)?;
 
     // Seed the queue. Either one explicit root page or every
     // top-level page in a space.
@@ -444,6 +511,10 @@ pub async fn run_download_until(
     let mut resumed: BTreeSet<String> = BTreeSet::new();
     // Why parts of the tree are missing, for the error that ends the run.
     let mut unlisted: Vec<String> = Vec::new();
+    // The pages an HTML export links between, and those of them to download
+    // once all are listed.
+    let mut exported: Vec<html::ExportedPage> = Vec::new();
+    let mut deferred: Vec<(PageTask, ConfluenceContentType, String)> = Vec::new();
 
     while let Some(task) = queue.pop_front() {
         if cancel.is_cancelled() {
@@ -502,6 +573,15 @@ pub async fn run_download_until(
                 .join(format!("index.{}", config.ext))
                 .to_string_lossy(),
         );
+
+        if exporting {
+            exported.push(html::ExportedPage {
+                id: task.id.clone(),
+                title: task.title.clone(),
+                content_type: body_type,
+                path: relative_path.clone(),
+            });
+        }
 
         // Resume: check manifest for ID-based skip
         let previous = old_manifest.get(&task.id).filter(|_| params.resume);
@@ -567,6 +647,36 @@ pub async fn run_download_until(
                     });
                 }
             }
+            if !exporting {
+                spawn_download(
+                    &mut handles,
+                    api,
+                    &semaphore,
+                    &stats,
+                    &config,
+                    &log_entries,
+                    &manifest_entries,
+                    &task,
+                    body_type,
+                    &relative_path,
+                );
+            }
+        }
+
+        if let Err(problem) =
+            enqueue_children(api, &task, params.max_depth, &mut queue, cancel).await
+        {
+            record_unlisted(&task, &problem, &stats, &log_entries, &mut unlisted).await;
+        }
+        if exporting && !resumed.contains(&task.id) {
+            deferred.push((task, body_type, relative_path));
+        }
+    }
+
+    if exporting && !cancel.is_cancelled() {
+        // The set is this run's, so it cannot have been set.
+        let _ = config.export.set(html::ExportSet::new(exported));
+        for (task, body_type, relative_path) in deferred {
             spawn_download(
                 &mut handles,
                 api,
@@ -579,12 +689,6 @@ pub async fn run_download_until(
                 body_type,
                 &relative_path,
             );
-        }
-
-        if let Err(problem) =
-            enqueue_children(api, &task, params.max_depth, &mut queue, cancel).await
-        {
-            record_unlisted(&task, &problem, &stats, &log_entries, &mut unlisted).await;
         }
     }
 
@@ -616,15 +720,28 @@ pub async fn run_download_until(
 
     // Write manifest
     let manifest = manifest_entries.lock().await.clone();
-    let manifest_error = save_manifest(
+    let saved_manifest = save_manifest(
         &config,
         &params.output_dir,
         &old_manifest,
         &manifest,
         params.resume,
     )
-    .await
-    .err();
+    .await;
+    let mut contents_path = None;
+    let mut contents_error = None;
+    if let (true, Ok(saved), Some(set)) = (write_contents, &saved_manifest, config.export.get()) {
+        match html::write_contents(&params.output_dir, saved, set) {
+            Ok(path) => contents_path = Some(path),
+            Err(error) => contents_error = Some(error),
+        }
+    } else if exporting && !contents {
+        warnings::report(format!(
+            "{} is not the contents page of an export, so it is left as it is and none is written",
+            params.output_dir.join(html::HTML_FILE).display()
+        ));
+    }
+    let manifest_error = saved_manifest.err();
 
     // Only a manifest that records the new paths lets the old files go.
     let old_copies = if manifest_error.is_none() {
@@ -655,6 +772,22 @@ pub async fn run_download_until(
             "\n{outcome}. Downloaded: {downloaded}, Clobbered: {clobbered}, Skipped: {skipped}, Failed: {failed}"
         );
 
+    let images_left_out = stats.images_left_out.load(Ordering::Relaxed);
+    if let Some(path) = &contents_path {
+        safe_eprintln!("Open {} in a browser.", path.display());
+    }
+    if images_left_out > 0 {
+        let how = if config.include_attachments {
+            ""
+        } else {
+            " Pass --include-attachments to save the images attached to pages."
+        };
+        safe_eprintln!(
+            "{images_left_out} image(s) are not in the export, and are shown as a link or a \
+             name.{how}"
+        );
+    }
+
     // A run that fails returns no old copies, so its error says that files
     // were moved.
     let moved = moved_note(&config, &old_copies);
@@ -677,6 +810,9 @@ pub async fn run_download_until(
     }
     if let Some(error) = manifest_error {
         problems.push(format!("the manifest could not be written: {error:#}"));
+    }
+    if let Some(error) = contents_error {
+        problems.push(format!("the contents page could not be written: {error:#}"));
     }
     if attachments_failed > 0 {
         problems.push(format!(
@@ -708,7 +844,28 @@ pub async fn run_download_until(
         pages: manifest,
         old_copies,
         resumed,
+        contents: contents_path,
+        images_left_out,
     })
+}
+
+/// Refuses an HTML export into a directory that holds pages downloaded as
+/// markdown or ADF: the manifest would record the export's files in their
+/// place, and a `confluence push` of the directory would create those pages
+/// again.
+fn check_exportable(output_dir: &Path, manifest: &BTreeMap<String, ManifestEntry>) -> Result<()> {
+    let holds_source = manifest
+        .values()
+        .any(|entry| !entry.path.ends_with(".html") && output_dir.join(&entry.path).is_file());
+    if holds_source {
+        anyhow::bail!(
+            "{} holds pages downloaded as JFM or ADF, which an HTML export would take the place \
+             of in {MANIFEST_FILE}. Export into another directory with --output-dir (MCP: \
+             `output_dir`).",
+            output_dir.display()
+        );
+    }
+    Ok(())
 }
 
 /// Says that old files were moved, if any of `old_copies` were.
@@ -760,6 +917,11 @@ fn old_copy_log_entry(copy: &OldCopy) -> LogEntry {
 
 /// The record of downloaded pages in the output directory.
 const MANIFEST_FILE: &str = "manifest.json";
+
+/// The directory part of a manifest path.
+fn directory_of(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(directory, _)| directory)
+}
 
 /// The metadata file beside each downloaded page.
 const META_FILE: &str = "meta.json";
@@ -991,7 +1153,7 @@ fn spawn_download(
         let Ok(_permit) = sem_clone.acquire().await else {
             return;
         };
-        let result = download_page(
+        let outcome = download_page(
             &api_clone,
             content_type,
             &task_id,
@@ -1005,7 +1167,7 @@ fn spawn_download(
         )
         .await;
 
-        if !result {
+        if outcome == PageOutcome::Failed {
             return;
         }
         manifest_clone.lock().await.insert(task_id.clone(), entry);
@@ -1013,8 +1175,9 @@ fn spawn_download(
         // the manifest entry, so a run cancelled while they download still
         // lists the page. A failure leaves the page in place and is counted
         // against the run.
-        if config_clone.include_attachments {
-            let failures = download_page_attachments(
+        // An HTML export has saved them already, to link to what it saved.
+        if config_clone.include_attachments && outcome != PageOutcome::Exported {
+            let attachments = download_page_attachments(
                 &api_clone,
                 content_type,
                 &task_id,
@@ -1027,7 +1190,7 @@ fn spawn_download(
             .await;
             stats_clone
                 .attachments_failed
-                .fetch_add(failures, Ordering::Relaxed);
+                .fetch_add(attachments.failures, Ordering::Relaxed);
         }
     };
     // Its HTTP stays linked to the invocation (rust-works/jiraiya#406).
@@ -1058,7 +1221,7 @@ fn spawn_attachment_restore(
         let Ok(_permit) = semaphore.acquire().await else {
             return;
         };
-        let failures = download_page_attachments(
+        let attachments = download_page_attachments(
             &api,
             content_type,
             &id,
@@ -1071,15 +1234,27 @@ fn spawn_attachment_restore(
         .await;
         stats
             .attachments_failed
-            .fetch_add(failures, Ordering::Relaxed);
+            .fetch_add(attachments.failures, Ordering::Relaxed);
     };
     // Its HTTP stays linked to the invocation (rust-works/jiraiya#406).
     handles.spawn(request_log::with_current_context(work));
 }
 
-/// Downloads a single page or blog post, without its attachments. Returns
-/// true if successfully recorded (downloaded or clobbered), or left in place
-/// by `skip`; the caller then downloads the attachments, if asked.
+/// What became of the download of one page or blog post.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PageOutcome {
+    /// Nothing is recorded for it.
+    Failed,
+    /// It was written, or left in place by `skip`. Its attachments are still to
+    /// be downloaded, if asked for.
+    Present,
+    /// It was written as part of an HTML export, and its attachments with it.
+    Exported,
+}
+
+/// Downloads a single page or blog post, without its attachments unless it is
+/// one of an HTML export. The caller downloads them for
+/// [`PageOutcome::Present`], if asked.
 #[allow(clippy::too_many_arguments)]
 async fn download_page(
     api: &ConfluenceApi,
@@ -1092,7 +1267,7 @@ async fn download_page(
     stats: &DownloadStats,
     log_entries: &Mutex<Vec<LogEntry>>,
     relative_path: &str,
-) -> bool {
+) -> PageOutcome {
     // The title as the progress lines show it.
     let shown = terminal::line(title);
     let output_path = dir.join(format!("index.{}", config.ext));
@@ -1121,10 +1296,10 @@ async fn download_page(
                     if let Err(e) = write_meta(&meta_path, &meta) {
                         stats.failed.fetch_add(1, Ordering::Relaxed);
                         safe_eprintln!("  FAILED meta.json: {id} - {shown}: {e:#}");
-                        return false;
+                        return PageOutcome::Failed;
                     }
                 }
-                return true; // still counts as "present"
+                return PageOutcome::Present;
             }
             OnConflict::Backup => {
                 if let Err(e) = backup_file(&output_path, &config.backup_dir, relative_path).await {
@@ -1136,7 +1311,7 @@ async fn download_page(
                         path: relative_path.to_string(),
                         detail: format!("backup failed: {e}"),
                     });
-                    return false;
+                    return PageOutcome::Failed;
                 }
                 stats.clobbered.fetch_add(1, Ordering::Relaxed);
                 let backup_path = join_portable(&config.backup_dir, relative_path);
@@ -1153,9 +1328,26 @@ async fn download_page(
         }
     }
 
-    // Fetch the content
-    let item = match api.content(content_type).get_content(id).await {
-        Ok(item) => item,
+    let content = match config.format {
+        DownloadFormat::Html => {
+            html::compose(api, content_type, id, title, dir, config, log_entries)
+                .await
+                .map(|page| {
+                    stats
+                        .images_left_out
+                        .fetch_add(page.images_left_out, Ordering::Relaxed);
+                    stats
+                        .attachments_failed
+                        .fetch_add(page.attachments_failed, Ordering::Relaxed);
+                    page.html
+                })
+        }
+        DownloadFormat::Jfm | DownloadFormat::Adf => {
+            source_content(api, content_type, id, config).await
+        }
+    };
+    let content = match content {
+        Ok(content) => content,
         Err(e) => {
             stats.failed.fetch_add(1, Ordering::Relaxed);
             safe_eprintln!("  FAILED: {id} - {shown}: {e}");
@@ -1165,39 +1357,7 @@ async fn download_page(
                 path: relative_path.to_string(),
                 detail: format!("{e}"),
             });
-            return false;
-        }
-    };
-
-    // Convert to output format
-    let content = match config.format {
-        ContentFormat::Adf => {
-            match serde_json::to_string_pretty(&item.body_adf.unwrap_or(serde_json::Value::Null)) {
-                Ok(json) => json,
-                Err(e) => {
-                    stats.failed.fetch_add(1, Ordering::Relaxed);
-                    safe_eprintln!("  FAILED: {id} - {shown}: {e}");
-                    return false;
-                }
-            }
-        }
-        ContentFormat::Jfm => {
-            let doc = match content_item_to_document(&item, &config.instance_url) {
-                Ok(doc) => doc,
-                Err(e) => {
-                    stats.failed.fetch_add(1, Ordering::Relaxed);
-                    safe_eprintln!("  FAILED: {id} - {shown}: {e}");
-                    return false;
-                }
-            };
-            match doc.render() {
-                Ok(rendered) => rendered,
-                Err(e) => {
-                    stats.failed.fetch_add(1, Ordering::Relaxed);
-                    safe_eprintln!("  FAILED: {id} - {shown}: {e}");
-                    return false;
-                }
-            }
+            return PageOutcome::Failed;
         }
     };
 
@@ -1205,14 +1365,14 @@ async fn download_page(
     if let Err(e) = tokio::fs::create_dir_all(dir).await {
         stats.failed.fetch_add(1, Ordering::Relaxed);
         safe_eprintln!("  FAILED: {id} - {shown}: {e}");
-        return false;
+        return PageOutcome::Failed;
     }
 
     // Write content file
     if let Err(e) = replace_file(&output_path, content.as_bytes()) {
         stats.failed.fetch_add(1, Ordering::Relaxed);
         safe_eprintln!("  FAILED: {id} - {shown}: {e}");
-        return false;
+        return PageOutcome::Failed;
     }
 
     // Write meta.json
@@ -1220,7 +1380,7 @@ async fn download_page(
         // meta.json failure = page failure (don't record in manifest)
         stats.failed.fetch_add(1, Ordering::Relaxed);
         safe_eprintln!("  FAILED meta.json: {id} - {shown}: {e:#}");
-        return false;
+        return PageOutcome::Failed;
     }
 
     stats.downloaded.fetch_add(1, Ordering::Relaxed);
@@ -1232,7 +1392,29 @@ async fn download_page(
         detail: String::new(),
     });
 
-    true
+    if config.format == DownloadFormat::Html {
+        PageOutcome::Exported
+    } else {
+        PageOutcome::Present
+    }
+}
+
+/// The content file of a page or blog post as JFM or ADF: its source.
+async fn source_content(
+    api: &ConfluenceApi,
+    content_type: ConfluenceContentType,
+    id: &str,
+    config: &DownloadConfig,
+) -> Result<String> {
+    let item = api.content(content_type).get_content(id).await?;
+    Ok(match config.format {
+        DownloadFormat::Adf => {
+            serde_json::to_string_pretty(&item.body_adf.unwrap_or(serde_json::Value::Null))?
+        }
+        DownloadFormat::Jfm | DownloadFormat::Html => {
+            content_item_to_document(&item, &config.instance_url)?.render()?
+        }
+    })
 }
 
 /// Writes a page's `meta.json`.
@@ -1242,10 +1424,19 @@ fn write_meta(path: &Path, meta: &PageMeta) -> Result<()> {
         .with_context(|| format!("Failed to write {}", path.display()))
 }
 
+/// What downloading the attachments of a page or blog post came to.
+#[derive(Debug, Default)]
+struct Attachments {
+    /// Attachments, or the listing of them, that failed.
+    failures: usize,
+    /// The attachment files in place.
+    files: Vec<html::SavedAttachment>,
+}
+
 /// Downloads every attachment on a page or blog post into `dir/attachments/`,
 /// treating a file already there as `on_conflict` says.
 ///
-/// Every attachment is tried. Failures are logged, and their number returned.
+/// Every attachment is tried. Failures are logged and counted.
 #[allow(clippy::too_many_arguments)]
 async fn download_page_attachments(
     api: &ConfluenceApi,
@@ -1256,7 +1447,11 @@ async fn download_page_attachments(
     config: &DownloadConfig,
     on_conflict: &OnConflict,
     log_entries: &Mutex<Vec<LogEntry>>,
-) -> usize {
+) -> Attachments {
+    let failed = |failures: usize| Attachments {
+        failures,
+        files: Vec::new(),
+    };
     // The title as the progress lines show it.
     let shown = terminal::line(title);
     // Pages download side by side, so each line about an attachment says whose
@@ -1272,17 +1467,17 @@ async fn download_page_attachments(
                 path: String::new(),
                 detail: format!("list failed: {e}"),
             });
-            return 1;
+            return failed(1);
         }
     };
     if attachments.is_empty() {
-        return 0;
+        return Attachments::default();
     }
 
     let att_dir = dir.join(ATTACHMENTS_DIR);
     if let Err(e) = tokio::fs::create_dir_all(&att_dir).await {
         safe_eprintln!("  WARNING: failed to create the attachments dir {owner}: {e}");
-        return attachments.len();
+        return failed(attachments.len());
     }
 
     let destinations = attachment_destinations(
@@ -1292,6 +1487,7 @@ async fn download_page_attachments(
             .map(|att| (att.title.as_str(), att.id.as_str())),
     );
     let mut written: Vec<PathBuf> = Vec::new();
+    let mut files = Vec::new();
     let mut failures = 0;
     for (att, destination) in attachments.iter().zip(destinations) {
         let dest = unwritten_destination(&destination, &att.id, &written);
@@ -1306,6 +1502,7 @@ async fn download_page_attachments(
             let entry = log("attachment-skipped", "file exists".to_string());
             log_entries.lock().await.push(entry);
             written.push(dest.clone());
+            files.extend(html::SavedAttachment::new(att, &dest));
             continue;
         }
         let bytes = match api.download_attachment_bytes(att).await {
@@ -1351,6 +1548,7 @@ async fn download_page_attachments(
             Ok(()) => {
                 safe_eprintln!("{}", attachment_line(att, &owner));
                 written.push(dest.clone());
+                files.extend(html::SavedAttachment::new(att, &dest));
                 log(ATTACHMENT_SAVED, String::new())
             }
             Err(e) => {
@@ -1364,7 +1562,7 @@ async fn download_page_attachments(
         };
         log_entries.lock().await.push(entry);
     }
-    failures
+    Attachments { failures, files }
 }
 
 /// The progress line for a saved attachment. `owner` names the page or blog
@@ -1507,7 +1705,7 @@ async fn save_manifest(
     previous: &BTreeMap<String, ManifestEntry>,
     entries: &BTreeMap<String, ManifestEntry>,
     resume: bool,
-) -> Result<()> {
+) -> Result<BTreeMap<String, ManifestEntry>> {
     // Nothing may have been written, as when a filter matches no page.
     std::fs::create_dir_all(output_dir)
         .with_context(|| format!("Failed to create {}", output_dir.display()))?;
@@ -1532,7 +1730,8 @@ async fn save_manifest(
         .map(|(id, entry)| (id.clone(), entry.clone()))
         .collect();
     manifest.extend(entries.clone());
-    write_manifest(output_dir, &manifest)
+    write_manifest(output_dir, &manifest)?;
+    Ok(manifest)
 }
 
 /// Writes the manifest to the output directory.
@@ -1625,14 +1824,6 @@ fn slugify(title: &str) -> String {
     }
 }
 
-/// Returns the file extension for the given format.
-fn file_extension(format: &ContentFormat) -> String {
-    match format {
-        ContentFormat::Jfm => "md".to_string(),
-        ContentFormat::Adf => "json".to_string(),
-    }
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::await_holding_lock)]
 mod tests {
@@ -1689,12 +1880,12 @@ mod tests {
 
     #[test]
     fn extension_jfm() {
-        assert_eq!(file_extension(&ContentFormat::Jfm), "md");
+        assert_eq!(DownloadFormat::Jfm.extension(), "md");
     }
 
     #[test]
     fn extension_adf() {
-        assert_eq!(file_extension(&ContentFormat::Adf), "json");
+        assert_eq!(DownloadFormat::Adf.extension(), "json");
     }
 
     // ── OnConflict ─────────────────────────────────────────────────
@@ -1969,7 +2160,7 @@ mod tests {
             blog: false,
             space: None,
             output_dir: PathBuf::from("."),
-            format: ContentFormat::Jfm,
+            format: DownloadFormat::Jfm,
             concurrency: 8,
             max_depth: 0,
             title_filter: None,
@@ -2038,7 +2229,7 @@ mod tests {
             blog: false,
             space: Some("ENG".to_string()),
             output_dir: PathBuf::from("/tmp/out"),
-            format: ContentFormat::Adf,
+            format: DownloadFormat::Adf,
             concurrency: 4,
             max_depth: 7,
             title_filter: Some("needle".to_string()),
@@ -2056,7 +2247,7 @@ mod tests {
         assert_eq!(params.title_filter.as_deref(), Some("needle"));
         assert!(params.resume);
         assert!(params.include_attachments);
-        assert!(matches!(params.format, ContentFormat::Adf));
+        assert!(matches!(params.format, DownloadFormat::Adf));
         assert!(matches!(params.on_conflict, OnConflict::Overwrite));
         assert_eq!(params.instance_url, "https://org.atlassian.net");
     }
@@ -2095,7 +2286,7 @@ mod tests {
             blog: false,
             space: None,
             output_dir: temp.path().to_path_buf(),
-            format: ContentFormat::Jfm,
+            format: DownloadFormat::Jfm,
             concurrency: 1,
             max_depth: 0,
             title_filter: None,
@@ -2390,7 +2581,8 @@ mod tests {
             content_type_hint: DOWNLOAD_CLI,
             space: None,
             output_dir: output_dir.to_path_buf(),
-            format: ContentFormat::Jfm,
+            format: DownloadFormat::Jfm,
+            read_jira: true,
             concurrency: 2,
             max_depth: 0,
             title_filter: None,
@@ -2574,13 +2766,16 @@ mod tests {
         log: &Mutex<Vec<LogEntry>>,
     ) -> usize {
         let config = DownloadConfig {
-            format: ContentFormat::Jfm,
+            format: DownloadFormat::Jfm,
             ext: "md".to_string(),
             instance_url: String::new(),
             on_conflict: OnConflict::Overwrite,
             output_dir: dir.to_path_buf(),
             backup_dir: dir.join(".backups"),
             include_attachments: true,
+            read_jira: true,
+            contents: false,
+            export: OnceLock::new(),
         };
         download_page_attachments(
             api,
@@ -2593,6 +2788,7 @@ mod tests {
             log,
         )
         .await
+        .failures
     }
 
     /// Mocks the v2 attachment-list endpoint for a page with a canned body.
@@ -2807,7 +3003,7 @@ mod tests {
         let api = build_arc_api(&server);
         let temp = tempfile::tempdir().unwrap();
         let mut params = base_params(temp.path(), server.uri());
-        params.format = ContentFormat::Adf;
+        params.format = DownloadFormat::Adf;
         params.max_depth = 1;
         params.on_conflict = OnConflict::Skip;
 
@@ -4522,13 +4718,16 @@ mod tests {
         backup_dir: &Path,
     ) -> (bool, usize) {
         let config = DownloadConfig {
-            format: ContentFormat::Jfm,
+            format: DownloadFormat::Jfm,
             ext: "md".to_string(),
             instance_url: server.uri(),
             on_conflict,
             output_dir: dir.to_path_buf(),
             backup_dir: backup_dir.to_path_buf(),
             include_attachments: false,
+            read_jira: true,
+            contents: false,
+            export: OnceLock::new(),
         };
         let stats = DownloadStats::new();
         let log: Mutex<Vec<LogEntry>> = Mutex::new(Vec::new());
@@ -4545,7 +4744,10 @@ mod tests {
             "index.md",
         )
         .await;
-        (downloaded, stats.failed.load(Ordering::Relaxed))
+        (
+            downloaded == PageOutcome::Present,
+            stats.failed.load(Ordering::Relaxed),
+        )
     }
 
     #[tokio::test]
@@ -4674,13 +4876,16 @@ mod tests {
         let backup_dir = temp.path().join("file");
         std::fs::write(&backup_dir, "x").unwrap();
         let config = DownloadConfig {
-            format: ContentFormat::Jfm,
+            format: DownloadFormat::Jfm,
             ext: "md".to_string(),
             instance_url: String::new(),
             on_conflict: OnConflict::Backup,
             output_dir: temp.path().to_path_buf(),
             backup_dir,
             include_attachments: true,
+            read_jira: true,
+            contents: false,
+            export: OnceLock::new(),
         };
         let log: Mutex<Vec<LogEntry>> = Mutex::new(Vec::new());
 
@@ -4696,7 +4901,7 @@ mod tests {
         )
         .await;
 
-        assert_eq!(failures, 1);
+        assert_eq!(failures.failures, 1);
         assert_eq!(std::fs::read_to_string(&kept).unwrap(), "OLD");
     }
 }
