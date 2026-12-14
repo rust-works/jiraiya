@@ -5017,6 +5017,9 @@ eng/
   changed on the site. `manifest.json` separates paths with `/` on every
   platform, so a download started on Windows resumes on macOS or Linux, and the
   reverse.
+- A `manifest.json` in the output directory that is a symbolic link, or is not a
+  regular file, is not read: the command fails before it requests anything. The
+  output directory itself may be a link.
 - `--concurrency` (default 8) limits parallel requests. `--max-depth 0`, the
   default, is unlimited. Pages download side by side, so each `Attachment:` line
   names the page it is of.

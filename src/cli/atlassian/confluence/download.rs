@@ -21,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::atlassian::api::AtlassianApi;
 use crate::atlassian::confluence_api::{ConfluenceApi, ContentTypeHint, DOWNLOAD_CLI};
+use crate::atlassian::confluence_push::locate_manifest;
 use crate::atlassian::confluence_types::{
     ChildPage, ConfluenceAttachment, ConfluenceContentType, PAGE_CONTENT_TYPE,
 };
@@ -29,6 +30,7 @@ use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
 use crate::request_log;
+use crate::utils::checked_file::read_resolved_to_string;
 use crate::utils::download::{holds_a_file, replace_file, unwritten_destination};
 use crate::utils::path::{attachment_destinations, id_component};
 use crate::utils::terminal::{self, safe_eprintln, safe_write, safe_writeln};
@@ -379,7 +381,7 @@ pub async fn run_download_until(
 
     // What earlier runs downloaded here: it steers a resume, and stays in the
     // manifest this run writes.
-    let old_manifest = load_manifest(&params.output_dir);
+    let old_manifest = load_manifest(&params.output_dir)?;
 
     // Seed the queue. Either one explicit root page or every
     // top-level page in a space.
@@ -1439,22 +1441,45 @@ fn join_portable(base: &Path, portable: &str) -> PathBuf {
         .fold(base.to_path_buf(), |path, part| path.join(part))
 }
 
-/// The manifest in `output_dir`, or `None` if there is no readable one.
+/// The manifest in `output_dir`, or `None` if there is none: no file of that
+/// name, or one that holds something else.
+///
+/// The file is read where it is, following no link (rust-works/jiraiya#518),
+/// as `confluence push` reads its own.
 ///
 /// Its paths are read as [`portable_path`]s, so an entry an earlier version
 /// wrote on Windows, with `\`, matches the page it names.
-fn read_manifest(output_dir: &Path) -> Option<BTreeMap<String, ManifestEntry>> {
-    let text = std::fs::read_to_string(output_dir.join(MANIFEST_FILE)).ok()?;
-    let mut manifest: BTreeMap<String, ManifestEntry> = serde_json::from_str(&text).ok()?;
+///
+/// # Errors
+///
+/// When `manifest.json` is a symbolic link or not a regular file, or cannot be
+/// read.
+fn read_manifest(output_dir: &Path) -> Result<Option<BTreeMap<String, ManifestEntry>>> {
+    let Some(resolved) = locate_manifest(output_dir)? else {
+        return Ok(None);
+    };
+    let text = match read_resolved_to_string(&resolved) {
+        Ok(text) => text,
+        // Not text, so someone else's file.
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => return Ok(None),
+        Err(e) => {
+            let path = output_dir.join(MANIFEST_FILE);
+            return Err(e).with_context(|| format!("Failed to read {}", path.display()));
+        }
+    };
+    let Ok(mut manifest) = serde_json::from_str::<BTreeMap<String, ManifestEntry>>(&text) else {
+        return Ok(None);
+    };
     for entry in manifest.values_mut() {
         entry.path = portable_path(&entry.path);
     }
-    Some(manifest)
+    Ok(Some(manifest))
 }
 
-/// Loads an existing manifest from the output directory.
-fn load_manifest(output_dir: &Path) -> BTreeMap<String, ManifestEntry> {
-    read_manifest(output_dir).unwrap_or_default()
+/// Loads an existing manifest from the output directory: empty if there is
+/// none. Fails as [`read_manifest`] does.
+fn load_manifest(output_dir: &Path) -> Result<BTreeMap<String, ManifestEntry>> {
+    Ok(read_manifest(output_dir)?.unwrap_or_default())
 }
 
 /// Writes the manifest of a finished run: this run's `entries`, and those of
@@ -1472,7 +1497,8 @@ async fn save_manifest(
     std::fs::create_dir_all(output_dir)
         .with_context(|| format!("Failed to create {}", output_dir.display()))?;
     let path = output_dir.join(MANIFEST_FILE);
-    if holds_a_file(&path) && read_manifest(output_dir).is_none() {
+    // Read first: a link put there during the run is not copied either.
+    if read_manifest(output_dir)?.is_none() && holds_a_file(&path) {
         backup_file(&path, &config.backup_dir, MANIFEST_FILE).await?;
         safe_eprintln!(
             "  WARNING: {} was not a download manifest; it is backed up under {}",
@@ -1721,7 +1747,7 @@ mod tests {
     #[test]
     fn load_manifest_missing_file() {
         let dir = tempfile::tempdir().unwrap();
-        let manifest = load_manifest(dir.path());
+        let manifest = load_manifest(dir.path()).unwrap();
         assert!(manifest.is_empty());
     }
 
@@ -1734,7 +1760,7 @@ mod tests {
             r#"{"12345":{"title":"Page","path":"12345-page/index.json"}}"#,
         )
         .unwrap();
-        let manifest = load_manifest(dir.path());
+        let manifest = load_manifest(dir.path()).unwrap();
         assert_eq!(manifest.len(), 1);
         assert_eq!(manifest["12345"].title, "Page");
     }
@@ -1748,7 +1774,7 @@ mod tests {
                 "3":{"title":"Windows","path":"3-windows\\4-child\\index.md"}}"#,
         )
         .unwrap();
-        let manifest = load_manifest(dir.path());
+        let manifest = load_manifest(dir.path()).unwrap();
         assert_eq!(manifest["1"].path, "1-unix/2-child/index.md");
         assert_eq!(manifest["3"].path, "3-windows/4-child/index.md");
     }
@@ -1780,8 +1806,38 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let manifest_path = dir.path().join("manifest.json");
         std::fs::write(&manifest_path, "not json").unwrap();
-        let manifest = load_manifest(dir.path());
+        let manifest = load_manifest(dir.path()).unwrap();
         assert!(manifest.is_empty());
+    }
+
+    #[test]
+    fn load_manifest_binary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("manifest.json"), [0xff, 0xfe]).unwrap();
+        assert!(load_manifest(dir.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn load_manifest_missing_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(load_manifest(&dir.path().join("out")).unwrap().is_empty());
+    }
+
+    // Root reads a file whatever its mode says.
+    #[cfg(unix)]
+    #[test]
+    fn load_manifest_unreadable_file_is_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("manifest.json");
+        std::fs::write(&path, "{}").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&path).is_ok() {
+            return;
+        }
+        let err = load_manifest(dir.path()).unwrap_err();
+        assert!(format!("{err:#}").contains("Failed to read"), "{err:#}");
     }
 
     // ── write_manifest ─────────────────────────────────────────────
@@ -2845,6 +2901,88 @@ mod tests {
         assert!(temp.path().join("12345-root-page/index.md").exists());
     }
 
+    /// A link at `manifest.json` could name any file the process may read,
+    /// which was copied under `.backups/` as a file that is not a manifest
+    /// (rust-works/jiraiya#518). It is refused before anything is requested,
+    /// with or without a resume.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_download_refuses_a_linked_manifest() {
+        let server = wiremock::MockServer::start().await;
+        mock_leaf_page(&server, "12345").await;
+        let api = build_arc_api(&server);
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret");
+        std::fs::write(&secret, "not a manifest, but private").unwrap();
+
+        for (target, resume) in [
+            (secret.clone(), false),
+            (secret.clone(), true),
+            // A link to nothing is refused too, not replaced.
+            (outside.path().join("missing"), true),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let link = temp.path().join("manifest.json");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let mut params = base_params(temp.path(), server.uri());
+            params.resume = resume;
+
+            let err = run_download(&api, &params).await.unwrap_err();
+
+            assert!(
+                format!("{err:#}").contains("symbolic links are not allowed"),
+                "{err:#}"
+            );
+            assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+            assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    /// The output directory may itself be a link, as the caller names it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_download_resumes_into_a_linked_output_directory() {
+        let server = wiremock::MockServer::start().await;
+        mock_leaf_page(&server, "12345").await;
+        let api = build_arc_api(&server);
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(temp.path().join("real")).unwrap();
+        let link = temp.path().join("link");
+        std::os::unix::fs::symlink(temp.path().join("real"), &link).unwrap();
+        let mut params = base_params(&link, server.uri());
+        run_download(&api, &params).await.unwrap();
+
+        params.resume = true;
+        run_download(&api, &params).await.unwrap();
+
+        let log = std::fs::read_to_string(link.join("download.log")).unwrap();
+        assert!(log.contains("(resume)"), "{log}");
+    }
+
+    /// A pipe at `manifest.json` is refused rather than waited on.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_download_refuses_a_manifest_that_is_not_a_file() {
+        let server = wiremock::MockServer::start().await;
+        let api = build_arc_api(&server);
+        let temp = tempfile::tempdir().unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(temp.path().join("manifest.json"))
+            .status();
+        assert!(made.unwrap().success());
+
+        let err = run_download(&api, &base_params(temp.path(), server.uri()))
+            .await
+            .unwrap_err();
+
+        assert!(
+            format!("{err:#}").contains("it is not a regular file"),
+            "{err:#}"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn run_download_root_page_fetch_error() {
         let server = wiremock::MockServer::start().await;
@@ -2979,7 +3117,7 @@ mod tests {
         assert!(temp.path().join(deep).join("index.md").exists());
         // Only pages have content files and manifest entries.
         assert!(!temp.path().join("100-root-page/200-docs/index.md").exists());
-        let manifest = load_manifest(temp.path());
+        let manifest = load_manifest(temp.path()).unwrap();
         assert_eq!(manifest.keys().collect::<Vec<_>>(), ["100", "400"]);
         assert_eq!(manifest["400"].parent_id.as_deref(), Some("300"));
         // Separated by `/` on every platform.
@@ -3042,7 +3180,7 @@ mod tests {
         assert!(err.contains("200 \"Broken\""), "{err}");
         // The rest of the tree was still downloaded and recorded.
         assert!(temp.path().join("100-root-page/300-fine/index.md").exists());
-        assert_eq!(load_manifest(temp.path()).len(), 2);
+        assert_eq!(load_manifest(temp.path()).unwrap().len(), 2);
         let log = std::fs::read_to_string(temp.path().join("download.log")).unwrap();
         assert!(log.contains("[children-failed]  200"), "{log}");
         assert!(log.contains("1 children not listed"), "{log}");
@@ -3845,7 +3983,7 @@ mod tests {
 
             assert!(downloaded.is_empty());
             // The entry whose file is gone is dropped.
-            let manifest = load_manifest(temp.path());
+            let manifest = load_manifest(temp.path()).unwrap();
             assert_eq!(manifest.keys().collect::<Vec<_>>(), ["999"]);
         }
 
@@ -3856,7 +3994,10 @@ mod tests {
             .pages;
         assert_eq!(downloaded.keys().collect::<Vec<_>>(), ["12345"]);
         assert_eq!(
-            load_manifest(temp.path()).keys().collect::<Vec<_>>(),
+            load_manifest(temp.path())
+                .unwrap()
+                .keys()
+                .collect::<Vec<_>>(),
             ["12345", "999"]
         );
         // The manifest was one of these, so it was not backed up.
@@ -3881,7 +4022,7 @@ mod tests {
             .map(|run| std::fs::read_to_string(run.unwrap().path().join("manifest.json")).unwrap())
             .collect();
         assert_eq!(backups, [theirs]);
-        assert!(load_manifest(temp.path()).contains_key("12345"));
+        assert!(load_manifest(temp.path()).unwrap().contains_key("12345"));
     }
 
     #[tokio::test]
@@ -4151,7 +4292,10 @@ mod tests {
         // The manifest lists the page that finished, and the log says the
         // run was cancelled.
         assert_eq!(
-            load_manifest(temp.path()).keys().collect::<Vec<_>>(),
+            load_manifest(temp.path())
+                .unwrap()
+                .keys()
+                .collect::<Vec<_>>(),
             ["100"]
         );
         let log = std::fs::read_to_string(temp.path().join("download.log")).unwrap();
@@ -4272,7 +4416,10 @@ mod tests {
         let err = result.unwrap_err();
         assert_eq!(err.downcast_ref::<DownloadCancelled>().unwrap().pages, 1);
         assert_eq!(
-            load_manifest(temp.path()).keys().collect::<Vec<_>>(),
+            load_manifest(temp.path())
+                .unwrap()
+                .keys()
+                .collect::<Vec<_>>(),
             ["12345"]
         );
         tokio::time::sleep(SLOW_BODY + std::time::Duration::from_millis(500)).await;
