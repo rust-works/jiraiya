@@ -131,9 +131,9 @@ fn share(nodes: &mut [Option<Vec<AdfMark>>], depth: usize) {
             .flatten()
             .map(|marks| {
                 let mut marks = marks.clone();
-                if let Some(at) = place(&marks, &mark, depth) {
-                    marks[depth..=at].rotate_right(1);
-                }
+                // Each of these was counted as having the mark to move.
+                let at = place(&marks, &mark, depth).unwrap_or(depth);
+                marks[depth..=at].rotate_right(1);
                 marks
             })
             .collect();
