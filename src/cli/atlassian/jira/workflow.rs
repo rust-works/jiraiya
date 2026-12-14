@@ -107,8 +107,9 @@ pub enum WorkflowSubcommands {
     /// workflow. Its IDs of one site (statuses, fields, screens, groups) must
     /// exist on this one. A status with an `id` must be given as the site has
     /// it, since Jira would otherwise change it for every workflow that uses
-    /// it; a status without an `id` is created. A field jiraiya does not know is
-    /// refused, since Jira ignores some without a word. Jira Cloud only.
+    /// it; a status without an `id` is created. A field jiraiya does not know, or
+    /// a value of the wrong shape, is refused, since Jira ignores some without a
+    /// word. Jira Cloud only.
     Create(WorkflowCreateCommand),
     /// Replaces a JIRA Cloud workflow with an edited export of it (mirrors the `jira_workflow_update` MCP tool).
     ///

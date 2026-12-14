@@ -1228,6 +1228,23 @@ impl AtlassianClient {
         self.read_workflow(selector).await
     }
 
+    /// The read of the workflow called `name`, or `None` when Jira has none.
+    /// Unlike a [`WorkflowSelector`], `name` is never taken for an ID, and a
+    /// read that fails is an error, not an absence.
+    pub(crate) async fn jira_workflow_named(&self, name: &str) -> Result<Option<Value>> {
+        let response = self
+            .bulk_get_workflows(&WorkflowReadRequestWire {
+                workflow_ids: Vec::new(),
+                workflow_names: vec![name.trim().to_string()],
+                project_and_issue_types: Vec::new(),
+            })
+            .await?;
+        response["workflows"]
+            .as_array()
+            .context("Jira's answer has no `workflows` list")?;
+        Ok(has_workflow(&response).then_some(response))
+    }
+
     /// Lists the rules the workflow `selector` names may use, via
     /// `GET /rest/api/3/workflows/capabilities`.
     ///

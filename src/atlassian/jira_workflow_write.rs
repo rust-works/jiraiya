@@ -14,7 +14,8 @@
 //! - It ignores, without a word, a field it does not know in a status, a
 //!   transition or a workflow's status, so that a misspelled `validators`
 //!   removes every validator. A field jiraiya does not know is therefore
-//!   refused, not sent.
+//!   refused, not sent, and so is a value of the wrong shape, which would
+//!   otherwise read as nothing. It ignores a status's `deprecated` too.
 //! - A create, and an update, give each status the file names by ID the name,
 //!   category and description the file has, for every workflow that uses it,
 //!   and clear a description that is left out. So an existing status is sent
@@ -55,18 +56,128 @@ const PROJECT_BATCH: usize = 50;
 /// The most entries asked of one page of a workflow's usages.
 const USAGE_PAGE_SIZE: u32 = 200;
 
-/// The fields of the document itself.
-const DOCUMENT_FIELDS: &[&str] = &["statuses", "workflows"];
+/// What a value of a definition must be. `null` says a field is left out.
+///
+/// A value of another shape is refused: read as nothing, it would leave a
+/// transition without the rule or restriction it was meant to have.
+enum Shape {
+    Text,
+    Number,
+    Bool,
+    /// Text by name, as rule parameters and properties are.
+    TextMap,
+    List(&'static Self),
+    /// An object with these fields and no other.
+    Object(&'static [(&'static str, &'static Self)]),
+}
 
-/// The fields of a status definition. `scope` is read, not sent.
-const STATUS_FIELDS: &[&str] = &[
-    "id",
-    "name",
-    "statusCategory",
-    "statusReference",
-    "description",
-    "scope",
-];
+static TEXT: Shape = Shape::Text;
+static NUMBER: Shape = Shape::Number;
+static BOOL: Shape = Shape::Bool;
+static TEXT_MAP: Shape = Shape::TextMap;
+static TEXTS: Shape = Shape::List(&TEXT);
+
+static PROJECT: Shape = Shape::Object(&[("id", &TEXT)]);
+static SCOPE: Shape = Shape::Object(&[("type", &TEXT), ("project", &PROJECT)]);
+static VERSION: Shape = Shape::Object(&[("id", &TEXT), ("versionNumber", &NUMBER)]);
+static LAYOUT: Shape = Shape::Object(&[("x", &NUMBER), ("y", &NUMBER)]);
+
+static STATUS: Shape = Shape::Object(&[
+    ("id", &TEXT),
+    ("name", &TEXT),
+    ("statusCategory", &TEXT),
+    ("statusReference", &TEXT),
+    ("description", &TEXT),
+    // Read, not sent.
+    ("scope", &SCOPE),
+]);
+static STATUSES: Shape = Shape::List(&STATUS);
+
+static APPROVAL: Shape = Shape::Object(&[
+    ("active", &TEXT),
+    ("conditionType", &TEXT),
+    ("conditionValue", &TEXT),
+    ("exclude", &TEXTS),
+    ("fieldId", &TEXT),
+    ("prePopulatedFieldId", &TEXT),
+    ("transitionApproved", &TEXT),
+    ("transitionRejected", &TEXT),
+]);
+static WORKFLOW_STATUS: Shape = Shape::Object(&[
+    ("statusReference", &TEXT),
+    ("layout", &LAYOUT),
+    ("properties", &TEXT_MAP),
+    ("approvalConfiguration", &APPROVAL),
+    ("deprecated", &BOOL),
+]);
+static WORKFLOW_STATUSES: Shape = Shape::List(&WORKFLOW_STATUS);
+
+static RULE: Shape = Shape::Object(&[("id", &TEXT), ("ruleKey", &TEXT), ("parameters", &TEXT_MAP)]);
+static RULES: Shape = Shape::List(&RULE);
+static CONDITION_GROUP: Shape = Shape::Object(&[
+    ("operation", &TEXT),
+    ("conditions", &RULES),
+    ("conditionGroups", &CONDITION_GROUPS),
+]);
+static CONDITION_GROUPS: Shape = Shape::List(&CONDITION_GROUP);
+
+static LINK: Shape = Shape::Object(&[
+    ("fromStatusReference", &TEXT),
+    ("fromPort", &NUMBER),
+    ("toPort", &NUMBER),
+]);
+static LINKS: Shape = Shape::List(&LINK);
+
+static TRANSITION: Shape = Shape::Object(&[
+    ("id", &TEXT),
+    ("name", &TEXT),
+    ("description", &TEXT),
+    ("type", &TEXT),
+    ("toStatusReference", &TEXT),
+    ("links", &LINKS),
+    ("properties", &TEXT_MAP),
+    ("customIssueEventId", &TEXT),
+    ("transitionScreen", &RULE),
+    ("conditions", &CONDITION_GROUP),
+    ("validators", &RULES),
+    ("actions", &RULES),
+    ("triggers", &RULES),
+]);
+static TRANSITIONS: Shape = Shape::List(&TRANSITION);
+
+static MIGRATION: Shape =
+    Shape::Object(&[("oldStatusReference", &TEXT), ("newStatusReference", &TEXT)]);
+static MIGRATIONS: Shape = Shape::List(&MIGRATION);
+static MAPPING: Shape = Shape::Object(&[
+    ("projectId", &TEXT),
+    ("issueTypeId", &TEXT),
+    ("statusMigrations", &MIGRATIONS),
+]);
+static MAPPINGS: Shape = Shape::List(&MAPPING);
+
+/// A workflow: what a read returns, and the three fields an update takes
+/// besides.
+static WORKFLOW: Shape = Shape::Object(&[
+    ("id", &TEXT),
+    ("name", &TEXT),
+    ("description", &TEXT),
+    ("scope", &SCOPE),
+    ("version", &VERSION),
+    ("isEditable", &BOOL),
+    ("created", &TEXT),
+    ("updated", &TEXT),
+    ("taskId", &TEXT),
+    ("startPointLayout", &LAYOUT),
+    ("loopedTransitionContainerLayout", &LAYOUT),
+    ("statuses", &WORKFLOW_STATUSES),
+    ("transitions", &TRANSITIONS),
+    ("changeSummary", &TEXT),
+    ("statusMappings", &MAPPINGS),
+    ("defaultStatusMappings", &MIGRATIONS),
+]);
+static WORKFLOWS: Shape = Shape::List(&WORKFLOW);
+
+static DOCUMENT: Shape = Shape::Object(&[("statuses", &STATUSES), ("workflows", &WORKFLOWS)]);
 
 /// The status definition fields that are sent.
 const STATUS_SENT: &[&str] = &[
@@ -75,27 +186,6 @@ const STATUS_SENT: &[&str] = &[
     "statusCategory",
     "statusReference",
     "description",
-];
-
-/// The fields of a workflow: what a read returns, and the three an update takes
-/// besides.
-const WORKFLOW_FIELDS: &[&str] = &[
-    "id",
-    "name",
-    "description",
-    "scope",
-    "version",
-    "isEditable",
-    "created",
-    "updated",
-    "taskId",
-    "startPointLayout",
-    "loopedTransitionContainerLayout",
-    "statuses",
-    "transitions",
-    "changeSummary",
-    "statusMappings",
-    "defaultStatusMappings",
 ];
 
 /// The workflow fields a create sends as they are.
@@ -110,32 +200,6 @@ const CREATE_SENT: &[&str] = &[
 /// The workflow fields only an update takes.
 const UPDATE_ONLY: &[&str] = &["changeSummary", "statusMappings", "defaultStatusMappings"];
 
-/// The fields of a status within a workflow.
-const WORKFLOW_STATUS_FIELDS: &[&str] = &[
-    "statusReference",
-    "layout",
-    "properties",
-    "approvalConfiguration",
-    "deprecated",
-];
-
-/// The fields of a transition.
-const TRANSITION_FIELDS: &[&str] = &[
-    "id",
-    "name",
-    "description",
-    "type",
-    "toStatusReference",
-    "links",
-    "properties",
-    "customIssueEventId",
-    "transitionScreen",
-    "conditions",
-    "validators",
-    "actions",
-    "triggers",
-];
-
 /// A workflow as a file gives it: the document an export writes, with one
 /// workflow.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -146,26 +210,81 @@ pub struct WorkflowDefinition {
     statuses: Vec<Map<String, Value>>,
 }
 
-/// Fails for a field of `object` that is not among `known`.
-fn only_known(object: &Map<String, Value>, known: &[&str], at: &str) -> Result<()> {
-    let unknown: Vec<&str> = object
-        .keys()
-        .map(String::as_str)
-        .filter(|key| !known.contains(key))
-        .collect();
-    if unknown.is_empty() {
+/// Fails unless `value`, which `at` names, has the shape `shape`.
+fn check_shape(value: &Value, shape: &Shape, at: &str) -> Result<()> {
+    if value.is_null() {
         return Ok(());
     }
-    bail!(
-        "{at} has {} jiraiya does not know: {}. Jira ignores some unknown fields without a word, \
-         which would drop what they were meant to say, so nothing was sent",
-        if unknown.len() == 1 {
-            "a field"
-        } else {
-            "fields"
-        },
-        unknown.join(", ")
-    )
+    let shown = if at.is_empty() {
+        "The definition".to_string()
+    } else {
+        format!("`{at}`")
+    };
+    let wrong = |expected: &str| {
+        anyhow!(
+            "{shown} is not {expected}. Jira would read it as something else or not at all, so \
+             nothing was sent"
+        )
+    };
+    match shape {
+        Shape::Text if value.is_string() => {}
+        Shape::Text => return Err(wrong("text")),
+        Shape::Number if value.is_number() => {}
+        Shape::Number => return Err(wrong("a number")),
+        Shape::Bool if value.is_boolean() => {}
+        Shape::Bool => return Err(wrong("true or false")),
+        Shape::TextMap => {
+            let map = value.as_object().ok_or_else(|| wrong("an object"))?;
+            for (name, value) in map {
+                check_shape(value, &TEXT, &format!("{at}.{name}"))?;
+            }
+        }
+        Shape::List(item) => {
+            let items = value.as_array().ok_or_else(|| wrong("a list"))?;
+            for (index, value) in items.iter().enumerate() {
+                let label = value["name"]
+                    .as_str()
+                    .map_or_else(|| index.to_string(), |name| format!("{name:?}"));
+                let at = format!("{at}[{label}]");
+                if value.is_null() {
+                    bail!("`{at}` is null, which a list does not take");
+                }
+                check_shape(value, item, &at)?;
+            }
+        }
+        Shape::Object(fields) => {
+            let object = value.as_object().ok_or_else(|| wrong("an object"))?;
+            let unknown: Vec<&str> = object
+                .keys()
+                .map(String::as_str)
+                .filter(|key| fields.iter().all(|(field, _)| field != key))
+                .collect();
+            if !unknown.is_empty() {
+                bail!(
+                    "{shown} has {} jiraiya does not know: {}. Jira ignores some unknown fields \
+                     without a word, which would drop what they were meant to say, so nothing was \
+                     sent",
+                    if unknown.len() == 1 {
+                        "a field"
+                    } else {
+                        "fields"
+                    },
+                    unknown.join(", ")
+                );
+            }
+            for (field, shape) in *fields {
+                if let Some(value) = object.get(*field) {
+                    let at = if at.is_empty() {
+                        (*field).to_string()
+                    } else {
+                        format!("{at}.{field}")
+                    };
+                    check_shape(value, shape, &at)?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The objects of the array `key` of `object`, which `at` names.
@@ -202,7 +321,8 @@ fn pick(object: &Map<String, Value>, keys: &[&str]) -> Map<String, Value> {
 }
 
 /// Whether a condition group holds no rule and no operation, which Jira would
-/// refuse for the missing operation although it says nothing.
+/// refuse for the missing operation although it says nothing. The group's shape
+/// has been checked, so that nothing else is taken for one.
 fn says_nothing(group: &Value) -> bool {
     group.is_null()
         || (group["operation"].is_null()
@@ -218,8 +338,8 @@ impl WorkflowDefinition {
     /// # Errors
     ///
     /// For text that is not such a document, holds other than one workflow,
-    /// has a field jiraiya does not know where Jira would ignore it, or gives
-    /// two transitions one ID or none.
+    /// has a field jiraiya does not know or a value of the wrong shape, or
+    /// gives two transitions one ID or none.
     pub fn parse(json: &str) -> Result<Self> {
         let document: Value = serde_json::from_str(json.trim_start_matches('\u{feff}'))
             .context("The workflow definition is not JSON")?;
@@ -227,10 +347,11 @@ impl WorkflowDefinition {
     }
 
     fn from_value(document: &Value) -> Result<Self> {
-        let document = document
+        let object = document
             .as_object()
             .context("The workflow definition is not a JSON object")?;
-        only_known(document, DOCUMENT_FIELDS, "The definition")?;
+        check_shape(document, &DOCUMENT, "")?;
+        let document = object;
         let workflows = objects(document, "workflows", "the definition")?;
         let [workflow] = workflows.as_slice() else {
             bail!(
@@ -239,37 +360,26 @@ impl WorkflowDefinition {
                 workflows.len()
             );
         };
-        only_known(workflow, WORKFLOW_FIELDS, "The workflow")?;
+        if let Some(kind) = workflow
+            .get("scope")
+            .and_then(|scope| scope["type"].as_str())
+        {
+            // Any other value would be sent as a global workflow.
+            if !matches!(kind, "GLOBAL" | "PROJECT") {
+                bail!("The workflow's `scope.type` is {kind:?}, not \"GLOBAL\" or \"PROJECT\"");
+            }
+        }
 
         let statuses = objects(document, "statuses", "the definition")?;
         for status in &statuses {
-            only_known(status, STATUS_FIELDS, "A status of the definition")?;
-            // Jira reads a number as text, so an `id` given as one would
-            // escape the comparison with the site's status.
-            if let Some((field, _)) = status.iter().find(|(field, value)| {
-                STATUS_SENT.contains(&field.as_str()) && !(value.is_string() || value.is_null())
-            }) {
-                bail!("`{field}` of a status of the definition must be text");
-            }
             if text(status, "name").is_empty() || text(status, "statusReference").is_empty() {
                 bail!("Every status of the definition needs a `name` and a `statusReference`");
             }
         }
-        for status in objects(workflow, "statuses", "the workflow")? {
-            only_known(
-                status,
-                WORKFLOW_STATUS_FIELDS,
-                "A status of the workflow (`workflows[].statuses[]`)",
-            )?;
-        }
+        objects(workflow, "statuses", "the workflow")?;
         let mut ids = HashSet::new();
         for transition in objects(workflow, "transitions", "the workflow")? {
             let name = text(transition, "name");
-            only_known(
-                transition,
-                TRANSITION_FIELDS,
-                &format!("Transition {name:?}"),
-            )?;
             let id = text(transition, "id");
             if id.is_empty() {
                 bail!("Transition {name:?} has no `id`; give it one no other transition has");
@@ -682,7 +792,6 @@ impl WorkflowTask {
 /// One page of a workflow's projects or schemes.
 #[derive(Deserialize)]
 struct UsagePage {
-    #[serde(default)]
     values: Vec<UsageId>,
     #[serde(default, rename = "nextPageToken")]
     next_page_token: Option<String>,
@@ -886,10 +995,12 @@ impl AtlassianClient {
             .filter(|id| !id.is_empty())
             .context("Jira returned a workflow without an ID")?;
         let source_name = workflow["name"].as_str().unwrap_or_default().to_string();
-        // Looked up so that a dry run reports a name that is taken.
-        if let Ok(taken) = self
-            .export_jira_workflow(&WorkflowSelector::NameOrId(name.to_string()))
+        // Looked up so that a dry run reports a name that is taken. A lookup
+        // that fails does not say the name is free.
+        if let Some(taken) = self
+            .jira_workflow_named(name)
             .await
+            .context("Could not check that the new name is free, so nothing was copied")?
         {
             bail!(
                 "A workflow named \"{}\" already exists, so nothing was copied",
@@ -958,7 +1069,8 @@ impl AtlassianClient {
             bail!("The new workflow's name is blank, so nothing was created");
         }
         let body = definition.create_body(&name)?;
-        let (problems, new_statuses) = self.check_statuses(definition).await?;
+        let (mut problems, new_statuses) = self.check_statuses(definition).await?;
+        problems.extend(deprecation_problems(None, definition));
         Ok(WorkflowCreatePlan {
             name,
             body,
@@ -1062,6 +1174,7 @@ impl AtlassianClient {
                 })
                 .unwrap_or_default(),
         };
+        problems.extend(deprecation_problems(Some(&current), definition));
         let changes = changes(&current, definition);
         let projects = self.workflow_projects(&id).await?;
 
@@ -1757,8 +1870,52 @@ fn transition_changes(
     lines
 }
 
-/// What the update to `new` changes in `old`, one line each. Every field an
-/// update sends is compared, so no lines means nothing to send.
+/// Where `new` marks a status `deprecated` otherwise than `old` does, or at all
+/// for a create. Jira takes the field in neither write and says nothing, so the
+/// mark would be lost.
+fn deprecation_problems(old: Option<&WorkflowDefinition>, new: &WorkflowDefinition) -> Vec<String> {
+    let names = StatusNames::of(new);
+    let marks = |definition: &WorkflowDefinition| {
+        let names = StatusNames::of(definition);
+        list(&definition.workflow, "statuses")
+            .into_iter()
+            .map(|status| {
+                (
+                    names.key(text(status, "statusReference")),
+                    status.get("deprecated") == Some(&Value::Bool(true)),
+                )
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    let before = old.map(marks).unwrap_or_default();
+    marks(new)
+        .into_iter()
+        .filter(|(key, marked)| before.get(key).map_or(*marked, |before| before != marked))
+        .map(|(key, marked)| {
+            terminal::line(&format!(
+                "Status \"{}\" has `deprecated` {marked}, which Jira ignores in a create and an \
+                 update: {}",
+                names.name_of_key(&key),
+                if old.is_some() {
+                    "leave it as the export has it"
+                } else {
+                    "set it to false, or remove it"
+                }
+            ))
+        })
+        .collect()
+}
+
+/// The `keys` also in `other`, in their own order.
+fn common<'a>(keys: &'a [String], other: &'a [String]) -> impl Iterator<Item = &'a String> {
+    keys.iter().filter(|key| other.contains(key))
+}
+
+/// What the update to `new` changes in `old`, one line each, so that no lines
+/// means nothing to send. Left out are what Jira does not keep or does not
+/// decide anything by: rule IDs, where the initial transition is listed, the
+/// order of conditions, triggers and links, and `changeSummary`, a note on a
+/// change.
 fn changes(old: &WorkflowDefinition, new: &WorkflowDefinition) -> Vec<String> {
     let (old_names, new_names) = (StatusNames::of(old), StatusNames::of(new));
     let (before, after) = (&old.workflow, &new.workflow);
@@ -1810,6 +1967,38 @@ fn changes(old: &WorkflowDefinition, new: &WorkflowDefinition) -> Vec<String> {
                 "Creates the status \"{}\" on the site",
                 text(status, "name")
             ));
+        }
+    }
+
+    // Jira keeps the order of the statuses and of the transitions, but for the
+    // initial one, which it lists where it likes.
+    let status_order = |workflow: &Map<String, Value>, names: &StatusNames<'_>| {
+        list(workflow, "statuses")
+            .into_iter()
+            .map(|status| names.key(text(status, "statusReference")))
+            .collect::<Vec<_>>()
+    };
+    let transition_order = |workflow: &Map<String, Value>| {
+        list(workflow, "transitions")
+            .into_iter()
+            .filter(|transition| text(transition, "type") != "INITIAL")
+            .map(|transition| text(transition, "id").to_string())
+            .collect::<Vec<_>>()
+    };
+    for (what, old, new) in [
+        (
+            "statuses",
+            status_order(before, &old_names),
+            status_order(after, &new_names),
+        ),
+        (
+            "transitions",
+            transition_order(before),
+            transition_order(after),
+        ),
+    ] {
+        if !common(&old, &new).eq(common(&new, &old)) {
+            lines.push(format!("Reorders the {what}"));
         }
     }
 
