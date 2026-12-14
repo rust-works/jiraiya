@@ -3191,7 +3191,7 @@ These commands, and their MCP tools, work with a personal access token:
 | Area                    | Commands                                                                                                                                                                                       |
 |-------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | Issues                  | `search` (and `--count`), `edit-meta`, `changelog`, `delete`, `label add/remove`, `link create` (without a comment), `link list/remove/types`, `link remote create/list/delete`                 |
-| Transitions             | `transition list`, and `transition execute` without a comment or a rich-text field (user fields take user names)                                                                               |
+| Transitions             | `transition list`, and `transition execute` without a comment or a rich-text field (user-valued custom fields take user names; the system assignee and reporter cannot be set)                 |
 | Comments and worklogs   | `comment delete`, `worklog add` and `worklog edit` without a comment (the reply shows none), `worklog delete`                                                                                  |
 | Notifications           | `notify` (`--user` takes user names)                                                                                                                                                           |
 | Votes                   | `vote list/add/remove` (voters are named by user name there)                                                                                                                                   |
@@ -3248,10 +3248,15 @@ the share, view included.
 user-valued custom field `{"name": …}`, and `notify --user` (MCP `jira_notify`
 `users`) names each user the same way. Give the user name as text, or as a
 mapping such as `{name: jdoe}`, which may be a record `user search` printed; a
-multi-user field takes several, comma-separated or as a list (quote a name that
-holds a comma: `'Reviewers=["Doe, John"]'`). A user name has no shape to check
+multi-user field takes several, comma-separated or as a list. A name that holds a
+comma goes in a list, quoted (`'Reviewers=["Doe, John"]'`), and is quoted in a
+mapping too (`{name: "Doe, John"}`). Text that starts like a list or a mapping
+and does not read as one is refused, and so is a mapping with a key that has no
+value, which an unquoted comma leaves. A user name has no shape to check
 and a display name is not looked up, so Jira decides whether there is such a
-user. `changelog` gives each author's user name as `author_name`. `priority list --project` reads
+user. Only user-valued custom fields are set this way: the system assignee and
+reporter cannot be set on a transition under a personal access token.
+`changelog` gives each author's user name as `author_name`. `priority list --project` reads
 `/rest/api/2/priority/page`, which only Data Center 9 and later serve; older
 versions answer with an error that says so.
 

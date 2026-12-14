@@ -124,7 +124,8 @@ pub struct ExecuteCommand {
     /// cut off its list of teams for it, which can miss one created minutes
     /// ago). Array fields accept
     /// comma-separated values (`Labels=a,b,c`) or a list (`Labels=[a, b]`);
-    /// components and versions are named or given by ID.
+    /// components and versions are named or given by ID. A user name holding a
+    /// comma goes in a list, quoted (`Reviewers=["Doe, John"]`).
     /// Names resolve against the transition's screen fields.
     #[arg(long = "set-field", value_name = "NAME=VALUE")]
     pub set_fields: Vec<String>,

@@ -1029,8 +1029,9 @@ With a personal access token (Jira Server or Data Center), which names users by
 user name, documents cannot be written yet. `jira transition execute
 --set-field` (MCP: `jira_transition` `custom_fields`) sets these fields there by
 user name, sent as `{"name": ...}`: give the name, or a mapping with `name`, and
-for a multi-user picker a list, or names separated by commas. A user name has no
-shape to check, so Jira decides whether there is such a user.
+for a multi-user picker a list, or names separated by commas. A name that holds
+a comma goes in a list, quoted. A user name has no shape to check, so Jira
+decides whether there is such a user.
 
 ### Setting Version Pickers
 

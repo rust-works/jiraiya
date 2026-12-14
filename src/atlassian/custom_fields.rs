@@ -1287,7 +1287,29 @@ fn user_value(
     if clears(value) {
         return Ok(serde_json::Value::Null);
     }
+    if users == JiraUserId::UserName {
+        check_user_collection(value, &field.name)?;
+    }
     user_reference(value, &field.name, users)
+}
+
+/// Refuses a user field's text that starts like a list or a mapping and does
+/// not read as one, such as `[jdoe, "asmith]`: split at its commas or sent as
+/// a name, it would name users nobody wrote. Only for user names, which have
+/// no shape of their own to refuse such a part by.
+fn check_user_collection(value: &serde_norway::Value, field: &str) -> Result<()> {
+    let serde_norway::Value::String(text) = value else {
+        return Ok(());
+    };
+    let text = text.trim();
+    if text.starts_with(['[', '{']) && flow_collection(text).is_none() {
+        bail!(
+            "user field '{field}': {text:?} starts like a list or a mapping but does not read \
+             as one; check its brackets and quotes (a user name that starts with a bracket is \
+             given as `{{name: \"...\"}}`)"
+        );
+    }
+    Ok(())
 }
 
 /// How one user value of user field `field` is sent.
@@ -1312,6 +1334,18 @@ fn user_list_value(
     field: &EditMetaField,
     users: JiraUserId,
 ) -> Result<serde_json::Value> {
+    if users == JiraUserId::UserName {
+        check_user_collection(value, &field.name)?;
+        // The parts of comma-separated text, but not the elements of a list,
+        // where a quoted name may start with a bracket.
+        if let serde_norway::Value::String(text) = value {
+            if flow_collection(text).is_none() {
+                for part in user_list_elements(value) {
+                    check_user_collection(&part, &field.name)?;
+                }
+            }
+        }
+    }
     user_list_elements(value)
         .iter()
         .map(|user| user_reference(user, &field.name, users))
@@ -1407,7 +1441,8 @@ pub(crate) fn account_id_of(value: &serde_norway::Value, field: &str) -> Result<
 /// # Errors
 ///
 /// When the value names no user name, or a mapping names two different ones,
-/// such as a display name in `name` beside an account ID.
+/// such as a display name in `name` beside an account ID, or has a key with no
+/// value, as `{name: Doe, John}` does.
 fn user_name_of(value: &serde_norway::Value, field: &str) -> Result<String> {
     use serde_norway::Value as Y;
     let not_a_user =
@@ -1433,6 +1468,26 @@ fn user_name_of(value: &serde_norway::Value, field: &str) -> Result<String> {
         },
         Y::Number(_) => text(value)?,
         Y::Mapping(user) => {
+            // `{name: Doe, John}` reads as the name `Doe` and a key `John`
+            // with no value. A record that jiraiya prints has no such key but
+            // `email_address` (`watcher list`).
+            let stray = user.iter().find(|(key, value)| {
+                value.is_null()
+                    && !matches!(
+                        key.as_str(),
+                        Some("name" | "account_id" | "accountId" | "email_address")
+                    )
+            });
+            if let Some((key, _)) = stray {
+                let key = key
+                    .as_str()
+                    .map_or_else(|| text(key), |key| Ok(Some(key.to_string())))?
+                    .unwrap_or_default();
+                bail!(
+                    "user field '{field}': the mapping has a key {key:?} with no value. Quote a \
+                     user name that holds a comma, as in `{{name: \"Doe, John\"}}`"
+                );
+            }
             let mut named: Option<String> = None;
             for key in ["name", "account_id", "accountId"] {
                 let Some(given) = user.get(key).map(text).transpose()?.flatten() else {
@@ -4729,6 +4784,104 @@ content:
             user_name_payload("Approvers", text_value("jdoe")).unwrap(),
             serde_json::json!([{"name": "jdoe"}])
         );
+    }
+
+    #[test]
+    fn a_server_dc_name_with_an_unquoted_comma_in_a_mapping_is_refused() {
+        // Each reads as `name: Doe` and a key with no value, so only `Doe`
+        // would be sent.
+        for (field, text) in [
+            ("Reviewer", "{name: Doe, John}"),
+            ("Reviewer", "{account_id: Doe, John}"),
+            ("Reviewer", "{name: Doe, John Smith}"),
+            ("Reviewer", "{name: Doe, 5}"),
+            ("Approvers", "[{name: Doe, John}]"),
+            ("Approvers", "[jdoe, {name: Doe, John}]"),
+            ("Approvers", "{name: Doe, John}"),
+        ] {
+            for value in [text_value(text), yaml_value(text)] {
+                let err = user_name_payload(field, value).unwrap_err();
+                let err = format!("{err:#}");
+                assert!(err.contains("with no value"), "{field}={text}: {err}");
+                assert!(err.contains("Quote a user name"), "{field}={text}: {err}");
+            }
+        }
+        // Quoted, the comma is part of the name.
+        assert_eq!(
+            user_name_payload("Reviewer", text_value(r#"{name: "Doe, John"}"#)).unwrap(),
+            serde_json::json!({"name": "Doe, John"})
+        );
+    }
+
+    #[test]
+    fn a_server_dc_user_record_passes_with_the_keys_it_prints() {
+        // As `user search` and `user get` print one, and as `watcher list`
+        // does, whose missing email address is `null`.
+        for record in [
+            "{name: jdoe, key: JIRAUSER1, display_name: John Doe, email_address: j@example.com, \
+             active: true}",
+            "{name: jdoe, key: JIRAUSER1, active: false}",
+            "{display_name: John Doe, email_address: null, name: jdoe, key: JIRAUSER1}",
+        ] {
+            assert_eq!(
+                user_name_payload("Reviewer", yaml_value(record)).unwrap(),
+                serde_json::json!({"name": "jdoe"}),
+                "{record}"
+            );
+        }
+    }
+
+    #[test]
+    fn server_dc_user_text_that_does_not_read_as_a_collection_is_refused() {
+        for (field, text) in [
+            ("Approvers", r#"[jdoe, "asmith]"#),
+            ("Approvers", "[jdoe, asmith"),
+            ("Approvers", " {name: jdoe"),
+            ("Approvers", "{name: jdoe}, {name: asmith}"),
+            ("Approvers", "jdoe, [asmith"),
+            ("Approvers", "jdoe, {name: asmith"),
+            ("Reviewer", r#"[jdoe, "asmith]"#),
+            ("Reviewer", "{name: Doe: John}"),
+            ("Reviewer", "[ext] jdoe"),
+        ] {
+            let err = user_name_payload(field, text_value(text)).unwrap_err();
+            let err = format!("{err:#}");
+            assert!(
+                err.contains("starts like a list or a mapping"),
+                "{field}={text}: {err}"
+            );
+            assert!(err.contains(field), "{field}={text}: {err}");
+        }
+        // A name that starts with a bracket is quoted in a list or a mapping,
+        // and one that holds a bracket further in is as written.
+        for (field, text, expected) in [
+            (
+                "Approvers",
+                r#"["[ext] jdoe"]"#,
+                serde_json::json!([{"name": "[ext] jdoe"}]),
+            ),
+            (
+                "Reviewer",
+                r#"{name: "[ext] jdoe"}"#,
+                serde_json::json!({"name": "[ext] jdoe"}),
+            ),
+            (
+                "Reviewer",
+                "jdoe [ext]",
+                serde_json::json!({"name": "jdoe [ext]"}),
+            ),
+            (
+                "Approvers",
+                "{name: jdoe}",
+                serde_json::json!([{"name": "jdoe"}]),
+            ),
+        ] {
+            assert_eq!(
+                user_name_payload(field, text_value(text)).unwrap(),
+                expected,
+                "{field}={text}"
+            );
+        }
     }
 
     #[test]
