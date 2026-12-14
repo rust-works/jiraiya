@@ -819,6 +819,13 @@ pub struct ConfluenceDownloadParams {
     /// replacing it, `"skip"` leaves it, `"overwrite"` replaces it.
     #[serde(default)]
     pub on_conflict: Option<String>,
+    /// Skip each page whose files an earlier download into `output_dir` left
+    /// where this one would put them, as its `manifest.json` records, and
+    /// restore those that were deleted. A skipped page is not read again, so
+    /// changes made to it on the site since are not fetched. Needs
+    /// `output_dir`. Defaults to `false`.
+    #[serde(default)]
+    pub resume: bool,
 }
 
 /// Parameters for the `confluence_children` tool.
@@ -4708,6 +4715,10 @@ impl JiraiyaServer {
                        them. \
                        Set `include_attachments: true` to also fetch each page's attachment \
                        binaries into an `attachments/` subdirectory beside its content file. \
+                       Set `resume: true`, with the `output_dir` of an earlier download, to \
+                       skip the pages already there (changes made to them since are not \
+                       fetched) and restore deleted ones; a `manifest.json` that is a symbolic \
+                       link, or is not a regular file, is refused. \
                        Pages inside folders are included. Fails if any page could not be \
                        downloaded or any children could not be listed. \
                        Returns a YAML summary of the downloaded pages. To read a single \
@@ -7658,6 +7669,12 @@ async fn run_confluence_download(
         params.blog,
         params.space.as_deref(),
     )?;
+    if params.resume && params.output_dir.is_none() {
+        anyhow::bail!(
+            "`resume` needs `output_dir`, the directory of an earlier download: without one \
+             the download goes to a new temporary directory, which holds nothing to resume"
+        );
+    }
 
     let format = parse_format(params.format.as_deref())?;
     let on_conflict = parse_on_conflict(params.on_conflict.as_deref())?;
@@ -7675,7 +7692,7 @@ async fn run_confluence_download(
         concurrency: params.concurrency.unwrap_or(8),
         max_depth: params.max_depth.unwrap_or(0),
         title_filter: params.title_filter,
-        resume: false,
+        resume: params.resume,
         include_attachments: params.include_attachments.unwrap_or(false),
         on_conflict,
         instance_url,
@@ -9392,6 +9409,7 @@ mod tests {
             format: None,
             include_attachments: None,
             on_conflict: None,
+            resume: false,
         };
         let err = run_confluence_download(params, &TaskCall::default())
             .await
@@ -9450,6 +9468,7 @@ mod tests {
             format: None,
             include_attachments: None,
             on_conflict: None,
+            resume: false,
         };
 
         let summary = run_confluence_download(params, &TaskCall::default())
@@ -12822,6 +12841,7 @@ mod tests {
                 format: None,
                 include_attachments: None,
                 on_conflict: None,
+                resume: false,
             }))
             .await;
         let err = result.unwrap_err();
@@ -12878,6 +12898,7 @@ mod tests {
                 format: None,
                 include_attachments: None,
                 on_conflict: None,
+                resume: false,
             }))
             .await
             .unwrap();
@@ -12904,6 +12925,7 @@ mod tests {
                 format: None,
                 include_attachments: None,
                 on_conflict: None,
+                resume: false,
             }))
             .await
             .unwrap();
@@ -12936,10 +12958,114 @@ mod tests {
                 format: None,
                 include_attachments: None,
                 on_conflict: None,
+                resume: false,
             }))
             .await
             .unwrap_err();
         assert!(err.message.contains("a space cannot be given"), "{err:?}");
+        assert!(srv.received_requests().await.unwrap().is_empty());
+    }
+
+    /// A download of page 12345 into `output_dir`.
+    fn download_page_params(
+        output_dir: Option<&std::path::Path>,
+        resume: bool,
+    ) -> ConfluenceDownloadParams {
+        ConfluenceDownloadParams {
+            id: Some("12345".to_string()),
+            blog: false,
+            space: None,
+            output_dir: output_dir.map(|dir| dir.to_string_lossy().into_owned()),
+            title_filter: None,
+            concurrency: Some(1),
+            max_depth: Some(1),
+            format: None,
+            include_attachments: None,
+            on_conflict: None,
+            resume,
+        }
+    }
+
+    /// rust-works/jiraiya#518: `resume` leaves a page that is in place as it
+    /// is, and restores one whose file was deleted.
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_download_resumes_an_earlier_download() {
+        let _lock = env_lock();
+        let srv = wiremock::MockServer::start().await;
+        mock_page(&srv, "12345").await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/wiki/api/v2/pages/12345/direct-children",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": []})),
+            )
+            .mount(&srv)
+            .await;
+        let _env = EnvGuard::set(&srv.uri());
+        let tmp = tempfile::tempdir().unwrap();
+        let download = |resume| {
+            let params = download_page_params(Some(tmp.path()), resume);
+            async move {
+                make_server()
+                    .confluence_download(Parameters(params))
+                    .await
+                    .unwrap()
+            }
+        };
+        download(false).await;
+        let file = tmp.path().join("12345-mock-page/index.md");
+        std::fs::write(&file, "kept").unwrap();
+
+        let result = download(true).await;
+
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "kept");
+        let yaml = result.content[0].as_text().unwrap().text.clone();
+        assert!(yaml.contains("page_count: 1"), "{yaml}");
+
+        std::fs::remove_file(&file).unwrap();
+        download(true).await;
+        assert!(std::fs::read_to_string(&file).unwrap().contains("Mocked"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_download_resume_without_output_dir_is_refused() {
+        let _lock = env_lock();
+        let srv = wiremock::MockServer::start().await;
+        let _env = EnvGuard::set(&srv.uri());
+
+        let err = make_server()
+            .confluence_download(Parameters(download_page_params(None, true)))
+            .await
+            .unwrap_err();
+
+        assert!(err.message.contains("`output_dir`"), "{err:?}");
+        assert!(srv.received_requests().await.unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_download_refuses_a_linked_manifest() {
+        let _lock = env_lock();
+        let srv = wiremock::MockServer::start().await;
+        let _env = EnvGuard::set(&srv.uri());
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret");
+        std::fs::write(&secret, "private").unwrap();
+        std::os::unix::fs::symlink(&secret, tmp.path().join("manifest.json")).unwrap();
+
+        let err = make_server()
+            .confluence_download(Parameters(download_page_params(Some(tmp.path()), true)))
+            .await
+            .unwrap_err();
+
+        assert!(
+            err.message.contains("symbolic links are not allowed"),
+            "{err:?}"
+        );
+        assert!(!tmp.path().join(".backups").exists());
         assert!(srv.received_requests().await.unwrap().is_empty());
     }
 
@@ -18332,6 +18458,7 @@ mod tests {
                 format: None,
                 include_attachments: None,
                 on_conflict: None,
+                resume: false,
             }))
             .await
             .unwrap();
@@ -18391,6 +18518,7 @@ mod tests {
                 format: None,
                 include_attachments: None,
                 on_conflict: None,
+                resume: false,
             }))
         };
 
@@ -18441,6 +18569,7 @@ mod tests {
                 format: None,
                 include_attachments: None,
                 on_conflict: None,
+                resume: false,
             }))
             .await
             .unwrap_err();

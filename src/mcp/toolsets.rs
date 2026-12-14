@@ -860,12 +860,15 @@ impl ToolAccess {
 
     /// Why a read of the resource `uri` is refused: `None` unless it is a
     /// `jira://` or `confluence://` resource and the selection hides the tool
-    /// it stands in for, `jira_read` or `confluence_read`. Without that, a
-    /// server that hides every Jira tool could still read an issue.
+    /// it stands in for: `jira_read`, `confluence_read`, or
+    /// `confluence_blog_read` for a blog post. Without that, a server that
+    /// hides every Jira tool could still read an issue.
     #[must_use]
     pub fn resource_refusal(&self, uri: &str) -> Option<String> {
         let tool = if uri.starts_with("jira://") {
             "jira_read"
+        } else if uri.starts_with("confluence://blogpost/") {
+            "confluence_blog_read"
         } else if uri.starts_with("confluence://") {
             "confluence_read"
         } else {
@@ -1382,11 +1385,43 @@ mod tests {
             "{refusal}"
         );
         assert_eq!(access.resource_refusal("confluence://page/123456"), None);
+        assert_eq!(access.resource_refusal("confluence://blogpost/777"), None);
         assert_eq!(access.resource_refusal("jiraiya://specs/jfm"), None);
         assert_eq!(
             ToolAccess::default().resource_refusal("jira://issue/PROJ-1"),
             None
         );
+    }
+
+    /// A blog post resource follows `confluence_blog_read`, not the page tool.
+    #[test]
+    fn a_blog_post_resource_follows_the_blog_read_tool() {
+        let mut tools = tools();
+        tools.push(("confluence_blog_read".to_string(), true));
+        let access = |toolset: &str| {
+            let selection = ToolSelection {
+                toolsets: Some(strings(&[toolset])),
+                ..ToolSelection::default()
+            };
+            ToolAccess {
+                hidden: selection.hidden_tools(&tools).unwrap(),
+                selection,
+                total: tools.len(),
+            }
+        };
+
+        let pages = access("confluence-pages");
+        assert_eq!(pages.resource_refusal("confluence://page/1"), None);
+        let refusal = pages.resource_refusal("confluence://blogpost/1").unwrap();
+        assert!(
+            refusal.contains("as confluence_blog_read is not"),
+            "{refusal}"
+        );
+
+        let blogs = access("confluence-blogs");
+        assert_eq!(blogs.resource_refusal("confluence://blogpost/1"), None);
+        let refusal = blogs.resource_refusal("confluence://page/1").unwrap();
+        assert!(refusal.contains("as confluence_read is not"), "{refusal}");
     }
 
     #[test]

@@ -323,7 +323,8 @@ same `mcpServers` block.
 The server exposes `jira_*` and `confluence_*` tools, `atlassian_search`,
 `atlassian_activity`, `atlassian_auth_status`, `atlassian_convert` and
 `log_search`, plus the resources
-`jira://issue/{key}`, `confluence://page/{id}` and `jiraiya://specs/jfm`.
+`jira://issue/{key}`, `confluence://page/{id}`, `confluence://blogpost/{id}` and
+`jiraiya://specs/jfm`.
 Destructive tools require `confirm: true`. See [docs/mcp.md](docs/mcp.md) for
 the tool catalogue, resources, settings and troubleshooting.
 

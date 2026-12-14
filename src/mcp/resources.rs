@@ -54,6 +54,14 @@ pub enum ResourceUri {
         /// Output format: JFM or ADF JSON.
         format: ResourceFormat,
     },
+    /// `confluence://blogpost/{id}` / `confluence://blogpost/{id}.adf` —
+    /// Confluence blog post.
+    ConfluenceBlogPost {
+        /// Confluence blog post id (decimal string).
+        id: String,
+        /// Output format: JFM or ADF JSON.
+        format: ResourceFormat,
+    },
     /// `jiraiya://specs/{name}` — embedded reference spec (e.g. `jfm`).
     Specs {
         /// Spec identifier — see [`crate::resources::get`] for the registered set.
@@ -120,6 +128,18 @@ impl ResourceUri {
             });
         }
 
+        if let Some(rest) = uri.strip_prefix("confluence://blogpost/") {
+            let (id, format) = split_suffix(rest);
+            if id.is_empty() {
+                return Err(UriParseError::EmptyIdentifier(uri.to_string()));
+            }
+            check_segment(uri, "blog post ID", id)?;
+            return Ok(Self::ConfluenceBlogPost {
+                id: id.to_string(),
+                format,
+            });
+        }
+
         if let Some(rest) = uri.strip_prefix("jiraiya://specs/") {
             if rest.is_empty() {
                 return Err(UriParseError::EmptyIdentifier(uri.to_string()));
@@ -141,7 +161,8 @@ impl ResourceUri {
         if uri.starts_with("confluence://") {
             return Err(UriParseError::Malformed(
                 uri.to_string(),
-                "expected `confluence://page/<id>` or `confluence://page/<id>.adf`",
+                "expected `confluence://page/<id>` or `confluence://blogpost/<id>`, \
+                 with `.adf` added for ADF",
             ));
         }
         if uri.starts_with("jiraiya://") {
@@ -155,7 +176,7 @@ impl ResourceUri {
     }
 }
 
-/// A failed fetch of the issue or page a URI names.
+/// A failed fetch of the issue, page or blog post a URI names.
 ///
 /// `missing` is whether the fetch's own request was answered with a 404 that
 /// names the item ([`is_missing_item`]). A 404 from a later request the fetch
@@ -246,6 +267,16 @@ pub fn resource_templates() -> Vec<ResourceTemplate> {
             .with_description("Confluence page body as raw ADF JSON.")
             .with_mime_type("application/json");
 
+    let confluence_blogpost_jfm =
+        ResourceTemplate::new("confluence://blogpost/{id}", "confluence_blogpost_jfm")
+            .with_description("Confluence blog post rendered as JFM markdown.")
+            .with_mime_type("text/markdown");
+
+    let confluence_blogpost_adf =
+        ResourceTemplate::new("confluence://blogpost/{id}.adf", "confluence_blogpost_adf")
+            .with_description("Confluence blog post body as raw ADF JSON.")
+            .with_mime_type("application/json");
+
     let jiraiya_spec = ResourceTemplate::new("jiraiya://specs/{name}", "jiraiya_spec")
         .with_description(
             "Reference specs maintained by jiraiya. Currently supports `jfm` \
@@ -259,6 +290,8 @@ pub fn resource_templates() -> Vec<ResourceTemplate> {
         jira_issue_adf,
         confluence_page_jfm,
         confluence_page_adf,
+        confluence_blogpost_jfm,
+        confluence_blogpost_adf,
         jiraiya_spec,
     ]
 }
@@ -267,8 +300,8 @@ pub fn resource_templates() -> Vec<ResourceTemplate> {
 ///
 /// The MCP specification defines these as concrete resources a client can
 /// read as listed, so the URI templates are not among them: they are served
-/// by `list_resource_templates` alone. Issues and pages are reached through
-/// those templates; listing them would take a search on every call.
+/// by `list_resource_templates` alone. Issues, pages and blog posts are reached
+/// through those templates; listing them would take a search on every call.
 pub fn resource_listing() -> Vec<Resource> {
     resources::REGISTRY
         .iter()
@@ -305,25 +338,10 @@ pub async fn read_resource(uri: &ResourceUri, raw_uri: &str) -> Result<ReadResou
             .with_mime_type(mime)]))
         }
         ResourceUri::ConfluencePage { id, format } => {
-            let (client, instance_url) =
-                create_client().context("Failed to load Atlassian credentials")?;
-            let api = ConfluenceApi::new(client);
-            let item = api.get_content(id).await;
-            // Told by the request's own failure, before a hint goes over it.
-            let missing = item.as_ref().is_err_and(names_the_item_missing);
-            // When the ID is not a page's, the error says what it is.
-            let item = api
-                .hint_content_type(item, ConfluenceContentType::Page, id, READ_MCP)
-                .await
-                .map_err(|err| FetchFailed {
-                    missing,
-                    ..FetchFailed::new(format!("Failed to fetch Confluence page {id}"), err)
-                })?;
-            let (text, mime) = render_content_item(&item, &instance_url, *format)?;
-            Ok(ReadResourceResult::new(vec![ResourceContents::text(
-                text, raw_uri,
-            )
-            .with_mime_type(mime)]))
+            read_confluence(ConfluenceContentType::Page, id, *format, raw_uri).await
+        }
+        ResourceUri::ConfluenceBlogPost { id, format } => {
+            read_confluence(ConfluenceContentType::BlogPost, id, *format, raw_uri).await
         }
         ResourceUri::Specs { name } => {
             let full_id = format!("specs/{name}");
@@ -338,6 +356,39 @@ pub async fn read_resource(uri: &ResourceUri, raw_uri: &str) -> Result<ReadResou
             .with_mime_type(resource.mime_type)]))
         }
     }
+}
+
+/// Reads the page or blog post `id`, as `content_type` says which.
+async fn read_confluence(
+    content_type: ConfluenceContentType,
+    id: &str,
+    format: ResourceFormat,
+    raw_uri: &str,
+) -> Result<ReadResourceResult> {
+    let (client, instance_url) = create_client().context("Failed to load Atlassian credentials")?;
+    let api = ConfluenceApi::new(client);
+    let item = api.content(content_type).get_content(id).await;
+    // Told by the request's own failure, before a hint goes over it.
+    let missing = item.as_ref().is_err_and(names_the_item_missing);
+    // When the ID is not of this type, the error says what it is.
+    let item = api
+        .hint_content_type(item, content_type, id, READ_MCP)
+        .await
+        .map_err(|err| {
+            let noun = match content_type {
+                ConfluenceContentType::Page => "page",
+                ConfluenceContentType::BlogPost => "blog post",
+            };
+            FetchFailed {
+                missing,
+                ..FetchFailed::new(format!("Failed to fetch Confluence {noun} {id}"), err)
+            }
+        })?;
+    let (text, mime) = render_content_item(&item, &instance_url, format)?;
+    Ok(ReadResourceResult::new(vec![ResourceContents::text(
+        text, raw_uri,
+    )
+    .with_mime_type(mime)]))
 }
 
 /// Renders a [`ContentItem`] as either JFM markdown or ADF JSON.
@@ -481,6 +532,37 @@ mod tests {
     }
 
     #[test]
+    fn parse_confluence_blog_post_in_each_format() {
+        for (uri, format) in [
+            ("confluence://blogpost/777", ResourceFormat::Jfm),
+            ("confluence://blogpost/777.adf", ResourceFormat::Adf),
+        ] {
+            assert_eq!(
+                ResourceUri::parse(uri).unwrap(),
+                ResourceUri::ConfluenceBlogPost {
+                    id: "777".to_string(),
+                    format,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn parse_refuses_a_blog_post_uri_without_one_id() {
+        for uri in ["confluence://blogpost/", "confluence://blogpost/.adf"] {
+            let err = ResourceUri::parse(uri).unwrap_err();
+            assert!(matches!(err, UriParseError::EmptyIdentifier(_)), "{uri}");
+        }
+        for uri in ["confluence://blogpost/1/2", "confluence://blogpost/.."] {
+            let err = ResourceUri::parse(uri).unwrap_err();
+            assert!(
+                matches!(err, UriParseError::InvalidIdentifier(..)),
+                "{uri}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
     fn parse_jiraiya_spec_jfm() {
         let uri = ResourceUri::parse("jiraiya://specs/jfm").unwrap();
         assert_eq!(
@@ -581,6 +663,8 @@ mod tests {
         assert!(template_uris.contains(&"jira://issue/{key}.adf"));
         assert!(template_uris.contains(&"confluence://page/{id}"));
         assert!(template_uris.contains(&"confluence://page/{id}.adf"));
+        assert!(template_uris.contains(&"confluence://blogpost/{id}"));
+        assert!(template_uris.contains(&"confluence://blogpost/{id}.adf"));
         assert!(template_uris.contains(&"jiraiya://specs/{name}"));
     }
 
@@ -661,7 +745,7 @@ mod tests {
     fn list_resource_templates_result_has_no_pagination() {
         let result = list_resource_templates_result();
         assert!(result.next_cursor.is_none());
-        assert_eq!(result.resource_templates.len(), 5);
+        assert_eq!(result.resource_templates.len(), 7);
     }
 
     // ── not_found ──────────────────────────────────────────────────
@@ -1275,6 +1359,98 @@ mod tests {
                 "Failed to fetch Confluence page 123\n  Caused by: Failed to look up the key of \
                  Confluence space 10"
             ),
+            "unexpected message: {}",
+            mcp.message
+        );
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn read_resource_confluence_blog_post_in_each_format() {
+        let server = wiremock::MockServer::start().await;
+        let body = json!({
+            "version": 1,
+            "type": "doc",
+            "content": [{"type": "paragraph", "content": [{"type": "text", "text": "we shipped"}]}]
+        });
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/blogposts/777"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({
+                "id": "777",
+                "title": "Release notes",
+                "status": "current",
+                "spaceId": "10",
+                "version": {"number": 2},
+                "body": {"atlas_doc_format": {"value": body.to_string()}}
+            })))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/spaces/10"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({"key": "ENG"})))
+            .mount(&server)
+            .await;
+
+        let _guard = env_lock();
+        let _env = EnvGuard::set(&[
+            ("ATLASSIAN_INSTANCE_URL", server.uri()),
+            ("ATLASSIAN_EMAIL", "test@example.com".to_string()),
+            ("ATLASSIAN_API_TOKEN", "fake-token".to_string()),
+        ]);
+
+        for (raw, mime, part) in [
+            (
+                "confluence://blogpost/777",
+                "text/markdown",
+                "content_type: blogpost",
+            ),
+            (
+                "confluence://blogpost/777.adf",
+                "application/json",
+                "\"type\": \"doc\"",
+            ),
+        ] {
+            let uri = ResourceUri::parse(raw).unwrap();
+            let result = read_resource(&uri, raw).await.unwrap();
+            let ResourceContents::TextResourceContents {
+                text, mime_type, ..
+            } = &result.contents[0]
+            else {
+                panic!("expected text, got {:?}", result.contents[0]);
+            };
+            assert_eq!(mime_type.as_deref(), Some(mime));
+            assert!(text.contains(part), "{raw}: {text}");
+            assert!(text.contains("we shipped"), "{raw}: {text}");
+        }
+        let requests = server.received_requests().await.unwrap();
+        assert!(requests.iter().all(|r| !r.url.path().contains("/pages/")));
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn read_resource_of_a_missing_blog_post_is_not_found() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/blogposts/404404"))
+            .respond_with(wiremock::ResponseTemplate::new(404).set_body_string("not found"))
+            .mount(&server)
+            .await;
+
+        let _guard = env_lock();
+        let _env = EnvGuard::set(&[
+            ("ATLASSIAN_INSTANCE_URL", server.uri()),
+            ("ATLASSIAN_EMAIL", "test@example.com".to_string()),
+            ("ATLASSIAN_API_TOKEN", "fake-token".to_string()),
+        ]);
+
+        let raw = "confluence://blogpost/404404";
+        let uri = ResourceUri::parse(raw).unwrap();
+        let err = read_resource(&uri, raw).await.expect_err("404");
+        let mcp = read_error(raw, err);
+        assert_eq!(mcp.code, ErrorCode::RESOURCE_NOT_FOUND);
+        assert!(
+            mcp.message
+                .contains("Failed to fetch Confluence blog post 404404"),
             "unexpected message: {}",
             mcp.message
         );

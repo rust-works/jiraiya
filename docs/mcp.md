@@ -270,10 +270,11 @@ client's `env` block:
 ```
 
 Resources follow the read tool they stand in for. `jira://` resources are
-listed and served only while `jira_read` is exposed, and `confluence://`
-resources only while `confluence_read` is. Otherwise a read is refused with
-the tool's reason. `jiraiya://` resources are always served. Read-only mode
-keeps both read tools, so it keeps every resource.
+listed and served only while `jira_read` is exposed, `confluence://page/`
+resources only while `confluence_read` is, and `confluence://blogpost/`
+resources only while `confluence_blog_read` is. Otherwise a read is refused
+with the tool's reason. `jiraiya://` resources are always served. Read-only
+mode keeps all three read tools, so it keeps every resource.
 
 ### A selection in the wrong place
 
@@ -775,22 +776,24 @@ destructive call.
 
 `resources/list` lists the concrete resources, which a client can read as
 listed: the specs embedded in the binary (`jiraiya://specs/jfm`).
-`resources/templates/list` lists the URI templates below; fill in an issue key
-or page ID to read one.
+`resources/templates/list` lists the URI templates below; fill in an issue key,
+page ID or blog post ID to read one.
 
-| URI template                 | Returns                                         |
-|------------------------------|-------------------------------------------------|
-| `jira://issue/{key}`         | Jira issue as JFM                               |
-| `jira://issue/{key}.adf`     | Jira issue body as ADF JSON                     |
-| `confluence://page/{id}`     | Confluence page as JFM                          |
-| `confluence://page/{id}.adf` | Confluence page body as ADF JSON                |
-| `jiraiya://specs/{name}`     | Reference specifications embedded in the binary |
+| URI template                     | Returns                                         |
+|----------------------------------|-------------------------------------------------|
+| `jira://issue/{key}`             | Jira issue as JFM                               |
+| `jira://issue/{key}.adf`         | Jira issue body as ADF JSON                     |
+| `confluence://page/{id}`         | Confluence page as JFM                          |
+| `confluence://page/{id}.adf`     | Confluence page body as ADF JSON                |
+| `confluence://blogpost/{id}`     | Confluence blog post as JFM                     |
+| `confluence://blogpost/{id}.adf` | Confluence blog post body as ADF JSON           |
+| `jiraiya://specs/{name}`         | Reference specifications embedded in the binary |
 
 A read that fails is a JSON-RPC error whose message is the error with its
 causes, and whose `data.uri` is the URI read. A URI that names nothing jiraiya
-can serve (an unknown scheme or path, an issue key or page ID that is not one
-path segment, an unknown spec) or an issue or page that Jira or Confluence
-says does not exist (HTTP 404) is `-32002` (resource not found; `-32602` for a
+can serve (an unknown scheme or path, an issue key or content ID that is not
+one path segment, an unknown spec) or an issue, page or blog post that Jira or
+Confluence says does not exist (HTTP 404) is `-32002` (resource not found; `-32602` for a
 client on protocol `2026-07-28` or later). Every other failure is `-32603`
 (internal error): missing or rejected credentials, a network error, an address
 with no Atlassian API, and Confluence's bare `Not Found`, which it also gives
@@ -1229,6 +1232,14 @@ control and bidirectional characters, and on Windows is
 before replacing it, `skip` leaves it and `overwrite` replaces it. Without an
 output path, these tools write to a new temporary directory, which is left in
 place.
+
+`confluence_download` with `resume: true` takes up an earlier download, as
+[`--resume`](user-guide.md#bulk-download) does: it skips the pages whose files
+are already in `output_dir`, without fetching the changes made to them since,
+and restores deleted pages and attachments. It needs `output_dir`, and is
+refused without it. With or without `resume`, a `manifest.json` in the output
+directory that is a symbolic link, or is not a regular file, is not read: the
+call fails before anything is requested.
 
 When `confluence_download` writes into a directory that holds an earlier copy of
 a page since renamed or moved, it moves the old files under `.backups/` once the
