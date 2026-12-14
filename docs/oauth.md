@@ -382,10 +382,12 @@ default set includes these:
   schemes`, `jira project create --shared-with` and `jira workflow-scheme
   list|show`); the workflow writes (`jira workflow copy`, `create`, `update`,
   `validate` and `delete`, with `GET /rest/api/3/statuses` and the workflow
-  usage reads); creating and changing screen schemes (`jira screen-scheme
-  create|update`), reading, changing and assigning issue type screen schemes
-  (`jira issue-type-screen-scheme`), and finding what a screen or screen scheme
-  change reaches;
+  usage reads); the workflow scheme writes (`jira workflow-scheme create`,
+  `update`, `delete` and `assign`, with the scheme's project usage read);
+  creating and changing screen schemes (`jira screen-scheme create|update`),
+  reading, changing and assigning issue type screen schemes (`jira
+  issue-type-screen-scheme`), and finding what a screen or screen scheme change
+  reaches;
 - `manage:jira-project`: `GET /rest/api/3/screens`,
   `GET /rest/api/3/screens/{screenId}/tabs` and
   `GET /rest/api/3/screens/{screenId}/tabs/{tabId}/fields` (`jira screen list`

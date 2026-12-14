@@ -2444,6 +2444,48 @@ refuses a workflow that a project or workflow scheme uses, and names them; a
 deleted workflow cannot be restored, so export it first. Statuses that a create
 or update made stay on the site.
 
+### Writing workflow schemes
+
+A workflow does nothing until a workflow scheme maps issue types to it and a
+project uses that scheme:
+
+```bash
+jiraiya jira workflow-scheme create --name "Gate scheme" \
+  --default-workflow "Gate Workflow" --map "Bug=Gate Bug Workflow"
+jiraiya jira workflow-scheme assign PROJ --scheme 10200         # before PROJ has issues
+jiraiya jira workflow-scheme update 10200 --unmap Bug --dry-run # projects and status moves
+jiraiya jira workflow-scheme update 10200 --unmap Bug --move-status "In Review=In Progress"
+jiraiya jira workflow-scheme delete 10200                       # a scheme no project uses
+```
+
+Workflows and issue types are given by name or ID. These commands are Jira Cloud
+only, for company-managed projects, and need *Administer Jira*. Every write has
+`--dry-run`; `update`, `delete` and `assign` ask first (`--force` skips the
+question).
+
+**Assign a scheme before creating issues.** Jira assigns a workflow scheme only
+to a project without any, and jiraiya refuses a project that has issues: it does
+not move issues to another scheme. Change the scheme of such a project in its
+settings in Jira.
+
+`update` changes only what it is given and keeps the rest. There is no draft: it
+applies **at once to every project using the scheme**, which it names before it
+asks. When an issue type's new workflow lacks a status of its old one, Jira asks
+where the issues in that status go, whether or not there are any. `--dry-run`
+lists those statuses and the choices; answer each with
+`--move-status OLD=NEW`, or `--move-status "ISSUETYPE:OLD=NEW"` for one issue
+type. A status whose name holds `:` or `=` is given by ID. When Jira has issues
+to move, `update` waits for its task (`--timeout`, `--no-wait`) and fails when
+the task fails, leaves issues unmoved or has not finished, in which case the
+scheme may already be changed.
+
+A scheme no project uses is a special case: Jira asks for the same status moves
+and then refuses them. jiraiya refuses such a change and says which statuses are
+in the way; delete the scheme and create it anew, or edit it in Jira.
+
+A project in the trash still holds its scheme, so Jira refuses to delete that
+scheme although it lists no project for it.
+
 ### Changing screens and screen schemes
 
 On a company-managed Jira Cloud project, a screen holds fields on tabs, a screen

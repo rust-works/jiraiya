@@ -16998,6 +16998,29 @@ impl AtlassianClient {
         .await
     }
 
+    /// [`Self::post_json`] returning a redirect as it is, for a write whose
+    /// `303` names the task it started. Following it would read the task in
+    /// place of the write's own answer.
+    pub(crate) async fn post_json_unfollowed<T: serde::Serialize + Sync + ?Sized>(
+        &self,
+        url: &str,
+        body: &T,
+    ) -> Result<reqwest::Response> {
+        self.send_via_with(
+            Method::POST,
+            url,
+            "POST",
+            Redirects::Keep,
+            || Ok(()),
+            |request| {
+                std::future::ready(Ok(request
+                    .header("Content-Type", "application/json")
+                    .json(body)))
+            },
+        )
+        .await
+    }
+
     /// Sends an authenticated GET request and returns raw bytes.
     pub async fn get_bytes(&self, url: &str) -> Result<Vec<u8>> {
         let response = self.get_json_raw_accept(url, "*/*").await?;

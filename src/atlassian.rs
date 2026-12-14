@@ -92,6 +92,7 @@ pub(crate) mod jira_team;
 pub mod jira_time_in_status;
 pub mod jira_timesheet;
 pub mod jira_types;
+pub mod jira_workflow_scheme_write;
 pub mod jira_workflow_screen;
 pub mod jira_workflow_write;
 pub mod jira_write;
