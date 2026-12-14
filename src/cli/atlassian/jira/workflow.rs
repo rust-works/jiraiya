@@ -1,25 +1,28 @@
-//! CLI commands for JIRA Cloud workflows: listing/searching workflows and
-//! inspecting one workflow's statuses and transitions.
+//! CLI commands for JIRA Cloud workflows: listing/searching workflows,
+//! inspecting one workflow's statuses, transitions and rules, exporting it,
+//! and listing the rules it may use.
 
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 
 use anyhow::{bail, Result};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_workflow_screen::{
-    JiraWorkflow, JiraWorkflowList, JiraWorkflowTransition, WorkflowListOptions,
-    WorkflowScopeFilter, WorkflowSelector,
+    workflow_export_json, JiraWorkflow, JiraWorkflowCapabilities, JiraWorkflowCapabilityRule,
+    JiraWorkflowConditionGroup, JiraWorkflowList, JiraWorkflowRule, JiraWorkflowTransition,
+    WorkflowListOptions, WorkflowScopeFilter, WorkflowSelector,
 };
 use crate::cli::atlassian::format::{
     write_items_jsonl, write_listing, write_scalar_jsonl, Cell, Column, JsonlSerialize, Listing,
     OutputFormat, Table,
 };
-use crate::cli::atlassian::helpers::create_client;
+use crate::cli::atlassian::helpers::{create_client, output_text};
 use crate::cli::atlassian::pasted_url;
-use crate::utils::terminal;
+use crate::utils::terminal::{self, safe_eprintln, Document};
 
-/// Lists, searches and inspects JIRA Cloud workflows.
+/// Lists, searches, inspects and exports JIRA Cloud workflows.
 #[derive(Parser)]
 pub struct WorkflowCommand {
     /// The workflow subcommand to execute.
@@ -62,8 +65,30 @@ pub enum WorkflowSubcommands {
     /// Pass a workflow name or UUID, or pass `--project` and `--issue-type`
     /// together to inspect the workflow mapped to that project and issue type.
     /// Shows resolved status names, categories, transition paths, transition
-    /// screen IDs, and rule keys. Jira Cloud only.
+    /// screen IDs, and each transition's rules with their parameters:
+    /// conditions as a tree of `ALL` and `ANY` groups, validators,
+    /// post-functions, triggers, screen rules and properties. Jira Cloud only.
     Show(WorkflowShowCommand),
+    /// Exports one JIRA Cloud workflow as JSON (mirrors the `jira_workflow_export` MCP tool).
+    ///
+    /// Writes what `POST /rest/api/3/workflows` returns for the workflow, its
+    /// `statuses` and `workflows`, with every field Jira sent: rule IDs and
+    /// parameters, condition groups, properties, layouts, transition ports and
+    /// the version. Rule parameters hold IDs of one site (fields, screens,
+    /// groups, accounts), so an export is directly reusable only on the site it
+    /// came from. Jira Cloud only.
+    Export(WorkflowExportCommand),
+    /// Lists the rules a JIRA Cloud workflow may use (mirrors the `jira_workflow_capabilities` MCP tool).
+    ///
+    /// Lists the conditions, validators, post-functions, screen rules and
+    /// triggers that Atlassian, Connect apps and Forge apps offer for a
+    /// workflow. Jira answers for a workflow, or for a project and issue type
+    /// together, not for a project alone. The `system:validate-field-value`
+    /// validator says what it checks in its `ruleType` parameter:
+    /// `fieldRequired`, `fieldChanged`, `fieldHasSingleValue`,
+    /// `fieldMatchesRegularExpression`, `dateFieldComparison` or
+    /// `windowDateComparison`. Jira Cloud only.
+    Capabilities(WorkflowCapabilitiesCommand),
 }
 
 impl WorkflowCommand {
@@ -72,6 +97,8 @@ impl WorkflowCommand {
         match self.command {
             WorkflowSubcommands::List(cmd) => cmd.execute().await,
             WorkflowSubcommands::Show(cmd) => cmd.execute().await,
+            WorkflowSubcommands::Export(cmd) => cmd.execute().await,
+            WorkflowSubcommands::Capabilities(cmd) => cmd.execute().await,
         }
     }
 }
@@ -143,14 +170,14 @@ impl WorkflowListCommand {
     }
 }
 
-/// Shows one JIRA Cloud workflow with its statuses and transitions.
-#[derive(Parser)]
+/// The arguments that name one workflow.
+#[derive(Args)]
 #[command(group(
     clap::ArgGroup::new("workflow_selector")
         .required(true)
         .args(["workflow", "project"]),
 ))]
-pub struct WorkflowShowCommand {
+pub struct WorkflowSelectorArgs {
     /// Workflow name or UUID (from `jira workflow list`). Mutually exclusive with `--project`.
     #[arg(value_name = "WORKFLOW", conflicts_with_all = ["project", "issue_type"])]
     pub workflow: Option<String>,
@@ -162,6 +189,27 @@ pub struct WorkflowShowCommand {
     /// Issue type ID or name in `--project` (e.g. `Task`). Must be paired with `--project`.
     #[arg(long = "issue-type", value_name = "TYPE", requires = "project")]
     pub issue_type: Option<String>,
+}
+
+impl WorkflowSelectorArgs {
+    fn selector(&self) -> Result<WorkflowSelector> {
+        match (&self.workflow, &self.project, &self.issue_type) {
+            (Some(wf), None, None) => Ok(WorkflowSelector::NameOrId(wf.clone())),
+            (None, Some(project), Some(issue_type)) => Ok(WorkflowSelector::ProjectAndIssueType {
+                project: project.clone(),
+                issue_type: issue_type.clone(),
+            }),
+            _ => bail!("Pass either WORKFLOW or both `--project` and `--issue-type`."),
+        }
+    }
+}
+
+/// Shows one JIRA Cloud workflow with its statuses and transitions.
+#[derive(Parser)]
+pub struct WorkflowShowCommand {
+    /// The workflow to show.
+    #[command(flatten)]
+    pub target: WorkflowSelectorArgs,
 
     /// Output format.
     #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table)]
@@ -176,19 +224,58 @@ impl WorkflowShowCommand {
     }
 
     async fn execute_with(&self, client: &AtlassianClient) -> Result<()> {
-        let selector = self.selector()?;
+        let selector = self.target.selector()?;
         run_workflow_show(client, &selector, &self.output, &mut io::stdout()).await
     }
+}
 
-    fn selector(&self) -> Result<WorkflowSelector> {
-        match (&self.workflow, &self.project, &self.issue_type) {
-            (Some(wf), None, None) => Ok(WorkflowSelector::NameOrId(wf.clone())),
-            (None, Some(project), Some(issue_type)) => Ok(WorkflowSelector::ProjectAndIssueType {
-                project: project.clone(),
-                issue_type: issue_type.clone(),
-            }),
-            _ => bail!("Pass either WORKFLOW or both `--project` and `--issue-type`."),
-        }
+/// Exports one JIRA Cloud workflow as JSON.
+#[derive(Parser)]
+pub struct WorkflowExportCommand {
+    /// The workflow to export.
+    #[command(flatten)]
+    pub target: WorkflowSelectorArgs,
+
+    /// Output file (writes to stdout if omitted).
+    #[arg(long = "out-file", value_name = "PATH")]
+    pub out_file: Option<String>,
+}
+
+impl WorkflowExportCommand {
+    /// Fetches and writes the workflow.
+    pub async fn execute(self) -> Result<()> {
+        let (client, _instance_url) = create_client()?;
+        self.execute_with(&client).await
+    }
+
+    async fn execute_with(&self, client: &AtlassianClient) -> Result<()> {
+        let selector = self.target.selector()?;
+        run_workflow_export(client, &selector, self.out_file.as_deref()).await
+    }
+}
+
+/// Lists the rules a JIRA Cloud workflow may use.
+#[derive(Parser)]
+pub struct WorkflowCapabilitiesCommand {
+    /// The workflow whose rules to list.
+    #[command(flatten)]
+    pub target: WorkflowSelectorArgs,
+
+    /// Output format.
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table)]
+    pub output: OutputFormat,
+}
+
+impl WorkflowCapabilitiesCommand {
+    /// Fetches and prints the available rules.
+    pub async fn execute(self) -> Result<()> {
+        let (client, _instance_url) = create_client()?;
+        self.execute_with(&client).await
+    }
+
+    async fn execute_with(&self, client: &AtlassianClient) -> Result<()> {
+        let selector = self.target.selector()?;
+        run_workflow_capabilities(client, &selector, &self.output, &mut io::stdout()).await
     }
 }
 
@@ -199,6 +286,12 @@ impl JsonlSerialize for JiraWorkflowList {
 }
 
 impl JsonlSerialize for JiraWorkflow {
+    fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
+        write_scalar_jsonl(self, out)
+    }
+}
+
+impl JsonlSerialize for JiraWorkflowCapabilities {
     fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
         write_scalar_jsonl(self, out)
     }
@@ -224,6 +317,65 @@ async fn run_workflow_show(
 ) -> Result<()> {
     let workflow = client.get_jira_workflow(selector).await?;
     write_listing(&workflow, output, out, || workflow_listing(&workflow))
+}
+
+/// Exports one workflow to `out_file` or standard output.
+async fn run_workflow_export(
+    client: &AtlassianClient,
+    selector: &WorkflowSelector,
+    out_file: Option<&str>,
+) -> Result<()> {
+    let export = client.export_jira_workflow(selector).await?;
+    output_text(&workflow_export_json(&export)?, Document::Json, out_file)?;
+    if let Some(path) = out_file {
+        safe_eprintln!("Saved to: {path}");
+    }
+    Ok(())
+}
+
+/// Fetches the rules a workflow may use and writes the formatted output to
+/// `out`.
+async fn run_workflow_capabilities(
+    client: &AtlassianClient,
+    selector: &WorkflowSelector,
+    output: &OutputFormat,
+    out: &mut (dyn Write + Send),
+) -> Result<()> {
+    let capabilities = client.get_jira_workflow_capabilities(selector).await?;
+    let rules = capabilities.rules()?;
+    write_listing(&capabilities, output, out, || capabilities_listing(&rules))
+}
+
+/// The available rules as a listing.
+fn capabilities_listing(rules: &[JiraWorkflowCapabilityRule]) -> Listing {
+    let columns = [
+        Column::new("RULE KEY"),
+        Column::new("TYPE"),
+        Column::new("SOURCE"),
+        Column::new("INITIAL"),
+        Column::new("NAME"),
+        Column::new("TRIGGER TYPE").when_filled(),
+        Column::new("INCOMPATIBLE").when_filled(),
+        Column::new("DESCRIPTION"),
+    ];
+    let rows = rules.iter().map(|rule| {
+        let initial = rule
+            .initial_transition
+            .map(|b| if b { "yes" } else { "no" });
+        let incompatible = (!rule.incompatible_rule_keys.is_empty())
+            .then(|| rule.incompatible_rule_keys.join(", "));
+        vec![
+            Cell::new(&rule.rule_key),
+            Cell::new(&rule.rule_type),
+            Cell::new(rule.source),
+            Cell::optional(initial),
+            Cell::new(&rule.name),
+            Cell::optional(rule.trigger_type.as_deref()),
+            Cell::optional(incompatible.as_deref()),
+            Cell::new(&rule.description),
+        ]
+    });
+    Listing::new(Table::new(columns).rows(rows)).empty_text("No rules available.")
 }
 
 /// Formats a workflow's scope label.
@@ -292,8 +444,141 @@ fn format_transition_from(transition: &JiraWorkflowTransition) -> String {
     }
 }
 
-/// One workflow: `table` shows metadata, statuses table, and transitions table;
-/// `csv` and `plain` show one row per field, status, and transition.
+/// The rules of a transition that are not a condition tree, each with the
+/// label it is shown under.
+fn transition_rules(
+    transition: &JiraWorkflowTransition,
+) -> [(&'static str, &'static str, &[JiraWorkflowRule]); 4] {
+    [
+        ("Validators", "Validator", transition.validators.as_slice()),
+        ("Post functions", "Post function", &transition.actions),
+        ("Triggers", "Trigger", &transition.triggers),
+        ("Screen rule", "Screen rule", transition.screen.as_slice()),
+    ]
+}
+
+/// Whether a transition has anything to show under "Rules".
+fn has_rules(transition: &JiraWorkflowTransition) -> bool {
+    transition.conditions.is_some()
+        || transition_rules(transition)
+            .iter()
+            .any(|(_, _, rules)| !rules.is_empty())
+        || !transition.properties.is_empty()
+        || transition.custom_issue_event_id.is_some()
+}
+
+/// Appends `name: value`, one line each, indented by `indent` spaces.
+fn push_entries(text: &mut String, entries: &BTreeMap<String, String>, indent: usize) {
+    for (name, value) in entries {
+        let value = if value.is_empty() {
+            "\"\"".to_string()
+        } else {
+            terminal::indented(value, indent + 2)
+        };
+        text.push_str(&format!(
+            "{:indent$}{}: {value}\n",
+            "",
+            terminal::line(name)
+        ));
+    }
+}
+
+/// Appends a rule's key and, indented below it, its parameters.
+fn push_rule(text: &mut String, rule: &JiraWorkflowRule, indent: usize) {
+    text.push_str(&format!(
+        "{:indent$}{}\n",
+        "",
+        terminal::line(&rule.rule_key)
+    ));
+    push_entries(text, &rule.parameters, indent + 2);
+}
+
+/// Appends a condition group as a tree.
+fn push_condition_group(text: &mut String, group: &JiraWorkflowConditionGroup, indent: usize) {
+    let operation = group.operation.as_deref().unwrap_or("GROUP");
+    text.push_str(&format!(
+        "{:indent$}{} of:\n",
+        "",
+        terminal::line(operation)
+    ));
+    for rule in &group.conditions {
+        push_rule(text, rule, indent + 2);
+    }
+    for nested in &group.condition_groups {
+        push_condition_group(text, nested, indent + 2);
+    }
+}
+
+/// The "Rules" section of the `table` form; empty when no transition has any.
+fn rules_text(transitions: &[JiraWorkflowTransition]) -> String {
+    let mut text = String::new();
+    for tr in transitions.iter().filter(|tr| has_rules(tr)) {
+        text.push_str(&format!(
+            "{} (#{})\n",
+            terminal::line(&tr.name),
+            terminal::line(&tr.id)
+        ));
+        if let Some(group) = &tr.conditions {
+            text.push_str("  Conditions:\n");
+            push_condition_group(&mut text, group, 4);
+        }
+        for (heading, _, rules) in transition_rules(tr) {
+            if rules.is_empty() {
+                continue;
+            }
+            text.push_str(&format!("  {heading}:\n"));
+            for rule in rules {
+                push_rule(&mut text, rule, 4);
+            }
+        }
+        if !tr.properties.is_empty() {
+            text.push_str("  Properties:\n");
+            push_entries(&mut text, &tr.properties, 4);
+        }
+        if let Some(event) = &tr.custom_issue_event_id {
+            text.push_str(&format!("  Custom event: {}\n", terminal::line(event)));
+        }
+    }
+    text
+}
+
+/// A map as a JSON object, which keeps its names and values apart on one line.
+fn json_object(entries: &BTreeMap<String, String>) -> String {
+    serde_json::Value::Object(
+        entries
+            .iter()
+            .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
+            .collect(),
+    )
+    .to_string()
+}
+
+/// A rule on one line: its key, then its parameters.
+fn rule_line(rule: &JiraWorkflowRule) -> String {
+    if rule.parameters.is_empty() {
+        return rule.rule_key.clone();
+    }
+    format!("{} {}", rule.rule_key, json_object(&rule.parameters))
+}
+
+/// A condition tree on one line, such as `ALL(a, ANY(b, c))`.
+fn condition_expression(group: &JiraWorkflowConditionGroup) -> String {
+    let parts: Vec<String> = group
+        .conditions
+        .iter()
+        .map(rule_line)
+        .chain(group.condition_groups.iter().map(condition_expression))
+        .collect();
+    format!(
+        "{}({})",
+        group.operation.as_deref().unwrap_or("GROUP"),
+        parts.join(", ")
+    )
+}
+
+/// One workflow: `table` shows metadata, a statuses table, a transitions table
+/// and each transition's rules; `csv` and `plain` show one row per field,
+/// status, transition and rule, and one per condition tree.
 fn workflow_listing(workflow: &JiraWorkflow) -> Listing {
     let scope_str = format_workflow_scope(workflow);
     let editable_str = workflow.is_editable.map(|b| if b { "yes" } else { "no" });
@@ -306,6 +591,7 @@ fn workflow_listing(workflow: &JiraWorkflow) -> Listing {
         ("Scope", scope_str.as_deref()),
         ("Editable", editable_str),
         ("Version", version_str.as_deref()),
+        ("Version ID", workflow.version_id.as_deref()),
         ("Created", workflow.created.as_deref()),
         ("Updated", workflow.updated.as_deref()),
     ];
@@ -370,6 +656,12 @@ fn workflow_listing(workflow: &JiraWorkflow) -> Listing {
         );
     }
 
+    let rules = rules_text(transitions);
+    if !rules.is_empty() {
+        text.push_str("\nRules:\n");
+        text.push_str(&rules);
+    }
+
     let mut table = Table::fields(
         fields
             .into_iter()
@@ -400,6 +692,27 @@ fn workflow_listing(workflow: &JiraWorkflow) -> Listing {
         }
         table.push(vec!["Transition".into(), detail.into()]);
     }
+    for tr in transitions {
+        let name = format!("{} (#{})", tr.name, tr.id);
+        if let Some(group) = &tr.conditions {
+            let detail = format!("{name}: {}", condition_expression(group));
+            table.push(vec!["Condition".into(), detail.into()]);
+        }
+        for (_, label, rules) in transition_rules(tr) {
+            for rule in rules {
+                let detail = format!("{name}: {}", rule_line(rule));
+                table.push(vec![label.into(), detail.into()]);
+            }
+        }
+        if !tr.properties.is_empty() {
+            let detail = format!("{name}: {}", json_object(&tr.properties));
+            table.push(vec!["Properties".into(), detail.into()]);
+        }
+        if let Some(event) = &tr.custom_issue_event_id {
+            let detail = format!("{name}: {event}");
+            table.push(vec!["Custom event".into(), detail.into()]);
+        }
+    }
     Listing::new(table).text(text)
 }
 
@@ -410,6 +723,19 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
+    use crate::atlassian::jira_workflow_screen::test_fixtures::WORKFLOW_READ_RESPONSE;
+
+    fn target(
+        workflow: Option<&str>,
+        project: Option<&str>,
+        issue_type: Option<&str>,
+    ) -> WorkflowSelectorArgs {
+        WorkflowSelectorArgs {
+            workflow: workflow.map(String::from),
+            project: project.map(String::from),
+            issue_type: issue_type.map(String::from),
+        }
+    }
 
     #[tokio::test]
     async fn run_workflow_list_renders_table_jsonl_and_truncation_note() {
@@ -567,6 +893,205 @@ mod tests {
         assert!(jsonl.contains("\"id\":\"wf-1\""));
     }
 
+    async fn shown(server: &MockServer, output: OutputFormat) -> String {
+        let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
+        let mut out = Vec::new();
+        run_workflow_show(
+            &client,
+            &WorkflowSelector::NameOrId("Gate Workflow".to_string()),
+            &output,
+            &mut out,
+        )
+        .await
+        .unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    async fn gate_workflow_server() -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/workflows"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(WORKFLOW_READ_RESPONSE, "application/json"),
+            )
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn run_workflow_show_lists_each_rule_with_its_parameters() {
+        let server = gate_workflow_server().await;
+
+        let table = shown(&server, OutputFormat::Table).await;
+        assert!(table.contains("Version ID:  f010ac1b-3dd3-43a3-aa66-0ee8a447f76e"));
+        let rules = table.split_once("\nRules:\n").unwrap().1;
+        assert_eq!(
+            rules,
+            "Done (#41)
+  Conditions:
+    ALL of:
+      system:restrict-issue-transition
+        accountIds: allow-assignee
+        roleIds: \"\"
+      ANY of:
+        system:restrict-from-all-users
+          restrictMode: users
+        system:block-in-progress-approval
+        ALL of:
+          system:separation-of-duties
+            fromStatusId: 3
+            toStatusId: 10017
+  Validators:
+    system:validate-field-value
+      errorMessage: Sign off \"first\"
+        then retry
+      fieldKey: customfield_10918
+      regexp: ^Approved$
+      ruleType: fieldMatchesRegularExpression
+  Post functions:
+    system:update-field
+      field: resolution
+      mode: replace
+      value: 10000
+  Triggers:
+    system:development-triggers
+      enabledTriggers: branch-created-trigger
+  Screen rule:
+    system:transition-screen
+      screenId: 10021
+  Properties:
+    jira.i18n.title: gh.workflow.preset.done
+    opsbar-sequence: 0
+  Custom event: 12
+"
+        );
+
+        let plain = shown(&server, OutputFormat::Plain).await;
+        for line in [
+            "Condition\tDone (#41): ALL(system:restrict-issue-transition \
+             {\"accountIds\":\"allow-assignee\",\"roleIds\":\"\"}, \
+             ANY(system:restrict-from-all-users {\"restrictMode\":\"users\"}, \
+             system:block-in-progress-approval, \
+             ALL(system:separation-of-duties \
+             {\"fromStatusId\":\"3\",\"toStatusId\":\"10017\"})))",
+            "Validator\tDone (#41): system:validate-field-value \
+             {\"errorMessage\":\"Sign off \\\"first\\\"\\nthen retry\",",
+            "Post function\tDone (#41): system:update-field {\"field\":\"resolution\",",
+            "Trigger\tDone (#41): system:development-triggers {\"enabledTriggers\":",
+            "Screen rule\tDone (#41): system:transition-screen {\"screenId\":\"10021\"}",
+            "Properties\tDone (#41): {\"jira.i18n.title\":\"gh.workflow.preset.done\",",
+            "Custom event\tDone (#41): 12",
+        ] {
+            assert!(plain.contains(line), "{line} is not in:\n{plain}");
+        }
+
+        let csv = shown(&server, OutputFormat::Csv).await;
+        assert!(csv.contains("fieldMatchesRegularExpression"), "{csv}");
+
+        for format in [OutputFormat::Json, OutputFormat::Jsonl, OutputFormat::Yaml] {
+            let serialized = shown(&server, format).await;
+            let value: serde_json::Value = serde_norway::from_str(&serialized).unwrap();
+            let transition = &value["transitions"][0];
+            assert_eq!(
+                transition["validators"][0]["parameters"]["fieldKey"],
+                "customfield_10918"
+            );
+            assert_eq!(
+                transition["conditions"]["condition_groups"][0]["operation"],
+                "ANY"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn run_workflow_export_writes_the_response_to_a_file() {
+        let server = gate_workflow_server().await;
+        let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workflow.json");
+
+        let command = WorkflowExportCommand {
+            target: target(Some("Gate Workflow"), None, None),
+            out_file: Some(path.to_string_lossy().into_owned()),
+        };
+        command.execute_with(&client).await.unwrap();
+
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let sent: serde_json::Value = serde_json::from_str(WORKFLOW_READ_RESPONSE).unwrap();
+        assert_eq!(written, sent);
+
+        let to_stdout = WorkflowExportCommand {
+            target: target(Some("Gate Workflow"), None, None),
+            out_file: None,
+        };
+        to_stdout.execute_with(&client).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn run_workflow_capabilities_lists_rules_and_keeps_every_field() {
+        let server = gate_workflow_server().await;
+        let body = serde_json::json!({
+            "editorScope": "GLOBAL",
+            "systemRules": [
+                { "ruleKey": "system:a", "ruleType": "Condition", "name": "A", "description": "a",
+                  "isAvailableForInitialTransition": false,
+                  "incompatibleRuleKeys": ["system:b", "system:c"] },
+                { "ruleKey": "system:b", "ruleType": "Validator", "name": "B", "description": "b" }
+            ],
+            "triggerRules": [{ "ruleKey": "system:development-triggers", "availableTypes": [
+                { "type": "branch-created-trigger", "name": "Branch created", "description": "c" }
+            ]}],
+            "futureField": 1
+        });
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/workflows/capabilities"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body.clone()))
+            .mount(&server)
+            .await;
+        let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
+        let selector = WorkflowSelector::NameOrId("Gate Workflow".to_string());
+        let run = |output: OutputFormat| {
+            let client = &client;
+            let selector = &selector;
+            async move {
+                let mut out = Vec::new();
+                run_workflow_capabilities(client, selector, &output, &mut out)
+                    .await
+                    .unwrap();
+                String::from_utf8(out).unwrap()
+            }
+        };
+
+        let table = run(OutputFormat::Table).await;
+        for text in [
+            "RULE KEY",
+            "TRIGGER TYPE",
+            "INCOMPATIBLE",
+            "system:b, system:c",
+            "branch-created-trigger",
+        ] {
+            assert!(table.contains(text), "{text} is not in:\n{table}");
+        }
+        let plain = run(OutputFormat::Plain).await;
+        assert!(
+            plain.contains("system:a\tCondition\tsystem\tno\tA"),
+            "{plain}"
+        );
+        for format in [OutputFormat::Json, OutputFormat::Jsonl, OutputFormat::Yaml] {
+            let serialized = run(format).await;
+            let value: serde_json::Value = serde_norway::from_str(&serialized).unwrap();
+            assert_eq!(value, body);
+        }
+
+        let command = WorkflowCapabilitiesCommand {
+            target: target(Some("Gate Workflow"), None, None),
+            output: OutputFormat::Json,
+        };
+        command.execute_with(&client).await.unwrap();
+    }
+
     #[tokio::test]
     async fn run_workflow_show_empty_statuses_and_transitions() {
         let server = MockServer::start().await;
@@ -592,6 +1117,7 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("No statuses."));
         assert!(text.contains("No transitions."));
+        assert!(!text.contains("Rules:"));
         assert!(text.contains("Editable:    no"));
     }
 
@@ -629,23 +1155,13 @@ mod tests {
             Some(WorkflowScopeFilter::Project)
         );
 
-        let by_name = WorkflowShowCommand {
-            workflow: Some("jira".to_string()),
-            project: None,
-            issue_type: None,
-            output: OutputFormat::Table,
-        };
+        let by_name = target(Some("jira"), None, None);
         assert_eq!(
             by_name.selector().unwrap(),
             WorkflowSelector::NameOrId("jira".to_string())
         );
 
-        let by_pair = WorkflowShowCommand {
-            workflow: None,
-            project: Some("PROJ".to_string()),
-            issue_type: Some("Task".to_string()),
-            output: OutputFormat::Table,
-        };
+        let by_pair = target(None, Some("PROJ"), Some("Task"));
         assert_eq!(
             by_pair.selector().unwrap(),
             WorkflowSelector::ProjectAndIssueType {
@@ -654,12 +1170,7 @@ mod tests {
             }
         );
 
-        let invalid = WorkflowShowCommand {
-            workflow: None,
-            project: Some("PROJ".to_string()),
-            issue_type: None,
-            output: OutputFormat::Table,
-        };
+        let invalid = target(None, Some("PROJ"), None);
         assert!(invalid.selector().is_err());
     }
 
@@ -701,9 +1212,7 @@ mod tests {
         assert!(list_cmd.execute_with(&client).await.is_ok());
 
         let show_cmd = WorkflowShowCommand {
-            workflow: Some("jira".to_string()),
-            project: None,
-            issue_type: None,
+            target: target(Some("jira"), None, None),
             output: OutputFormat::Json,
         };
         assert!(show_cmd.execute_with(&client).await.is_ok());
@@ -731,12 +1240,26 @@ mod tests {
 
         let show = WorkflowCommand {
             command: WorkflowSubcommands::Show(WorkflowShowCommand {
-                workflow: Some("jira".to_string()),
-                project: None,
-                issue_type: None,
+                target: target(Some("jira"), None, None),
                 output: OutputFormat::Json,
             }),
         };
         assert!(show.execute().await.is_err());
+
+        let export = WorkflowCommand {
+            command: WorkflowSubcommands::Export(WorkflowExportCommand {
+                target: target(Some("jira"), None, None),
+                out_file: None,
+            }),
+        };
+        assert!(export.execute().await.is_err());
+
+        let capabilities = WorkflowCommand {
+            command: WorkflowSubcommands::Capabilities(WorkflowCapabilitiesCommand {
+                target: target(Some("jira"), None, None),
+                output: OutputFormat::Json,
+            }),
+        };
+        assert!(capabilities.execute().await.is_err());
     }
 }

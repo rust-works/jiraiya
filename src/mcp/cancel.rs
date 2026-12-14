@@ -60,6 +60,7 @@ pub(crate) const SITE_READS_TO_FILES: &[&str] = &[
     "jira_attachment_download",
     "jira_attachment_images",
     "jira_read_to_file",
+    "jira_workflow_export_to_file",
 ];
 
 /// The argument with which a tool that changes the site previews the change

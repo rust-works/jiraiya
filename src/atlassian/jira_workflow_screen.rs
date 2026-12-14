@@ -1,6 +1,8 @@
 //! JIRA Cloud workflows and screens (read-only):
 //! - `GET /rest/api/3/workflows/search` (paginated workflow listing/search)
-//! - `POST /rest/api/3/workflows` (full workflow graph: statuses and transitions)
+//! - `POST /rest/api/3/workflows` (full workflow graph: statuses, transitions
+//!   and rules; also returned as Jira sent it, to export a workflow)
+//! - `GET /rest/api/3/workflows/capabilities` (the rules a workflow may use)
 //! - `GET /rest/api/3/screens` (paginated screen listing/search)
 //! - `GET /rest/api/3/screens/{screenId}/tabs` (tabs on a screen)
 //! - `GET /rest/api/3/screens/{screenId}/tabs/{tabId}/fields` (fields on a tab)
@@ -10,9 +12,10 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_deployment::ServerDcGap;
@@ -129,6 +132,35 @@ pub struct JiraWorkflowTransitionEndpoint {
     pub name: String,
 }
 
+/// One rule on a workflow transition: a condition, validator, post-function,
+/// trigger or screen rule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct JiraWorkflowRule {
+    /// Rule ID, when returned by Jira.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// The kind of rule (e.g. `system:validate-field-value`).
+    pub rule_key: String,
+    /// What the rule is configured with, by parameter name.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub parameters: BTreeMap<String, String>,
+}
+
+/// Conditions of a transition, as the tree Jira evaluates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct JiraWorkflowConditionGroup {
+    /// `ALL` if every condition and nested group must pass, `ANY` if one is
+    /// enough.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub operation: Option<String>,
+    /// The conditions directly in this group.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub conditions: Vec<JiraWorkflowRule>,
+    /// Groups nested in this one.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub condition_groups: Vec<Self>,
+}
+
 /// A transition in a JIRA Cloud workflow graph.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct JiraWorkflowTransition {
@@ -150,18 +182,28 @@ pub struct JiraWorkflowTransition {
     /// Screen ID displayed by this transition, when configured.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub screen_id: Option<String>,
-    /// Rule keys of transition conditions, when present.
+    /// The screen rule of the transition, which names the screen or asks for
+    /// fields to be updated.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub screen: Option<JiraWorkflowRule>,
+    /// Transition conditions, when present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conditions: Option<JiraWorkflowConditionGroup>,
+    /// Transition validators, when present.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub conditions: Vec<String>,
-    /// Rule keys of transition validators, when present.
+    pub validators: Vec<JiraWorkflowRule>,
+    /// Transition post-functions (`actions`), when present.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub validators: Vec<String>,
-    /// Rule keys of transition post-functions (`actions`), when present.
+    pub actions: Vec<JiraWorkflowRule>,
+    /// Transition triggers, when present.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub actions: Vec<String>,
-    /// Rule keys of transition triggers, when present.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub triggers: Vec<String>,
+    pub triggers: Vec<JiraWorkflowRule>,
+    /// Workflow properties of the transition, when non-empty.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub properties: BTreeMap<String, String>,
+    /// ID of the issue event the transition fires, when a custom one is set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub custom_issue_event_id: Option<String>,
 }
 
 /// A JIRA Cloud workflow with its statuses and (when loaded) transitions.
@@ -186,6 +228,9 @@ pub struct JiraWorkflow {
     /// Current workflow version number, when provided.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version_number: Option<i64>,
+    /// Current workflow version ID, when provided.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version_id: Option<String>,
     /// Creation timestamp, when provided.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub created: Option<String>,
@@ -208,6 +253,85 @@ pub struct JiraWorkflowList {
     pub total: u32,
     /// Whether more workflows exist beyond the returned slice.
     pub has_more: bool,
+}
+
+/// The rules a workflow may use, as `GET /rest/api/3/workflows/capabilities`
+/// returned them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct JiraWorkflowCapabilities(pub Value);
+
+/// One rule of [`JiraWorkflowCapabilities`], or one type of a trigger rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JiraWorkflowCapabilityRule {
+    /// The rule key a workflow names the rule by.
+    pub rule_key: String,
+    /// `Condition`, `Validator`, `Function`, `Screen` or `Trigger`.
+    pub rule_type: String,
+    /// Who provides the rule: `system`, `connect` or `forge`.
+    pub source: &'static str,
+    /// Whether an initial transition may have the rule, when Jira says.
+    pub initial_transition: Option<bool>,
+    /// Display name.
+    pub name: String,
+    /// The trigger type, for a trigger.
+    pub trigger_type: Option<String>,
+    /// Keys of the rules it cannot be combined with.
+    pub incompatible_rule_keys: Vec<String>,
+    /// What the rule does.
+    pub description: String,
+}
+
+impl JiraWorkflowCapabilities {
+    /// The rules, one for each system, Connect and Forge rule and one for
+    /// each type of a trigger rule.
+    pub fn rules(&self) -> Result<Vec<JiraWorkflowCapabilityRule>> {
+        let wire = WorkflowCapabilitiesWire::deserialize(&self.0)
+            .context("Failed to parse Jira workflow capabilities response")?;
+        let provided = [
+            ("system", wire.system_rules),
+            ("connect", wire.connect_rules),
+            ("forge", wire.forge_rules),
+        ];
+        let mut rules: Vec<JiraWorkflowCapabilityRule> = provided
+            .into_iter()
+            .flat_map(|(source, rules)| {
+                rules.into_iter().map(move |r| JiraWorkflowCapabilityRule {
+                    rule_key: r.rule_key,
+                    rule_type: r.rule_type,
+                    source,
+                    initial_transition: r.is_available_for_initial_transition,
+                    name: r.name,
+                    trigger_type: None,
+                    incompatible_rule_keys: r.incompatible_rule_keys,
+                    description: r.description,
+                })
+            })
+            .collect();
+        for trigger in wire.trigger_rules {
+            for kind in trigger.available_types {
+                rules.push(JiraWorkflowCapabilityRule {
+                    rule_key: trigger.rule_key.clone(),
+                    rule_type: "Trigger".to_string(),
+                    source: "system",
+                    initial_transition: None,
+                    name: kind.name,
+                    trigger_type: Some(kind.kind),
+                    incompatible_rule_keys: Vec::new(),
+                    description: kind.description,
+                });
+            }
+        }
+        Ok(rules)
+    }
+}
+
+/// An exported workflow as the text of a JSON document.
+pub fn workflow_export_json(export: &Value) -> Result<String> {
+    let mut text =
+        serde_json::to_string_pretty(export).context("Failed to serialize the Jira workflow")?;
+    text.push('\n');
+    Ok(text)
 }
 
 /// Scope filter for `GET /rest/api/3/screens`.
@@ -410,6 +534,8 @@ struct WorkflowProjectIdWire {
 /// Wire shape of `JiraWorkflow.version`.
 #[derive(Deserialize)]
 struct DocumentVersionWire {
+    #[serde(default)]
+    id: Option<String>,
     #[serde(rename = "versionNumber", default)]
     version_number: Option<i64>,
 }
@@ -465,6 +591,10 @@ struct WorkflowTransitionWire {
     actions: Vec<WorkflowRuleWire>,
     #[serde(default)]
     triggers: Vec<WorkflowRuleWire>,
+    #[serde(default)]
+    properties: Option<BTreeMap<String, String>>,
+    #[serde(rename = "customIssueEventId", default)]
+    custom_issue_event_id: Option<String>,
 }
 
 /// Wire shape of a transition's `links[]` item.
@@ -477,19 +607,76 @@ struct WorkflowTransitionLinkWire {
 /// Wire shape of `WorkflowRuleConfiguration` / `WorkflowTrigger`.
 #[derive(Deserialize)]
 struct WorkflowRuleWire {
+    #[serde(default)]
+    id: Option<String>,
     #[serde(rename = "ruleKey", default)]
     rule_key: String,
     #[serde(default)]
-    parameters: HashMap<String, String>,
+    parameters: Option<BTreeMap<String, String>>,
 }
 
 /// Wire shape of `ConditionGroupConfiguration`.
 #[derive(Deserialize)]
 struct ConditionGroupWire {
     #[serde(default)]
+    operation: Option<String>,
+    #[serde(default)]
     conditions: Vec<WorkflowRuleWire>,
     #[serde(rename = "conditionGroups", default)]
     condition_groups: Vec<Self>,
+}
+
+/// Wire shape of `GET /rest/api/3/workflows/capabilities`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkflowCapabilitiesWire {
+    #[serde(default)]
+    system_rules: Vec<CapabilityRuleWire>,
+    #[serde(default)]
+    connect_rules: Vec<CapabilityRuleWire>,
+    #[serde(default)]
+    forge_rules: Vec<CapabilityRuleWire>,
+    #[serde(default)]
+    trigger_rules: Vec<CapabilityTriggerWire>,
+}
+
+/// Wire shape of a system, Connect or Forge rule in the capabilities.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CapabilityRuleWire {
+    #[serde(default)]
+    rule_key: String,
+    #[serde(default)]
+    rule_type: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    is_available_for_initial_transition: Option<bool>,
+    #[serde(default)]
+    incompatible_rule_keys: Vec<String>,
+}
+
+/// Wire shape of `AvailableWorkflowTriggers`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CapabilityTriggerWire {
+    #[serde(default)]
+    rule_key: String,
+    #[serde(default)]
+    available_types: Vec<CapabilityTriggerTypeWire>,
+}
+
+/// Wire shape of `AvailableWorkflowTriggerTypes`.
+#[derive(Deserialize)]
+struct CapabilityTriggerTypeWire {
+    #[serde(rename = "type", default)]
+    kind: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    description: String,
 }
 
 /// Wire shape of `GET /rest/api/3/screens`.
@@ -589,26 +776,48 @@ fn looks_like_uuid(value: &str) -> bool {
     })
 }
 
-/// Collects all rule keys from a nested `ConditionGroupConfiguration`.
-fn collect_condition_keys(group: &ConditionGroupWire, out: &mut Vec<String>) {
-    for rule in &group.conditions {
-        if !rule.rule_key.is_empty() {
-            out.push(rule.rule_key.clone());
-        }
+/// Converts a wire rule, keeping its ID and parameters.
+fn convert_rule(wire: WorkflowRuleWire) -> JiraWorkflowRule {
+    JiraWorkflowRule {
+        id: wire.id,
+        rule_key: wire.rule_key,
+        parameters: wire.parameters.unwrap_or_default(),
     }
-    for nested in &group.condition_groups {
-        collect_condition_keys(nested, out);
+}
+
+/// Converts wire rules in order.
+fn convert_rules(wire: Vec<WorkflowRuleWire>) -> Vec<JiraWorkflowRule> {
+    wire.into_iter().map(convert_rule).collect()
+}
+
+/// Converts a condition group and those nested in it.
+fn convert_condition_group(wire: ConditionGroupWire) -> JiraWorkflowConditionGroup {
+    JiraWorkflowConditionGroup {
+        operation: wire.operation,
+        conditions: convert_rules(wire.conditions),
+        condition_groups: wire
+            .condition_groups
+            .into_iter()
+            .map(convert_condition_group)
+            .collect(),
     }
 }
 
 /// Extracts a screen ID from a transition's `transitionScreen` rule configuration.
 fn extract_transition_screen_id(rule: Option<&WorkflowRuleWire>) -> Option<String> {
-    let rule = rule?;
-    rule.parameters
+    let parameters = rule?.parameters.as_ref()?;
+    parameters
         .get("screenId")
-        .or_else(|| rule.parameters.get("screen"))
+        .or_else(|| parameters.get("screen"))
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+/// Whether a `POST /rest/api/3/workflows` response holds a workflow.
+fn has_workflow(response: &Value) -> bool {
+    response["workflows"]
+        .as_array()
+        .is_some_and(|workflows| !workflows.is_empty())
 }
 
 /// Resolves a `statusReference` against the response's root status definitions.
@@ -692,28 +901,6 @@ fn convert_workflow(
                     .filter(|s| !s.is_empty())
                     .map(|to_ref| resolve_status_endpoint(to_ref, status_map));
                 let screen_id = extract_transition_screen_id(tr.transition_screen.as_ref());
-                let mut conditions = Vec::new();
-                if let Some(group) = &tr.conditions {
-                    collect_condition_keys(group, &mut conditions);
-                }
-                let validators = tr
-                    .validators
-                    .into_iter()
-                    .map(|r| r.rule_key)
-                    .filter(|k| !k.is_empty())
-                    .collect();
-                let actions = tr
-                    .actions
-                    .into_iter()
-                    .map(|r| r.rule_key)
-                    .filter(|k| !k.is_empty())
-                    .collect();
-                let triggers = tr
-                    .triggers
-                    .into_iter()
-                    .map(|r| r.rule_key)
-                    .filter(|k| !k.is_empty())
-                    .collect();
                 JiraWorkflowTransition {
                     id: tr.id,
                     name: tr.name,
@@ -722,10 +909,16 @@ fn convert_workflow(
                     from_statuses,
                     to_status,
                     screen_id,
-                    conditions,
-                    validators,
-                    actions,
-                    triggers,
+                    screen: tr.transition_screen.map(convert_rule),
+                    conditions: tr
+                        .conditions
+                        .filter(|g| !g.conditions.is_empty() || !g.condition_groups.is_empty())
+                        .map(convert_condition_group),
+                    validators: convert_rules(tr.validators),
+                    actions: convert_rules(tr.actions),
+                    triggers: convert_rules(tr.triggers),
+                    properties: tr.properties.unwrap_or_default(),
+                    custom_issue_event_id: clean_optional(tr.custom_issue_event_id),
                 }
             })
             .collect();
@@ -741,7 +934,8 @@ fn convert_workflow(
         scope_type,
         scope_project_id,
         is_editable: wire.is_editable,
-        version_number: wire.version.and_then(|v| v.version_number),
+        version_number: wire.version.as_ref().and_then(|v| v.version_number),
+        version_id: wire.version.and_then(|v| v.id),
         created: clean_optional(wire.created),
         updated: clean_optional(wire.updated),
         statuses,
@@ -875,29 +1069,71 @@ impl AtlassianClient {
     }
 
     /// Posts a `POST /rest/api/3/workflows` bulk-get request and returns the
-    /// resolved workflows.
-    async fn bulk_get_workflows(
-        &self,
-        body: &WorkflowReadRequestWire,
-    ) -> Result<Vec<JiraWorkflow>> {
+    /// response as Jira sent it.
+    async fn bulk_get_workflows(&self, body: &WorkflowReadRequestWire) -> Result<Value> {
         let url = format!("{}/rest/api/3/workflows", self.instance_url());
         let response = self.post_json(&url, body).await?;
-        let parsed: WorkflowReadResponseWire = Self::parse_json(
+        Self::parse_json(
             Self::ensure_success(response).await?,
             "Failed to parse Jira workflow response",
         )
-        .await?;
-        let status_map = build_status_map(&parsed.statuses);
-        Ok(parsed
-            .workflows
-            .into_iter()
-            .map(|w| convert_workflow(w, &status_map, true))
-            .collect())
+        .await
     }
 
-    /// Reads one JIRA Cloud workflow with its full statuses and transitions via
-    /// `POST /rest/api/3/workflows`.
-    pub async fn get_jira_workflow(&self, selector: &WorkflowSelector) -> Result<JiraWorkflow> {
+    /// Resolves a project (key or numeric ID) and an issue type (ID or name)
+    /// to their IDs.
+    async fn resolve_project_issue_type(
+        &self,
+        project: &str,
+        issue_type: &str,
+    ) -> Result<ProjectAndIssueTypeWire> {
+        let project_trimmed = project.trim();
+        let issue_type_trimmed = issue_type.trim();
+        if project_trimmed.is_empty() {
+            bail!("Project key or ID must not be empty.");
+        }
+        if issue_type_trimmed.is_empty() {
+            bail!("Issue type ID or name must not be empty.");
+        }
+        let details = self.get_project(project_trimmed).await?;
+        let matched_type = details
+            .issue_types
+            .iter()
+            .find(|it| {
+                it.id == issue_type_trimmed || it.name.eq_ignore_ascii_case(issue_type_trimmed)
+            })
+            .map(|it| it.id.clone());
+        let issue_type_id = match matched_type {
+            Some(id) => id,
+            None if issue_type_trimmed.parse::<u64>().is_ok() => issue_type_trimmed.to_string(),
+            None => {
+                let available: Vec<&str> = details
+                    .issue_types
+                    .iter()
+                    .map(|t| t.name.as_str())
+                    .collect();
+                if available.is_empty() {
+                    bail!(
+                        "Issue type {issue_type_trimmed:?} was not found in project \
+                         {project_trimmed}."
+                    );
+                }
+                bail!(
+                    "Issue type {issue_type_trimmed:?} was not found in project \
+                     {project_trimmed}. Available issue types: {}",
+                    available.join(", ")
+                );
+            }
+        };
+        Ok(ProjectAndIssueTypeWire {
+            project_id: details.id,
+            issue_type_id,
+        })
+    }
+
+    /// Reads the workflow `selector` names: the whole response of
+    /// `POST /rest/api/3/workflows`, which holds at least one workflow.
+    async fn read_workflow(&self, selector: &WorkflowSelector) -> Result<Value> {
         self.require_jira_cloud("Reading a Jira workflow", ServerDcGap::CloudOnly)?;
 
         match selector {
@@ -914,8 +1150,8 @@ impl AtlassianClient {
                             project_and_issue_types: Vec::new(),
                         })
                         .await?;
-                    if let Some(workflow) = by_id.into_iter().next() {
-                        return Ok(workflow);
+                    if has_workflow(&by_id) {
+                        return Ok(by_id);
                     }
                 }
                 let by_name = self
@@ -925,8 +1161,8 @@ impl AtlassianClient {
                         project_and_issue_types: Vec::new(),
                     })
                     .await?;
-                if let Some(workflow) = by_name.into_iter().next() {
-                    return Ok(workflow);
+                if has_workflow(&by_name) {
+                    return Ok(by_name);
                 }
                 bail!("Workflow {trimmed:?} was not found.")
             }
@@ -934,65 +1170,91 @@ impl AtlassianClient {
                 project,
                 issue_type,
             } => {
-                let project_trimmed = project.trim();
-                let issue_type_trimmed = issue_type.trim();
-                if project_trimmed.is_empty() {
-                    bail!("Project key or ID must not be empty.");
-                }
-                if issue_type_trimmed.is_empty() {
-                    bail!("Issue type ID or name must not be empty.");
-                }
-                let details = self.get_project(project_trimmed).await?;
-                let matched_type = details
-                    .issue_types
-                    .iter()
-                    .find(|it| {
-                        it.id == issue_type_trimmed
-                            || it.name.eq_ignore_ascii_case(issue_type_trimmed)
-                    })
-                    .map(|it| it.id.clone());
-                let issue_type_id = match matched_type {
-                    Some(id) => id,
-                    None if issue_type_trimmed.parse::<u64>().is_ok() => {
-                        issue_type_trimmed.to_string()
-                    }
-                    None => {
-                        let available: Vec<&str> = details
-                            .issue_types
-                            .iter()
-                            .map(|t| t.name.as_str())
-                            .collect();
-                        if available.is_empty() {
-                            bail!(
-                                "Issue type {issue_type_trimmed:?} was not found in project \
-                                 {project_trimmed}."
-                            );
-                        }
-                        bail!(
-                            "Issue type {issue_type_trimmed:?} was not found in project \
-                             {project_trimmed}. Available issue types: {}",
-                            available.join(", ")
-                        );
-                    }
-                };
-                let results = self
+                let pair = self.resolve_project_issue_type(project, issue_type).await?;
+                let response = self
                     .bulk_get_workflows(&WorkflowReadRequestWire {
                         workflow_ids: Vec::new(),
                         workflow_names: Vec::new(),
-                        project_and_issue_types: vec![ProjectAndIssueTypeWire {
-                            project_id: details.id,
-                            issue_type_id,
-                        }],
+                        project_and_issue_types: vec![pair],
                     })
                     .await?;
-                results.into_iter().next().ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "No workflow found for project {project_trimmed} and issue type \
-                         {issue_type_trimmed:?}."
-                    )
-                })
+                if has_workflow(&response) {
+                    return Ok(response);
+                }
+                bail!(
+                    "No workflow found for project {} and issue type {:?}.",
+                    project.trim(),
+                    issue_type.trim()
+                )
             }
         }
+    }
+
+    /// Reads one JIRA Cloud workflow with its full statuses and transitions via
+    /// `POST /rest/api/3/workflows`.
+    pub async fn get_jira_workflow(&self, selector: &WorkflowSelector) -> Result<JiraWorkflow> {
+        let response = self.read_workflow(selector).await?;
+        let parsed = WorkflowReadResponseWire::deserialize(response)
+            .context("Failed to parse Jira workflow response")?;
+        let status_map = build_status_map(&parsed.statuses);
+        parsed
+            .workflows
+            .into_iter()
+            .next()
+            .map(|w| convert_workflow(w, &status_map, true))
+            .context("Jira returned no workflow.")
+    }
+
+    /// Exports one JIRA Cloud workflow: the response of
+    /// `POST /rest/api/3/workflows` (`statuses` and `workflows`) with every
+    /// field Jira sent, including those jiraiya does not read.
+    pub async fn export_jira_workflow(&self, selector: &WorkflowSelector) -> Result<Value> {
+        self.read_workflow(selector).await
+    }
+
+    /// Lists the rules the workflow `selector` names may use, via
+    /// `GET /rest/api/3/workflows/capabilities`.
+    ///
+    /// The endpoint takes a workflow ID, so a workflow name is resolved by
+    /// reading the workflow first.
+    pub async fn get_jira_workflow_capabilities(
+        &self,
+        selector: &WorkflowSelector,
+    ) -> Result<JiraWorkflowCapabilities> {
+        self.require_jira_cloud("Listing Jira workflow capabilities", ServerDcGap::CloudOnly)?;
+
+        let query = match selector {
+            WorkflowSelector::NameOrId(_) => {
+                let response = self.read_workflow(selector).await?;
+                let id = response["workflows"][0]["id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .context("Jira returned a workflow without an ID.")?;
+                format!("workflowId={}", query_value(id))
+            }
+            WorkflowSelector::ProjectAndIssueType {
+                project,
+                issue_type,
+            } => {
+                let pair = self.resolve_project_issue_type(project, issue_type).await?;
+                format!(
+                    "projectId={}&issueTypeId={}",
+                    query_value(&pair.project_id),
+                    query_value(&pair.issue_type_id)
+                )
+            }
+        };
+        let url = format!(
+            "{}/rest/api/3/workflows/capabilities?{query}",
+            self.instance_url()
+        );
+        let response = self.get_json(&url).await?;
+        let value = Self::parse_json(
+            Self::ensure_success(response).await?,
+            "Failed to parse Jira workflow capabilities response",
+        )
+        .await?;
+        Ok(JiraWorkflowCapabilities(value))
     }
 
     /// Searches or lists JIRA Cloud screens via `GET /rest/api/3/screens`.
@@ -1208,6 +1470,88 @@ impl AtlassianClient {
             .find(|s| s.id == screen_id)
             .map(JiraScreen::from))
     }
+}
+
+#[cfg(test)]
+pub(crate) mod test_fixtures {
+    /// A `POST /rest/api/3/workflows` response with every property of the
+    /// published `WorkflowReadResponse` schema, in the shapes a live site sends,
+    /// and some properties no schema names (`future...`).
+    pub(crate) const WORKFLOW_READ_RESPONSE: &str = r#"{
+  "statuses": [
+    {"id": "3", "statusReference": "3", "name": "In Progress", "statusCategory": "IN_PROGRESS",
+     "scope": {"type": "GLOBAL"}, "description": "", "futureStatusField": null},
+    {"id": "10017", "statusReference": "10017", "name": "Done", "statusCategory": "DONE",
+     "scope": {"type": "PROJECT", "project": {"id": "10042"}}, "description": "Finished"}
+  ],
+  "workflows": [{
+    "id": "1f686f68-ef60-427a-8cba-efc7bf339c9e",
+    "name": "Gate Workflow",
+    "description": "Gates Done",
+    "scope": {"type": "PROJECT", "project": {"id": "10042"}},
+    "isEditable": true,
+    "taskId": "10100",
+    "created": "2025-01-01T00:00:00Z",
+    "updated": "2025-02-01T00:00:00Z",
+    "version": {"id": "f010ac1b-3dd3-43a3-aa66-0ee8a447f76e", "versionNumber": 4},
+    "startPointLayout": {"x": -100.00030899047852, "y": -153.00020599365234},
+    "loopedTransitionContainerLayout": {"x": 317.0000915527344, "y": 114.99993896484375},
+    "statuses": [
+      {"statusReference": "3", "deprecated": false, "layout": {"x": 621.7734375, "y": -16.0},
+       "properties": {"jira.issue.editable": "false"},
+       "approvalConfiguration": {
+         "active": "true", "conditionType": "number", "conditionValue": "1",
+         "exclude": ["assignee"], "fieldId": "customfield_10003",
+         "prePopulatedFieldId": "customfield_10004",
+         "transitionApproved": "41", "transitionRejected": "11"}},
+      {"statusReference": "10017", "deprecated": false, "layout": {"x": 807.5078125, "y": -16.0},
+       "properties": {}}
+    ],
+    "transitions": [{
+      "id": "41",
+      "type": "DIRECTED",
+      "name": "Done",
+      "description": "  Sign off  ",
+      "toStatusReference": "10017",
+      "links": [{"fromStatusReference": "3", "fromPort": 7, "toPort": 3}],
+      "customIssueEventId": "12",
+      "properties": {"jira.i18n.title": "gh.workflow.preset.done", "opsbar-sequence": "0"},
+      "transitionScreen": {"id": "b52095ad-a5b6-4ff6-afec-93ec5d2794b8",
+        "ruleKey": "system:transition-screen", "parameters": {"screenId": "10021"}},
+      "conditions": {
+        "operation": "ALL",
+        "conditions": [{"id": "c1", "ruleKey": "system:restrict-issue-transition",
+          "parameters": {"accountIds": "allow-assignee", "roleIds": ""}}],
+        "conditionGroups": [{
+          "operation": "ANY",
+          "conditions": [
+            {"id": "c2", "ruleKey": "system:restrict-from-all-users",
+             "parameters": {"restrictMode": "users"}},
+            {"id": "c3", "ruleKey": "system:block-in-progress-approval", "parameters": {}}
+          ],
+          "conditionGroups": [{
+            "operation": "ALL",
+            "conditions": [{"ruleKey": "system:separation-of-duties",
+              "parameters": {"fromStatusId": "3", "toStatusId": "10017"}}],
+            "conditionGroups": []
+          }]
+        }]
+      },
+      "validators": [{"id": "e98cb75e-28e9-4f25-8fe6-1bafce920b7a",
+        "ruleKey": "system:validate-field-value",
+        "parameters": {"ruleType": "fieldMatchesRegularExpression", "regexp": "^Approved$",
+          "fieldKey": "customfield_10918", "errorMessage": "Sign off \"first\"\nthen retry"},
+        "futureRuleField": [1, null, true, {}]}],
+      "actions": [{"id": "a1", "ruleKey": "system:update-field",
+        "parameters": {"field": "resolution", "value": "10000", "mode": "replace"}}],
+      "triggers": [{"id": "t1", "ruleKey": "system:development-triggers",
+        "parameters": {"enabledTriggers": "branch-created-trigger"}}],
+      "futureTransitionField": {"nested": {"deeper": []}}
+    }],
+    "futureWorkflowField": "kept"
+  }],
+  "futureTopLevelField": 9007199254740993
+}"#;
 }
 
 #[cfg(test)]
@@ -1542,13 +1886,277 @@ mod tests {
         assert_eq!(transitions.len(), 2);
         assert_eq!(transitions[0].transition_type, "INITIAL");
         assert_eq!(transitions[1].screen_id.as_deref(), Some("10010"));
+        let keys = |rules: &[JiraWorkflowRule]| -> Vec<String> {
+            rules.iter().map(|r| r.rule_key.clone()).collect()
+        };
+        let conditions = transitions[1].conditions.as_ref().unwrap();
         assert_eq!(
-            transitions[1].conditions,
-            vec!["system:restrict-from-all-users", "system:only-assignee"]
+            keys(&conditions.conditions),
+            vec!["system:restrict-from-all-users"]
         );
-        assert_eq!(transitions[1].validators, vec!["system:field-required"]);
-        assert_eq!(transitions[1].actions, vec!["system:update-issue-field"]);
-        assert_eq!(transitions[1].triggers, vec!["system:pr-merged"]);
+        assert_eq!(
+            keys(&conditions.condition_groups[0].conditions),
+            vec!["system:only-assignee"]
+        );
+        assert_eq!(
+            keys(&transitions[1].validators),
+            vec!["system:field-required"]
+        );
+        assert_eq!(
+            keys(&transitions[1].actions),
+            vec!["system:update-issue-field"]
+        );
+        assert_eq!(keys(&transitions[1].triggers), vec!["system:pr-merged"]);
+    }
+
+    /// Answers every `POST /rest/api/3/workflows` with `body`, byte for byte.
+    async fn serve_workflows(body: &str) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/workflows"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(body, "application/json"))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn named(workflow: &str) -> WorkflowSelector {
+        WorkflowSelector::NameOrId(workflow.to_string())
+    }
+
+    #[tokio::test]
+    async fn export_jira_workflow_keeps_every_field_jira_sent() {
+        let server = serve_workflows(test_fixtures::WORKFLOW_READ_RESPONSE).await;
+
+        let export = cloud_client(&server.uri())
+            .export_jira_workflow(&named("Gate Workflow"))
+            .await
+            .unwrap();
+        let text = workflow_export_json(&export).unwrap();
+
+        let sent: Value = serde_json::from_str(test_fixtures::WORKFLOW_READ_RESPONSE).unwrap();
+        let written: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(written, sent);
+        // Both sides above are read by the same parser, so the numbers, which a
+        // parser can round, are compared as text too.
+        for number in [
+            "-100.00030899047852",
+            "-153.00020599365234",
+            "317.0000915527344",
+            "114.99993896484375",
+            "621.7734375",
+            "807.5078125",
+            "-16.0",
+            "9007199254740993",
+        ] {
+            assert!(text.contains(number), "{number} was not kept:\n{text}");
+        }
+        assert!(text.ends_with("}\n"));
+    }
+
+    #[tokio::test]
+    async fn get_jira_workflow_keeps_rule_parameters_and_the_condition_tree() {
+        let server = serve_workflows(test_fixtures::WORKFLOW_READ_RESPONSE).await;
+
+        let workflow = cloud_client(&server.uri())
+            .get_jira_workflow(&named("Gate Workflow"))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            workflow.version_id.as_deref(),
+            Some("f010ac1b-3dd3-43a3-aa66-0ee8a447f76e")
+        );
+        assert_eq!(workflow.version_number, Some(4));
+        let transition = &workflow.transitions.as_ref().unwrap()[0];
+        assert_eq!(transition.custom_issue_event_id.as_deref(), Some("12"));
+        assert_eq!(transition.properties["opsbar-sequence"], "0");
+        assert_eq!(transition.screen_id.as_deref(), Some("10021"));
+        let screen = transition.screen.as_ref().unwrap();
+        assert_eq!(screen.rule_key, "system:transition-screen");
+        assert_eq!(screen.parameters["screenId"], "10021");
+
+        let validator = &transition.validators[0];
+        assert_eq!(
+            validator.id.as_deref(),
+            Some("e98cb75e-28e9-4f25-8fe6-1bafce920b7a")
+        );
+        assert_eq!(validator.parameters["fieldKey"], "customfield_10918");
+        assert_eq!(
+            validator.parameters["errorMessage"],
+            "Sign off \"first\"\nthen retry"
+        );
+        assert_eq!(transition.actions[0].parameters["mode"], "replace");
+        assert_eq!(
+            transition.triggers[0].parameters["enabledTriggers"],
+            "branch-created-trigger"
+        );
+
+        let all = transition.conditions.as_ref().unwrap();
+        assert_eq!(all.operation.as_deref(), Some("ALL"));
+        assert_eq!(all.conditions[0].parameters["roleIds"], "");
+        let any = &all.condition_groups[0];
+        assert_eq!(any.operation.as_deref(), Some("ANY"));
+        assert_eq!(any.conditions.len(), 2);
+        let inner = &any.condition_groups[0];
+        assert_eq!(inner.operation.as_deref(), Some("ALL"));
+        assert_eq!(inner.conditions[0].id, None);
+        assert_eq!(inner.conditions[0].parameters["toStatusId"], "10017");
+    }
+
+    #[tokio::test]
+    async fn get_jira_workflow_tolerates_nulls_and_an_empty_condition_group() {
+        let server = serve_workflows(
+            r#"{"statuses": [], "workflows": [{"id": "w", "name": "w", "transitions": [{
+                "id": "1", "name": "t", "type": "GLOBAL", "properties": null,
+                "customIssueEventId": null,
+                "conditions": {"operation": "ALL", "conditions": [], "conditionGroups": []},
+                "validators": [{"ruleKey": "system:x", "parameters": null}]
+            }]}]}"#,
+        )
+        .await;
+
+        let workflow = cloud_client(&server.uri())
+            .get_jira_workflow(&named("w"))
+            .await
+            .unwrap();
+        let transition = &workflow.transitions.as_ref().unwrap()[0];
+        assert_eq!(transition.conditions, None);
+        assert!(transition.validators[0].parameters.is_empty());
+        assert!(transition.properties.is_empty());
+    }
+
+    /// Capabilities with a rule of each source and two trigger types.
+    fn capabilities_body() -> Value {
+        serde_json::json!({
+            "editorScope": "GLOBAL",
+            "projectTypes": ["software"],
+            "systemRules": [{
+                "ruleKey": "system:validate-field-value",
+                "ruleType": "Validator",
+                "name": "Validate a field",
+                "description": "Checks a field",
+                "isVisible": true,
+                "isAvailableForInitialTransition": true,
+                "incompatibleRuleKeys": ["system:other"]
+            }],
+            "connectRules": [{ "ruleKey": "connect:expression-validator", "ruleType": "Validator",
+                               "name": "Connect", "addonKey": "app" }],
+            "forgeRules": [{ "ruleKey": "forge:expression-condition", "ruleType": "Condition",
+                             "name": "Forge", "id": "ari:x" }],
+            "triggerRules": [{ "ruleKey": "system:development-triggers", "availableTypes": [
+                { "type": "branch-created-trigger", "name": "Branch created", "description": "b" },
+                { "type": "commit-created-trigger", "name": "Commit created" }
+            ]}],
+            "futureField": true
+        })
+    }
+
+    #[tokio::test]
+    async fn get_jira_workflow_capabilities_resolves_a_workflow_name_to_its_id() {
+        let server = serve_workflows(
+            r#"{"statuses": [], "workflows": [{"id": "wf id&1", "name": "Named"}]}"#,
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/workflows/capabilities"))
+            .and(query_param("workflowId", "wf id&1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(capabilities_body()))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let capabilities = cloud_client(&server.uri())
+            .get_jira_workflow_capabilities(&named("Named"))
+            .await
+            .unwrap();
+        assert_eq!(capabilities.0, capabilities_body());
+
+        let rules = capabilities.rules().unwrap();
+        let listed: Vec<(&str, &str)> = rules
+            .iter()
+            .map(|r| (r.source, r.rule_key.as_str()))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("system", "system:validate-field-value"),
+                ("connect", "connect:expression-validator"),
+                ("forge", "forge:expression-condition"),
+                ("system", "system:development-triggers"),
+                ("system", "system:development-triggers"),
+            ]
+        );
+        assert_eq!(rules[0].initial_transition, Some(true));
+        assert_eq!(rules[0].incompatible_rule_keys, ["system:other"]);
+        assert_eq!(rules[1].initial_transition, None);
+        assert_eq!(rules[3].rule_type, "Trigger");
+        assert_eq!(
+            rules[3].trigger_type.as_deref(),
+            Some("branch-created-trigger")
+        );
+    }
+
+    #[tokio::test]
+    async fn get_jira_workflow_capabilities_by_project_and_issue_type() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/PROJ"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "10010",
+                "key": "PROJ",
+                "name": "Project",
+                "projectTypeKey": "software",
+                "issueTypes": [{ "id": "10001", "name": "Task", "subtask": false }]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/workflows/capabilities"))
+            .and(query_param("projectId", "10010"))
+            .and(query_param("issueTypeId", "10001"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let capabilities = cloud_client(&server.uri())
+            .get_jira_workflow_capabilities(&WorkflowSelector::ProjectAndIssueType {
+                project: "PROJ".to_string(),
+                issue_type: "task".to_string(),
+            })
+            .await
+            .unwrap();
+        assert!(capabilities.rules().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn get_jira_workflow_capabilities_reports_failures() {
+        let server = serve_workflows(r#"{"workflows": [{"name": "No ID"}]}"#).await;
+        let client = cloud_client(&server.uri());
+        let err = client
+            .get_jira_workflow_capabilities(&named("No ID"))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("without an ID"), "{err}");
+
+        let server = serve_workflows(r#"{"workflows": [{"id": "w"}]}"#).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/workflows/capabilities"))
+            .respond_with(ResponseTemplate::new(403).set_body_string("Forbidden"))
+            .mount(&server)
+            .await;
+        let err = cloud_client(&server.uri())
+            .get_jira_workflow_capabilities(&named("w"))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("403"), "{err}");
+
+        assert!(
+            JiraWorkflowCapabilities(serde_json::json!({ "systemRules": 1 }))
+                .rules()
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -1940,6 +2548,9 @@ mod tests {
             .await
             .is_err());
         assert!(client.get_jira_screen(1, None, None).await.is_err());
+        let jira = WorkflowSelector::NameOrId("jira".to_string());
+        assert!(client.export_jira_workflow(&jira).await.is_err());
+        assert!(client.get_jira_workflow_capabilities(&jira).await.is_err());
 
         assert!(server.received_requests().await.unwrap().is_empty());
     }

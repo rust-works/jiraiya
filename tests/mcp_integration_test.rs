@@ -4720,8 +4720,9 @@ async fn jira_field_and_comment_section_tools_work_over_mcp() -> Result<()> {
 }
 
 /// Drives `jira_workflow_list` (with a pasted project URL), `jira_workflow_get`,
-/// `jira_screen_list` and `jira_screen_get` end-to-end through the real MCP
-/// transport.
+/// `jira_screen_list`, `jira_screen_get`, `jira_workflow_export`,
+/// `jira_workflow_export_to_file` and `jira_workflow_capabilities` end-to-end
+/// through the real MCP transport.
 #[tokio::test]
 async fn jira_workflow_and_screen_tools_round_trip_through_wiremock() -> Result<()> {
     use wiremock::matchers::{method, path, query_param};
@@ -4805,6 +4806,18 @@ async fn jira_workflow_and_screen_tools_round_trip_through_wiremock() -> Result<
         .mount(&server)
         .await;
 
+    Mock::given(method("GET"))
+        .and(path("/rest/api/3/workflows/capabilities"))
+        .and(query_param("workflowId", "wf-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "editorScope": "GLOBAL",
+            "systemRules": [{ "ruleKey": "system:update-field" }]
+        })))
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir()?;
+    let export_path = dir.path().join("workflow.json");
     let uri = server.uri();
     let pasted_project = format!("{uri}/jira/software/projects/PROJ/boards");
     let calls = [
@@ -4820,6 +4833,18 @@ async fn jira_workflow_and_screen_tools_round_trip_through_wiremock() -> Result<
         (
             "jira_screen_get",
             serde_json::json!({"screen_id": 1, "tab": "Field Tab"}),
+        ),
+        (
+            "jira_workflow_export",
+            serde_json::json!({"workflow": "Software Workflow"}),
+        ),
+        (
+            "jira_workflow_export_to_file",
+            serde_json::json!({"workflow": "Software Workflow", "output_file": export_path}),
+        ),
+        (
+            "jira_workflow_capabilities",
+            serde_json::json!({"workflow": "Software Workflow"}),
         ),
     ];
     let (results, _stderr) = run_mcp(
@@ -4865,6 +4890,22 @@ async fn jira_workflow_and_screen_tools_round_trip_through_wiremock() -> Result<
     assert_eq!(
         screen["tabs"][0]["fields"][0]["id"].as_str(),
         Some("summary")
+    );
+
+    assert_ne!(results[4]["isError"], true, "{:?}", results[4]);
+    let exported = results[4]["content"][0]["text"].as_str().unwrap();
+    let export: serde_json::Value = serde_json::from_str(exported)?;
+    assert_eq!(export["workflows"][0]["transitions"][0]["id"], "11");
+
+    assert_ne!(results[5]["isError"], true, "{:?}", results[5]);
+    assert_eq!(std::fs::read_to_string(&export_path)?, exported);
+
+    assert_ne!(results[6]["isError"], true, "{:?}", results[6]);
+    let capabilities: serde_norway::Value =
+        serde_norway::from_str(results[6]["content"][0]["text"].as_str().unwrap())?;
+    assert_eq!(
+        capabilities["systemRules"][0]["ruleKey"].as_str(),
+        Some("system:update-field")
     );
     Ok(())
 }

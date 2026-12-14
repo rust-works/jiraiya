@@ -19,7 +19,9 @@ clap_complete = "4.6"
 serde = { version = "1.0", features = ["derive"] }
 serde_norway = "0.9"
 yaml-rust2 = "0.13"
-serde_json = "1.0"
+# `float_roundtrip` reads a number back as the one that was written, which an
+# export of a site's configuration needs (rust-works/jiraiya#955).
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
 anyhow = "1.0"
 # Date-time arithmetic and RFC 3339 timestamps. `crate::utils::time` owns the
 # formats timestamps are written in (#2257). The time-zone database (the system's

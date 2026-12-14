@@ -148,10 +148,11 @@ pub(crate) fn shorten_reason(reason: &mut String) {
 }
 
 /// Wraps a document that the caller may edit and write back — the output of
-/// `jira_read`, `jira_read_many`, `jira_comment_read`, `confluence_read`,
-/// `confluence_blog_read`, `confluence_template_read` and `atlassian_convert` —
+/// `jira_read`, `jira_read_many`, `jira_comment_read`, `jira_workflow_export`,
+/// `confluence_read`, `confluence_blog_read`, `confluence_template_read` and
+/// `atlassian_convert` —
 /// in a `CallToolResult` without the response cap: a document cut short would,
-/// once written back, delete the rest of the issue, comment or page. A read's
+/// once written back, delete the rest of the issue, comment, workflow or page. A read's
 /// `*_to_file` sibling, such as `jira_read_to_file`, keeps a large one out of
 /// the caller's context instead.
 pub(crate) fn whole_document_result(text: String) -> CallToolResult {
@@ -375,6 +376,7 @@ mod tests {
             ("mcp/confluence_template_tools.rs", 1),
             ("mcp/confluence_tools.rs", 1),
             ("mcp/jira_core_tools.rs", 3),
+            ("mcp/jira_workflow_screen_tools.rs", 1),
         ]
         .map(|(file, count)| (file.to_string(), count));
         assert_eq!(calls, expected);
@@ -424,7 +426,7 @@ mod tests {
     /// The tools that are not annotated read-only because they write local
     /// files, and that write nothing to the site: their answers are capped as a
     /// read's are. No tool that writes to the site belongs here.
-    const LOCAL_FILE_TOOLS: [&str; 7] = [
+    const LOCAL_FILE_TOOLS: [&str; 8] = [
         "confluence_attachment_download",
         "confluence_blog_read_to_file",
         "confluence_download",
@@ -432,6 +434,7 @@ mod tests {
         "jira_attachment_download",
         "jira_attachment_images",
         "jira_read_to_file",
+        "jira_workflow_export_to_file",
     ];
 
     /// A `#[tool]` handler, as the source declares it.

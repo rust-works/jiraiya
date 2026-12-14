@@ -929,6 +929,11 @@ mod tests {
                 "manage:jira-configuration",
             ),
             ("POST", "/rest/api/3/workflows", "manage:jira-configuration"),
+            (
+                "GET",
+                "/rest/api/3/workflows/capabilities",
+                "manage:jira-configuration",
+            ),
             ("GET", "/rest/api/3/screens", "manage:jira-project"),
             (
                 "GET",

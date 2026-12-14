@@ -402,7 +402,7 @@ the query with Jira's JQL parser first, so a query that names an unknown field,
 project or value is an error with Jira's message (`Jira rejected the JQL query:
 ...`), not an empty result. See [Searching](user-guide.md#searching).
 
-### Jira: everything else (130 tools)
+### Jira: everything else (133 tools)
 
 | Family      | Tools                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 |-------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -412,7 +412,8 @@ project or value is an error with Jira's message (`Jira rejected the JQL query:
 | Priorities  | `jira_priority_list` (all, or one `project`'s)                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | Resolutions | `jira_resolution_list`                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | Fields      | `jira_field_list`, `jira_field_options` (each option's `disabled`, and a cascading child's `parent_id`/`parent_value`)                                                                                                                                                                                                                                                                                                                                                              |
-| Workflows   | `jira_workflow_list` (`query`, `project`, `scope`, `active`, `include_transitions`, `limit`; Cloud only), `jira_workflow_get` (`workflow` by name or UUID, or `project` + `issue_type`; resolved statuses and transitions; Cloud only)                                                                                                                                                                                                                                              |
+| Workflows   | `jira_workflow_list` (`query`, `project`, `scope`, `active`, `include_transitions`, `limit`; Cloud only), `jira_workflow_get` (`workflow` by name or UUID, or `project` + `issue_type`; resolved statuses and transitions, each rule with its parameters; Cloud only)                                                                                                                                                                                                               |
+|             | `jira_workflow_export` and `jira_workflow_export_to_file` (the same selector; the workflow as Jira returns it, as JSON), `jira_workflow_capabilities` (the same selector; the rules the workflow may use); all Cloud only                                                                                                                                                                                                                                                           |
 | Screens     | `jira_screen_list` (`query`, `scope`, `limit`; Administer Jira; Cloud only), `jira_screen_get` (`screen_id`, optional `project` and `tab`; tabs and ordered fields; Cloud only)                                                                                                                                                                                                                                                                                                     |
 | JQL         | `jira_jql_check` (`valid`, `errors`, `warnings`), `jira_jql_fields` (`search`; `total`, `has_more`), `jira_jql_functions`, `jira_jql_suggest`. See [Writing JQL](user-guide.md#writing-jql)                                                                                                                                                                                                                                                                                         |
 | Properties  | `jira_property_list`, `jira_property_get`, `jira_property_set` (`dry_run`), `jira_property_delete` (`confirm`, `dry_run`) on `issue`, `project`, `comment` and `user` (`me` on Cloud). See [Entity properties](user-guide.md#entity-properties)                                                                                                                                                                                                                                     |
@@ -1156,7 +1157,8 @@ writes it all. See
 path. The content is written to that file and the tool returns a short YAML
 summary (`path`, `bytes`, `format`) instead of the body, so a large page does
 not fill the assistant's context. The assistant can then read the file in
-parts. `confluence_download` and `jira_attachment_download` write to disk by
+parts. `jira_workflow_export_to_file` does the same for `jira_workflow_export`,
+writing the workflow's JSON. `confluence_download` and `jira_attachment_download` write to disk by
 design, and `confluence_attachment_download` takes an `output_path`.
 
 A relative `output_file` resolves against the MCP server's working directory,
@@ -2344,19 +2346,21 @@ nothing, so its preview is capped like any other result, and so are the listings
 of `jira_comment` and `jira_transition`. The tools that only write local files
 (`jira_read_to_file`, `confluence_read_to_file`, `confluence_blog_read_to_file`,
 `jira_attachment_download`, `jira_attachment_images`,
-`confluence_attachment_download` and `confluence_download`) are capped like
-reads.
+`jira_workflow_export_to_file`, `confluence_attachment_download` and
+`confluence_download`) are capped like reads.
 
-`jira_read`, `jira_read_many`, `jira_comment_read`, `confluence_read`,
-`confluence_blog_read`, `confluence_template_read` and `atlassian_convert`
-return a document whole,
-since one cut short and written back would delete the rest of the issue or page.
+`jira_read`, `jira_read_many`, `jira_comment_read`, `jira_workflow_export`,
+`confluence_read`, `confluence_blog_read`, `confluence_template_read` and
+`atlassian_convert` return a document whole,
+since one cut short and written back would delete the rest of the issue, workflow
+or page.
 A rendered read (`rendered: true`, see [Rendered reads](#rendered-reads)) or
 storage-format read (`format: "storage"`, see
 [Storage-format reads](#storage-format-reads)) is never written back, so it is
 capped like the other tools. To keep a large
 document out of the assistant's context, use `jira_read_to_file`,
-`confluence_read_to_file` or `confluence_blog_read_to_file` (with
+`jira_workflow_export_to_file`, `confluence_read_to_file` or
+`confluence_blog_read_to_file` (with
 `overwrite: true` to refresh a file written earlier), and ask searches and
 listings for fewer results with `limit`.
 
