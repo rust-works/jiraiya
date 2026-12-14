@@ -16,6 +16,10 @@
 //!   limited ([`Limits`]), and the output says when it was cut short.
 //!
 //! The result is for reading. It is not JFM and does not convert back.
+//!
+//! [`export`] writes the same HTML as a page to open in a browser instead.
+
+pub(crate) mod export;
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -392,8 +396,9 @@ impl TreeBuilder {
     }
 }
 
-/// Reads `html` into a tree, saying whether the node limit cut it short.
-fn parse(html: &str, limits: Limits) -> (Element, bool) {
+/// Reads `html` into a tree that keeps the attributes of `kept`, saying whether
+/// the node limit cut it short.
+fn parse(html: &str, limits: Limits, kept: &[&'static str]) -> (Element, bool) {
     // Reads the content of `script`, `style` and the like as text, so that
     // what looks like a tag inside it is not one.
     let mut emitter = DefaultEmitter::default();
@@ -411,7 +416,7 @@ fn parse(html: &str, limits: Limits) -> (Element, bool) {
             Token::StartTag(tag) => {
                 let element = Element {
                     name: String::from_utf8_lossy(&tag.name).into_owned(),
-                    attributes: KEPT_ATTRIBUTES
+                    attributes: kept
                         .iter()
                         .filter_map(|kept| {
                             let value = tag.attributes.get(kept.as_bytes())?;
@@ -1429,7 +1434,7 @@ pub(crate) fn html_to_markdown_within(html: &str, instance_url: &str, limits: Li
     while !html.is_char_boundary(end) {
         end -= 1;
     }
-    let (root, nodes_cut) = parse(&html[..end], limits);
+    let (root, nodes_cut) = parse(&html[..end], limits, &KEPT_ATTRIBUTES);
     let base = Url::parse(instance_url).ok();
     let mut renderer = Renderer {
         base: base.as_ref(),

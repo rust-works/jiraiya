@@ -12,14 +12,14 @@ use std::path::{Component, Path, PathBuf};
 use serde::Serialize;
 
 use super::{
-    backup_file, join_portable, DownloadConfig, ManifestEntry, OnConflict, PageMeta,
+    backup_file, directory_of, join_portable, DownloadConfig, ManifestEntry, OnConflict, PageMeta,
     ATTACHMENTS_DIR, META_FILE,
 };
 use crate::utils::path::id_component;
 use crate::utils::terminal;
 
 /// The names a content file can have.
-const CONTENT_FILES: [&str; 2] = ["index.md", "index.json"];
+const CONTENT_FILES: [&str; 3] = ["index.md", "index.json", "index.html"];
 
 /// How many of the things left in an old directory a progress line names.
 const MAX_SHOWN: usize = 5;
@@ -114,11 +114,6 @@ pub(super) async fn retire_old_copies(
     }
     copies.sort_by(|a, b| a.path.cmp(&b.path));
     copies
-}
-
-/// The directory part of a manifest path.
-fn directory_of(path: &str) -> &str {
-    path.rsplit_once('/').map_or("", |(directory, _)| directory)
 }
 
 /// Whether a page recorded as `before` and now as `now`, in another directory,
@@ -279,9 +274,9 @@ fn still_present(base: &Path, path: &str) -> Vec<String> {
 }
 
 /// The file name of `path`, if it is where a download could have put the
-/// content of page `id`: `…/<id>-<title>/index.<md|json>`, below the output
+/// content of page `id`: `…/<id>-<title>/index.<md|json|html>`, below the output
 /// directory.
-fn download_file_name<'a>(id: &str, path: &'a str) -> Option<&'a str> {
+pub(super) fn download_file_name<'a>(id: &str, path: &'a str) -> Option<&'a str> {
     let parts: Vec<&str> = path.split('/').collect();
     let plain = parts.iter().all(|part| {
         let mut components = Path::new(part).components();
@@ -826,6 +821,10 @@ mod tests {
     fn only_a_downloads_path_is_taken_from_the_manifest() {
         assert_eq!(download_file_name("1", "1-a/index.md"), Some("index.md"));
         assert_eq!(
+            download_file_name("1", "1-a/index.html"),
+            Some("index.html")
+        );
+        assert_eq!(
             download_file_name("1", "2-b/1-/index.json"),
             Some("index.json")
         );
@@ -1042,7 +1041,7 @@ mod tests {
         site(&tree.server, &[page("100", "Old", None)], &[]).await;
         tree.download(&tree.params("100")).await;
         let mut params = tree.params("100");
-        params.format = crate::cli::atlassian::format::ContentFormat::Adf;
+        params.format = crate::cli::atlassian::confluence::download::DownloadFormat::Adf;
 
         let downloaded = tree.download(&params).await;
 
@@ -1142,13 +1141,16 @@ mod tests {
     async fn a_file_already_in_the_backups_is_not_replaced() {
         let out = tempfile::tempdir().unwrap();
         let config = DownloadConfig {
-            format: crate::cli::atlassian::format::ContentFormat::Jfm,
+            format: crate::cli::atlassian::confluence::download::DownloadFormat::Jfm,
             ext: "md".to_string(),
             instance_url: String::new(),
             on_conflict: OnConflict::Backup,
             output_dir: out.path().to_path_buf(),
             backup_dir: out.path().join("backup"),
             include_attachments: false,
+            read_jira: true,
+            contents: false,
+            export: std::sync::OnceLock::new(),
         };
         std::fs::create_dir_all(&config.backup_dir).unwrap();
         std::fs::write(config.backup_dir.join("a"), "earlier").unwrap();

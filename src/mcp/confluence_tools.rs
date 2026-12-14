@@ -77,7 +77,8 @@ use crate::cli::atlassian::confluence::comment::{
     replies_left_out, reply_headline, reply_notes, CommentKindFilter,
 };
 use crate::cli::atlassian::confluence::download::{
-    run_download_until, DownloadCancelled, DownloadParams, Downloaded, OldCopy, OnConflict,
+    run_download_until, DownloadCancelled, DownloadFormat, DownloadParams, Downloaded, OldCopy,
+    OnConflict,
 };
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::create_client;
@@ -808,7 +809,10 @@ pub struct ConfluenceDownloadParams {
     /// Maximum tree depth. 0 = unlimited (default).
     #[serde(default)]
     pub max_depth: Option<u32>,
-    /// Output format: `"jfm"` (default) or `"adf"`.
+    /// Output format: `"jfm"` (default), `"adf"`, or `"html"` for pages to
+    /// open in a browser, with an `index.html` listing them. HTML is a
+    /// read-only export of what each page shows; its images work offline with
+    /// `include_attachments`.
     #[serde(default)]
     pub format: Option<String>,
     /// Also download each page's attachment binaries into an `attachments/`
@@ -1614,6 +1618,14 @@ struct DownloadSummary {
     /// `pages`, so that the response size cap leaves it.
     #[serde(skip_serializing_if = "Option::is_none")]
     skipped_by_resume: Option<usize>,
+    /// The page to open in a browser; only for an HTML export. Ahead of
+    /// `pages`, as above.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    contents: Option<String>,
+    /// The images an HTML export shows as a link or a name, having no file of
+    /// them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    images_not_exported: Option<usize>,
     pages: Vec<DownloadSummaryEntry>,
     /// What became of the old files of pages put in another directory.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1741,6 +1753,18 @@ pub(super) fn parse_format(raw: Option<&str>) -> Result<ContentFormat> {
         None | Some("jfm") => Ok(ContentFormat::Jfm),
         Some("adf") => Ok(ContentFormat::Adf),
         Some(other) => anyhow::bail!("Invalid format \"{other}\": must be \"jfm\" or \"adf\""),
+    }
+}
+
+/// Parses the `format` param of `confluence_download`, which also takes
+/// `"html"`.
+fn parse_download_format(raw: Option<&str>) -> Result<DownloadFormat> {
+    match raw.map(str::to_ascii_lowercase).as_deref() {
+        Some("html") => Ok(DownloadFormat::Html),
+        Some(other) if !matches!(other, "jfm" | "adf") => {
+            anyhow::bail!("Invalid format \"{other}\": must be \"jfm\", \"adf\" or \"html\"")
+        }
+        _ => parse_format(raw).map(DownloadFormat::from),
     }
 }
 
@@ -1888,6 +1912,10 @@ fn build_download_summary(
         output_dir: output_dir.to_string_lossy().to_string(),
         page_count: pages.len(),
         skipped_by_resume: resume.then_some(downloaded.resumed.len()),
+        contents: downloaded
+            .contents
+            .map(|path| path.to_string_lossy().into_owned()),
+        images_not_exported: (downloaded.images_left_out > 0).then_some(downloaded.images_left_out),
         pages,
         old_copies: downloaded.old_copies,
     };
@@ -4747,6 +4775,9 @@ impl JiraiyaServer {
                        earlier download into the directory are moved under its `.backups/` \
                        (`skip` leaves them); `old_copies` in the result says what became of \
                        them. \
+                       `format: \"html\"` writes pages to open in a browser instead, linked to \
+                       each other, with an `index.html` listing them (PDF and Word are not \
+                       offered: Confluence Cloud has no API for them). \
                        Set `include_attachments: true` to also fetch each page's attachment \
                        binaries into an `attachments/` subdirectory beside its content file. \
                        Set `resume: true`, with the `output_dir` of an earlier download, to \
@@ -4772,9 +4803,10 @@ impl JiraiyaServer {
         &self,
         Parameters(params): Parameters<ConfluenceDownloadParams>,
     ) -> Result<CallToolResult, McpError> {
-        let summary = run_confluence_download(params, &TaskCall::current())
-            .await
-            .map_err(tool_error_or_cancelled)?;
+        let summary =
+            run_confluence_download(params, reads_jira(&self.tool_access), &TaskCall::current())
+                .await
+                .map_err(tool_error_or_cancelled)?;
         Ok(build_truncated_result(summary))
     }
 
@@ -7696,6 +7728,7 @@ async fn run_confluence_move(params: &ConfluenceMoveParams) -> Result<String> {
 /// fails with [`Cancelled`], saying how many pages finished.
 async fn run_confluence_download(
     params: ConfluenceDownloadParams,
+    read_jira: bool,
     call: &TaskCall,
 ) -> Result<String> {
     if params.id.is_none() && params.space.is_none() {
@@ -7713,7 +7746,7 @@ async fn run_confluence_download(
         );
     }
 
-    let format = parse_format(params.format.as_deref())?;
+    let format = parse_download_format(params.format.as_deref())?;
     let on_conflict = parse_on_conflict(params.on_conflict.as_deref())?;
     let (client, instance_url) = create_client()?;
     let api = Arc::new(ConfluenceApi::new(client));
@@ -7726,6 +7759,7 @@ async fn run_confluence_download(
         space: params.space,
         output_dir: output_dir.clone(),
         format,
+        read_jira,
         concurrency: params.concurrency.unwrap_or(8),
         max_depth: params.max_depth.unwrap_or(0),
         title_filter: params.title_filter,
@@ -7991,6 +8025,8 @@ mod tests {
             pages,
             old_copies: Vec::new(),
             resumed: std::collections::BTreeSet::new(),
+            contents: None,
+            images_left_out: 0,
         };
         let yaml = build_download_summary(tmp.path(), downloaded, false).unwrap();
         assert!(yaml.contains("page_count: 2"), "{yaml}");
@@ -9449,7 +9485,7 @@ mod tests {
             on_conflict: None,
             resume: false,
         };
-        let err = run_confluence_download(params, &TaskCall::default())
+        let err = run_confluence_download(params, true, &TaskCall::default())
             .await
             .unwrap_err();
         assert!(err.to_string().contains("`id` or `space`"));
@@ -9509,7 +9545,7 @@ mod tests {
             resume: false,
         };
 
-        let summary = run_confluence_download(params, &TaskCall::default())
+        let summary = run_confluence_download(params, true, &TaskCall::default())
             .await
             .unwrap();
         assert!(summary.contains("page_count: 1"));
@@ -12941,6 +12977,78 @@ mod tests {
             .await
             .unwrap();
         assert!(!result.is_error.unwrap_or(false));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_download_of_html_exports_the_rendered_page() {
+        use crate::atlassian::confluence_types::ConfluenceContentType;
+        let _lock = env_lock();
+        let srv = wiremock::MockServer::start().await;
+        crate::test_support::mount_rendered(
+            &srv,
+            ConfluenceContentType::Page,
+            None,
+            "<p>shown</p>",
+        )
+        .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/wiki/api/v2/pages/12345/direct-children",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": []})),
+            )
+            .mount(&srv)
+            .await;
+        // The listing's own read of the page takes the rendered one's answer.
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "12345", "title": "Rendered Page", "status": "current", "spaceId": "98"
+                })),
+            )
+            .mount(&srv)
+            .await;
+        let _env = EnvGuard::set(&srv.uri());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let result = make_server()
+            .confluence_download(Parameters(ConfluenceDownloadParams {
+                id: Some("12345".to_string()),
+                blog: false,
+                space: None,
+                output_dir: Some(tmp.path().to_string_lossy().to_string()),
+                title_filter: None,
+                concurrency: None,
+                max_depth: None,
+                format: Some("HTML".to_string()),
+                include_attachments: None,
+                on_conflict: None,
+                resume: false,
+            }))
+            .await
+            .unwrap();
+
+        let yaml = format!("{:?}", result.content);
+        assert!(yaml.contains("contents: "), "{yaml}");
+        let page =
+            std::fs::read_to_string(tmp.path().join("12345-rendered-page/index.html")).unwrap();
+        assert!(page.contains("<p>shown</p>"), "{page}");
+    }
+
+    #[test]
+    fn the_download_format_takes_html_as_well() {
+        for (raw, format) in [
+            (None, DownloadFormat::Jfm),
+            (Some("ADF"), DownloadFormat::Adf),
+            (Some("html"), DownloadFormat::Html),
+        ] {
+            assert_eq!(parse_download_format(raw).unwrap(), format, "{raw:?}");
+        }
+        let err = parse_download_format(Some("pdf")).unwrap_err();
+        assert!(err.to_string().contains("\"html\""), "{err}");
     }
 
     #[tokio::test(flavor = "current_thread")]
