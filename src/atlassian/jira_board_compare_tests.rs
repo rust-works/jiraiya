@@ -486,3 +486,56 @@ async fn a_board_is_not_compared_with_itself() {
     assert!(err.to_string().contains("two different boards"), "{err}");
     assert!(server.received_requests().await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn two_kanban_boards_estimate_nothing_alike() {
+    let comparison = compare_configs(|board, with| {
+        for config in [board, with] {
+            config["type"] = json!("kanban");
+            config.as_object_mut().unwrap().remove("estimation");
+        }
+    })
+    .await;
+    assert_eq!(
+        comparison.result,
+        ComparisonResult::NoDifferencesInComparedSettings
+    );
+    assert_eq!(comparison.compared, SETTINGS);
+}
+
+#[tokio::test]
+async fn what_jira_names_only_in_part_is_shown_with_what_it_has() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/rest/api/3/status"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!([{"id": "1", "name": "To Do"}])),
+        )
+        .mount(&server)
+        .await;
+    let (mut board, mut with) = (config(1), config(2));
+    board.as_object_mut().unwrap().remove("filter");
+    board["estimation"]["field"] = json!({"fieldId": "customfield_1"});
+    with["columnConfig"]["columns"][0]["statuses"] = json!([]);
+    mount_board(&server, 1, board, json!([])).await;
+    mount_board(&server, 2, with, json!([quick_filter(5, "Mine", "a = 1")])).await;
+
+    let comparison = client(&server).compare_boards(1, 2).await.unwrap();
+
+    assert_eq!(
+        difference(&comparison, "statuses of column \"To Do\"").board,
+        "To Do (1)"
+    );
+    assert_eq!(
+        difference(&comparison, "estimation").board,
+        "field customfield_1"
+    );
+    assert_eq!(
+        difference(&comparison, "quick filters (names and order)").board,
+        "(none)"
+    );
+    assert!(comparison
+        .not_compared
+        .join("\n")
+        .contains("board 1 names no filter, board 2 uses filter 102"));
+}
