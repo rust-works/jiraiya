@@ -17049,6 +17049,21 @@ impl AtlassianClient {
             .await
     }
 
+    /// Sends an authenticated DELETE request with a JSON body and returns the
+    /// raw response.
+    pub(crate) async fn delete_json<T: serde::Serialize + Sync + ?Sized>(
+        &self,
+        url: &str,
+        body: &T,
+    ) -> Result<reqwest::Response> {
+        self.send_shaped(Method::DELETE, url, "DELETE", |request| {
+            request
+                .header("Content-Type", "application/json")
+                .json(body)
+        })
+        .await
+    }
+
     /// Sends an authenticated PUT (with an empty JSON object) or DELETE
     /// carrying `X-Atlassian-Token: no-check`, the XSRF opt-out Atlassian's
     /// internal REST resources may ask for, and returns the raw response.
@@ -22353,14 +22368,15 @@ impl AtlassianClient {
 
     /// Every value of a `startAt`-paged listing whose pages are
     /// `{"values": [...], "isLast": ..., "total": ...}`.
-    async fn offset_pages<T: serde::de::DeserializeOwned>(
+    pub(crate) async fn offset_pages<T: serde::de::DeserializeOwned>(
         &self,
         url: &str,
         what: &str,
     ) -> Result<Vec<T>> {
         let mut all = Vec::new();
         for _ in 0..MAX_OFFSET_PAGES {
-            let page_url = format!("{url}?startAt={}&maxResults={PAGE_SIZE}", all.len());
+            let join = if url.contains('?') { '&' } else { '?' };
+            let page_url = format!("{url}{join}startAt={}&maxResults={PAGE_SIZE}", all.len());
             let response = self.get_json(&page_url).await?;
             let page: JiraOffsetPage<T> = Self::ensure_success(response)
                 .await?
@@ -22381,6 +22397,35 @@ impl AtlassianClient {
         )
     }
 
+    /// The ID of the only context of a custom field, for a call that names
+    /// none. A field with several is an error that lists them, since their
+    /// options can differ.
+    pub(crate) async fn sole_field_context(&self, field_id: &str) -> Result<String> {
+        let contexts = self.field_contexts(field_id).await?;
+        match contexts.as_slice() {
+            [] => anyhow::bail!(
+                "No contexts found for field \"{field_id}\". \
+                 Use --context-id to specify one explicitly."
+            ),
+            [only] => Ok(only.id.clone()),
+            several => {
+                let listed = several
+                    .iter()
+                    .map(|c| match &c.name {
+                        Some(name) => format!("  {}  {name}", c.id),
+                        None => format!("  {}", c.id),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                anyhow::bail!(
+                    "Field \"{field_id}\" has {} contexts, whose options can differ; \
+                     choose one with --context-id (MCP: `context_id`):\n{listed}",
+                    several.len()
+                );
+            }
+        }
+    }
+
     /// Lists every option of a JIRA custom field in one of its contexts.
     ///
     /// When `context_id` is `None`, a field with a single context uses it; a
@@ -22395,32 +22440,9 @@ impl AtlassianClient {
             "Reading a Jira field's contexts and options",
             ServerDcGap::CloudOnly,
         )?;
-        let ctx = if let Some(id) = context_id {
-            id.to_string()
-        } else {
-            let contexts = self.field_contexts(field_id).await?;
-            match contexts.as_slice() {
-                [] => anyhow::bail!(
-                    "No contexts found for field \"{field_id}\". \
-                     Use --context-id to specify one explicitly."
-                ),
-                [only] => only.id.clone(),
-                several => {
-                    let listed = several
-                        .iter()
-                        .map(|c| match &c.name {
-                            Some(name) => format!("  {}  {name}", c.id),
-                            None => format!("  {}", c.id),
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    anyhow::bail!(
-                        "Field \"{field_id}\" has {} contexts, whose options can differ; \
-                         choose one with --context-id (MCP: `context_id`):\n{listed}",
-                        several.len()
-                    );
-                }
-            }
+        let ctx = match context_id {
+            Some(id) => id.to_string(),
+            None => self.sole_field_context(field_id).await?,
         };
 
         let url = format!(

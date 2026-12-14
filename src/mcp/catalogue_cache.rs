@@ -192,6 +192,13 @@ impl CatalogueCache {
         self.editmeta.write().await.remove(key);
     }
 
+    /// Drops the cached field list and every issue's editmeta, which a write
+    /// to a field, context, option or field scheme changes.
+    pub async fn forget_fields(&self) {
+        self.fields.write().await.clear();
+        self.editmeta.write().await.clear();
+    }
+
     /// Drops the cached project and board lists, which a write to a project
     /// changes, for every instance and profile.
     pub async fn forget_projects(&self) {

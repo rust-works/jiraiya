@@ -413,6 +413,7 @@ project or value is an error with Jira's message (`Jira rejected the JQL query:
 | Priorities  | `jira_priority_list` (all, or one `project`'s)                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | Resolutions | `jira_resolution_list`                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | Fields      | `jira_field_list`, `jira_field_options` (each option's `disabled`, and a cascading child's `parent_id`/`parent_value`)                                                                                                                                                                                                                                                                                                                                                              |
+| Field setup | `jira_field_create`, `jira_field_update`, `jira_field_trash`, `jira_field_restore`, `jira_field_context_list`, `jira_field_context_create`, `jira_field_context_update`, `jira_field_context_delete`, `jira_field_context_add_project`, `jira_field_context_remove_project`, `jira_field_option_add`, `jira_field_option_update`, `jira_field_option_delete`, `jira_field_associate`, `jira_field_scheme_list`, `jira_field_scheme_get`, `jira_field_scheme_clone`, `jira_field_scheme_assign`, `jira_field_scheme_set`, `jira_field_scheme_remove_field` (writes take `dry_run`; Administer Jira; Cloud only). See [Creating and changing custom fields](user-guide.md#creating-and-changing-custom-fields) |
 | Workflows   | `jira_workflow_list` (`query`, `project`, `scope`, `active`, `include_transitions`, `limit`; Cloud only), `jira_workflow_get` (`workflow` by name or UUID, or `project` + `issue_type`; resolved statuses and transitions, each rule with its parameters; Cloud only)                                                                                                                                                                                                               |
 |             | `jira_workflow_export` and `jira_workflow_export_to_file` (the same selector; the workflow as Jira returns it, as JSON), `jira_workflow_capabilities` (the same selector; the rules the workflow may use); all Cloud only                                                                                                                                                                                                                                                           |
 |             | `jira_workflow_copy` (`name`, `dry_run`), `jira_workflow_create` (`definition` or `definition_path`, `name`, `dry_run`), `jira_workflow_update` (the same definition; `confirm`, `dry_run`, `wait`, `timeout_seconds`), `jira_workflow_validate` (`for`), `jira_workflow_delete` (`confirm`, `dry_run`); all Cloud only. See [Writing workflows](user-guide.md#writing-workflows)                                                                                                   |
@@ -1608,7 +1609,9 @@ These tools accept `dry_run`, mirroring the CLI's `--dry-run`: `jira_create`,
 `confluence_template_create`, `confluence_template_update`,
 `confluence_template_delete`, `confluence_property_set`,
 `confluence_property_delete`, `confluence_status_set`, `confluence_status_clear`,
-`confluence_archive` and the
+`confluence_archive`, every tool that changes a custom field, its contexts or
+options, or a field scheme ([Fields](user-guide.md#creating-and-changing-custom-fields)),
+and the
 seven [`confluence_bulk_*`](#confluence-bulk-changes-confluence_bulk_) tools,
 whose dry run returns a report of every match rather than a request. The
 `*_patch` tools return the change as a diff rather than the request (see
@@ -1881,6 +1884,16 @@ do `confluence_access_set`, which changes who may reach a piece of content, and
 `jira_workflow_update`, which replaces a workflow for every project using it,
 `jira_workflow_scheme_update`, which changes a scheme for every project using
 it, and `jira_workflow_scheme_assign`, which replaces a project's scheme.
+
+`jira_field_update`, `jira_field_trash`, `jira_field_context_create`,
+`jira_field_context_update`, `jira_field_context_delete`,
+`jira_field_context_add_project`, `jira_field_context_remove_project`,
+`jira_field_option_update`, `jira_field_option_delete`, `jira_field_associate`,
+`jira_field_scheme_assign`, `jira_field_scheme_set` and
+`jira_field_scheme_remove_field` require it too, except for a dry run. A refused
+call reads nothing, so call with `dry_run: true` first: it names the projects
+and counts the issues the change reaches. `jira_field_associate` reaches every
+project on the same field schemes.
 
 `confluence_set_owner` requires it too: once a page is another account's, only
 that account or an administrator can change its owner back.

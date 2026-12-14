@@ -418,6 +418,7 @@ mod tests {
         ("mcp/confluence_state_tools.rs", "archive_result"),
         ("mcp/confluence_tools.rs", "change_result"),
         ("mcp/confluence_tools.rs", "copy_tool_result"),
+        ("mcp/jira_field_tools.rs", "field_change_result"),
         ("mcp/jira_bulk_tools.rs", "submitted_result"),
         ("mcp/jira_filter_share_tools.rs", "share_added_result"),
         ("mcp/jira_filter_tools.rs", "filter_change_result"),

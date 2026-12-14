@@ -7,8 +7,13 @@ use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_types::{JiraField, JiraFieldOption};
 use crate::cli::atlassian::format::{print_listing, Cell, Column, Listing, OutputFormat, Table};
 use crate::cli::atlassian::helpers::create_client;
+use crate::cli::atlassian::jira::field_admin::{
+    AssociateCommand, ContextCommand, CreateCommand, OptionCommand, RestoreCommand, SchemeCommand,
+    TrashCommand, UpdateCommand,
+};
 
-/// Manages JIRA field definitions and options.
+/// Manages JIRA fields, their contexts and options, field schemes and
+/// associations.
 #[derive(Parser)]
 pub struct FieldCommand {
     /// The field subcommand to execute.
@@ -23,6 +28,32 @@ pub enum FieldSubcommands {
     List(ListCommand),
     /// Shows options for a custom field (mirrors the `jira_field_options` MCP tool).
     Options(OptionsCommand),
+    /// Creates a custom field (mirrors the `jira_field_create` MCP tool).
+    ///
+    /// Jira gives it a context for all projects, and no project has it until
+    /// it is associated (`jira field associate`).
+    Create(CreateCommand),
+    /// Changes a custom field's name, description or searcher (mirrors the `jira_field_update` MCP tool).
+    Update(UpdateCommand),
+    /// Moves a custom field to the trash (mirrors the `jira_field_trash` MCP tool).
+    ///
+    /// No project has the field while it is there. Jira deletes a trashed field
+    /// for good after 60 days; jiraiya never deletes one itself.
+    Trash(TrashCommand),
+    /// Restores a custom field from the trash (mirrors the `jira_field_restore` MCP tool).
+    Restore(RestoreCommand),
+    /// Manages a custom field's contexts.
+    Context(ContextCommand),
+    /// Adds, changes and deletes a custom field's options (`options` lists them).
+    Option(OptionCommand),
+    /// Makes fields available to projects (mirrors the `jira_field_associate` MCP tool).
+    ///
+    /// Jira adds the field to each project's field scheme, so every other
+    /// project of that scheme gets it too. They are named before the question,
+    /// and with `--dry-run`. Company-managed projects on Jira Cloud only.
+    Associate(AssociateCommand),
+    /// Manages field schemes: which fields projects have, and which are required.
+    Scheme(SchemeCommand),
 }
 
 impl FieldCommand {
@@ -31,6 +62,14 @@ impl FieldCommand {
         match self.command {
             FieldSubcommands::List(cmd) => cmd.execute().await,
             FieldSubcommands::Options(cmd) => cmd.execute().await,
+            FieldSubcommands::Create(cmd) => cmd.execute().await,
+            FieldSubcommands::Update(cmd) => cmd.execute().await,
+            FieldSubcommands::Trash(cmd) => cmd.execute().await,
+            FieldSubcommands::Restore(cmd) => cmd.execute().await,
+            FieldSubcommands::Context(cmd) => cmd.execute().await,
+            FieldSubcommands::Option(cmd) => cmd.execute().await,
+            FieldSubcommands::Associate(cmd) => cmd.execute().await,
+            FieldSubcommands::Scheme(cmd) => cmd.execute().await,
         }
     }
 }

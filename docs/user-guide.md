@@ -383,10 +383,23 @@ These commands ask for confirmation:
 | `jira unarchive`           |                                 |
 | `jira export-archived`     |                                 |
 | `jira project archive`     |                                 |
+| `jira field update`        |                                 |
+| `jira field trash`         |                                 |
+| `jira field context`       |                                 |
+| `jira field option update` |                                 |
+| `jira field option delete` |                                 |
+| `jira field associate`     |                                 |
+| `jira field scheme`        |                                 |
 
 `jira form answer` asks only when saving would [overwrite or empty a Jira
 field](#forms-and-jira-fields). `jira project restore` asks only for an
 [archived project](#managing-projects).
+
+Under `jira field context`, `update`, `delete`
+and `remove-project` ask, and `create` and `add-project` ask only when the
+projects would stop using the field's global context. Under `jira field
+scheme`, `assign`, `set` and `remove-field` ask. See [Creating and changing
+custom fields](#creating-and-changing-custom-fields).
 
 ```text
 Delete PROJ-123 (Fix login)? [y/N]
@@ -2288,6 +2301,97 @@ jiraiya jira edit-meta PROJ-123 --search "severity"            # 1. see the issu
 jiraiya jira write PROJ-123 --set-field "Severity=High"        # 2. set it
 ```
 
+#### Creating and changing custom fields
+
+These commands are Cloud only and need the **Administer Jira** permission.
+Each takes `--dry-run`, which reads what the change touches and prints the
+request without sending it. Those that replace or remove configuration first
+print what they reach, then ask; `--force` skips the question, not the list.
+
+```bash
+jiraiya jira field create --name "Gate" --type select      # prints the new field's ID
+jiraiya jira field update customfield_10042 --name "Release gate"
+jiraiya jira field option add customfield_10042 --value Approved --value Rejected
+jiraiya jira field option update customfield_10042 10101 --value Passed
+jiraiya jira field option update customfield_10042 10102 --disable
+jiraiya jira field option delete customfield_10042 10102
+jiraiya jira field context list customfield_10042
+jiraiya jira field context create customfield_10042 --name Payments --project PAY
+jiraiya jira field context update customfield_10042 10100 --name "Payments teams"
+jiraiya jira field context add-project customfield_10042 10100 --project OPS
+jiraiya jira field context remove-project customfield_10042 10100 --project OPS
+jiraiya jira field context delete customfield_10042 10100
+jiraiya jira field trash customfield_10042                 # `restore` brings it back
+jiraiya jira field restore customfield_10042
+```
+
+`--type` takes `select`, `multiselect`, `radiobuttons`, `multicheckboxes`,
+`cascadingselect`, `textfield`, `textarea`, `float` (number), `datepicker`,
+`datetime`, `userpicker`, `multiuserpicker`, `grouppicker`,
+`multigrouppicker`, `version`, `multiversion`, `project`, `labels`, `url`,
+`readonlyfield`, `importid`, or the full key of a type an app provides. A
+built-in type gets its default searcher unless `--searcher` names another or
+`none`.
+
+A new field has a context for all projects, but **no project has it** until it
+is [associated](#field-schemes-and-associations). Until then `jira field list`
+does not show it either, as Jira's field list omits it, so keep the ID that
+`create` prints. Jira allows two fields of one name: `create` says so when
+there is one already.
+
+A **context** holds the options for some projects (and, optionally, issue
+types); the global context serves every project without one of its own.
+Contexts and options take company-managed projects only. When a field has
+several contexts, the `option` commands need `--context-id`.
+
+What these changes do to issues:
+
+- Renaming an option changes what the issues that have it show.
+- **Deleting an option clears it from every issue that has it**, and cannot be
+  undone. Disabling it keeps those values and stops offering it. An option
+  with cascading children cannot be deleted before they are.
+- Moving a project out of the global context replaces the options it picks
+  from with the other context's, which has none until they are added. Values
+  already on issues stay.
+- Deleting a context deletes its options and default value.
+- A trashed field is gone from every project until restored, and Jira deletes
+  it for good after 60 days.
+
+The question and `--dry-run` count the issues concerned where Jira can search
+for them.
+
+#### Field schemes and associations
+
+A project's **field scheme** says which fields it has and which are required.
+Jira uses field schemes in place of field configurations, whose API it has
+deprecated; jiraiya does not use the latter.
+
+```bash
+jiraiya jira field scheme list                       # every scheme
+jiraiya jira field scheme list --project PAY         # the one PAY uses
+jiraiya jira field scheme show 10001                 # its projects and fields
+jiraiya jira field associate customfield_10042 --project PAY
+jiraiya jira field scheme set 10001 --field customfield_10042 --required
+jiraiya jira field scheme remove-field 10001 --field customfield_10042
+```
+
+`associate` adds each field to the scheme of each project, so **every other
+project on that scheme gets it too**. It names them and asks first, as `set`
+and `remove-field` name every project of the scheme. To change one project
+only, give it a scheme of its own first:
+
+```bash
+jiraiya jira field scheme clone 10001 --name "Payments fields"   # prints the copy's ID
+jiraiya jira field scheme assign 10002 --project PAY             # says what PAY loses and gains
+```
+
+A field is hidden in a project by not being in its scheme: `remove-field` also
+drops what the scheme said of the field, and associating it again starts
+afresh. `set` changes `--required`, `--optional` or `--description` for the
+scheme as a whole; settings a scheme has for particular issue types stay.
+Jira serves field schemes on Cloud sites that have moved to them; elsewhere
+these commands and `associate` change nothing and say so.
+
 ### Workflows and screens
 
 Inspect JIRA Cloud workflow graphs (statuses, transitions, transition screens,
@@ -3533,6 +3637,8 @@ These are refused until each gets its Server/Data Center form:
   Data Center have no project trash, and name leads by user name).
 - **Archiving**: `archive`, `unarchive`, `archive-status`, `export-archived` and
   `project archive` (Server and Data Center archive through other requests).
+- **Managing fields**: `field create/update/trash/restore/associate` and every
+  `field context`, `field option` and `field scheme` command.
 - **Account and group IDs**: `assign`, and `filter share add --group-id`
   (groups have only names there).
 - **Whole share lists**: shares or editors on `filter create/update`, which

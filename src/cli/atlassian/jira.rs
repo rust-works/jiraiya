@@ -19,6 +19,7 @@ pub(crate) mod edit;
 pub(crate) mod edit_meta;
 pub(crate) mod epic;
 pub(crate) mod field;
+pub(crate) mod field_admin;
 pub(crate) mod filter;
 pub(crate) mod form;
 pub(crate) mod group;
@@ -265,7 +266,12 @@ pub enum JiraSubcommands {
     Priority(priority::PriorityCommand),
     /// Lists JIRA issue resolutions.
     Resolution(resolution::ResolutionCommand),
-    /// Manages JIRA field definitions and options.
+    /// Manages JIRA fields, their contexts and options, field schemes and associations.
+    ///
+    /// Writes are for company-managed fields and projects on Jira Cloud, need
+    /// the Administer Jira permission, and each takes `--dry-run`. One that
+    /// replaces or removes configuration, or reaches other projects, says so
+    /// and asks first (`--force` skips the question).
     Field(field::FieldCommand),
     /// Lists, inspects, exports and writes JIRA Cloud workflows, and lists the rules they may use.
     Workflow(workflow::WorkflowCommand),
