@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{bail, Context, Result};
 use reqwest::StatusCode;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use crate::atlassian::client::AtlassianClient;
@@ -626,17 +626,27 @@ struct ConditionGroupWire {
     condition_groups: Vec<Self>,
 }
 
+/// Reads a `null` as the field's default, which `#[serde(default)]` alone does
+/// only for a field that is left out.
+fn null_as_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 /// Wire shape of `GET /rest/api/3/workflows/capabilities`.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct WorkflowCapabilitiesWire {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     system_rules: Vec<CapabilityRuleWire>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     connect_rules: Vec<CapabilityRuleWire>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     forge_rules: Vec<CapabilityRuleWire>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     trigger_rules: Vec<CapabilityTriggerWire>,
 }
 
@@ -644,17 +654,17 @@ struct WorkflowCapabilitiesWire {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CapabilityRuleWire {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     rule_key: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     rule_type: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     description: String,
     #[serde(default)]
     is_available_for_initial_transition: Option<bool>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     incompatible_rule_keys: Vec<String>,
 }
 
@@ -662,20 +672,20 @@ struct CapabilityRuleWire {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CapabilityTriggerWire {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     rule_key: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     available_types: Vec<CapabilityTriggerTypeWire>,
 }
 
 /// Wire shape of `AvailableWorkflowTriggerTypes`.
 #[derive(Deserialize)]
 struct CapabilityTriggerTypeWire {
-    #[serde(rename = "type", default)]
+    #[serde(rename = "type", default, deserialize_with = "null_as_default")]
     kind: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     description: String,
 }
 
@@ -2095,6 +2105,38 @@ mod tests {
             rules[3].trigger_type.as_deref(),
             Some("branch-created-trigger")
         );
+    }
+
+    #[test]
+    fn capability_rules_read_a_null_as_absent() {
+        let rules = JiraWorkflowCapabilities(serde_json::json!({
+            "systemRules": null,
+            "connectRules": [{ "ruleKey": "connect:expression-validator", "ruleType": null,
+                               "name": null, "description": null,
+                               "isAvailableForInitialTransition": null,
+                               "incompatibleRuleKeys": null }],
+            "forgeRules": [{ "ruleKey": null, "description": null }],
+            "triggerRules": [
+                { "ruleKey": null, "availableTypes": null },
+                { "ruleKey": "system:development-triggers",
+                  "availableTypes": [{ "type": null, "name": null, "description": null }] }
+            ]
+        }))
+        .rules()
+        .unwrap();
+
+        let keys: Vec<&str> = rules.iter().map(|r| r.rule_key.as_str()).collect();
+        assert_eq!(
+            keys,
+            [
+                "connect:expression-validator",
+                "",
+                "system:development-triggers"
+            ]
+        );
+        assert!(rules.iter().all(|r| r.description.is_empty()));
+        assert_eq!(rules[0].initial_transition, None);
+        assert_eq!(rules[2].trigger_type.as_deref(), Some(""));
     }
 
     #[tokio::test]

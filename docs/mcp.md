@@ -331,7 +331,7 @@ Every tool is in at least one toolset.
 | `jira-attachments`        | 5     | Issue attachments                                                                                                      |
 | `jira-worklogs`           | 5     | Work logged on issues                                                                                                  |
 | `jira-watchers`           | 6     | Issue watchers and votes                                                                                               |
-| `jira-projects`           | 15    | Projects, roles, workflows, screens, issue types, statuses, fields, priorities and resolutions                         |
+| `jira-projects`           | 18    | Projects, roles, workflows, screens, issue types, statuses, fields, priorities and resolutions                         |
 | `jira-admin`              | 21    | Creating, updating, deleting and restoring projects, and project versions and components                               |
 | `jira-filters`            | 10    | Saved filters and their sharing                                                                                        |
 | `jira-dashboards`         | 3     | Dashboards and their gadgets                                                                                           |
