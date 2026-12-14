@@ -445,10 +445,11 @@ Delete PROJ-123 (Fix login)? [y/N]
   in the table preview without calling the API.
   [`jira sprint close`](#closing-a-sprint) reads the sprint, its board and its
   issues whether or not it asks.
-- After a `y` to one of these deletes, or to `jira sprint close`, none of which
-  can be undone (a project moved to the trash apart), the target is read again,
-  and nothing is deleted or closed if it changed while the question waited: run
-  the command again to be asked about it as it is.
+- After a `y` to one of these deletes, to `jira sprint close` or to one of the
+  archive commands below, the target is read again, and nothing is deleted,
+  closed or archived if it changed while the question waited: run the command
+  again to be asked about it as it is. Of these, only an archive and a project
+  moved to the trash can be undone.
 
   | Command                     | Refused after the `y` when this changed                                                       |
   |-----------------------------|-----------------------------------------------------------------------------------------------|
@@ -464,7 +465,7 @@ Delete PROJ-123 (Fix login)? [y/N]
   | `jira sprint close`         | the name, where the open issues would go, or which issues are open, completed or sub-tasks    |
   | `jira project delete`       | the key, name, description, lead, or whether it is in the trash                               |
   | `jira filter delete`        | the name, description or JQL                                                                  |
-  | `jira archive --jql`        | how many issues Jira counts for the query                                                     |
+  | `jira archive --jql`        | how many issues Jira counts for the query, or, up to 1,000 matches, which issues they are     |
   | `jira project archive`      | the key, name, description, lead, or whether it is in the trash or archived                   |
   | `jira link remote delete`   | the title, URL, summary or relationship                                                       |
   | `confluence comment delete` | the body (resolving or reopening alone does not stop it; replies are as [below](#comments-1)) |
@@ -1716,7 +1717,11 @@ Atlassian's published API description and have not been run against a site.**
 - `archive --jql` archives up to 100,000 issues. It first prints how many Jira
   estimates the query matches, among those you can see, and the first ten, and
   refuses a query that is blank, unbounded or matches nothing. After a `y` the
-  count is taken again, and nothing is archived if it differs.
+  query is run again, and nothing is archived if the count differs or, when at
+  most 1,000 issues match, if they are not the same issues. Above 1,000 only the
+  count is compared, so a different set of the same size is not noticed, and
+  `--force` compares nothing. Jira runs the query once more to archive, so a
+  change in that last moment is not seen either.
 - Jira runs an archive by query as a task, one at a time on a site, so the
   command reports only the task's ID. `--wait` waits for it (up to 10 minutes)
   and prints its result; `archive-status` shows it later. Atlassian does not say

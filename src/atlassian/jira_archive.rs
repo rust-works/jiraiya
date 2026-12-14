@@ -17,7 +17,7 @@
 //! Server and Data Center archive through requests of other shapes, so a
 //! personal access token is refused before anything is sent.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -243,6 +243,10 @@ pub(crate) struct JqlArchivePlan {
     pub count: u64,
     /// The first of them, as key and summary.
     pub sample: Vec<(String, String)>,
+    /// The keys of every issue the search returned for the query, when it
+    /// read them all and they are at most [`MAX_ARCHIVE_ISSUES`]; otherwise
+    /// only the count can say whether the matches have changed.
+    pub matched: Option<BTreeSet<String>>,
     /// The request's path.
     pub path: String,
     /// The request's body.
@@ -287,6 +291,10 @@ pub const UNREPORTED: &str =
 /// A task as `GET /rest/api/3/task/{taskId}` reports it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ArchiveTask {
+    /// [`UNREPORTED`], for a finished task that reports no count. It is first
+    /// so that a shortened answer keeps it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<&'static str>,
     /// The task's ID.
     pub task_id: String,
     /// `ENQUEUED`, `RUNNING`, `COMPLETE`, `FAILED`, `CANCEL_REQUESTED`,
@@ -365,8 +373,8 @@ impl ArchiveTask {
             }
             (None, None) => {}
         }
-        if self.status == "COMPLETE" && self.report.is_none() {
-            text.push_str(UNREPORTED);
+        if let Some(note) = self.note {
+            text.push_str(note);
             text.push('\n');
         }
         text
@@ -384,10 +392,18 @@ impl ArchiveTask {
                 self.task_id, self.status
             ));
         }
-        self.report
-            .as_ref()
-            .filter(|report| !report.failures.is_empty())
-            .map(|_| format!("Task {} did not archive every issue", self.task_id))
+        let report = self.report.as_ref()?;
+        if !report.failures.is_empty() {
+            return Some(format!("Task {} did not archive every issue", self.task_id));
+        }
+        // A report that counts nothing archived is not a success.
+        (report.updated.unwrap_or_default() == 0).then(|| {
+            format!(
+                "Task {} finished without reporting that any issue was archived; check the \
+                 issues in Jira",
+                self.task_id
+            )
+        })
     }
 }
 
@@ -582,26 +598,42 @@ impl AtlassianClient {
     }
 
     /// Counts what `jql` matches and reads its first issues, then builds the
-    /// request that would archive them.
+    /// request that would archive them. With `every_key`, reads up to
+    /// [`MAX_ARCHIVE_ISSUES`] matches, so that two plans can be compared issue
+    /// by issue.
     ///
     /// # Errors
     ///
     /// When the query is blank, rejected (Jira counts no unbounded query),
     /// matches nothing, or matches more than [`MAX_ARCHIVE_JQL_ISSUES`].
-    pub(crate) async fn plan_jql_archive(&self, jql: &str) -> Result<JqlArchivePlan> {
+    pub(crate) async fn plan_jql_archive(
+        &self,
+        jql: &str,
+        every_key: bool,
+    ) -> Result<JqlArchivePlan> {
         self.require_cloud_archiving("Archiving issues")?;
         let jql = jql.trim();
         if jql.is_empty() {
             bail!("The JQL query is blank, so nothing was sent");
         }
         // The search first: it is what a cancelled call is still paging.
+        // One more than can be compared, to tell when there are too many.
+        let limit = if every_key {
+            MAX_ARCHIVE_ISSUES as u32 + 1
+        } else {
+            SAMPLE
+        };
         let found = self
-            .search_issues(jql, SAMPLE, &[])
+            .search_issues(jql, limit, &[])
             .await
             .context("Could not read what the query matches, so nothing was archived")?;
+        let read = found.issues.len();
+        let matched = (!found.has_more && read <= MAX_ARCHIVE_ISSUES)
+            .then(|| found.issues.iter().map(|issue| issue.key.clone()).collect());
         let sample: Vec<(String, String)> = found
             .issues
             .into_iter()
+            .take(SAMPLE as usize)
             .map(|issue| (issue.key, issue.summary))
             .collect();
         let counted = self
@@ -609,7 +641,7 @@ impl AtlassianClient {
             .await
             .context("Could not count what the query matches, so nothing was archived")?;
         // The count is an estimate that can lag behind the search.
-        let count = counted.count.max(sample.len() as u64);
+        let count = counted.count.max(read as u64);
         if count == 0 {
             bail!("The query matches no issues you can see, so nothing was archived: {jql}");
         }
@@ -626,6 +658,7 @@ impl AtlassianClient {
             jql: jql.to_string(),
             count,
             sample,
+            matched,
         })
     }
 
@@ -690,12 +723,15 @@ impl AtlassianClient {
         )
         .await?;
         let result = raw.result.filter(|result| !result.is_null());
+        let status = raw.status.unwrap_or_default();
+        let report = result.as_ref().and_then(report_in);
         Ok(ArchiveTask {
+            note: (status == "COMPLETE" && report.is_none()).then_some(UNREPORTED),
             task_id: raw.id.unwrap_or_else(|| task_id.to_string()),
-            status: raw.status.unwrap_or_default(),
+            status,
             progress_percent: raw.progress.unwrap_or_default(),
             message: raw.message.filter(|message| !message.is_empty()),
-            report: result.as_ref().and_then(report_in),
+            report,
             result,
         })
     }
@@ -922,7 +958,7 @@ mod tests {
                 assert!(err.contains("nothing was sent"), "{bad:?}: {err}");
             }
         }
-        let err = client.plan_jql_archive("  ").await.unwrap_err();
+        let err = client.plan_jql_archive("  ", false).await.unwrap_err();
         assert!(err.to_string().contains("is blank"), "{err}");
         client.archive_task(" ").await.unwrap_err();
         assert!(server.received_requests().await.unwrap().is_empty());
@@ -1052,7 +1088,7 @@ mod tests {
     async fn a_query_is_counted_and_sampled_before_anything_is_sent() {
         let server = server_for_query(12, &["A-1"]).await;
         let plan = client(&server)
-            .plan_jql_archive(" project = A ")
+            .plan_jql_archive(" project = A ", false)
             .await
             .unwrap();
         assert_eq!(plan.body, json!({"jql": "project = A"}));
@@ -1081,7 +1117,7 @@ mod tests {
         ] {
             let server = server_for_query(count, found).await;
             let err = client(&server)
-                .plan_jql_archive("project = A")
+                .plan_jql_archive("project = A", false)
                 .await
                 .unwrap_err();
             assert!(err.to_string().contains(refusal), "{err}");
@@ -1116,7 +1152,7 @@ mod tests {
         )
         .await;
         let err = client(&server)
-            .plan_jql_archive("ORDER BY created")
+            .plan_jql_archive("ORDER BY created", false)
             .await
             .unwrap_err();
         let err = format!("{err:#}");
@@ -1138,7 +1174,7 @@ mod tests {
             .mount(&server)
             .await;
         let client = client(&server);
-        let plan = client.plan_jql_archive("project = A").await.unwrap();
+        let plan = client.plan_jql_archive("project = A", false).await.unwrap();
         let task = client.send_jql_archive(&plan).await.unwrap();
         assert_eq!(task.task_id, "1010");
     }
@@ -1148,7 +1184,7 @@ mod tests {
         let server = server_for_query(1, &["A-1"]).await;
         mount(&server, "POST", "/rest/api/3/issue/archive", 202, json!({})).await;
         let client = client(&server);
-        let plan = client.plan_jql_archive("project = A").await.unwrap();
+        let plan = client.plan_jql_archive("project = A", false).await.unwrap();
         let err = client.send_jql_archive(&plan).await.unwrap_err();
         assert!(err.to_string().contains("names no task"), "{err}");
     }
@@ -1165,7 +1201,7 @@ mod tests {
         )
         .await;
         let client = client(&server);
-        let plan = client.plan_jql_archive("project = A").await.unwrap();
+        let plan = client.plan_jql_archive("project = A", false).await.unwrap();
         let err = format!("{:#}", client.send_jql_archive(&plan).await.unwrap_err());
         assert!(err.contains("already running with ID 1010"), "{err}");
     }
@@ -1208,6 +1244,27 @@ mod tests {
         assert!(text.contains("no count of issues"), "{text}");
         let bare = task_of(json!({"status": "COMPLETE", "result": null})).await;
         assert!(bare.text().contains("no count of issues"));
+    }
+
+    #[tokio::test]
+    async fn a_task_that_archived_nothing_is_a_problem() {
+        let none = json!({"count": 0, "issueIdsOrKeys": []});
+        for result in [
+            json!({"numberOfIssuesUpdated": 0}),
+            json!({"numberOfIssuesUpdated": 0, "errors": {"issuesNotFound": none}}),
+            json!({"errors": {"issuesNotFound": none, "issueIsSubtask": none}}),
+        ] {
+            let task = task_of(json!({"status": "COMPLETE", "result": result.clone()})).await;
+            let problem = task.problem().unwrap_or_else(|| panic!("{result}"));
+            assert!(problem.contains("any issue was archived"), "{problem}");
+            assert_eq!(task.note, None, "{result}");
+        }
+        // Jira lists every reason with a count of 0 when nothing went wrong.
+        let task = task_of(json!({"status": "COMPLETE", "result": {
+            "numberOfIssuesUpdated": 2, "errors": {"issuesNotFound": none}
+        }}))
+        .await;
+        assert_eq!(task.problem(), None);
     }
 
     #[tokio::test]

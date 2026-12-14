@@ -1616,10 +1616,11 @@ The dry run of `jira_project_create` checks that the key and name are free and
 lists under `not_checked` what it does not check; with `shared_with` or a
 `*_scheme` parameter it also warns that sharing is not copying. Those of
 `jira_project_update`, `jira_project_delete`, `jira_project_archive` and
-`jira_project_restore` read the project, return an `outcome` that names it, and fail as the call would.
-That of `jira_archive` by `jql` runs the query and returns `issue_count`, which
-the confirmed call takes as `expected_issue_count`, and an `outcome` naming the
-first issues.
+`jira_project_restore` read the project, return an `outcome` that names it, and
+fail as the call would. That of `jira_archive` by `jql` runs the query and
+returns `issue_count`, which the confirmed call takes as `expected_issue_count`
+(only the number is compared, not which issues match), and an `outcome` naming
+the first issues.
 
 The dry runs of `jira_workflow_create` and `jira_workflow_update` call Jira's
 validation endpoint and return its `validation` errors and warnings, and in

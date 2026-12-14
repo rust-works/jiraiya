@@ -1,6 +1,7 @@
 //! CLI commands that archive and unarchive JIRA issues, follow the tasks Jira
 //! runs for that, and export the archived issues.
 
+use std::collections::BTreeSet;
 use std::io::{self, BufRead, Write};
 
 use anyhow::{bail, Result};
@@ -9,8 +10,10 @@ use clap::Parser;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::delete_target::capitalised;
 use crate::atlassian::jira_archive::{
-    ArchiveAction, ArchiveTask, ArchivedIssueFilters, EXPORT_DELIVERY,
+    ArchiveAction, ArchiveTask, ArchivedIssueFilters, JqlArchivePlan, EXPORT_DELIVERY,
+    MAX_ARCHIVE_ISSUES,
 };
+use crate::atlassian::jira_bulk::describe_keys;
 use crate::cli::atlassian::format::{
     write_listing, write_scalar_jsonl, JsonlSerialize, Listing, OutputFormat, Table,
 };
@@ -87,10 +90,18 @@ impl ArchiveCommand {
             )
             .await;
         };
-        let plan = client.plan_jql_archive(jql).await?;
+        let asks = !self.force && !self.dry_run;
+        let plan = client.plan_jql_archive(jql, asks).await?;
         let reach = plan.reach();
         if !self.dry_run {
             safe_writeln!(writer, "{reach}")?;
+        }
+        if asks && plan.matched.is_none() {
+            safe_writeln!(
+                writer,
+                "More than {MAX_ARCHIVE_ISSUES} issues match, so after your answer only the \
+                 count is compared again, not which issues match."
+            )?;
         }
         let dry_run_message = format!(
             "Would archive the issues matching this query. {reach}\n\nPOST {}\n{}",
@@ -112,17 +123,10 @@ impl ArchiveCommand {
             return Ok(());
         }
         if !self.force {
-            // The query runs again in Jira: issues that started matching while
-            // the question waited must not be archived unseen.
-            let again = client.plan_jql_archive(jql).await?;
-            if again.count != plan.count {
-                bail!(
-                    "Nothing was archived: the query matched about {} when you were asked and \
-                     about {} now. Look at it, then run the command again",
-                    plan.count,
-                    again.count
-                );
-            }
+            // Jira runs the query again when it archives, so see first whether
+            // what it matches changed while the question waited.
+            let again = client.plan_jql_archive(jql, plan.matched.is_some()).await?;
+            unchanged(&plan, &again)?;
         }
         let submitted = client.send_jql_archive(&plan).await?;
         let id = terminal::line(&submitted.task_id);
@@ -144,6 +148,46 @@ impl ArchiveCommand {
         }
         Ok(())
     }
+}
+
+/// Refuses when `again` shows that the query no longer matches what `asked`
+/// did: by issue when both read every match, and by count in every case.
+fn unchanged(asked: &JqlArchivePlan, again: &JqlArchivePlan) -> Result<()> {
+    if let (Some(before), Some(after)) = (&asked.matched, &again.matched) {
+        if before != after {
+            let only_in = |a: &BTreeSet<String>, b: &BTreeSet<String>| {
+                let keys: Vec<String> = a.difference(b).cloned().collect();
+                if keys.is_empty() {
+                    "none".to_string()
+                } else {
+                    terminal::line(&describe_keys(&keys))
+                }
+            };
+            bail!(
+                "Nothing was archived: the query no longer matches the same issues as when you \
+                 were asked (newly matched: {}; no longer matched: {}). Look at it, then run \
+                 the command again",
+                only_in(after, before),
+                only_in(before, after)
+            );
+        }
+    }
+    if asked.count != again.count {
+        bail!(
+            "Nothing was archived: the query matched about {} when you were asked and about {} \
+             now. Look at it, then run the command again",
+            asked.count,
+            again.count
+        );
+    }
+    if asked.matched.is_some() && again.matched.is_none() {
+        bail!(
+            "Nothing was archived: more than {MAX_ARCHIVE_ISSUES} issues match now, so they \
+             cannot be compared with those matched when you were asked. Look at it, then run \
+             the command again"
+        );
+    }
+    Ok(())
 }
 
 /// The confirmation flags of a write.
@@ -286,6 +330,7 @@ impl ArchiveStatusCommand {
                 ),
             ]))
             .text(task.text())
+            .maybe_note(task.note.map(str::to_string))
         })?;
         if let Some(problem) = task.problem() {
             bail!("{problem}");
@@ -678,6 +723,138 @@ mod tests {
         let err = result.unwrap_err().to_string();
         assert!(err.starts_with("Nothing was archived"), "{err}");
         assert_eq!(archives_sent(&server).await, 0);
+    }
+
+    /// A server whose query is estimated at `count` issues and matches the
+    /// keys of each of `searches`, one search after another.
+    async fn server_for_matches(count: u64, searches: &[Vec<String>]) -> MockServer {
+        let server = MockServer::start().await;
+        for keys in searches {
+            let issues: Vec<Value> = keys
+                .iter()
+                .map(|key| json!({"id": "1", "key": key, "fields": {"summary": "S"}}))
+                .collect();
+            Mock::given(method("POST"))
+                .and(path("/rest/api/3/search/jql"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"issues": issues})))
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+        }
+        for (verb, at, status, body) in [
+            (
+                "POST",
+                "/rest/api/3/jql/parse",
+                200,
+                json!({"queries": [{"errors": []}]}),
+            ),
+            (
+                "POST",
+                "/rest/api/3/search/approximate-count",
+                200,
+                json!({"count": count}),
+            ),
+            (
+                "POST",
+                "/rest/api/3/issue/archive",
+                202,
+                json!("https://example.atlassian.net/rest/api/3/task/1010"),
+            ),
+        ] {
+            mount(&server, verb, at, status, body).await;
+        }
+        server
+    }
+
+    fn keys(prefix: &str, numbers: std::ops::RangeInclusive<u32>) -> Vec<String> {
+        numbers.map(|n| format!("{prefix}-{n}")).collect()
+    }
+
+    #[tokio::test]
+    async fn another_set_of_the_same_size_is_refused() {
+        let server = server_for_matches(2, &[keys("A", 1..=2), keys("B", 7..=8)]).await;
+        let (result, _) = archive(&server, &["--jql", "project = A"], b"y\n").await;
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Nothing was archived: the query no longer matches the same issues as when you were \
+             asked (newly matched: B-7, B-8; no longer matched: A-1, A-2). Look at it, then run \
+             the command again"
+        );
+        assert_eq!(archives_sent(&server).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_change_past_the_shown_issues_is_refused_and_a_new_order_is_not() {
+        let mut swapped = keys("A", 1..=30);
+        swapped[29] = "B-1".to_string();
+        let server = server_for_matches(30, &[keys("A", 1..=30), swapped]).await;
+        let (result, _) = archive(&server, &["--jql", "project = A"], b"y\n").await;
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains("(newly matched: B-1; no longer matched: A-30)"),
+            "{err}"
+        );
+        assert_eq!(archives_sent(&server).await, 0);
+
+        let mut reordered = keys("A", 1..=30);
+        reordered.reverse();
+        let server = server_for_matches(30, &[keys("A", 1..=30), reordered]).await;
+        let (result, out) = archive(&server, &["--jql", "project = A"], b"y\n").await;
+        result.unwrap();
+        assert!(!out.contains("only the count"), "{out}");
+        assert_eq!(archives_sent(&server).await, 1);
+    }
+
+    #[tokio::test]
+    async fn past_the_compared_number_only_the_count_is_and_that_is_said() {
+        let many = keys("A", 1..=1001);
+        // Another set of the same size goes unseen, as the note says.
+        let server = server_for_matches(1001, &[many, keys("A", 1..=10)]).await;
+        let (result, out) = archive(&server, &["--jql", "project = A"], b"y\n").await;
+        result.unwrap();
+        assert!(
+            out.contains(
+                "More than 1000 issues match, so after your answer only the count is compared \
+                 again, not which issues match.\n"
+            ),
+            "{out}"
+        );
+        assert_eq!(archives_sent(&server).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_set_that_grew_past_the_compared_number_is_refused() {
+        let server = server_for_matches(1001, &[keys("A", 1..=1000), keys("A", 1..=1001)]).await;
+        let (result, _) = archive(&server, &["--jql", "project = A"], b"y\n").await;
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("more than 1000 issues match now"), "{err}");
+        assert_eq!(archives_sent(&server).await, 0);
+    }
+
+    #[tokio::test]
+    async fn status_says_in_every_format_that_no_count_was_found() {
+        let server = MockServer::start().await;
+        mount(
+            &server,
+            "GET",
+            "/rest/api/3/task/1010",
+            200,
+            json!({"id": "1010", "status": "COMPLETE", "progress": 100}),
+        )
+        .await;
+        for output in ["table", "yaml", "yamls", "json", "jsonl", "csv", "plain"] {
+            let mut out = Vec::<u8>::new();
+            parse::<ArchiveStatusCommand>(&["1010", "-o", output])
+                .run(&client(&server), &mut out)
+                .await
+                .unwrap();
+            let out = String::from_utf8(out).unwrap();
+            // `csv` and `plain` write their notes to stderr, apart from the
+            // data.
+            if !matches!(output, "csv" | "plain") {
+                assert!(out.contains("no count of issues"), "{output}: {out}");
+            }
+        }
     }
 
     #[tokio::test]
