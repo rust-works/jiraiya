@@ -3085,6 +3085,7 @@ Commands:
   issues         Lists issues on a board (mirrors the `jira_board_issues` MCP tool)
   backlog        Lists a board's backlog in rank order (mirrors the `jira_board_backlog` MCP tool)
   config         Shows a board's columns, filter, estimation and rank field (mirrors the `jira_board_config` MCP tool)
+  compare        Compares the settings of two boards (mirrors the `jira_board_compare` MCP tool)
   epics          Lists the epics on a board (mirrors the `jira_board_epics` MCP tool)
   add            Moves issues from a board's backlog onto the board (mirrors the `jira_board_add` MCP tool)
   create         Creates a board over a saved filter (mirrors the `jira_board_create` MCP tool)
@@ -3127,6 +3128,21 @@ Options:
       --board-id <BOARD_ID>  Board ID. Also takes the board's URL
       --jql <JQL>            JQL filter for issues. An ORDER BY replaces the rank order
       --limit <LIMIT>        Maximum number of results, 0 for unlimited (default: 50) [default: 50]
+  -o, --output <OUTPUT>      Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help                 Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira board compare - Compares the settings of two boards (mirrors the `jira_board_compare` MCP tool)
+
+Compares the settings of two boards (mirrors the `jira_board_compare` MCP tool)
+
+Usage: compare [OPTIONS] --board-id <BOARD_ID> --with <BOARD_ID>
+
+Options:
+      --board-id <BOARD_ID>  Board ID. Also takes the board's URL
+      --with <BOARD_ID>      The board to compare it with. Also takes the board's URL
   -o, --output <OUTPUT>      Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help                 Print help (see more with '--help')
 

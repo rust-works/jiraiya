@@ -3789,3 +3789,72 @@ pub(crate) mod image_upload {
         (dir, body)
     }
 }
+
+/// Two boards to compare (rust-works/jiraiya#960).
+pub(crate) mod board_compare {
+    use serde_json::{json, Value};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    async fn serve(server: &MockServer, at: &str, body: Value) {
+        Mock::given(method("GET"))
+            .and(path(at))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(server)
+            .await;
+    }
+
+    /// Statuses 1 and 11 are both "To Do", and 12 is a "To Do" in progress.
+    pub(crate) async fn mount_statuses(server: &MockServer) {
+        let status = |id: &str, name: &str, category: &str| json!({"id": id, "name": name, "statusCategory": {"key": category}});
+        serve(
+            server,
+            "/rest/api/3/status",
+            json!([
+                status("1", "To Do", "new"),
+                status("3", "In Progress", "indeterminate"),
+                status("10", "Done", "done"),
+                status("11", "To Do", "new"),
+                status("12", "To Do", "indeterminate"),
+            ]),
+        )
+        .await;
+    }
+
+    /// Scrum board `board` over filter `100 + board`.
+    pub(crate) fn config(board: u64) -> Value {
+        json!({"id": board, "name": format!("Board {board}"), "type": "scrum",
+            "filter": {"id": (100 + board).to_string()},
+            "columnConfig": {"constraintType": "none", "columns": [
+                {"name": "To Do", "statuses": [{"id": "1"}]},
+                {"name": "Done", "statuses": [{"id": "10"}]}]},
+            "estimation": {"type": "field",
+                "field": {"fieldId": "customfield_10016", "displayName": "Story Points"}},
+            "ranking": {"rankCustomFieldId": 10011}})
+    }
+
+    pub(crate) fn quick_filter(id: u64, name: &str, jql: &str) -> Value {
+        json!({"id": id, "name": name, "jql": jql})
+    }
+
+    /// Mounts board `board`'s configuration and its quick filters.
+    pub(crate) async fn mount_board(
+        server: &MockServer,
+        board: u64,
+        config: Value,
+        quick_filters: Value,
+    ) {
+        serve(
+            server,
+            &format!("/rest/agile/1.0/board/{board}/configuration"),
+            config,
+        )
+        .await;
+        serve(
+            server,
+            &format!("/rest/agile/1.0/board/{board}/quickfilter"),
+            json!({"values": quick_filters, "isLast": true}),
+        )
+        .await;
+    }
+}

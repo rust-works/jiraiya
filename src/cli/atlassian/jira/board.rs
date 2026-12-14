@@ -12,6 +12,7 @@ use crate::atlassian::jira_board::{
     AgileBoardSummary, AgileBoardVersionList, AgileQuickFilterList, BoardCreatePlan, BoardLocation,
     BoardType, NewBoard,
 };
+use crate::atlassian::jira_board_compare::{BoardComparison, ComparisonResult};
 use crate::atlassian::jira_types::{
     AgileBoardColumnStatus, AgileBoardConfig, AgileBoardList, AgileEpicList, JiraProjectList,
     RankPosition,
@@ -51,6 +52,20 @@ pub enum BoardSubcommands {
     Backlog(BacklogCommand),
     /// Shows a board's columns, filter, estimation and rank field (mirrors the `jira_board_config` MCP tool).
     Config(ConfigCommand),
+    /// Compares the settings of two boards (mirrors the `jira_board_compare` MCP tool).
+    ///
+    /// Reads both boards and writes nothing. Compares the board type, the
+    /// columns and their names and order, the statuses mapped to each, column
+    /// limits, the kanban sub-query, estimation, the rank field and the quick
+    /// filters. The output never says that two boards match: it names what was
+    /// not compared (swimlanes, card layout and whatever else Jira's public API
+    /// does not expose, among others) and what could not be read.
+    ///
+    /// Statuses are the same when both boards map one status ID, or when their
+    /// names (case included) and status categories are equal. Columns and quick
+    /// filters are matched by name. Sub-queries and quick filter JQL are
+    /// compared as text, so one that names its own project differs.
+    Compare(CompareCommand),
     /// Lists the epics on a board (mirrors the `jira_board_epics` MCP tool).
     Epics(EpicsCommand),
     /// Moves issues from a board's backlog onto the board (mirrors the `jira_board_add` MCP tool).
@@ -60,6 +75,14 @@ pub enum BoardSubcommands {
     /// Jira allows two boards of one name, so running this again makes a
     /// second. The board shows the issues of the filter; without `ORDER BY
     /// Rank` in its JQL they cannot be reordered on the board.
+    ///
+    /// Only the name, type, filter and location are set, as Jira's public API
+    /// takes no more. The columns and the statuses mapped to them, column
+    /// limits, the kanban sub-query, estimation, quick filters, swimlanes, card
+    /// layout and every other setting are left at Jira's defaults, which need
+    /// not be what another board has, even one whose settings were never
+    /// changed. Change them in the board's settings on the site; `jira board
+    /// compare` shows where two boards differ, in what it can read.
     Create(CreateCommand),
     /// Deletes a board, which cannot be undone (mirrors the `jira_board_delete` MCP tool).
     ///
@@ -85,6 +108,7 @@ impl BoardCommand {
             BoardSubcommands::Issues(cmd) => cmd.execute().await,
             BoardSubcommands::Backlog(cmd) => cmd.execute().await,
             BoardSubcommands::Config(cmd) => cmd.execute().await,
+            BoardSubcommands::Compare(cmd) => cmd.execute().await,
             BoardSubcommands::Epics(cmd) => cmd.execute().await,
             BoardSubcommands::Add(cmd) => cmd.execute().await,
             BoardSubcommands::Create(cmd) => cmd.execute().await,
@@ -234,6 +258,37 @@ impl ConfigCommand {
     pub async fn execute(self) -> Result<()> {
         let (client, _instance_url) = create_client()?;
         run_board_config(&client, self.board_id, &self.output, &mut std::io::stdout()).await
+    }
+}
+
+/// Compares the settings of two boards.
+#[derive(Parser)]
+pub struct CompareCommand {
+    /// Board ID. Also takes the board's URL.
+    #[arg(long, value_parser = pasted_url::board_id)]
+    pub board_id: u64,
+
+    /// The board to compare it with. Also takes the board's URL.
+    #[arg(long, value_name = "BOARD_ID", value_parser = pasted_url::board_id)]
+    pub with: u64,
+
+    /// Output format.
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table)]
+    pub output: OutputFormat,
+}
+
+impl CompareCommand {
+    /// Reads both boards and displays where they differ.
+    pub async fn execute(self) -> Result<()> {
+        let (client, _instance_url) = create_client()?;
+        run_board_compare(
+            &client,
+            self.board_id,
+            self.with,
+            &self.output,
+            &mut std::io::stdout(),
+        )
+        .await
     }
 }
 
@@ -658,6 +713,119 @@ async fn run_board_config(
 ) -> Result<()> {
     let config = client.get_board_configuration(board_id).await?;
     write_listing(&config, output, out, || board_config_listing(&config))
+}
+
+/// Compares two boards' settings and displays the comparison.
+async fn run_board_compare(
+    client: &AtlassianClient,
+    board_id: u64,
+    with_board_id: u64,
+    output: &OutputFormat,
+    out: &mut (dyn Write + Send),
+) -> Result<()> {
+    let comparison = client.compare_boards(board_id, with_board_id).await?;
+    write_listing(&comparison, output, out, || {
+        board_comparison_listing(&comparison)
+    })
+}
+
+/// A comparison of two boards: `table` shows what was found, the differences,
+/// what could not be read and what was not compared. `csv` and `plain` show a
+/// row for each difference, unread setting and thing not compared, so that no
+/// rows never reads as a match.
+fn board_comparison_listing(comparison: &BoardComparison) -> Listing {
+    let (board, with) = (&comparison.board, &comparison.with);
+    let mut text = String::new();
+    for each in [board, with] {
+        let kind = each
+            .board_type
+            .as_deref()
+            .map(|t| format!(" ({})", terminal::line(t)))
+            .unwrap_or_default();
+        text.push_str(&format!(
+            "Board {}: {}{kind}\n",
+            each.id,
+            terminal::line(&each.name)
+        ));
+    }
+    let found = match comparison.result {
+        ComparisonResult::Different if comparison.not_read.is_empty() => "the boards differ",
+        ComparisonResult::Different => "the boards differ, and some settings could not be compared",
+        ComparisonResult::NoDifferencesInComparedSettings => {
+            "no difference in the settings compared; those not compared may differ"
+        }
+        ComparisonResult::Incomplete => {
+            "incomplete: some settings could not be compared, so the boards may differ"
+        }
+    };
+    text.push_str(&format!("Result: {found}\n"));
+
+    let mut rows = Vec::new();
+    let mut row = |result: &str, setting: &str, board: &str, with: &str, note: &str| {
+        rows.push([result, setting, board, with, note].map(Cell::new).to_vec());
+    };
+    if !comparison.differences.is_empty() {
+        text.push_str("\nDifferences:\n");
+    }
+    for difference in &comparison.differences {
+        text.push_str(&format!(
+            "- {}\n    board {}: {}\n    board {}: {}\n",
+            terminal::line(&difference.setting),
+            board.id,
+            terminal::line(&difference.board),
+            with.id,
+            terminal::line(&difference.with),
+        ));
+        row(
+            "differs",
+            &difference.setting,
+            &difference.board,
+            &difference.with,
+            "",
+        );
+    }
+    if !comparison.not_read.is_empty() {
+        text.push_str("\nCould not be compared:\n");
+    }
+    for unread in &comparison.not_read {
+        text.push_str(&format!(
+            "- {}: {}\n",
+            terminal::line(&unread.setting),
+            terminal::line(&unread.reason)
+        ));
+        row("not read", &unread.setting, "", "", &unread.reason);
+    }
+    text.push_str("\nNot compared:\n");
+    for what in &comparison.not_compared {
+        text.push_str(&format!("- {}\n", terminal::line(what)));
+        row("not compared", what, "", "", "");
+    }
+    text.push_str(&format!("\nCompared: {}\n", comparison.compared.join(", ")));
+    if !comparison.matched_by_name.is_empty() {
+        let matched: Vec<String> = comparison
+            .matched_by_name
+            .iter()
+            .map(|m| {
+                format!(
+                    "{} ({} and {})",
+                    terminal::line(&m.status),
+                    m.board_status_id,
+                    m.with_status_id
+                )
+            })
+            .collect();
+        text.push_str(&format!(
+            "Same by name and category, under different IDs: {}\n",
+            matched.join(", ")
+        ));
+    }
+    text.push_str("\nWhat counts as the same:\n");
+    for rule in &comparison.matching {
+        text.push_str(&format!("- {rule}\n"));
+    }
+
+    let table = Table::new(["RESULT", "SETTING", "BOARD", "WITH", "NOTE"]).rows(rows);
+    Listing::new(table).text(text)
 }
 
 /// Fetches and displays the epics on a board.
@@ -2095,5 +2263,120 @@ mod tests {
              \"ID\",PROJECT ID,RELEASED,ARCHIVED,RELEASE DATE,NAME\r\n2,3,yes,no,,1.0\r\n\
              \"ID\",KEY,TYPE,NAME\r\n3,P,,Proj\r\n"
         );
+    }
+
+    /// Boards 1 and 2, which differ in a column's limit and name one status
+    /// each by another ID, and board 3, whose quick filters cannot be read.
+    async fn boards_to_compare() -> wiremock::MockServer {
+        use crate::test_support::board_compare::{config, mount_board, mount_statuses};
+
+        let server = wiremock::MockServer::start().await;
+        mount_statuses(&server).await;
+        mount_board(&server, 1, config(1), serde_json::json!([])).await;
+        let mut other = config(2);
+        other["columnConfig"]["columns"][0]["statuses"] = serde_json::json!([{"id": "11"}]);
+        other["columnConfig"]["columns"][0]["max"] = serde_json::json!(4);
+        mount_board(&server, 2, other, serde_json::json!([])).await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/agile/1.0/board/3/configuration",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(config(3)))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    async fn compared(server: &wiremock::MockServer, with: u64, output: OutputFormat) -> String {
+        let mut out = Vec::new();
+        run_board_compare(&mock_client(&server.uri()), 1, with, &output, &mut out)
+            .await
+            .unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[tokio::test]
+    async fn run_board_compare_shows_differences_and_what_was_not_compared() {
+        let server = boards_to_compare().await;
+        let table = compared(&server, 2, OutputFormat::Table).await;
+        for line in [
+            "Board 1: Board 1 (scrum)\n",
+            "Result: the boards differ\n",
+            "- maximum of column \"To Do\"\n    board 1: (none)\n    board 2: 4\n",
+            "Not compared:\n- not in Jira's public API: swimlanes",
+            "Compared: board type, columns, status mapping",
+            "Same by name and category, under different IDs: To Do (1 and 11)\n",
+            "What counts as the same:\n",
+        ] {
+            assert!(table.contains(line), "{line:?}: {table}");
+        }
+        let json = compared(&server, 2, OutputFormat::Jsonl).await;
+        assert_eq!(json.lines().count(), 1, "{json}");
+        assert!(json.contains("\"result\":\"different\""), "{json}");
+        assert!(json.contains("\"not_compared\":["), "{json}");
+    }
+
+    #[tokio::test]
+    async fn run_board_compare_never_shows_an_unread_setting_as_the_same() {
+        let server = boards_to_compare().await;
+        let table = compared(&server, 3, OutputFormat::Table).await;
+        assert!(table.contains("Result: incomplete"), "{table}");
+        assert!(!table.contains("Differences:"), "{table}");
+        assert!(
+            table.contains("Could not be compared:\n- quick filters of board 3: "),
+            "{table}"
+        );
+        let csv = compared(&server, 3, OutputFormat::Csv).await;
+        assert!(
+            csv.contains("not read,quick filters of board 3,,,"),
+            "{csv}"
+        );
+        assert!(csv.contains("not compared,"), "{csv}");
+    }
+
+    #[test]
+    fn a_comparison_with_no_differences_still_has_rows_and_says_so() {
+        use crate::atlassian::jira_board_compare::ComparedBoard;
+
+        let board = |id| ComparedBoard {
+            id,
+            name: "B".to_string(),
+            board_type: None,
+            filter_id: None,
+        };
+        let mut comparison = BoardComparison {
+            result: ComparisonResult::NoDifferencesInComparedSettings,
+            board: board(1),
+            with: board(2),
+            not_read: Vec::new(),
+            not_compared: vec!["swimlanes".to_string()],
+            compared: vec!["columns"],
+            matching: Vec::new(),
+            matched_by_name: Vec::new(),
+            differences: Vec::new(),
+        };
+        let listing = board_comparison_listing(&comparison);
+        assert!(listing
+            .table_view()
+            .contains("Result: no difference in the settings compared; those not compared may"));
+        assert!(listing.plain_view().contains("not compared\tswimlanes"));
+
+        comparison.result = ComparisonResult::Different;
+        comparison.not_read = vec![crate::atlassian::jira_board_compare::UnreadSetting {
+            setting: "rank field".to_string(),
+            reason: "not reported".to_string(),
+        }];
+        assert!(board_comparison_listing(&comparison)
+            .table_view()
+            .contains("Result: the boards differ, and some settings could not be compared"));
+    }
+
+    #[test]
+    fn compare_takes_each_board_by_id_or_url() {
+        let url = "https://example.atlassian.net/jira/software/projects/P/boards/7";
+        let cmd =
+            CompareCommand::try_parse_from(["compare", "--board-id", "3", "--with", url]).unwrap();
+        assert_eq!((cmd.board_id, cmd.with), (3, 7));
+        assert!(CompareCommand::try_parse_from(["compare", "--board-id", "3"]).is_err());
     }
 }
