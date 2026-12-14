@@ -674,7 +674,9 @@ and the others are looked up. With a personal access token (Server or Data
 Center), where users have no account IDs, the watcher, filter-share, user,
 `notify --user` and `transition execute --set-field` user values are user names
 and are [not checked for a shape](#jira-server-and-data-center), and the
-Confluence commands are refused for that reason before the check; `jira write`,
+Confluence commands are refused for that reason before the check, apart from
+Confluence's `watcher` and `user get`, which take a
+[user name or key](#confluence-server-and-data-center) there; `jira write`,
 which is refused there anyway, checks `--assignee` and `--reporter` first.
 
 #### `--set-field`
@@ -5621,6 +5623,7 @@ These commands, and their MCP tools, work with a personal access token:
 
 | Area        | Commands                                                                 |
 |-------------|--------------------------------------------------------------------------|
+| Search      | `search` (CQL or the filters), and the Confluence half of `jiraiya search` |
 | Labels      | `label list`, `label add`, `label remove`                                |
 | Tree        | `children` (an ID or `--space`, and `--recursive`)                       |
 | Spaces      | `space list`, `space get`, `space pages`                                 |
@@ -5628,7 +5631,9 @@ These commands, and their MCP tools, work with a personal access token:
 | Blog posts  | `blog list`, `blog delete`                                               |
 | Deleting    | `delete` (single page to the trash, or with `--purge`), `comment delete` |
 | Attachments | `attachment list`, `download`, `upload`, `update`, `delete`              |
-| Watchers    | `watcher status/add/remove` on a page or a space, for yourself           |
+| Watchers    | `watcher status/add/remove` on a page or a space                         |
+| Users       | `user get`                                                               |
+| Tasks       | `long-task status`                                                       |
 | Other       | `auth status --service confluence`                                       |
 
 Some of them answer differently there, because the v1 API does:
@@ -5638,7 +5643,25 @@ Some of them answer differently there, because the v1 API does:
   cursor is refused.
 - **Users.** Server and Data Center have no account IDs, so the author that
   `space pages`, `blog list` and `history` report is the user name (or the
-  user key when there is no name).
+  user key when there is no name). Where a command takes an account ID,
+  `user get --account-id` and `watcher --account-id` (MCP: `account_ids`,
+  `account_id`) take a user name there, or `key:` and a user key, such as
+  `--account-id key:402880824ff933a4014ff9345d7c0002`. A blank value is
+  refused, or for `user get` recorded as an error. `user get` shows the user
+  name, key and display name, and no email address or account type. Naming
+  another user to `watcher` needs a Confluence administrator.
+- **Search.** `--excerpt` sends `highlight`, `indexed` or `none`. Titles and
+  excerpts are as the server sends them, apart from the highlight markers,
+  which are removed, so they may hold HTML entities. A user hit's ID is the
+  user name (or the user key). The CQL is read by the server, so a type or
+  field that only Cloud has (such as `folder` or `whiteboard`) is its error to
+  report. A response with no link to the next one, but a `totalSize` beyond
+  it, is followed by a request for the next `start`. `user search` and `bulk`
+  stay refused.
+- **`long-task status`.** Server and Data Center do not say whether a task has
+  finished, so there is no `finished` field: `table` shows a `State` of
+  `incomplete`, `complete` (100%) or `complete, not successful`, and the
+  task's messages. No command that waits for a task runs there.
 - **Children.** Only pages hold pages there: no folders, whiteboards or
   databases.
 - **`space get`** takes a space key (v1 has no lookup by space ID). It shows
@@ -5659,7 +5682,9 @@ Some of them answer differently there, because the v1 API does:
   comment of the other `--kind`. `comment delete` also lists the comment's
   replies, and refuses it without `--orphan-replies` when it has any.
   `--purge` sends a second request, `DELETE ...?status=trashed`, which purges
-  the item from the trash. `--draft` (discarding a draft) is refused.
+  the item from the trash. `--draft` (discarding a draft) is refused: the
+  Server and Data Center REST reference does not say that deleting a draft
+  leaves a published page alone, so discard it in Confluence itself.
 - **Attachments.** One v1 listing serves pages and blog posts alike, and the
   download link is resolved under the instance URL, context path included.
 
@@ -5681,9 +5706,9 @@ These are refused until each gets its Server/Data Center form:
   `comment resolve/reopen`, `restriction get/grant/revoke`,
   `access get/set/grant/revoke`, `permissions`, `group search`, `user search`,
   and `watcher` on a label.
-- **A different request or response**: `search`, `space create/update/delete`,
-  `attachment restore`, `property`, `long-task status` and `watcher list`.
-- **Account IDs**: `user get`, `set-owner`, and `watcher` with `--account-id`.
+- **A different request or response**: `space create/update/delete`,
+  `attachment restore`, `property` and `watcher list`.
+- **Account IDs**: `set-owner`.
 
 ## Combined search
 

@@ -2085,6 +2085,8 @@ mod tests {
         let list = ConfluenceUserGetResults {
             users: vec![ConfluenceUserRecord {
                 account_id: "abc".to_string(),
+                name: None,
+                key: None,
                 display_name: Some("Alice".to_string()),
                 email: Some("a@x.com".to_string()),
                 account_type: Some("atlassian".to_string()),

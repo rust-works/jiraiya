@@ -76,7 +76,7 @@ use crate::atlassian::media_embed::{parse_media_location, MediaRef};
 use crate::atlassian::oauth::transport::{OAuthResponse, OAuthTransport, Redirects};
 use crate::atlassian::query_literal::cql_literal;
 use crate::atlassian::request_url::{
-    confluence_next_url, list_items, path_segment, query_list, query_value,
+    confluence_next_url, list_items, path_segment, query_list, query_value, url_path,
 };
 use crate::atlassian::unconfirmed_create::{Create, UnreadBody};
 use crate::atlassian::warnings;
@@ -1180,7 +1180,7 @@ fn commented_link_refused(inward_key: &str, err: anyhow::Error) -> anyhow::Error
 /// Builds the `error` string stored on a stub user record when a single
 /// account-ID lookup fails. Includes a short body snippet when the API
 /// returned one so callers can distinguish "not found" from "no permission".
-fn user_lookup_error(status: u16, body: &str) -> String {
+pub(crate) fn user_lookup_error(status: u16, body: &str) -> String {
     if body.trim().is_empty() {
         format!("HTTP {status}")
     } else {
@@ -1207,14 +1207,16 @@ fn request_service(url: &str) -> &'static str {
 
 /// Maps one `GET /wiki/rest/api/search` result to a search hit. `web_base` is
 /// the response's `_links.base`, which the result's relative `url` hangs off.
+/// An absolute `url` is kept as it is.
 fn confluence_search_hit(
     entry: ConfluenceCqlSearchEntry,
     web_base: &str,
 ) -> ConfluenceSearchResult {
     let ConfluenceCqlSearchEntry {
-        content,
-        space,
-        user,
+        mut content,
+        mut space,
+        mut user,
+        entity,
         title,
         excerpt,
         url,
@@ -1223,6 +1225,18 @@ fn confluence_search_hit(
         result_global_container,
     } = entry;
     let entity_type = entity_type.unwrap_or_default();
+    if content.is_none() && space.is_none() && user.is_none() {
+        // Server and Data Center describe the hit's entity under `entity`. One
+        // that does not read as its type says leaves the hit with its title.
+        if let Some(entity) = entity {
+            match entity_type.as_str() {
+                "content" => content = serde_json::from_value(entity).ok(),
+                "space" => space = serde_json::from_value(entity).ok(),
+                "user" => user = serde_json::from_value(entity).ok(),
+                _ => {}
+            }
+        }
+    }
     let title = title.map(|t| strip_search_highlights(&t));
     // The `/spaces/KEY` path of the space the hit is in.
     let container_key = result_global_container
@@ -1271,7 +1285,11 @@ fn confluence_search_hit(
             ..ConfluenceSearchResult::default()
         }
     } else {
-        let (id, name) = user.map_or((None, None), |u| (u.account_id, u.display_name));
+        // Server and Data Center users have a user name and key instead of an
+        // account ID.
+        let (id, name) = user.map_or((None, None), |u| {
+            (u.account_id.or(u.username).or(u.user_key), u.display_name)
+        });
         ConfluenceSearchResult {
             id: id.unwrap_or_default(),
             title: name.or(title).unwrap_or_default(),
@@ -1281,6 +1299,9 @@ fn confluence_search_hit(
         }
     };
     hit.url = url.filter(|u| !u.is_empty()).map(|u| {
+        if url_path(&u).is_some() {
+            return u;
+        }
         format!(
             "{}/{}",
             web_base.trim_end_matches('/'),
@@ -5991,6 +6012,265 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("400"));
+    }
+
+    // ── search_confluence on Server and Data Center ─────────────
+
+    /// A PAT client for `server`, under a context path.
+    fn server_dc_client(server: &wiremock::MockServer) -> AtlassianClient {
+        AtlassianClient::with_auth(
+            &format!("{}/confluence", server.uri()),
+            &AtlassianAuth::Bearer {
+                token: "pat".into(),
+            },
+        )
+        .unwrap()
+    }
+
+    /// Mounts `body` as the answer of the search request that asks for
+    /// `start` (none for the first).
+    async fn mount_server_dc_search(
+        server: &wiremock::MockServer,
+        start: Option<&str>,
+        body: serde_json::Value,
+    ) {
+        use wiremock::matchers::{method, path, query_param, query_param_is_missing};
+        let mock = wiremock::Mock::given(method("GET")).and(path("/confluence/rest/api/search"));
+        let mock = match start {
+            Some(start) => mock.and(query_param("start", start)),
+            None => mock.and(query_param_is_missing("start")),
+        };
+        mock.respond_with(wiremock::ResponseTemplate::new(200).set_body_json(body))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    /// The hits of the Server REST reference's example response: a space, a
+    /// page under another, and a user.
+    #[tokio::test]
+    async fn search_confluence_reads_server_dc_hits_across_responses() {
+        let server = wiremock::MockServer::start().await;
+        let base = format!("{}/confluence", server.uri());
+        mount_server_dc_search(
+            &server,
+            None,
+            serde_json::json!({
+                "results": [
+                    {
+                        "space": {"id": 11, "key": "TST", "name": "Example space"},
+                        "title": "Example space",
+                        "excerpt": "Example space",
+                        "url": "/display/TST",
+                        "entityType": "space"
+                    },
+                    {
+                        "content": {
+                            "id": "1234", "type": "page", "status": "current",
+                            "title": "Example Content title",
+                            "space": {"id": 11, "key": "TST", "name": "Example space"},
+                            "ancestors": [{"id": "123", "type": "page"}],
+                            "container": {"id": 11, "key": "TST", "name": "Example space"}
+                        },
+                        "title": "@@@hl@@@Example@@@endhl@@@ Content title",
+                        "excerpt": "an @@@hl@@@example@@@endhl@@@ body",
+                        "url": "/display/TST/Example",
+                        "resultGlobalContainer": {
+                            "title": "Example space", "displayUrl": "/display/TST"
+                        },
+                        "lastModified": "2017-12-11T03:52:47.437Z",
+                        "entityType": "content"
+                    }
+                ],
+                "start": 0, "limit": 2, "size": 2, "totalSize": 3,
+                "_links": {
+                    "base": base,
+                    "context": "/confluence",
+                    "next": "/rest/api/search?cql=title&start=2&limit=2"
+                }
+            }),
+        )
+        .await;
+        mount_server_dc_search(
+            &server,
+            Some("2"),
+            serde_json::json!({
+                "results": [{
+                    "user": {
+                        "type": "known", "username": "euser", "userKey": "A123EDCE",
+                        "displayName": "Example User"
+                    },
+                    "title": "Example User",
+                    "url": "/display/~euser",
+                    "entityType": "user"
+                }],
+                "start": 2, "limit": 2, "size": 1, "totalSize": 3,
+                "_links": {"base": base, "context": "/confluence"}
+            }),
+        )
+        .await;
+
+        let found = server_dc_client(&server)
+            .search_confluence("title ~ example", 0, SearchExcerpt::Indexed)
+            .await
+            .unwrap();
+
+        assert_eq!(found.total, 3);
+        assert_eq!(found.total_size, Some(3));
+        assert!(!found.has_more);
+        assert_eq!(
+            serde_json::to_value(&found.results).unwrap(),
+            serde_json::json!([
+                {
+                    "id": "TST", "title": "Example space", "space_key": "TST",
+                    "type": "space", "url": format!("{base}/display/TST"),
+                    "excerpt": "Example space"
+                },
+                {
+                    "id": "1234", "title": "Example Content title", "space_key": "TST",
+                    "type": "page", "url": format!("{base}/display/TST/Example"),
+                    "excerpt": "an example body",
+                    "last_modified": "2017-12-11T03:52:47.437Z", "parent_id": "123"
+                },
+                {
+                    "id": "euser", "title": "Example User", "space_key": "",
+                    "type": "user", "url": format!("{base}/display/~euser")
+                }
+            ])
+        );
+        let first = &server.received_requests().await.unwrap()[0];
+        assert_eq!(
+            first.url.query(),
+            Some(
+                "cql=title+%7E+example&limit=100&excerpt=indexed\
+                 &expand=content.space%2Ccontent.ancestors%2Ccontent.container"
+            )
+        );
+    }
+
+    /// The reference's schema describes a hit that carries `entity`, and an
+    /// absolute `url`.
+    #[tokio::test]
+    async fn search_confluence_reads_a_server_dc_entity() {
+        let server = wiremock::MockServer::start().await;
+        let absolute = "http://wiki.example.com/confluence/display/TST/Page";
+        mount_server_dc_search(
+            &server,
+            None,
+            serde_json::json!({"results": [
+                {
+                    "entity": {"id": "1", "type": "blogpost", "title": "Post"},
+                    "url": absolute,
+                    "entityType": "content"
+                },
+                {"entity": {"key": "TST", "name": "Space"}, "entityType": "space"},
+                {"entity": {"userKey": "K1", "displayName": "Bo"}, "entityType": "user"},
+                {"entity": {"id": 5}, "title": "Odd", "entityType": "content"},
+                {"entity": {}, "title": "Else", "entityType": "other"}
+            ]}),
+        )
+        .await;
+
+        let found = server_dc_client(&server)
+            .search_confluence("type = page", 5, SearchExcerpt::None)
+            .await
+            .unwrap();
+
+        let hits: Vec<(&str, &str, &str, Option<&str>)> = found
+            .results
+            .iter()
+            .map(|h| {
+                (
+                    h.content_type.as_str(),
+                    h.id.as_str(),
+                    h.title.as_str(),
+                    h.url.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            hits,
+            [
+                ("blogpost", "1", "Post", Some(absolute)),
+                ("space", "TST", "Space", None),
+                ("user", "K1", "Bo", None),
+                ("content", "", "Odd", None),
+                ("other", "", "Else", None),
+            ]
+        );
+    }
+
+    /// The Server REST reference's example holds 3 of 15 rows and no next
+    /// link, so the rest is asked for by `start`, until a response adds none.
+    #[tokio::test]
+    async fn search_confluence_pages_by_start_without_a_next_link_on_server_dc() {
+        let server = wiremock::MockServer::start().await;
+        let page = |id: &str| {
+            serde_json::json!({
+                "results": [{"content": {"id": id, "type": "page"}}],
+                "totalSize": 3
+            })
+        };
+        mount_server_dc_search(&server, None, page("1")).await;
+        mount_server_dc_search(&server, Some("1"), page("2")).await;
+        // Fewer can be listed than are counted.
+        mount_server_dc_search(&server, Some("2"), serde_json::json!({"results": []})).await;
+
+        let found = server_dc_client(&server)
+            .search_confluence("type = page", 0, SearchExcerpt::Highlight)
+            .await
+            .unwrap();
+
+        assert_eq!(found.total, 2);
+        assert!(!found.has_more);
+    }
+
+    #[tokio::test]
+    async fn search_confluence_counts_more_without_a_next_link_on_server_dc() {
+        let server = wiremock::MockServer::start().await;
+        mount_server_dc_search(
+            &server,
+            None,
+            serde_json::json!({
+                "results": [{"content": {"id": "1", "type": "page"}}],
+                "totalSize": 15
+            }),
+        )
+        .await;
+
+        let found = server_dc_client(&server)
+            .search_confluence("type = page", 1, SearchExcerpt::Highlight)
+            .await
+            .unwrap();
+
+        assert!(found.has_more);
+    }
+
+    #[tokio::test]
+    async fn search_confluence_stops_at_the_limit_on_server_dc() {
+        let server = wiremock::MockServer::start().await;
+        mount_server_dc_search(
+            &server,
+            None,
+            serde_json::json!({
+                "results": [{"content": {"id": "1", "type": "page"}, "url": "/x"}],
+                "_links": {"next": "/confluence/rest/api/search?cql=a&start=1&limit=1"}
+            }),
+        )
+        .await;
+
+        let found = server_dc_client(&server)
+            .search_confluence("type = page", 1, SearchExcerpt::Highlight)
+            .await
+            .unwrap();
+
+        assert!(found.has_more);
+        assert_eq!(found.total_size, None);
+        // Without `_links.base`, the link hangs off the instance URL.
+        assert_eq!(
+            found.results[0].url.as_deref(),
+            Some(format!("{}/confluence/x", server.uri()).as_str())
+        );
     }
 
     /// Every listed field must be requested, and a wiki-markup description
@@ -18780,23 +19060,31 @@ impl AtlassianClient {
     /// excerpt, URL, last change, the count of every match) rather than bare
     /// content. `limit` controls total results: 0 means unlimited. Pages are
     /// followed through the response's `_links.next` cursor.
+    ///
+    /// Server and Data Center serve it as `GET /rest/api/search`, under the
+    /// instance URL, with the `excerpt` values `highlight`, `indexed` and
+    /// `none`. Their REST reference shows a response that holds fewer rows than
+    /// `totalSize` and has no `_links.next`, so there the next page is then
+    /// asked for by its `start`.
     pub async fn search_confluence(
         &self,
         cql: &str,
         limit: u32,
         excerpt: SearchExcerpt,
     ) -> Result<ConfluenceSearchResults> {
-        self.require_confluence_cloud(
-            "Searching Confluence",
-            ConfluenceServerDcGap::ResponseShape,
-        )?;
+        let server_dc = self.is_confluence_server_dc();
+        let excerpt = if server_dc {
+            excerpt.server_dc_value()
+        } else {
+            excerpt.api_value()
+        };
         let effective_limit = if limit == 0 { u32::MAX } else { limit } as usize;
         let mut all_results = Vec::new();
         let mut seen = HashSet::new();
         let mut has_more = false;
         let mut total_size = None;
 
-        let base = format!("{}/wiki/rest/api/search", self.instance_url);
+        let base = self.confluence_rest_url("search");
         let page_size = if limit == 0 {
             PAGE_SIZE
         } else {
@@ -18807,7 +19095,7 @@ impl AtlassianClient {
             &[
                 ("cql", cql),
                 ("limit", &page_size.to_string()),
-                ("excerpt", excerpt.api_value()),
+                ("excerpt", excerpt),
                 // `breadcrumbs` comes back empty, so the parent is read
                 // from the ancestors and the container.
                 (
@@ -18818,6 +19106,8 @@ impl AtlassianClient {
         )
         .context("Failed to build Confluence search URL")?
         .to_string();
+        let first_url = url.clone();
+        let mut rows_read: usize = 0;
 
         loop {
             let response = self.get_json(&url).await?;
@@ -18831,11 +19121,13 @@ impl AtlassianClient {
                 total_size = resp.total_size;
             }
             let links = resp.links.unwrap_or_default();
-            let web_base = links
-                .base
-                .unwrap_or_else(|| format!("{}/wiki", self.instance_url));
+            let web_base = links.base.unwrap_or_else(|| {
+                let context = if server_dc { "" } else { "/wiki" };
+                format!("{}{context}", self.instance_url)
+            });
 
             let before = all_results.len();
+            rows_read += resp.results.len();
             for entry in resp.results {
                 let hit = confluence_search_hit(entry, &web_base);
                 let key = search_hit_key(&hit);
@@ -18860,9 +19152,16 @@ impl AtlassianClient {
             // Every request has to add a result, so a link that leads back to
             // rows already seen cannot keep the search running.
             let advanced = all_results.len() > before;
-            match links.next {
+            let next = links
+                .next
+                .map(|next| self.confluence_rest_next_url(&next))
+                .or_else(|| {
+                    let more = total_size.is_some_and(|total| rows_read < total as usize);
+                    (server_dc && more).then(|| format!("{first_url}&start={rows_read}"))
+                });
+            match next {
                 Some(next) if advanced && all_results.len() < effective_limit => {
-                    url = confluence_next_url(&self.instance_url, &next);
+                    url = next;
                 }
                 Some(_) if all_results.len() >= effective_limit => {
                     has_more = true;
@@ -19326,11 +19625,14 @@ impl AtlassianClient {
     /// Failure-tolerant in the same way as [`Self::get_jira_user`]. The v1 user
     /// object has no `active` flag, so [`ConfluenceUserRecord::active`] is
     /// always `None`; `displayName` falls back to `publicName`.
+    ///
+    /// Server and Data Center have no account IDs, so `account_id` holds a user
+    /// name there, or `key:` and a user key
+    /// (`GET /rest/api/user?username=` or `?key=`).
     pub async fn get_confluence_user(&self, account_id: &str) -> Result<ConfluenceUserRecord> {
-        self.require_confluence_cloud(
-            "Looking up a Confluence user by account ID",
-            ConfluenceServerDcGap::AccountIds,
-        )?;
+        if self.is_confluence_server_dc() {
+            return self.server_dc_confluence_user(account_id).await;
+        }
         let base = format!("{}/wiki/rest/api/user", self.instance_url);
         let url = reqwest::Url::parse_with_params(&base, &[("accountId", account_id)])
             .context("Failed to build Confluence user get URL")?;
@@ -19345,6 +19647,8 @@ impl AtlassianClient {
                 .context("Failed to parse Confluence user get response")?;
             return Ok(ConfluenceUserRecord {
                 account_id: entry.account_id.unwrap_or_else(|| account_id.to_string()),
+                name: None,
+                key: None,
                 display_name: entry.display_name.or(entry.public_name),
                 email: entry.email,
                 account_type: entry.account_type,
@@ -19362,6 +19666,8 @@ impl AtlassianClient {
         let body = response.text().await.unwrap_or_default();
         Ok(ConfluenceUserRecord {
             account_id: account_id.to_string(),
+            name: None,
+            key: None,
             display_name: None,
             email: None,
             account_type: None,
@@ -19378,10 +19684,6 @@ impl AtlassianClient {
         &self,
         account_ids: &[String],
     ) -> Result<ConfluenceUserGetResults> {
-        self.require_confluence_cloud(
-            "Looking up a Confluence user by account ID",
-            ConfluenceServerDcGap::AccountIds,
-        )?;
         // A value that cannot be an account ID is not sent; its stub says why.
         let lookups = account_ids.iter().map(|id| async move {
             if self.could_name_a_user(id) {
@@ -19389,6 +19691,8 @@ impl AtlassianClient {
             }
             Ok(ConfluenceUserRecord {
                 account_id: id.clone(),
+                name: None,
+                key: None,
                 display_name: None,
                 email: None,
                 account_type: None,

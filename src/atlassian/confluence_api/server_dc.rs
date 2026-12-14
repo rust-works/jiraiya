@@ -1778,4 +1778,86 @@ mod tests {
         );
         assert_eq!(user(serde_json::json!({"type": "anonymous"})), None);
     }
+
+    /// A task as the Server REST reference's schema describes it, with an `id`
+    /// that is an object, as its 8.5 form says.
+    #[tokio::test]
+    async fn a_long_task_is_read_without_saying_whether_it_finished() {
+        let server = MockServer::start().await;
+        answer(
+            &server,
+            "/rest/api/longtask/task-1",
+            None,
+            json!({
+                "id": {"id": "task-1"},
+                "name": {"key": "com.example.task", "args": []},
+                "elapsedTime": 1234,
+                "percentageComplete": 100,
+                "successful": false,
+                "messages": [
+                    {"key": "a.key", "args": [], "translation": "It broke"},
+                    {"key": "b.key", "args": []}
+                ]
+            }),
+        )
+        .await;
+
+        let task = pat(&server).get_long_task("task-1").await.unwrap();
+
+        assert_eq!(task.finished, None);
+        assert_eq!(task.failure(), None);
+        assert_eq!(
+            serde_json::to_value(&task).unwrap(),
+            json!({
+                "id": "task-1",
+                "name": "com.example.task",
+                "successful": false,
+                "percentage_complete": 100,
+                "elapsed_ms": 1234,
+                "messages": ["It broke", "{\"args\":[],\"key\":\"b.key\"}"]
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_long_task_without_its_required_fields_is_an_error() {
+        let server = MockServer::start().await;
+        answer(
+            &server,
+            "/rest/api/longtask/1",
+            None,
+            json!({"id": "1", "finished": true}),
+        )
+        .await;
+        let error = pat(&server).get_long_task("1").await.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("Failed to parse Confluence long-running task"),
+            "{error:#}"
+        );
+    }
+
+    /// A draft that the server does report is not sent to `--draft`, which is
+    /// refused there, and is not deleted.
+    #[tokio::test]
+    async fn a_draft_is_neither_deleted_nor_discarded() {
+        let server = MockServer::start().await;
+        answer(
+            &server,
+            "/rest/api/content/1",
+            None,
+            json!({"id": "1", "type": "page", "status": "draft", "title": "D"}),
+        )
+        .await;
+        let api = pat(&server);
+        for purge in [false, true] {
+            let error = api.delete_page("1", purge).await.unwrap_err().to_string();
+            assert!(error.contains("discard it in Confluence itself"), "{error}");
+            assert!(!error.contains("--draft"), "{error}");
+        }
+        let error = api.discard_draft("1").await.unwrap_err().to_string();
+        assert!(error.contains("published page alone"), "{error}");
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests.iter().all(|r| r.method.as_str() == "GET"));
+    }
 }

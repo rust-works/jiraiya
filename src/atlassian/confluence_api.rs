@@ -23,6 +23,7 @@ use crate::atlassian::confluence_deployment::ConfluenceServerDcGap as Gap;
 use crate::atlassian::confluence_media::{
     check_unknown_media, splice_rebuilt_media, BodyWrite, OnUnknownMedia, RebuiltMedia,
 };
+use crate::atlassian::confluence_server_dc_user::{ServerDcUser, SERVER_DC_USER_FORMS};
 use crate::atlassian::confluence_task::{
     date_bound_millis, BoundEnd, ConfluenceTask, ConfluenceTaskEntry, TaskFilter, TaskPage,
     TaskQuery, TaskStatus, TaskStatusChange,
@@ -123,6 +124,7 @@ use crate::atlassian::confluence_types::{
     PageSummaryPage,
     PageUpdate,
     PageVersion,
+    ServerDcLongTaskRaw,
     SinceFilter,
     SpaceUnread,
     TitleOptions,
@@ -4429,23 +4431,26 @@ impl ConfluenceApi {
 
     /// Reads a long-running task (`GET /wiki/rest/api/longtask/{id}`), such as
     /// the one a page hierarchy copy starts.
+    ///
+    /// Server and Data Center (`GET /rest/api/longtask/{id}`) do not say
+    /// whether it has finished, so [`ConfluenceLongTask::finished`] is `None`
+    /// there.
     pub async fn get_long_task(&self, task_id: &str) -> Result<ConfluenceLongTask> {
-        self.require_cloud("Reading a Confluence long-running task", Gap::ResponseShape)?;
-        let url = format!(
-            "{}/wiki/rest/api/longtask/{}",
-            self.client.instance_url(),
-            path_segment("task ID", task_id)?
-        );
+        let url = self
+            .client
+            .confluence_rest_url(&format!("longtask/{}", path_segment("task ID", task_id)?));
         let response = self
             .client
             .get_json(&url)
             .await
             .context("Failed to fetch Confluence long-running task")?;
-        let raw: ConfluenceLongTaskRaw = AtlassianClient::parse_json(
-            AtlassianClient::ensure_success(response).await?,
-            "Failed to parse Confluence long-running task",
-        )
-        .await?;
+        let response = AtlassianClient::ensure_success(response).await?;
+        let failed = "Failed to parse Confluence long-running task";
+        if self.client.is_confluence_server_dc() {
+            let raw: ServerDcLongTaskRaw = AtlassianClient::parse_json(response, failed).await?;
+            return Ok(raw.into_task(task_id));
+        }
+        let raw: ConfluenceLongTaskRaw = AtlassianClient::parse_json(response, failed).await?;
         Ok(raw.into())
     }
 
@@ -4462,13 +4467,18 @@ impl ConfluenceApi {
         interval: std::time::Duration,
         timeout: std::time::Duration,
     ) -> Result<ConfluenceLongTask> {
+        // Server and Data Center never say that a task has finished.
+        self.require_cloud(
+            "Waiting for a Confluence long-running task",
+            Gap::ResponseShape,
+        )?;
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             let task = self
                 .get_long_task(task_id)
                 .await
                 .with_context(|| format!("Failed to read Confluence task {task_id}"))?;
-            if task.finished {
+            if task.finished == Some(true) {
                 return Ok(task);
             }
             if tokio::time::Instant::now() >= deadline {
@@ -4487,17 +4497,27 @@ impl ConfluenceApi {
     /// `None`).
     ///
     /// Server and Data Center serve the page and space forms at `/rest/api`,
-    /// but name another user by user name or key, and cannot watch a label,
-    /// so a personal access token refuses those.
+    /// and name another user by user name (`username=`) or, when `account_id`
+    /// is `key:` and a user key, by key (`key=`). They cannot watch a label,
+    /// so a personal access token refuses that.
     pub(crate) fn watch_url(
         &self,
         target: WatchTarget<'_>,
         account_id: Option<&str>,
     ) -> Result<String> {
-        if let Some(id) = account_id {
-            self.require_cloud("Naming a Confluence watcher by account ID", Gap::AccountIds)?;
-            self.client.require_account_id("The watcher", id)?;
-        }
+        let user = match account_id {
+            Some(id) if self.client.is_confluence_server_dc() => {
+                let user = ServerDcUser::parse(id).with_context(|| {
+                    format!("The watcher must not be blank: give {SERVER_DC_USER_FORMS}")
+                })?;
+                Some(user.param())
+            }
+            Some(id) => {
+                self.client.require_account_id("The watcher", id)?;
+                Some(("accountId", id))
+            }
+            None => None,
+        };
         if matches!(target, WatchTarget::Label(_)) {
             self.require_cloud("Watching a Confluence label", Gap::CloudOnly)?;
         }
@@ -4505,15 +4525,18 @@ impl ConfluenceApi {
         let mut url = self
             .client
             .confluence_rest_url(&format!("user/watch/{kind}/{}", path_segment(what, value)?));
-        if let Some(id) = account_id {
-            url.push_str("?accountId=");
-            url.push_str(&query_value(id));
+        if let Some((param, value)) = user {
+            url.push('?');
+            url.push_str(param);
+            url.push('=');
+            url.push_str(&query_value(value));
         }
         Ok(url)
     }
 
     /// Reports whether a user is watching a Confluence page, space or label
-    /// (the authenticated user when `account_id` is `None`).
+    /// (the authenticated user when `account_id` is `None`; on Server and Data
+    /// Center it holds a user name or `key:` and a user key).
     ///
     /// `GET /wiki/rest/api/user/watch/{content|space|label}/{...}`, or
     /// `/rest/api/user/watch/{content|space}/{...}` on Server and Data Center.
@@ -4922,7 +4945,7 @@ impl ConfluenceApi {
     /// and Data Center, discarding a draft.
     pub fn ensure_removal_supported(&self, draft: bool) -> Result<()> {
         if draft {
-            self.require_cloud("Discarding a Confluence draft", Gap::V1Form)?;
+            self.require_cloud("Discarding a Confluence draft", Gap::DraftDelete)?;
         }
         Ok(())
     }
@@ -5095,6 +5118,16 @@ impl ConfluenceApi {
     ) -> Result<(ContentRemoval, Option<ContentParent>)> {
         self.ensure_removal_supported(draft)?;
         let (status, parent) = self.content_state(content_type, id).await?;
+        if self.client.is_confluence_server_dc() && status == "draft" {
+            // [`ContentRemoval::plan`] would point to `--draft`, which is
+            // refused there.
+            anyhow::bail!(
+                "{} {id} is a draft that has never been published, so it was not deleted: \
+                 jiraiya cannot discard a draft on Confluence Server/Data Center, so discard \
+                 it in Confluence itself",
+                content_type.capitalized()
+            );
+        }
         let removal = ContentRemoval::plan(content_type, id, &status, purge, draft)?;
         Ok((removal, parent))
     }
@@ -15596,7 +15629,7 @@ mod tests {
             id: "7".to_string(),
             name: None,
             status: None,
-            finished: false,
+            finished: Some(false),
             successful: false,
             percentage_complete: 50,
             elapsed_ms: None,
@@ -15606,7 +15639,7 @@ mod tests {
             errors: vec![],
         };
         assert_eq!(task.failure(), None, "a running task has not failed");
-        task.finished = true;
+        task.finished = Some(true);
         assert_eq!(
             task.failure().as_deref(),
             Some("Confluence task 7 failed: copy stopped")
@@ -25708,7 +25741,7 @@ mod tests {
                 id: "777".to_string(),
                 name: Some("BulkPageCopyTaskRunner".to_string()),
                 status: Some("STATUS_COPIED_PAGES".to_string()),
-                finished: true,
+                finished: Some(true),
                 successful: true,
                 percentage_complete: 100,
                 elapsed_ms: Some(610),
@@ -25798,7 +25831,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(task.finished);
+        assert_eq!(task.finished, Some(true));
         assert_eq!(server.received_requests().await.unwrap().len(), 3);
     }
 

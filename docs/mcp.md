@@ -716,14 +716,16 @@ overridden change, the editor can show a stale title, doubled text or lost
 edits: check it there before publishing from it (see
 [the Confluence editor's draft](specs/jfm.md#the-confluence-editors-draft)).
 
-With a Server or Data Center personal access token, the label tools, the
+With a Server or Data Center personal access token, `confluence_search` (and
+the Confluence half of `atlassian_search`), the label tools, the
 children, space list/get/pages and history tools, `confluence_blog_list`,
 `confluence_delete` (not `draft: true` or `recursive: true`) and
 `confluence_blog_delete` (not `draft: true`),
-`confluence_comment_delete`, the attachment tools, and
-`confluence_watcher_status`, `confluence_watcher_add` and
-`confluence_watcher_remove` (on a page or space, for yourself) call the v1 REST
-API (`/rest/api`). Every other
+`confluence_comment_delete`, the attachment tools, `confluence_user_get`,
+`confluence_long_task_status`, and `confluence_watcher_status`,
+`confluence_watcher_add` and `confluence_watcher_remove` (on a page or space)
+call the v1 REST API (`/rest/api`). Users are named there by user name, or
+`key:` and a user key. Every other
 Confluence tool fails with `... is not supported on Confluence Server/Data
 Center yet` before sending anything, and so does a `dry_run` preview that reads
 the site. The user guide lists

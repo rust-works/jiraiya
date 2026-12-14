@@ -184,7 +184,8 @@ pub struct WatchArgs {
     #[arg(long)]
     pub label: Option<String>,
 
-    /// Atlassian `accountId` of the user. Defaults to the authenticated user.
+    /// Atlassian `accountId` of the user. On Server/Data Center, give a user
+    /// name, or `key:` and a user key. Defaults to the authenticated user.
     #[arg(long)]
     pub account_id: Option<String>,
 }
@@ -538,7 +539,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remove_with_a_pat_refuses_a_label_or_account_id_before_asking() {
+    async fn remove_with_a_pat_refuses_a_label_or_blank_user_before_asking() {
         use crate::atlassian::confluence_deployment::{
             ConfluenceServerDcGap, ConfluenceServerDcUnsupported,
         };
@@ -551,12 +552,13 @@ mod tests {
         )
         .unwrap();
         let api = ConfluenceApi::new(client);
-        for (watch, gap) in [
+        for (watch, gap, message) in [
             (
                 other_args(None, Some("release")),
-                ConfluenceServerDcGap::CloudOnly,
+                Some(ConfluenceServerDcGap::CloudOnly),
+                "Watching a Confluence label",
             ),
-            (page_args(Some("acc-1")), ConfluenceServerDcGap::AccountIds),
+            (page_args(Some(" ")), None, "must not be blank"),
         ] {
             let command = RemoveWatcherCommand {
                 watch,
@@ -572,8 +574,9 @@ mod tests {
             assert_eq!(
                 err.downcast_ref::<ConfluenceServerDcUnsupported>()
                     .map(|r| r.gap),
-                Some(gap)
+                gap
             );
+            assert!(format!("{err:#}").contains(message), "{err:#}");
             assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
         }
         assert!(server.received_requests().await.unwrap().is_empty());
@@ -958,5 +961,43 @@ mod tests {
         assert!(other_args(None, None).run_status().await.is_err());
         assert!(other_args(None, None).run_add().await.is_err());
         assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    /// Under a PAT, another user is named by user name: the dry run reads
+    /// their watch at the v1 path and removes nothing.
+    #[tokio::test]
+    async fn remove_dry_run_names_a_server_dc_user_by_user_name() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/user/watch/content/12345",
+            ))
+            .and(wiremock::matchers::query_param("username", "jblogs"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"watching": true})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = crate::atlassian::client::AtlassianClient::with_auth(
+            &server.uri(),
+            &crate::atlassian::auth::AtlassianAuth::Bearer {
+                token: "pat".into(),
+            },
+        )
+        .unwrap();
+        let command = RemoveWatcherCommand {
+            watch: page_args(Some("jblogs")),
+            force: false,
+            dry_run: true,
+        };
+        let mut out = Vec::new();
+        command
+            .execute_with_io(&ConfluenceApi::new(client), &mut io::empty(), &mut out)
+            .await
+            .unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("Would remove watcher jblogs"), "{out}");
     }
 }

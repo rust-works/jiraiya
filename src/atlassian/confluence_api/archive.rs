@@ -348,7 +348,7 @@ mod tests {
             id: "9".to_string(),
             name: None,
             status: None,
-            finished,
+            finished: Some(finished),
             successful,
             percentage_complete: 100,
             elapsed_ms: None,
