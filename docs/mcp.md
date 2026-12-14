@@ -276,6 +276,9 @@ resources only while `confluence_blog_read` is. Otherwise a read is refused
 with the tool's reason. `jiraiya://` resources are always served. Read-only
 mode keeps all three read tools, so it keeps every resource.
 
+A [rendered read](#rendered-reads) follows `jira_read` too: without it, the Jira
+issues on a page are not looked up.
+
 ### A selection in the wrong place
 
 The server reads the selection in `settings.json` from the keys of the
@@ -1133,8 +1136,11 @@ others), and the server converts the result to readable markdown, running
 nothing in it and fetching nothing it addresses. Single Jira issues and page
 trees, which Confluence leaves to the browser, are looked up on the same site
 and added, marked as added by jiraiya (or why it could not add them), within
-[these limits](user-guide.md#reading-a-page-as-it-shows). The answer is
-read-only. Its frontmatter says
+[these limits](user-guide.md#reading-a-page-as-it-shows). Jira is read only when
+[tool selection](#tool-selection) exposes `jira_read`: with it disabled, or with
+`toolsets` such as `confluence` that leave it out, the answer says that Jira was
+not read. What is added counts towards the response size cap, so it can push the
+end of a long page past the cut. The answer is read-only. Its frontmatter says
 `type: confluence-rendered`, and every tool that takes a body refuses it, whole
 or without its frontmatter, so read without `rendered` to edit. `rendered`
 cannot be combined with `format`; `version` works with it. An answer over the

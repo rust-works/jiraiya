@@ -25,6 +25,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use html5gum::{DefaultEmitter, Token, Tokenizer};
 use serde::Deserialize;
+use tokio::time::error::Elapsed;
 use tokio::time::Instant;
 use tracing::debug;
 use url::Url;
@@ -33,7 +34,7 @@ use super::{ConfluenceApi, ConfluenceListing};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_rendered::RenderedContent;
 use crate::atlassian::error::AtlassianError;
-use crate::atlassian::jira_bulk_read::{BulkOutcome, NOT_RETURNED};
+use crate::atlassian::jira_bulk_read::{BulkOutcome, ASKED_AGAIN_FAILED, NOT_RETURNED};
 use crate::atlassian::jira_types::JiraIssueEnvelope;
 use crate::atlassian::pasted_url::is_issue_key;
 use crate::atlassian::rendered_html::{sanitize, shows_a_tree, Limits};
@@ -55,6 +56,8 @@ const MAX_KEY_BYTES: usize = 64;
 /// How much one read fills in.
 #[derive(Debug, Clone, Copy)]
 struct FillLimits {
+    /// Whether Jira may be read at all.
+    read_jira: bool,
     /// Distinct issue keys looked up.
     issues: usize,
     /// Entries listed, over all the page trees.
@@ -68,6 +71,7 @@ struct FillLimits {
 impl Default for FillLimits {
     fn default() -> Self {
         Self {
+            read_jira: true,
             issues: 100,
             tree_entries: 200,
             trees: 5,
@@ -120,16 +124,45 @@ struct Capture {
 }
 
 enum Kind {
-    Issue {
-        key: String,
-        href: Option<String>,
-    },
+    Issue(IssueSpan),
     /// The hidden inputs of a page tree, which say what it shows.
     Tree(HashMap<String, String>),
 }
 
-/// Finds the macros of `html` that are left to the browser. A Jira table and
-/// a page tree that Confluence filled in, or reported an error for, are not
+/// What a single-issue macro's element holds, which says whether Confluence
+/// left it to the browser.
+struct IssueSpan {
+    key: String,
+    href: Option<String>,
+    /// Its text, without that of a `style` or a `script`.
+    text: String,
+    /// Whether it holds the loading text of the browser's lookup.
+    placeholder: bool,
+    /// The `style` or `script` being read.
+    skipping: Option<String>,
+}
+
+impl IssueSpan {
+    fn new(key: String) -> Self {
+        Self {
+            key,
+            href: None,
+            text: String::new(),
+            placeholder: false,
+            skipping: None,
+        }
+    }
+
+    /// Whether the macro holds nothing Confluence filled in: its loading
+    /// text, or its key and no more. Anything else, an issue's details or an
+    /// error, is the page's content and stays.
+    fn is_left_to_the_browser(&self) -> bool {
+        self.placeholder || self.text.trim().eq_ignore_ascii_case(&self.key)
+    }
+}
+
+/// Finds the macros of `html` that are left to the browser. A Jira macro or a
+/// page tree that Confluence filled in, or reported an error for, is not
 /// among them.
 fn scan(html: &str) -> Vec<Found> {
     let mut emitter = DefaultEmitter::<usize>::new_with_span();
@@ -159,7 +192,7 @@ fn scan(html: &str) -> Vec<Found> {
                         continue;
                     }
                     let kind = if has_class("confluence-jim-macro") {
-                        attribute("data-jira-key").map(|key| Kind::Issue { key, href: None })
+                        attribute("data-jira-key").map(|key| Kind::Issue(IssueSpan::new(key)))
                     } else {
                         (name == "div" && has_class("plugin_pagetree"))
                             .then(|| Kind::Tree(HashMap::new()))
@@ -176,11 +209,15 @@ fn scan(html: &str) -> Vec<Found> {
                     open.depth += 1;
                 }
                 let filled = match &mut open.kind {
-                    Kind::Issue { href, .. } => {
-                        if name == "a" && href.is_none() {
-                            *href = attribute("href");
+                    Kind::Issue(span) => {
+                        if name == "a" && span.href.is_none() {
+                            span.href = attribute("href");
                         }
-                        name == "table"
+                        span.placeholder |= has_class("issue-placeholder");
+                        if (name == "style" || name == "script") && !tag.self_closing {
+                            span.skipping = Some(name);
+                        }
+                        false
                     }
                     Kind::Tree(inputs) => {
                         if name == "input" {
@@ -197,10 +234,25 @@ fn scan(html: &str) -> Vec<Found> {
                     capture = None;
                 }
             }
+            Token::String(text) => {
+                if let Some(Capture {
+                    kind: Kind::Issue(span),
+                    ..
+                }) = &mut capture
+                {
+                    if span.skipping.is_none() {
+                        span.text.push_str(&String::from_utf8_lossy(&text));
+                    }
+                }
+            }
             Token::EndTag(tag) => {
                 let Some(open) = &mut capture else {
                     continue;
                 };
+                if let Kind::Issue(span) = &mut open.kind {
+                    span.skipping
+                        .take_if(|skipped| skipped.as_bytes() == &tag.name[..]);
+                }
                 if open.name.as_bytes() != &tag.name[..] {
                     continue;
                 }
@@ -212,7 +264,10 @@ fn scan(html: &str) -> Vec<Found> {
                     continue;
                 };
                 let wanted = match kind {
-                    Kind::Issue { key, href } => Some(Wanted::Issue { key, href }),
+                    Kind::Issue(span) => span.is_left_to_the_browser().then_some(Wanted::Issue {
+                        key: span.key,
+                        href: span.href,
+                    }),
                     Kind::Tree(inputs) => tree(&inputs),
                 };
                 if let Some(wanted) = wanted {
@@ -342,22 +397,28 @@ async fn look_up_issues(
         return Issues::new();
     }
     let fields = ["summary".to_string(), "status".to_string()];
-    let read = client.bulk_fetch_issue_envelopes(keys, &fields);
+    let read = client.bulk_fetch_issue_envelopes_until(keys, &fields, Some(deadline));
     let failed = |why: String| {
         keys.iter()
             .map(|key| (key.clone(), Err(why.clone())))
             .collect()
     };
-    match tokio::time::timeout_at(deadline, read).await {
-        Err(_) => failed(timed_out("Jira", time)),
-        Ok(Err(error)) => failed(why_not(&error, "Jira")),
+    match read.await {
+        Err(error) if error.is::<Elapsed>() => failed(timed_out("Jira", time)),
+        Err(error) => failed(why_not(&error, "Jira")),
         // The entries for the keys asked for come first, in their order.
-        Ok(Ok(entries)) => keys
+        Ok(entries) => keys
             .iter()
             .zip(entries)
             .map(|(key, entry)| {
                 let issue = match entry.outcome {
                     BulkOutcome::Read(envelope) => Ok(Issue::new(&envelope)),
+                    // It may have moved, and finding out was cut short.
+                    BulkOutcome::Failed(why) if why.contains(ASKED_AGAIN_FAILED) => Err(format!(
+                        "Jira returned no issue under this key, and whether it has moved could \
+                         not be found out within {} s or the request failed",
+                        time.as_secs()
+                    )),
                     BulkOutcome::Failed(why) if why.starts_with(NOT_RETURNED) => {
                         Err(NOT_RETURNED.to_string())
                     }
@@ -381,8 +442,6 @@ struct Descendant {
     status: Option<String>,
     #[serde(rename = "parentId", default)]
     parent_id: Option<String>,
-    #[serde(default)]
-    depth: Option<u32>,
     #[serde(rename = "childPosition", default)]
     child_position: Option<i64>,
 }
@@ -471,9 +530,15 @@ impl ConfluenceApi {
     /// Fills in what Confluence left to the browser in the rendered view
     /// `content`: the summary and status of Jira issue macros, and the pages
     /// of page tree macros. What cannot be filled in says why.
-    pub async fn fill_rendered_macros(&self, content: &mut RenderedContent) {
-        self.fill_rendered_macros_within(content, FillLimits::default())
-            .await;
+    ///
+    /// Without `read_jira`, nothing is asked of Jira: an MCP server whose
+    /// tool selection hides `jira_read` is not a way to read issues.
+    pub async fn fill_rendered_macros(&self, content: &mut RenderedContent, read_jira: bool) {
+        let limits = FillLimits {
+            read_jira,
+            ..FillLimits::default()
+        };
+        self.fill_rendered_macros_within(content, limits).await;
     }
 
     async fn fill_rendered_macros_within(&self, content: &mut RenderedContent, limits: FillLimits) {
@@ -515,9 +580,10 @@ impl ConfluenceApi {
             }
         }
 
+        let asked: &[String] = if limits.read_jira { &keys } else { &[] };
         let deadline = Instant::now() + limits.time;
         let (issues, trees) = tokio::join!(
-            look_up_issues(&self.client, &keys, deadline, limits.time),
+            look_up_issues(&self.client, asked, deadline, limits.time),
             self.look_up_trees(&roots, limits, deadline),
         );
 
@@ -576,6 +642,9 @@ impl Filler<'_> {
         }
         if !href.is_some_and(|href| is_on_site(href, key, self.site)) {
             return Err("the macro does not link to this issue on this site".to_string());
+        }
+        if !self.limits.read_jira {
+            return Err("this server does not expose jira_read, so Jira is not read".to_string());
         }
         match self.issues.get(&key.to_ascii_uppercase()) {
             Some(found) => found.as_ref().map_err(Clone::clone),
@@ -655,15 +724,14 @@ impl Filler<'_> {
                 if tree.cut || listing.more {
                     paragraph(html, "(page tree cut short: not every page is listed)");
                 }
-                if listing
-                    .entries
-                    .iter()
-                    .any(|entry| entry.depth.is_some_and(|depth| depth >= TREE_DEPTH))
-                {
+                // The listing does not say whether the last level has pages
+                // below it.
+                if tree.deepest {
                     paragraph(
                         html,
                         &format!(
-                            "(pages more than {TREE_DEPTH} levels below the root are not listed)"
+                            "(listed to {TREE_DEPTH} levels below the root: any pages further \
+                             down are not shown)"
                         ),
                     );
                 }
@@ -689,6 +757,8 @@ struct TreeWriter<'a> {
     left: usize,
     /// Whether an entry was left out for want of that.
     cut: bool,
+    /// Whether an entry was written at the last level listed.
+    deepest: bool,
 }
 
 impl<'a> TreeWriter<'a> {
@@ -715,6 +785,7 @@ impl<'a> TreeWriter<'a> {
             written: HashSet::new(),
             left,
             cut: false,
+            deepest: false,
         }
     }
 
@@ -732,6 +803,7 @@ impl<'a> TreeWriter<'a> {
                 continue;
             }
             self.left -= 1;
+            self.deepest |= depth >= TREE_DEPTH;
             let title = if entry.title.trim().is_empty() {
                 "(untitled)"
             } else {
@@ -889,15 +961,66 @@ mod tests {
             "<div class=\"plugin_pagetree\"><input name=\"rootPageId\" value=\"0\"></div>",
             "<div class=\"plugin_pagetree\"><input name=\"rootPageId\" value=\"1/../2\"></div>",
             // Not a macro: in a script, a comment or text, or never ended.
-            "<script><span class=\"confluence-jim-macro\" data-jira-key=\"A-1\"></span></script>",
-            "<!-- <span class=\"confluence-jim-macro\" data-jira-key=\"A-1\"></span> -->",
-            "&lt;span class=\"confluence-jim-macro\" data-jira-key=\"A-1\"&gt;",
-            "<span class=\"confluence-jim-macro\" data-jira-key=\"A-1\"><a>x</a>",
+            "<script><span class=\"confluence-jim-macro\" data-jira-key=\"A-1\">A-1</span></script>",
+            "<!-- <span class=\"confluence-jim-macro\" data-jira-key=\"A-1\">A-1</span> -->",
+            "&lt;span class=\"confluence-jim-macro\" data-jira-key=\"A-1\"&gt;A-1",
+            "<span class=\"confluence-jim-macro\" data-jira-key=\"A-1\"><a>A-1</a>",
             "<span class=\"confluence-jim-macro\" data-jira-key=\"A-1\"/>",
             "<img class=\"confluence-jim-macro\" data-jira-key=\"A-1\">",
         ] {
             assert_eq!(scan(html), [], "{html}");
         }
+    }
+
+    /// Only a macro that holds its key and no more, or its loading text, is
+    /// left to the browser. A `style` or `script` in it says nothing.
+    #[test]
+    fn a_macro_with_only_its_key_is_left_to_the_browser() {
+        for inner in [
+            "A-1",
+            " \n <a href=\"/browse/A-1\">a-1</a>\u{a0}\n ",
+            "<style>.jira-issue {}</style><img><a href=\"/browse/A-1\">A-1</a><script>x</script>",
+        ] {
+            let html = format!(
+                "<span class=\"confluence-jim-macro\" data-jira-key=\"A-1\">{inner}</span>"
+            );
+            assert_eq!(scan(&html).len(), 1, "{html}");
+        }
+    }
+
+    /// What Confluence rendered of an issue, or an error it gives for the
+    /// macro, is the page's content and is not replaced
+    /// (rust-works/jiraiya#569).
+    #[tokio::test]
+    async fn a_macro_confluence_rendered_keeps_its_content() {
+        let server = MockServer::start().await;
+        let site = server.uri();
+        for (inner, shown) in [
+            (
+                format!(
+                    "<a href=\"{site}/browse/A-1\" class=\"jira-issue-key\">A-1</a> - <span \
+                     class=\"summary\">Ship it</span> <span class=\"aui-lozenge\">Done</span>"
+                ),
+                format!("[A-1]({site}/browse/A-1) - Ship it Done"),
+            ),
+            (
+                "<span class=\"jim-error-message\">Unable to locate Jira server for this macro.\
+                 </span>"
+                    .to_string(),
+                "Unable to locate Jira server for this macro.".to_string(),
+            ),
+        ] {
+            let html = format!(
+                "<p><span class=\"confluence-jim-macro jira-issue\" \
+                 data-jira-key=\"A-1\">{inner}</span></p>"
+            );
+            let api = api(&server);
+            let mut content = content(&html);
+            api.fill_rendered_macros(&mut content, true).await;
+            assert_eq!(content.html, html);
+            assert_eq!(html_to_markdown(&content.html, &site), format!("{shown}\n"));
+        }
+        assert!(requests(&server).await.is_empty());
     }
 
     #[test]
@@ -1055,6 +1178,74 @@ mod tests {
         );
     }
 
+    /// When time runs out while moved issues are asked about one by one,
+    /// what was already read is shown.
+    #[tokio::test]
+    async fn what_was_read_is_kept_when_time_runs_out() {
+        let server = MockServer::start().await;
+        let issue = |id: &str, key: &str| {
+            json!({"id": id, "key": key,
+                   "fields": {"summary": key, "status": {"id": "1", "name": "Done"}}})
+        };
+        let all = json!({"issues": [
+            issue("1", "STAY-1"), issue("2", "NEW-1"), issue("3", "NEW-2"), issue("4", "NEW-3")
+        ]});
+        let first = issue("2", "NEW-1");
+        Mock::given(method("POST"))
+            .and(path(BULK))
+            .respond_with(move |request: &wiremock::Request| {
+                let body: serde_json::Value = request.body_json().unwrap();
+                let asked = body["issueIdsOrKeys"].to_string();
+                if asked == r#"["OLD-1"]"# {
+                    ResponseTemplate::new(200).set_body_json(json!({"issues": [first]}))
+                } else if asked == r#"["OLD-2"]"# {
+                    ResponseTemplate::new(200).set_delay(Duration::from_secs(30))
+                } else {
+                    ResponseTemplate::new(200).set_body_json(&all)
+                }
+            })
+            .mount(&server)
+            .await;
+        let site = server.uri();
+        // Two moved keys are still unpaired when time runs out: one alone
+        // would be paired with the one issue left over.
+        let html = ["STAY-1", "OLD-1", "OLD-2", "OLD-3"]
+            .map(|key| format!("<p>{}</p>", browser_issue_macro(&site, key)))
+            .concat();
+        let limits = FillLimits {
+            time: Duration::from_secs(1),
+            ..FillLimits::default()
+        };
+        let markdown = filled_within(&server, &html, limits).await;
+        contains(&markdown, "(jiraiya added from Jira: STAY-1; status Done)");
+        contains(
+            &markdown,
+            "(jiraiya added from Jira: now NEW-1, NEW-1; status Done)",
+        );
+        contains(
+            &markdown,
+            "jiraiya did not fill them in: Jira returned no issue under this key, and whether it \
+             has moved could not be found out within 1 s or the request failed)",
+        );
+    }
+
+    #[tokio::test]
+    async fn without_jira_reads_nothing_is_asked_of_jira() {
+        let server = MockServer::start().await;
+        let limits = FillLimits {
+            read_jira: false,
+            ..FillLimits::default()
+        };
+        let html = browser_issue_macro(&server.uri(), "PROJ-1");
+        let markdown = filled_within(&server, &html, limits).await;
+        contains(
+            &markdown,
+            "jiraiya did not fill them in: this server does not expose jira_read, so Jira is not \
+             read)",
+        );
+        assert!(requests(&server).await.is_empty());
+    }
+
     #[tokio::test]
     async fn an_issue_jira_reports_an_error_for_shows_none_of_its_text() {
         let server = MockServer::start().await;
@@ -1205,7 +1396,7 @@ mod tests {
                 vec![
                     descendant(&format!("{root}1"), "First", root, 1, 1),
                     descendant(&format!("{root}2"), "Second", root, 1, 2),
-                    descendant(&format!("{root}3"), "Deep", &format!("{root}1"), 10, 1),
+                    descendant(&format!("{root}3"), "Under", &format!("{root}1"), 2, 1),
                 ],
             )
             .await;
@@ -1223,10 +1414,6 @@ mod tests {
         contains(&markdown, "(page tree cut short: not every page is listed)");
         contains(
             &markdown,
-            "(pages more than 10 levels below the root are not listed)",
-        );
-        contains(
-            &markdown,
             "the 4 entries that the page trees of a page may list are used up)",
         );
         contains(
@@ -1235,6 +1422,32 @@ mod tests {
         );
         // Each root is read once, and no third one.
         assert_eq!(requests(&server).await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_tree_listed_to_the_last_level_says_that_it_stops_there() {
+        let note = "(listed to 10 levels below the root: any pages further down are not shown)";
+        for (levels, noted) in [(9, false), (10, true)] {
+            let server = MockServer::start().await;
+            // A single chain of pages, each below the one before.
+            let chain = (1..=levels)
+                .map(|level: u32| {
+                    let (id, parent) = (100 + level, 99 + level);
+                    let parent = if level == 1 { 1 } else { parent };
+                    descendant(
+                        &id.to_string(),
+                        &format!("Level {level}"),
+                        &parent.to_string(),
+                        level,
+                        1,
+                    )
+                })
+                .collect();
+            mount_descendants(&server, "1", chain).await;
+            let markdown = filled(&server, &browser_tree_macro("1", "position", false)).await;
+            contains(&markdown, &format!("[Level {levels}]"));
+            assert_eq!(markdown.contains(note), noted, "{levels}: {markdown}");
+        }
     }
 
     #[tokio::test]
@@ -1342,7 +1555,7 @@ mod tests {
         let server = MockServer::start().await;
         let html = "<p>Text <span class=\"x\">here</span></p>";
         let mut content = content(html);
-        api(&server).fill_rendered_macros(&mut content).await;
+        api(&server).fill_rendered_macros(&mut content, true).await;
         assert_eq!(content.html, html);
         assert!(requests(&server).await.is_empty());
     }
@@ -1352,7 +1565,7 @@ mod tests {
         let server = MockServer::start().await;
         mount_issues(&server, &[("PROJ-1", "One", "To Do")]).await;
         let mut content = content(&browser_issue_macro(&server.uri(), "PROJ-1"));
-        api(&server).fill_rendered_macros(&mut content).await;
+        api(&server).fill_rendered_macros(&mut content, true).await;
         assert!(content.html.contains(FILLED_CLASS), "{}", content.html);
         let document = content.to_document(&server.uri()).unwrap();
         assert!(document.contains("jiraiya added from Jira"), "{document}");

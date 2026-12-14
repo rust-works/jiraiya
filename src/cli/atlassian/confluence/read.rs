@@ -207,7 +207,7 @@ pub(super) async fn run_read_rendered_content(
     let mut content = api
         .hint_content_type(content, content_type, id, READ_CLI)
         .await?;
-    api.fill_rendered_macros(&mut content).await;
+    api.fill_rendered_macros(&mut content, true).await;
     output_text(
         &content.to_document(instance_url)?,
         Document::Text,
