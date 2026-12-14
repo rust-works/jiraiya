@@ -3638,9 +3638,9 @@ impl JiraiyaServer {
                        Pass `rendered: true` to see what the page shows, with macros (include, \
                        excerpt-include, table of contents, Jira issues and others) expanded by \
                        Confluence into readable markdown: a read-only document that no write \
-                       accepts, cut off at the response size limit. A few macros Confluence fills \
-                       in only in a browser (a single Jira issue's details, the page tree) are \
-                       named as not rendered. \
+                       accepts, cut off at the response size limit. Confluence fills in a single \
+                       Jira issue's details and a page tree only in a browser, so the server looks \
+                       them up and adds them, marked as added by jiraiya, or says why it could not. \
                        Pass `version` to read a specific historical version (an immutable snapshot) instead \
                        of the current head — useful for seeing what a reviewer was reading when they \
                        commented. Pass `section` (a heading, with `level`/`occurrence` to choose among \
@@ -6432,9 +6432,10 @@ pub(super) async fn read_content(
         ),
         ReadAs::Rendered => {
             let content = api.get_rendered_content(content_type, id, version).await;
-            let content = api
+            let mut content = api
                 .hint_content_type(content, content_type, id, hint)
                 .await?;
+            api.fill_rendered_macros(&mut content).await;
             (content.to_document(&instance_url)?, "rendered")
         }
         ReadAs::Storage => {
@@ -21526,6 +21527,22 @@ mod tests {
             .text
             .contains(r#""truncated":true"#));
         assert_eq!(&std::fs::read_to_string(&out_path).unwrap(), text);
+    }
+
+    /// A rendered read fills in what Confluence leaves to the browser (issue
+    /// rust-works/jiraiya#569), for a page and a blog post alike.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_rendered_read_fills_in_jira_issues_and_page_trees() {
+        let _lock = env_lock();
+        for content_type in [ConfluenceContentType::Page, ConfluenceContentType::BlogPost] {
+            let srv = wiremock::MockServer::start().await;
+            crate::test_support::mount_browser_macros(&srv, content_type).await;
+            let _env = EnvGuard::set(&srv.uri());
+            let text = read_content(content_type, "12345", ReadAs::Rendered, None, None)
+                .await
+                .unwrap();
+            crate::test_support::assert_filled_macros(&text);
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

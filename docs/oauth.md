@@ -487,7 +487,8 @@ jiraiya login --scope "<the scopes auth status shows> read:whiteboard:confluence
 
 ### Where the table comes from
 
-The scopes were read on 2026-12-03, and those of rows added since on 2026-12-05,
+The scopes were read on 2026-12-03, and those of rows added since on 2026-12-05
+(the `descendants` listing of a page on 2026-12-14),
 from the `security` entry of each operation in Atlassian's published
 descriptions:
 

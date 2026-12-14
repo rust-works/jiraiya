@@ -586,7 +586,7 @@ Options:
       --section <HEADING>  Outputs only the section under this heading, given as `read` shows it or as plain text; a leading `##` gives its level. The section is the heading and what follows it, up to the next heading of its level or higher in the same container, as for `patch --section`. The output is marked as one section: `write` refuses it, and `patch --section` of the same heading takes it back, edited, as the section's new body. JFM only
       --level <LEVEL>      The level of the section's heading (1 to 6), to choose among headings of the same text
       --occurrence <N>     Which of the headings that match to take, counting from 1 in document order. Without it, more than one match is refused
-      --rendered           Output the blog post as it shows, with its macros (includes, excerpts, the table of contents, Jira issues and so on) expanded by Confluence, as readable markdown. The output is read-only: no command writes it back
+      --rendered           Output the blog post as it shows, with its macros (includes, excerpts, the table of contents, Jira issues and so on) expanded by Confluence, as readable markdown. The summary and status of single Jira issues and the pages of page trees, which Confluence leaves to the browser, are looked up and added. The output is read-only: no command writes it back
   -h, --help               Print help (see more with '--help')
 
 
@@ -1814,7 +1814,7 @@ Options:
       --section <HEADING>  Outputs only the section under this heading, given as `read` shows it or as plain text; a leading `##` gives its level. The section is the heading and what follows it, up to the next heading of its level or higher in the same container, as for `patch --section`. The output is marked as one section: `write` refuses it, and `patch --section` of the same heading takes it back, edited, as the section's new body. JFM only
       --level <LEVEL>      The level of the section's heading (1 to 6), to choose among headings of the same text
       --occurrence <N>     Which of the headings that match to take, counting from 1 in document order. Without it, more than one match is refused
-      --rendered           Output the page as it shows, with its macros (includes, excerpts, the table of contents, Jira issues and so on) expanded by Confluence, as readable markdown. The output is read-only: no command writes it back
+      --rendered           Output the page as it shows, with its macros (includes, excerpts, the table of contents, Jira issues and so on) expanded by Confluence, as readable markdown. The summary and status of single Jira issues and the pages of page trees, which Confluence leaves to the browser, are looked up and added. The output is read-only: no command writes it back
   -h, --help               Print help (see more with '--help')
 
 

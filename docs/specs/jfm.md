@@ -82,7 +82,9 @@ A rendered view (`confluence read --rendered`, `confluence blog read
 --rendered`, or `rendered: true` on the MCP read tools) is a page or blog post
 as it shows, with its macros expanded by Confluence. It is **not** a JFM
 document and is never written back: its body is readable markdown converted from
-Confluence's rendered HTML, not a form of the page's ADF.
+Confluence's rendered HTML, not a form of the page's ADF. It may also hold text
+that jiraiya generated for what Confluence leaves to the browser (a Jira
+issue's summary and status, the pages of a page tree), which says so.
 
 ```text
 ---

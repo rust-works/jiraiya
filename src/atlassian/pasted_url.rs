@@ -230,7 +230,7 @@ fn after<'a>(segments: &'a [String], marker: &str) -> Option<&'a str> {
 
 /// Whether `s` has the shape of a Jira issue key: a project key (a letter,
 /// then letters, digits or underscores), a hyphen and a number.
-fn is_issue_key(s: &str) -> bool {
+pub(crate) fn is_issue_key(s: &str) -> bool {
     let Some((project, number)) = s.rsplit_once('-') else {
         return false;
     };

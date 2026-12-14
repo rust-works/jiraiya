@@ -539,6 +539,133 @@ pub(crate) fn assert_rendered_macros(document: &str) {
     }
 }
 
+/// The span Confluence leaves a single-issue Jira macro as in the
+/// `export_view` of a page: the link to issue `key` on `site`, and nothing of
+/// the issue (issue rust-works/jiraiya#569).
+pub(crate) fn browser_issue_macro(site: &str, key: &str) -> String {
+    format!(
+        "<span class=\"confluence-jim-macro jira-issue\" data-jira-key=\"{key}\">\n\
+         <a href=\"{site}/browse/{key}?src=confmacro\" class=\"jira-issue-key\">{key}</a>\n\
+         </span>"
+    )
+}
+
+/// The empty tree Confluence leaves a page tree macro as in the `export_view`
+/// of a page, with the inputs that say its root and order.
+pub(crate) fn browser_tree_macro(root: &str, sort: &str, reverse: bool) -> String {
+    format!(
+        "<div class=\"plugin_pagetree\"><ul></ul><fieldset class=\"hidden\">\
+         <input type=\"hidden\" name=\"treeRequestId\" value=\"/wiki/plugins/pagetree/\
+         naturalchildren.action?excerpt=false&amp;sort={sort}&amp;reverse={reverse}\">\
+         <input type=\"hidden\" name=\"noRoot\" value=\"false\">\
+         <input type=\"hidden\" name=\"rootPageId\" value=\"{root}\">\
+         <fieldset><input type=\"hidden\" name=\"ancestorId\" value=\"{root}\"></fieldset>\
+         </fieldset></div>"
+    )
+}
+
+/// Answers an `issue/bulkfetch` with `issues`, as `(key, summary, status)`.
+pub(crate) async fn mount_issues(server: &wiremock::MockServer, issues: &[(&str, &str, &str)]) {
+    let issues: Vec<serde_json::Value> = issues
+        .iter()
+        .enumerate()
+        .map(|(at, (key, summary, status))| {
+            serde_json::json!({
+                "id": (10_000 + at).to_string(),
+                "key": key,
+                "fields": {"summary": summary, "status": {"id": "1", "name": status}}
+            })
+        })
+        .collect();
+    let answer = move |request: &wiremock::Request| {
+        let body: serde_json::Value = request.body_json().unwrap();
+        let asked: Vec<String> = serde_json::from_value(body["issueIdsOrKeys"].clone()).unwrap();
+        // Jira returns a moved issue for its old key, so one nothing else
+        // answers gets whatever is left.
+        let named = |issue: &&serde_json::Value| {
+            asked
+                .iter()
+                .any(|key| issue["key"].as_str().unwrap().eq_ignore_ascii_case(key))
+        };
+        let moved = |issue: &&serde_json::Value| issue["key"].as_str().unwrap().starts_with("NEW-");
+        let returned: Vec<&serde_json::Value> = issues
+            .iter()
+            .filter(|issue| named(issue) || moved(issue))
+            .collect();
+        wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({"issues": returned}))
+    };
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/rest/api/3/issue/bulkfetch"))
+        .respond_with(answer)
+        .mount(server)
+        .await;
+}
+
+/// An entry of a descendants listing.
+pub(crate) fn descendant(
+    id: &str,
+    title: &str,
+    parent: &str,
+    depth: u32,
+    position: i64,
+) -> serde_json::Value {
+    serde_json::json!({
+        "id": id, "title": title, "type": "page", "status": "current",
+        "parentId": parent, "depth": depth, "childPosition": position
+    })
+}
+
+/// Lists `entries` as what is below page `root`.
+pub(crate) async fn mount_descendants(
+    server: &wiremock::MockServer,
+    root: &str,
+    entries: Vec<serde_json::Value>,
+) {
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(format!(
+            "/wiki/api/v2/pages/{root}/descendants"
+        )))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"results": entries, "_links": {}})),
+        )
+        .mount(server)
+        .await;
+}
+
+/// Mounts `content_type` content 12345 whose rendered view holds a Jira issue
+/// macro and a page tree macro left to the browser, and what answers the
+/// lookups of both (issue rust-works/jiraiya#569).
+pub(crate) async fn mount_browser_macros(
+    server: &wiremock::MockServer,
+    content_type: crate::atlassian::confluence_types::ConfluenceContentType,
+) {
+    let html = format!(
+        "<p>{}</p>{}",
+        browser_issue_macro(&server.uri(), "PROJ-1"),
+        browser_tree_macro("100", "position", false)
+    );
+    mount_rendered(server, content_type, None, &html).await;
+    mount_issues(server, &[("PROJ-1", "Fix the login", "In Progress")]).await;
+    mount_descendants(server, "100", vec![descendant("101", "Child", "100", 1, 1)]).await;
+}
+
+/// Asserts that `document`, the rendered view of [`mount_browser_macros`],
+/// holds what jiraiya filled in.
+#[track_caller]
+pub(crate) fn assert_filled_macros(document: &str) {
+    for wanted in [
+        "type: confluence-rendered",
+        "<!-- jiraiya:rendered-read-only",
+        "(jiraiya added from Jira: Fix the login; status In Progress)",
+        "(page tree: the pages below page 100, listed by jiraiya)",
+        "- [Child](",
+        "/wiki/pages/viewpage.action?pageId=101)",
+    ] {
+        assert!(document.contains(wanted), "{wanted:?} not in:\n{document}");
+    }
+}
+
 /// A body with an `Install` and a `Usage` section, for the section edits of
 /// issue #444.
 pub(crate) fn sectioned_body() -> serde_json::Value {

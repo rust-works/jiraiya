@@ -160,6 +160,7 @@ mod owner;
 mod permissions;
 mod properties;
 mod rendered;
+mod rendered_fill;
 mod restriction_grant;
 mod restrictions;
 mod server_dc;
