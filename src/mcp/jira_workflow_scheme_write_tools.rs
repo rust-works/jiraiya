@@ -23,10 +23,12 @@ use super::truncate::write_result;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::interrupt::Cancelled;
 use crate::atlassian::jira_workflow_scheme_write::{
-    NewWorkflowScheme, SchemeAssignPlan, SchemeCreatePlan, SchemeMappingArg, SchemeTask,
-    SchemeTypeWorkflow, SchemeUpdatePlan, SchemeWorkflow, StatusMoveArg, WorkflowSchemeChange,
+    NewWorkflowScheme, SchemeAssignPlan, SchemeCreatePlan, SchemeMappingArg, SchemeTypeWorkflow,
+    SchemeUpdatePlan, SchemeWorkflow, StatusMoveArg, WorkflowSchemeChange,
 };
-use crate::atlassian::jira_workflow_write::{refuse, WorkflowProject, TASK_INTERVAL, TASK_TIMEOUT};
+use crate::atlassian::jira_workflow_write::{
+    refuse, WorkflowProject, WorkflowTask, TASK_INTERVAL, TASK_TIMEOUT,
+};
 use crate::cli::atlassian::helpers::create_client;
 
 /// Parameters for the `jira_workflow_scheme_create` tool.
@@ -180,7 +182,7 @@ struct SchemeUpdated {
     #[serde(skip_serializing_if = "Option::is_none")]
     task_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    task: Option<SchemeTask>,
+    task: Option<WorkflowTask>,
     /// Why moving the issues failed, or was not waited for.
     #[serde(skip_serializing_if = "Option::is_none")]
     failure: Option<String>,
@@ -369,11 +371,11 @@ pub(crate) async fn workflow_scheme_update_yaml(
         .timeout_seconds
         .map_or(TASK_TIMEOUT, Duration::from_secs);
     match client
-        .wait_for_workflow_scheme_task(&task_id, TASK_INTERVAL, timeout)
+        .wait_for_workflow_task(&task_id, TASK_INTERVAL, timeout)
         .await
     {
         Ok(task) => {
-            report.failure = task.failure();
+            report.failure = task.failure("workflow scheme");
             report.status = if report.failure.is_some() {
                 FAILED
             } else {
@@ -555,8 +557,9 @@ impl JiraiyaServer {
     /// Tool: delete a workflow scheme.
     #[tool(
         description = "Delete a JIRA Cloud workflow scheme (`scheme_id`) that no project uses; \
-                       one in use is refused, naming the projects. It cannot be restored, so ask \
-                       the user first. Requires `confirm: true` and Administer Jira. Set \
+                       one in use is refused, naming the projects. Jira does not list a \
+                       project in the trash, which still holds its scheme: Jira then \
+                       refuses the delete. It cannot be restored, so ask the user first. Requires `confirm: true` and Administer Jira. Set \
                        `dry_run: true` (no `confirm` needed) to check it and return what would \
                        be deleted. Returns YAML `{status, id, name}`. Cloud only. Mirrors \
                        `jiraiya jira workflow-scheme delete` (and `--dry-run`).",

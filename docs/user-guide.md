@@ -2479,8 +2479,8 @@ to move, `update` waits for its task (`--timeout`, `--no-wait`) and fails when
 the task fails, leaves issues unmoved or has not finished, in which case the
 scheme may already be changed.
 
-A scheme no project uses is a special case: Jira asks for the same status moves
-and then refuses them. jiraiya refuses such a change and says which statuses are
+A scheme for which Jira lists no project is a special case: Jira asks for the
+same status moves and then refuses them. jiraiya refuses such a change and says which statuses are
 in the way; delete the scheme and create it anew, or edit it in Jira.
 
 A project in the trash still holds its scheme, so Jira refuses to delete that

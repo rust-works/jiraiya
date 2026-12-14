@@ -27,15 +27,13 @@
 //! Server and Data Center are not supported; every method refuses a personal
 //! access token before sending anything.
 
-use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
-use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::error::AtlassianError;
@@ -43,7 +41,7 @@ use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_scheme::JiraWorkflowScheme;
 use crate::atlassian::jira_types::string_or_number;
 use crate::atlassian::jira_workflow_screen::WorkflowSelector;
-use crate::atlassian::jira_workflow_write::{named_projects, WorkflowProject, WorkflowTask};
+use crate::atlassian::jira_workflow_write::{named_projects, WorkflowProject};
 use crate::atlassian::request_url::path_segment;
 use crate::atlassian::unconfirmed_create::Create;
 use crate::utils::terminal;
@@ -255,7 +253,7 @@ impl SchemeUpdatePlan {
     /// Whom the update reaches.
     pub fn reach(&self) -> String {
         match self.projects.len() {
-            0 => "No project uses it.".to_string(),
+            0 => "Jira lists no project using it; one in the trash is not listed.".to_string(),
             count => format!(
                 "It applies at once to the {} using it: {}.",
                 if count == 1 {
@@ -274,72 +272,6 @@ impl SchemeUpdatePlan {
 pub(crate) struct SentSchemeUpdate {
     /// The task moving issues to their new statuses, when Jira started one.
     pub task_id: Option<String>,
-}
-
-/// The task of a scheme update, with what it says it could not do.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub(crate) struct SchemeTask {
-    /// The task.
-    #[serde(flatten)]
-    pub task: WorkflowTask,
-    /// What the task reports of its work.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub result: Option<Value>,
-}
-
-impl Borrow<WorkflowTask> for SchemeTask {
-    fn borrow(&self) -> &WorkflowTask {
-        &self.task
-    }
-}
-
-impl SchemeTask {
-    /// Why it did not do all its work, when it finished without doing it.
-    pub fn failure(&self) -> Option<String> {
-        if !self.task.is_finished() {
-            return None;
-        }
-        let what = if self.task.status == "COMPLETE" {
-            let result = self.result.as_ref()?;
-            let failed = result["numberOfFailedIssues"].as_u64().unwrap_or(0).max(
-                result["failedIssues"]
-                    .as_object()
-                    .map_or(0, |issues| issues.len() as u64),
-            );
-            let errors = &result["simpleErrorCollection"];
-            let said: Vec<String> = errors["errorMessages"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .chain(
-                    errors["errors"]
-                        .as_object()
-                        .into_iter()
-                        .flat_map(Map::values),
-                )
-                .filter_map(Value::as_str)
-                .map(terminal::line)
-                .collect();
-            match (failed, said.is_empty()) {
-                (0, true) => return None,
-                (0, false) => format!("finished with errors: {}", said.join("; ")),
-                (failed, _) => format!("finished, but could not move {failed} issue(s)"),
-            }
-        } else {
-            let message = self
-                .task
-                .message
-                .as_deref()
-                .map(|message| format!(": {}", terminal::line(message)))
-                .unwrap_or_default();
-            format!("ended {}{message}", terminal::line(&self.task.status))
-        };
-        Some(format!(
-            "Task {} {what}. Jira accepted the change to the workflow scheme, but issues may not \
-             have been moved to their new statuses",
-            terminal::line(&self.task.id)
-        ))
-    }
 }
 
 /// A delete of a workflow scheme no project uses.
@@ -721,7 +653,7 @@ fn plan_unused_moves(
         .collect();
     if !lacking.is_empty() {
         planned.problems.push(format!(
-            "No project uses this scheme, and Jira cannot make this change to such a scheme: it \
+            "Jira lists no project using this scheme, and cannot make this change to such a scheme: it \
              asks where the issues of these statuses go and then refuses the answer: {}. Delete \
              the scheme and create it as wanted (`jira workflow-scheme delete`, then `create`), \
              or edit it in Jira. A project in the trash still holds its scheme and is not listed: \
@@ -730,7 +662,8 @@ fn plan_unused_moves(
         ));
     } else if !moves.is_empty() {
         planned.problems.push(
-            "No project uses this scheme, so there are no issues to move; give no status moves"
+            "Jira lists no project using this scheme, so it has no issues to move; give no status \
+             moves"
                 .to_string(),
         );
     }
@@ -932,16 +865,17 @@ impl AtlassianClient {
     }
 
     /// Scheme `id`, refused when it is a team-managed project's own.
-    async fn writable_scheme(&self, id: u64) -> Result<JiraWorkflowScheme> {
+    /// Scheme `id`, and whether Jira gave all of its mappings.
+    async fn writable_scheme(&self, id: u64) -> Result<(JiraWorkflowScheme, bool)> {
         self.require_scheme_writes()?;
-        let scheme = self.get_jira_workflow_scheme(id).await?;
+        let (scheme, mappings_read) = self.read_jira_workflow_scheme(id).await?;
         if scheme.scope_type.as_deref() == Some(PROJECT_SCOPE) {
             bail!(
                 "Workflow scheme {id} is a team-managed project's own; its workflows are set in \
                  the project"
             );
         }
-        Ok(scheme)
+        Ok((scheme, mappings_read))
     }
 
     /// The projects that use workflow scheme `id`.
@@ -988,7 +922,16 @@ impl AtlassianClient {
         if change.name.as_ref().is_some_and(|n| n.trim().is_empty()) {
             bail!("A workflow scheme's name must not be blank");
         }
-        let scheme = self.writable_scheme(id).await?;
+        let (scheme, mappings_read) = self.writable_scheme(id).await?;
+        // The update replaces the whole scheme, so a list that was not read
+        // would be sent as none. A description Jira omits is one the scheme
+        // does not have.
+        if !mappings_read {
+            bail!(
+                "Jira returned the scheme without all of its issue type mappings, which an update \
+                 would remove. Nothing was updated"
+            );
+        }
         let version = scheme
             .version_id
             .as_ref()
@@ -1212,24 +1155,13 @@ impl AtlassianClient {
         Ok(SentSchemeUpdate { task_id: None })
     }
 
-    /// Reads a scheme update's task until it has finished; see
-    /// [`Self::wait_for_workflow_task`].
-    pub(crate) async fn wait_for_workflow_scheme_task(
-        &self,
-        task_id: &str,
-        interval: Duration,
-        timeout: Duration,
-    ) -> Result<SchemeTask> {
-        self.wait_for_jira_task(task_id, interval, timeout).await
-    }
-
     /// Plans the delete of workflow scheme `id`.
     ///
     /// # Errors
     ///
     /// For a scheme a project uses, naming the projects.
     pub(crate) async fn plan_workflow_scheme_delete(&self, id: u64) -> Result<SchemeDeletePlan> {
-        let scheme = self.writable_scheme(id).await?;
+        let (scheme, _) = self.writable_scheme(id).await?;
         let plan = SchemeDeletePlan {
             id,
             name: scheme.name,
@@ -1297,7 +1229,7 @@ impl AtlassianClient {
                  are set in the project itself"
             );
         }
-        let scheme = self.writable_scheme(scheme_id).await?;
+        let (scheme, _) = self.writable_scheme(scheme_id).await?;
         let associations: Associations = self
             .workflow_get(
                 &format!(

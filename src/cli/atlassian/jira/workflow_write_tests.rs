@@ -228,6 +228,25 @@ async fn an_update_waits_for_its_task_unless_told_not_to() {
 }
 
 #[tokio::test]
+async fn an_update_whose_task_left_issues_behind_fails() {
+    let server = site(&[]).await;
+    mount_update(&server, Some("77")).await;
+    mount(
+        &server,
+        "GET",
+        "/rest/api/3/task/77",
+        200,
+        json!({"id": "77", "status": "COMPLETE", "result": {"numberOfFailedIssues": 2}}),
+    )
+    .await;
+    let (out, result) = run_update(&server, &["f", "--force"], &ungated(), "").await;
+    let error = format!("{:#}", result.unwrap_err());
+    assert!(error.contains("could not move 2 issue(s)"), "{error}");
+    assert!(error.contains("the change to the workflow,"), "{error}");
+    assert!(!out.contains("Task 77 is complete."), "{out}");
+}
+
+#[tokio::test]
 async fn create_validates_and_creates() {
     let server = site(&[]).await;
     mount(

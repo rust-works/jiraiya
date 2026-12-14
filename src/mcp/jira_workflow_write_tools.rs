@@ -396,7 +396,7 @@ pub(crate) async fn workflow_update_yaml(
             .await
         {
             Ok(task) => {
-                report.failure = task.failure();
+                report.failure = task.failure("workflow");
                 report.task = Some(task);
             }
             Err(error) => {

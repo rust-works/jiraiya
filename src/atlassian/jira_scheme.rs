@@ -376,8 +376,10 @@ struct WorkflowSchemeReadWire {
     version: Option<VersionWire>,
     #[serde(rename = "defaultWorkflow", default)]
     default_workflow: Option<WorkflowMetadataWire>,
+    /// `None` when Jira left it out, which is not the same as empty to a
+    /// write of the whole scheme.
     #[serde(rename = "workflowsForIssueTypes", default)]
-    workflows_for_issue_types: Vec<WorkflowForIssueTypesWire>,
+    workflows_for_issue_types: Option<Vec<WorkflowForIssueTypesWire>>,
 }
 
 #[derive(Deserialize)]
@@ -423,7 +425,7 @@ impl From<&WorkflowMetadataWire> for JiraWorkflowRef {
 struct WorkflowForIssueTypesWire {
     workflow: WorkflowMetadataWire,
     #[serde(rename = "issueTypeIds", default)]
-    issue_type_ids: Vec<String>,
+    issue_type_ids: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -476,7 +478,8 @@ pub(crate) fn id_queries(name: &str, ids: &BTreeSet<u64>) -> Vec<String> {
 fn workflow_from_read(read: &WorkflowSchemeReadWire, issue_type: &str) -> Option<JiraWorkflowRef> {
     read.workflows_for_issue_types
         .iter()
-        .find(|m| m.issue_type_ids.iter().any(|id| id == issue_type))
+        .flatten()
+        .find(|m| m.issue_type_ids.iter().flatten().any(|id| id == issue_type))
         .map(|m| &m.workflow)
         .or(read.default_workflow.as_ref())
         .map(JiraWorkflowRef::from)
@@ -962,24 +965,38 @@ impl AtlassianClient {
 
     /// Reads workflow scheme `id`, naming the issue types it maps.
     pub async fn get_jira_workflow_scheme(&self, id: u64) -> Result<JiraWorkflowScheme> {
+        Ok(self.read_jira_workflow_scheme(id).await?.0)
+    }
+
+    /// [`Self::get_jira_workflow_scheme`], and whether Jira gave every mapping
+    /// with its issue types, which a write of the whole scheme needs.
+    pub(crate) async fn read_jira_workflow_scheme(
+        &self,
+        id: u64,
+    ) -> Result<(JiraWorkflowScheme, bool)> {
         self.require_jira_cloud("Reading a Jira workflow scheme", ServerDcGap::CloudOnly)?;
 
         let Some(read) = self.read_workflow_scheme(id).await? else {
             bail!("Workflow scheme {id} was not found.");
         };
 
-        let names: HashMap<String, String> = if read.workflows_for_issue_types.is_empty() {
+        let mappings_read = read
+            .workflows_for_issue_types
+            .as_ref()
+            .is_some_and(|all| all.iter().all(|m| m.issue_type_ids.is_some()));
+        let read_mappings = read.workflows_for_issue_types.unwrap_or_default();
+        let names: HashMap<String, String> = if read_mappings.is_empty() {
             HashMap::new()
         } else {
             let types: Vec<IssueTypeWire> = self.get_scheme_json("/rest/api/3/issuetype").await?;
             types.into_iter().map(|t| (t.id, t.name)).collect()
         };
-        let mappings = read
-            .workflows_for_issue_types
+        let mappings = read_mappings
             .iter()
             .flat_map(|m| {
                 m.issue_type_ids
                     .iter()
+                    .flatten()
                     .map(|issue_type_id| JiraWorkflowSchemeMapping {
                         issue_type_id: issue_type_id.clone(),
                         issue_type: names.get(issue_type_id).cloned(),
@@ -994,7 +1011,7 @@ impl AtlassianClient {
         let (version_id, version_number) = read
             .version
             .map_or((None, None), |v| (v.id, v.version_number));
-        Ok(JiraWorkflowScheme {
+        let scheme = JiraWorkflowScheme {
             id,
             name: read.name,
             description: read.description.filter(|d| !d.trim().is_empty()),
@@ -1004,7 +1021,8 @@ impl AtlassianClient {
             version_number,
             default_workflow: read.default_workflow.as_ref().map(JiraWorkflowRef::from),
             mappings,
-        })
+        };
+        Ok((scheme, mappings_read))
     }
 }
 

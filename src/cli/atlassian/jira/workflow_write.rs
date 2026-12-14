@@ -331,7 +331,7 @@ impl WorkflowUpdateCommand {
                     "The workflow was updated, but waiting for task {task_id_shown} failed"
                 ))
             })?;
-        if let Some(failure) = task.failure() {
+        if let Some(failure) = task.failure("workflow") {
             bail!(failure);
         }
         safe_writeln!(out, "Task {task_id_shown} is complete.")?;

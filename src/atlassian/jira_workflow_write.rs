@@ -25,7 +25,6 @@
 //! Server and Data Center are not supported; every method refuses a personal
 //! access token before sending anything.
 
-use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::Duration;
 
@@ -760,6 +759,9 @@ pub struct WorkflowTask {
     /// What Jira says of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// What the task reports of its work, when it reports any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
 }
 
 impl WorkflowTask {
@@ -771,21 +773,51 @@ impl WorkflowTask {
         )
     }
 
-    /// Why it did not do its work, when it finished without doing it.
-    pub fn failure(&self) -> Option<String> {
-        if !self.is_finished() || self.status == "COMPLETE" {
+    /// Why it did not do all its work, when it finished without doing it: a
+    /// task may be `COMPLETE` and still have left issues behind. `changed`
+    /// names what Jira took the change of.
+    pub fn failure(&self, changed: &str) -> Option<String> {
+        if !self.is_finished() {
             return None;
         }
-        let message = self
-            .message
-            .as_deref()
-            .map(|message| format!(": {}", terminal::line(message)))
-            .unwrap_or_default();
+        let what = if self.status == "COMPLETE" {
+            let result = self.result.as_ref()?;
+            let failed = result["numberOfFailedIssues"].as_u64().unwrap_or(0).max(
+                result["failedIssues"]
+                    .as_object()
+                    .map_or(0, |issues| issues.len() as u64),
+            );
+            let errors = &result["simpleErrorCollection"];
+            let said: Vec<String> = errors["errorMessages"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .chain(
+                    errors["errors"]
+                        .as_object()
+                        .into_iter()
+                        .flat_map(Map::values),
+                )
+                .filter_map(Value::as_str)
+                .map(terminal::line)
+                .collect();
+            match (failed, said.is_empty()) {
+                (0, true) => return None,
+                (0, false) => format!("finished with errors: {}", said.join("; ")),
+                (failed, _) => format!("finished, but could not move {failed} issue(s)"),
+            }
+        } else {
+            let message = self
+                .message
+                .as_deref()
+                .map(|message| format!(": {}", terminal::line(message)))
+                .unwrap_or_default();
+            format!("ended {}{message}", terminal::line(&self.status))
+        };
         Some(format!(
-            "Task {} ended {}{message}. The workflow was updated, but issues may not have been \
-             moved to their new statuses",
-            self.id,
-            terminal::line(&self.status)
+            "Task {} {what}. Jira accepted the change to the {changed}, but issues may not have \
+             been moved to their new statuses",
+            terminal::line(&self.id)
         ))
     }
 }
@@ -1243,30 +1275,15 @@ impl AtlassianClient {
         interval: Duration,
         timeout: Duration,
     ) -> Result<WorkflowTask> {
-        self.wait_for_jira_task(task_id, interval, timeout).await
-    }
-
-    /// [`Self::wait_for_workflow_task`] for a caller that reads more of the
-    /// task than [`WorkflowTask`] holds.
-    pub(crate) async fn wait_for_jira_task<T>(
-        &self,
-        task_id: &str,
-        interval: Duration,
-        timeout: Duration,
-    ) -> Result<T>
-    where
-        T: serde::de::DeserializeOwned + Borrow<WorkflowTask>,
-    {
         // A timeout too long to add to the clock is no deadline.
         let deadline = tokio::time::Instant::now().checked_add(timeout);
         let path = format!("/rest/api/3/task/{}", path_segment("task ID", task_id)?);
         loop {
-            let read: T = self
+            let task: WorkflowTask = self
                 .workflow_get(&path, "Failed to parse Jira task response")
                 .await?;
-            let task = read.borrow();
             if task.is_finished() {
-                return Ok(read);
+                return Ok(task);
             }
             if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
                 bail!(
