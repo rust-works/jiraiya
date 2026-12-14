@@ -4957,3 +4957,69 @@ async fn a_successful_image_upload_is_a_note_and_no_warning() -> Result<()> {
     server_handle.await??;
     Ok(())
 }
+
+/// rust-works/jiraiya#455: the prompts are listed and fetched over the
+/// protocol, and follow the server's tool selection.
+#[tokio::test]
+async fn prompts_are_listed_and_got_as_the_tool_selection_allows() -> Result<()> {
+    use jiraiya::mcp::toolsets::ToolSelection;
+    use rmcp::model::GetPromptRequestParams;
+
+    let (client, server_handle) = spawn_server().await;
+    assert!(client
+        .peer_info()
+        .is_some_and(|info| info.capabilities.prompts.is_some()));
+    let listed = client.list_prompts(Option::default()).await?;
+    let names: Vec<_> = listed.prompts.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "standup",
+            "sprint_summary",
+            "release_notes",
+            "backlog_triage",
+            "comment_summary"
+        ]
+    );
+    let got = client
+        .get_prompt(
+            GetPromptRequestParams::new("release_notes").with_arguments(arguments(
+                serde_json::json!({"project": "PROJ", "version": "1.2.0"}),
+            )),
+        )
+        .await?;
+    let message = serde_json::to_value(&got.messages)?;
+    assert_eq!(message[0]["role"], "user");
+    let text = message[0]["content"]["text"].as_str().unwrap();
+    assert!(
+        text.contains("`jira_version_list {\"project\": \"PROJ\"}`") && text.contains("\"1.2.0\""),
+        "{text}"
+    );
+    client.cancel().await?;
+    let _ = server_handle.await;
+
+    let (client, server_handle) = spawn_selected_server(&ToolSelection {
+        read_only: true,
+        toolsets: Some(vec!["atlassian".to_string()]),
+        ..ToolSelection::default()
+    })
+    .await;
+    let listed = client.list_prompts(Option::default()).await?;
+    let names: Vec<_> = listed.prompts.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["standup"]);
+    let outcome = client
+        .get_prompt(GetPromptRequestParams::new("comment_summary"))
+        .await;
+    let Err(rmcp::ServiceError::McpError(err)) = outcome else {
+        panic!("expected a JSON-RPC error: {outcome:?}");
+    };
+    assert_eq!(err.code.0, -32602);
+    assert!(
+        err.message.contains("as confluence_comment_list is not"),
+        "{}",
+        err.message
+    );
+    client.cancel().await?;
+    let _ = server_handle.await;
+    Ok(())
+}
