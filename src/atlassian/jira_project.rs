@@ -35,7 +35,7 @@ use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::delete_target::UNREAD_AFTER_ANSWER;
 use crate::atlassian::error::AtlassianError;
 use crate::atlassian::jira_deployment::ServerDcGap;
-use crate::atlassian::jira_scheme::JiraProjectSchemeRefs;
+use crate::atlassian::jira_scheme::{JiraProjectSchemeRefs, FIELD_SCHEMES_UNSERVED};
 use crate::atlassian::request_url::{path_segment, query_value};
 use crate::atlassian::unconfirmed_create::Create;
 use crate::utils::terminal;
@@ -239,6 +239,15 @@ pub(crate) enum PlannedScheme {
     DefaultWorkflow,
     /// The source has none, so none is sent.
     SourceHasNone,
+}
+
+/// What reading a new project's schemes back showed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SchemesConfirmation {
+    /// Whether every scheme asked for was seen in use.
+    pub confirmed: bool,
+    /// What else there is to say.
+    pub notes: Vec<String>,
 }
 
 /// The existing schemes a project create is to give the new project.
@@ -835,6 +844,16 @@ impl AtlassianClient {
             };
             schemes.push((kind, planned));
         }
+        // Such a site has no field scheme ID to give either.
+        if missing.contains(&SchemeKind::Field.label())
+            && refs.notes.iter().any(|note| note == FIELD_SCHEMES_UNSERVED)
+        {
+            bail!(
+                "`--shared-with` (MCP: `shared_with`) is not supported on a site that does not \
+                 serve field schemes (HTTP 404), so nothing was changed. Leave it out and give the \
+                 other schemes by ID; the new project then gets the default field configuration."
+            );
+        }
         if !missing.is_empty() {
             bail!(
                 "Could not read the {} of {key}, so nothing was changed: a project created \
@@ -863,8 +882,8 @@ impl AtlassianClient {
     }
 
     /// Reads the schemes of the project `created` from `plan`, to see that it
-    /// uses those asked for. Returns what else there is to say; nothing for a
-    /// plan that asked for none.
+    /// uses those asked for. A plan that asked for none is confirmed without
+    /// a read.
     ///
     /// # Errors
     ///
@@ -874,9 +893,12 @@ impl AtlassianClient {
         &self,
         plan: &ProjectCreatePlan,
         created: &JiraCreatedProject,
-    ) -> Result<Vec<String>> {
+    ) -> Result<SchemesConfirmation> {
         let Some(sharing) = &plan.sharing else {
-            return Ok(Vec::new());
+            return Ok(SchemesConfirmation {
+                confirmed: true,
+                notes: Vec::new(),
+            });
         };
         let key = &created.key;
         let check =
@@ -884,12 +906,16 @@ impl AtlassianClient {
         let refs = match self.get_jira_project_scheme_refs(key).await {
             Ok(refs) => refs,
             Err(error) => {
-                return Ok(vec![format!(
-                    "The schemes of {key} could not be read back to confirm them: {error:#}. \
-                     {check}"
-                )])
+                return Ok(SchemesConfirmation {
+                    confirmed: false,
+                    notes: vec![format!(
+                        "The schemes of {key} could not be read back to confirm them: {error:#}. \
+                         {check}"
+                    )],
+                })
             }
         };
+        let mut confirmed = true;
         let mut wrong = Vec::new();
         let mut notes = Vec::new();
         for (kind, planned) in &sharing.schemes {
@@ -916,9 +942,12 @@ impl AtlassianClient {
                 Some(found) if found.id == wanted => {}
                 // Jira saying nothing of a scheme every project has does not
                 // show that another one is in use.
-                None if !kind.is_optional() => notes.push(format!(
-                    "Jira did not report the {label} of {key}, so it is not confirmed. {check}"
-                )),
+                None if !kind.is_optional() => {
+                    confirmed = false;
+                    notes.push(format!(
+                        "Jira did not report the {label} of {key}, so it is not confirmed. {check}"
+                    ));
+                }
                 _ => wrong.push(format!(
                     "the {label} asked for is {}, and Jira reports {reported}",
                     scheme_text(wanted, None)
@@ -926,7 +955,7 @@ impl AtlassianClient {
             }
         }
         if wrong.is_empty() {
-            return Ok(notes);
+            return Ok(SchemesConfirmation { confirmed, notes });
         }
         bail!(
             "Project {key} (id: {}) was created, but does not use every scheme asked for: {}. \
@@ -1436,11 +1465,12 @@ pub(crate) mod tests {
             .all(|sent| sent.ends_with("/workflowscheme/read")));
 
         let created = client.send_project_create(&plan).await.unwrap();
-        let notes = client
+        let check = client
             .confirm_project_schemes(&plan, &created)
             .await
             .unwrap();
-        assert!(notes.is_empty(), "{notes:?}");
+        assert!(check.confirmed);
+        assert!(check.notes.is_empty(), "{:?}", check.notes);
     }
 
     #[tokio::test]
@@ -1574,11 +1604,11 @@ pub(crate) mod tests {
             body: json!({}),
             sharing: None,
         };
-        let notes = client(&server)
+        let check = client(&server)
             .confirm_project_schemes(&plan, &created())
             .await
             .unwrap();
-        assert!(notes.is_empty());
+        assert!(check.confirmed && check.notes.is_empty());
         assert!(server.received_requests().await.unwrap().is_empty());
     }
 
@@ -1645,10 +1675,10 @@ pub(crate) mod tests {
             .unwrap_err()
             .to_string();
         assert!(
-            err.starts_with("Could not read the field scheme of PROJ, so nothing was changed"),
+            err.starts_with("`--shared-with` (MCP: `shared_with`) is not supported on a site"),
             "{err}"
         );
-        assert!(err.contains("does not serve field schemes"), "{err}");
+        assert!(err.contains("the default field configuration"), "{err}");
 
         // Given by ID, it is not needed from the source.
         let new = JiraNewProject {
@@ -1722,10 +1752,12 @@ pub(crate) mod tests {
             id: "10006".to_string(),
             key: "GONE".to_string(),
         };
-        let notes = client
+        let check = client
             .confirm_project_schemes(&plan, &unread)
             .await
             .unwrap();
+        assert!(!check.confirmed);
+        let notes = check.notes;
         assert!(
             notes[0].starts_with("The schemes of GONE could not be read back"),
             "{notes:?}"
@@ -1764,10 +1796,12 @@ pub(crate) mod tests {
             )
             .await;
         }
-        let notes = client
+        let check = client
             .confirm_project_schemes(&plan, &created())
             .await
             .unwrap();
+        assert!(!check.confirmed);
+        let notes = check.notes;
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(
             notes[0].starts_with("Jira did not report the field scheme of NEW"),
@@ -1835,12 +1869,13 @@ pub(crate) mod tests {
             ok(&json!({"id": 11, "name": "Site default"})),
         )
         .await;
-        let notes = client(&server)
+        let check = client(&server)
             .confirm_project_schemes(&plan, &created())
             .await
             .unwrap();
+        assert!(check.confirmed);
         assert_eq!(
-            notes,
+            check.notes,
             ["SRC has no notification scheme, but Jira gave NEW 11 (Site default)."]
         );
     }
