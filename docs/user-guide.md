@@ -2118,6 +2118,45 @@ an [OAuth login](oauth.md) all four work with the default scopes.
   archives projects nor restores archived ones (archiving needs a Jira Premium
   or Enterprise plan).
 
+#### Sharing another project's schemes
+
+A project made from a template gets workflows and screens of its own. To give
+it those of a company-managed project instead, with the transition rules and
+screen fields that come with them:
+
+```bash
+jiraiya jira project create --key SHOP2 --name "Web shop 2" --shared-with SHOP --dry-run
+jiraiya jira project create --key SHOP2 --name "Web shop 2" --shared-with SHOP
+jiraiya jira project create --key SHOP3 --name "Web shop 3" --type software \
+  --workflow-scheme 10100 --issue-type-scheme 10200
+```
+
+**Sharing is not copying.** The two projects use the same schemes, so a later
+change to one of them, or to a workflow or screen it uses, changes both.
+
+- `--shared-with` uses the source's workflow, issue type, issue type screen,
+  field, permission, notification and issue security schemes, as
+  [`project schemes`](#schemes-of-a-project) shows them, and its type unless
+  `--type` is given. A team-managed source has no schemes and is refused.
+- `--workflow-scheme`, `--issue-type-scheme`, `--issue-type-screen-scheme`,
+  `--field-scheme`, `--permission-scheme`, `--notification-scheme` and
+  `--issue-security-scheme` name an existing scheme by ID, on their own or in
+  place of the source's.
+- Jira takes no `--template` with `--shared-with` or with a workflow, issue
+  type, issue type screen or field scheme, so give `--type` when there is no
+  source to take it from.
+- A scheme of the source that cannot be read stops the command before anything
+  is created. A source without a notification or issue security scheme sends
+  none; so does one on Jira's default workflow scheme, which has no ID. A site
+  that does not serve field schemes needs `--field-scheme`.
+- After the create, the new project's schemes are read back. If it does not use
+  one that was asked for, the command fails, saying that the project was
+  created.
+- Only schemes are shared. Role members, components, versions, the default
+  assignee and boards are not, and a custom field whose context is limited to
+  some projects does not reach the new one. In a live create, Jira made no
+  board for the new project; [`board create`](#boards-and-sprints) makes one.
+
 ### Priorities and resolutions
 
 ```bash
@@ -2254,16 +2293,19 @@ jiraiya jira workflow-scheme show 10000         # default workflow and issue typ
 ```
 
 `project schemes` names the workflow, issue type, issue type screen, field,
-permission and notification schemes by ID. For each issue type it gives the
-workflow and the create, edit and view screens: a screen scheme with no screen
-of its own for an operation uses its default screen, and an issue type no
-scheme maps uses the scheme's default. `table` leaves out the screen scheme of
-each issue type, which the other formats include.
+permission, notification and issue security schemes by ID. For each issue type
+it gives the workflow and the create, edit and view screens: a screen scheme
+with no screen of its own for an operation uses its default screen, and an
+issue type no scheme maps uses the scheme's default. `table` leaves out the
+screen scheme of each issue type, which the other formats include.
+[`project create --shared-with`](#sharing-another-projects-schemes) makes a new
+project use these schemes.
 
 A team-managed project keeps its configuration in the project rather than in
 schemes, so it is refused; use `jira project read` and `jira workflow show
 --project`. A scheme or screen Jira does not report is shown as `-` with a note
-saying why; a project may simply have no notification scheme. Jira's default
+saying why; a project may simply have no notification or issue security
+scheme. Jira's default
 workflow scheme has no ID, which no note mentions: the scheme and its workflows
 are given by name only. Field schemes are read through an API Atlassian marks
 experimental, and where a site does not serve it, a note says so (the older

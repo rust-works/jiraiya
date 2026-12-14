@@ -205,6 +205,10 @@ fn project_schemes_listing(result: &JiraProjectSchemes) -> Listing {
             "Notification scheme",
             numbered(&schemes.notification_scheme),
         ),
+        (
+            "Issue security scheme",
+            numbered(&schemes.issue_security_scheme),
+        ),
     ];
 
     let mut table = Table::new(["KIND", "ISSUE TYPE", "ID", "NAME"]);

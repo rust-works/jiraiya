@@ -379,9 +379,10 @@ default set includes these:
   `POST /rest/api/3/workflows` and `GET /rest/api/3/workflows/capabilities`
   (`jira workflow list`, `show`, `export` and `capabilities`), and the
   workflow, issue type, issue type screen and field scheme reads (`jira project
-  schemes` and `jira workflow-scheme list|show`); and the workflow writes (`jira
-  workflow copy`, `create`, `update`, `validate` and `delete`, with `GET
-  /rest/api/3/statuses` and the workflow usage reads);
+  schemes`, `jira project create --shared-with` and `jira workflow-scheme
+  list|show`); and the workflow writes (`jira workflow copy`, `create`,
+  `update`, `validate` and `delete`, with `GET /rest/api/3/statuses` and the
+  workflow usage reads);
 - `manage:jira-project`: `GET /rest/api/3/screens`,
   `GET /rest/api/3/screens/{screenId}/tabs` and
   `GET /rest/api/3/screens/{screenId}/tabs/{tabId}/fields` (`jira screen list`

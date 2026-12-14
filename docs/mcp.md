@@ -1605,7 +1605,8 @@ It adds an `outcome`, Jira's `warnings` about the JQL, and `not_checked`, a
 list of what it could not check, each left out when empty.
 
 The dry run of `jira_project_create` checks that the key and name are free and
-lists under `not_checked` what it does not check. Those of
+lists under `not_checked` what it does not check; with `shared_with` or a
+`*_scheme` parameter it also warns that sharing is not copying. Those of
 `jira_project_update`, `jira_project_delete` and `jira_project_restore` read
 the project, return an `outcome` that names it, and fail as the call would.
 
@@ -1741,7 +1742,7 @@ where that call would fail before writing. These read from the site:
 | `jira_version_merge`            | both versions                                                                                                                                                                                                     |
 | `jira_version_delete`           | the version                                                                                                                                                                                                       |
 | `jira_component_delete`         | the component                                                                                                                                                                                                     |
-| `jira_project_create`           | the current user, for `me`, or the lead; whether the key and name are free                                                                                                                                        |
+| `jira_project_create`           | the current user, for `me`, or the lead; the `shared_with` project's schemes; whether the key and name are free                                                                                                   |
 | `jira_project_update`           | the project; the current user, for `me`, or the new lead                                                                                                                                                          |
 | `jira_project_delete`           | the project, wherever it is, with its issue count                                                                                                                                                                 |
 | `jira_project_restore`          | the project, wherever it is                                                                                                                                                                                       |

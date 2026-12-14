@@ -7,8 +7,8 @@
 //! - `GET /rest/api/3/screenscheme` and `GET /rest/api/3/screens`
 //! - `GET /rest/api/3/config/fieldschemes/projects?projectId=…` and
 //!   `/fieldschemes/{id}` (experimental in Atlassian's document)
-//! - `GET /rest/api/3/project/{key}/permissionscheme` and
-//!   `/notificationscheme`
+//! - `GET /rest/api/3/project/{key}/permissionscheme`,
+//!   `/notificationscheme` and `/issuesecuritylevelscheme`
 //!
 //! [`AtlassianClient::get_jira_project_scheme_refs`] is the step that names the
 //! schemes alone, by ID, for whatever goes on to use them;
@@ -103,6 +103,9 @@ pub struct JiraProjectSchemeRefs {
     /// The notification scheme; a project may have none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notification_scheme: Option<JiraSchemeRef>,
+    /// The issue security scheme; a project may have none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issue_security_scheme: Option<JiraSchemeRef>,
     /// Why anything above, or of an issue type, is absent or incomplete.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
@@ -627,22 +630,22 @@ impl AtlassianClient {
             .await?;
         let permission_scheme = Some(permission_scheme.into_ref("permission scheme")?);
 
-        let url = format!(
-            "{}/rest/api/3/project/{segment}/notificationscheme",
-            self.instance_url()
-        );
-        let response = self.get_json(&url).await?;
-        let notification_scheme = if response.status() == StatusCode::NOT_FOUND {
-            notes.push("The project has no notification scheme.".to_string());
-            None
-        } else {
-            let scheme: SchemeWire = Self::parse_json(
-                Self::ensure_success(response).await?,
-                "Failed to parse Jira notification scheme response",
+        let notification_scheme = self
+            .optional_project_scheme(
+                &segment,
+                "notificationscheme",
+                "notification scheme",
+                &mut notes,
             )
             .await?;
-            Some(scheme.into_ref("notification scheme")?)
-        };
+        let issue_security_scheme = self
+            .optional_project_scheme(
+                &segment,
+                "issuesecuritylevelscheme",
+                "issue security scheme",
+                &mut notes,
+            )
+            .await?;
 
         let refs = JiraProjectSchemeRefs {
             project_id: project.id.clone(),
@@ -654,6 +657,7 @@ impl AtlassianClient {
             field_scheme,
             permission_scheme,
             notification_scheme,
+            issue_security_scheme,
             notes,
         };
         Ok(ProjectLookup {
@@ -661,6 +665,33 @@ impl AtlassianClient {
             refs,
             workflow_scheme,
         })
+    }
+
+    /// A scheme a project may have none of, read from
+    /// `/rest/api/3/project/{segment}/{resource}`. Jira answers 404 when there
+    /// is none, which a note then says; any other failure is an error.
+    async fn optional_project_scheme(
+        &self,
+        segment: &str,
+        resource: &str,
+        what: &str,
+        notes: &mut Vec<String>,
+    ) -> Result<Option<JiraSchemeRef>> {
+        let url = format!(
+            "{}/rest/api/3/project/{segment}/{resource}",
+            self.instance_url()
+        );
+        let response = self.get_json(&url).await?;
+        if response.status() == StatusCode::NOT_FOUND {
+            notes.push(format!("The project has no {what}."));
+            return Ok(None);
+        }
+        let scheme: SchemeWire = Self::parse_json(
+            Self::ensure_success(response).await?,
+            "Failed to parse Jira project scheme response",
+        )
+        .await?;
+        scheme.into_ref(what).map(Some)
     }
 
     /// The field scheme of project `id`. Jira answers 404 where a site does
@@ -719,6 +750,16 @@ impl AtlassianClient {
         project: &str,
     ) -> Result<JiraProjectSchemeRefs> {
         Ok(self.lookup_project_schemes(project).await?.refs)
+    }
+
+    /// [`Self::get_jira_project_scheme_refs`], with the project's type key,
+    /// for a new project that is to share those schemes.
+    pub(crate) async fn get_jira_sharing_source(
+        &self,
+        project: &str,
+    ) -> Result<(Option<String>, JiraProjectSchemeRefs)> {
+        let found = self.lookup_project_schemes(project).await?;
+        Ok((found.project.project_type, found.refs))
     }
 
     /// [`Self::get_jira_project_scheme_refs`], with the workflow and the
@@ -991,6 +1032,7 @@ pub(crate) mod tests {
             "/rest/api/3/project/PROJ",
             ok(&json!({
                 "id": "10001", "key": "PROJ", "name": "Project", "style": style,
+                "projectTypeKey": "software",
                 "issueTypes": [
                     { "id": "1", "name": "Bug", "subtask": false },
                     { "id": "3", "name": "Task", "subtask": false }
@@ -1060,9 +1102,15 @@ pub(crate) mod tests {
             ok(&json!({ "id": 901, "name": "Notifications" })),
         )
         .await;
+        mount_get(
+            server,
+            "/rest/api/3/project/PROJ/issuesecuritylevelscheme",
+            ok(&json!({ "id": 902, "name": "Security", "levels": [] })),
+        )
+        .await;
     }
 
-    /// Every request behind the six schemes of `PROJ`.
+    /// Every request behind the seven schemes of `PROJ`.
     pub(crate) async fn mount_schemes(server: &MockServer) {
         mount_project(server, "classic").await;
         mount_workflow_association(
@@ -1160,6 +1208,7 @@ pub(crate) mod tests {
         assert_eq!(refs.field_scheme, scheme(800, "Fields"));
         assert_eq!(refs.permission_scheme, scheme(900, "Permissions"));
         assert_eq!(refs.notification_scheme, scheme(901, "Notifications"));
+        assert_eq!(refs.issue_security_scheme, scheme(902, "Security"));
         assert!(refs.notes.is_empty(), "{:?}", refs.notes);
         let sent = server.received_requests().await.unwrap();
         assert!(sent.iter().all(|r| r.method.as_str() == "GET"), "{sent:?}");
@@ -1249,12 +1298,14 @@ pub(crate) mod tests {
         assert_eq!(schemes.issue_types[1].create_screen, None);
         assert_eq!(schemes.schemes.field_scheme, None);
         assert_eq!(schemes.schemes.notification_scheme, None);
+        assert_eq!(schemes.schemes.issue_security_scheme, None);
         let notes = schemes.schemes.notes.join("\n");
         for said in [
             "no issue type scheme",
             "no issue type screen scheme",
             "does not serve field schemes",
             "no notification scheme",
+            "no issue security scheme",
         ] {
             assert!(notes.contains(said), "{said}: {notes}");
         }

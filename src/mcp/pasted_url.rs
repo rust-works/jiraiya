@@ -109,7 +109,7 @@ pub fn kind_of(tool: &str, param: &str) -> Option<RefKind> {
             "filter_id" => Some(RefKind::Filter),
             "dashboard_id" => Some(RefKind::Dashboard),
             "project" if tool == "jira_project_delete" => Some(RefKind::OwnProject),
-            "project" | "projects" => Some(RefKind::Project),
+            "project" | "projects" | "shared_with" => Some(RefKind::Project),
             "page_id" => Some(RefKind::Page),
             _ => None,
         };
@@ -428,7 +428,7 @@ mod tests {
     /// Parameter names that hold a key or ID on some tool. Each one a Jira or
     /// Confluence tool has must take a URL ([`kind_of`]) unless [`NOT_URL`]
     /// lists it.
-    const NAMES: [&str; 27] = [
+    const NAMES: [&str; 28] = [
         "project",
         "projects",
         "filter",
@@ -456,6 +456,7 @@ mod tests {
         "space_key",
         "ids",
         "under",
+        "shared_with",
     ];
 
     /// Parameters named in [`NAMES`] that hold no issue, page, blog post,

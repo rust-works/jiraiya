@@ -131,6 +131,7 @@ jira-platform	GET	/rest/api/3/project/{projectIdOrKey}/role	read:jira-work	spec
 jira-platform	GET	/rest/api/3/project/{projectIdOrKey}/role/{id}	read:jira-work	spec
 jira-platform	GET	/rest/api/3/project/{projectIdOrKey}/statuses	read:jira-work	spec
 jira-platform	GET	/rest/api/3/project/{projectIdOrKey}/versions	read:jira-work	spec
+jira-platform	GET	/rest/api/3/project/{projectKeyOrId}/issuesecuritylevelscheme	read:jira-work	spec
 jira-platform	GET	/rest/api/3/project/{projectKeyOrId}/notificationscheme	read:jira-work	spec
 jira-platform	GET	/rest/api/3/project/{projectKeyOrId}/permissionscheme	read:jira-work	spec
 jira-platform	GET	/rest/api/3/projectvalidate/key	read:jira-work	spec
