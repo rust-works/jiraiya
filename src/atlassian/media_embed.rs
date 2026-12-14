@@ -1304,6 +1304,10 @@ pub(crate) fn percent_decode(input: &str) -> Option<String> {
 /// the shortest with an image extension, for the caller to say is missing, or
 /// else all of `written`.
 ///
+/// A path with a `..` after its first `?` or `#` ([`climbs_after_mark`]) is not
+/// taken for naming an image: Windows removes `..` before looking a path up, so
+/// that `shot.png#/../other.png` would name `other.png` there.
+///
 /// A path "names an image" when it has an image extension and something is at
 /// it. `names_a_file` says whether something is. It is never given a rooted
 /// path, since on Windows looking a share up reaches another machine, nor a
@@ -1311,13 +1315,14 @@ pub(crate) fn percent_decode(input: &str) -> Option<String> {
 fn image_path_meant(written: &str, mut names_a_file: impl FnMut(&str) -> bool) -> Cow<'_, str> {
     let rooted = |path: &str| is_rooted(Path::new(path));
     let whole = decoded_path_meant(written, &mut names_a_file);
-    if rooted(&whole) || names_an_image(&whole, &mut names_a_file) {
+    if rooted(&whole) || (!climbs_after_mark(&whole) && names_an_image(&whole, &mut names_a_file)) {
         return whole;
     }
     let mut shortest = None;
     for part in before_query_or_fragment(written) {
         let path = decoded_path_meant(part, &mut names_a_file);
-        if rooted(&path) || names_an_image(&path, &mut names_a_file) {
+        if rooted(&path) || (!climbs_after_mark(&path) && names_an_image(&path, &mut names_a_file))
+        {
             return path;
         }
         if has_image_extension(Path::new(&*path)) {
@@ -1352,6 +1357,13 @@ fn decoded_path_meant<'a>(
 /// Whether `path` is not rooted, has an image extension and names something.
 fn names_an_image(path: &str, names_a_file: &mut impl FnMut(&str) -> bool) -> bool {
     !is_rooted(Path::new(path)) && has_image_extension(Path::new(path)) && names_a_file(path)
+}
+
+/// Whether what follows the first `?` or `#` of `path` has a `..` component.
+/// `\` separates on every platform here, so that all read a document alike.
+fn climbs_after_mark(path: &str) -> bool {
+    path.split_once(['?', '#'])
+        .is_some_and(|(_, after)| after.split(['/', '\\']).any(|part| part == ".."))
 }
 
 /// `target` cut before each `?` or `#` in it, the longest first.
@@ -2553,6 +2565,28 @@ mod tests {
             );
             assert!(is_rooted(Path::new(&*meant)), "{written}: {meant}");
         }
+    }
+
+    /// Windows finds `other.png` at `shot.png#/../other.png` with no
+    /// `shot.png#` there, so what "is there" is made up to be read alike
+    /// everywhere.
+    #[test]
+    fn image_path_meant_does_not_climb_out_of_a_query_or_fragment() {
+        let meant =
+            |written: &str| image_path_meant(written, |path| !path.contains('%')).into_owned();
+        for written in [
+            "shot.png#/../other.png",
+            r"shot.png#\..\other.png",
+            "shot.png?v=/../other.png",
+            "shot.png?v=%2F..%2Fother.png",
+            "shot.png?v=%5C..%5Cother.png",
+            "shot.png?v=1#/../other.png",
+        ] {
+            assert_eq!(meant(written), "shot.png", "{written}");
+        }
+        assert_eq!(meant("shot#2.png?v=/../other.png"), "shot#2.png");
+        // No part before the `#` is an image, so there is no other reading.
+        assert_eq!(meant("c#/../other.png"), "c#/../other.png");
     }
 
     #[test]

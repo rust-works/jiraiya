@@ -4528,6 +4528,9 @@ mod tests {
             ("gone.png?v=1", "gone.png: it does not exist"),
             ("gone#2.png", "gone#2.png: it does not exist"),
             ("?only-query", "one of the extensions"),
+            // Ending like an image, these are files and not anchors.
+            ("#fig.png", "it does not exist"),
+            ("#/a/b.png", "it does not exist"),
         ] {
             assert_both_read(dir.path(), target, Err(part)).await;
         }
@@ -4539,6 +4542,30 @@ mod tests {
             for target in ["shot?2.png", "shot?2.png?v=1", "shot%3F2.png"] {
                 assert_both_read(dir.path(), target, Ok("shot?2.png")).await;
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_query_or_fragment_does_not_lead_to_another_image() {
+        let dir = TempDir::new().unwrap();
+        write_file_in(dir.path(), "shot.png", TINY_PNG);
+        write_file_in(dir.path(), "other.png", TINY_PNG);
+        // Unix follows `..` only out of a directory that is there.
+        write_file_in(dir.path(), "shot.png#/keep", "x");
+        write_file_in(dir.path(), "c#/keep", "x");
+        #[cfg(unix)]
+        write_file_in(dir.path(), "shot.png?v=/keep", "x");
+
+        for target in [
+            "shot.png#/../other.png",
+            "shot.png?v=%2F..%2Fother.png",
+            "shot.png?v=1#/../other.png",
+        ] {
+            assert_both_read(dir.path(), target, Ok("shot.png")).await;
+        }
+        // With no image before the `#`, a directory's name may hold it.
+        for target in ["c#/../other.png", "c#/../other.png?v=1"] {
+            assert_both_read(dir.path(), target, Ok("other.png")).await;
         }
     }
 
