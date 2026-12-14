@@ -1236,4 +1236,81 @@ mod tests {
         let written = client.send_field_write(&write).await.unwrap();
         assert_eq!(written.id.as_deref(), Some("12"));
     }
+
+    #[tokio::test]
+    async fn a_field_and_a_scheme_named_twice_are_read_once() {
+        let server = site().await;
+        let write = plan(
+            &server,
+            associate(&["summary", "summary"], &["OWN", "OTHER"]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(write.body.unwrap()["fields"].as_array().unwrap().len(), 1);
+        let reads = server.received_requests().await.unwrap();
+        let of_scheme = reads
+            .iter()
+            .filter(|r| r.url.path() == "/rest/api/3/config/fieldschemes/7")
+            .count();
+        assert_eq!(of_scheme, 1);
+    }
+
+    #[tokio::test]
+    async fn a_change_to_the_default_or_an_unused_scheme_says_so() {
+        for (users, expected) in [
+            (
+                json!([]),
+                "No project uses field scheme 1 \"Default\" (the default, which new projects get).",
+            ),
+            (
+                json!([{"id": "10003", "key": "NEW", "name": "New"}]),
+                "This changes field scheme 1 \"Default\" (the default, which new projects get), \
+                 used by 1 project(s): NEW.",
+            ),
+        ] {
+            let server = site().await;
+            for (at, values) in [
+                ("projects", users),
+                (
+                    "fields",
+                    json!([{"fieldId": "customfield_3", "allowedOperations": ["REMOVE"]}]),
+                ),
+            ] {
+                Mock::given(method("GET"))
+                    .and(path(format!("/rest/api/3/config/fieldschemes/1/{at}")))
+                    .respond_with(
+                        ResponseTemplate::new(200)
+                            .set_body_json(json!({"isLast": true, "values": values})),
+                    )
+                    .with_priority(1)
+                    .mount(&server)
+                    .await;
+            }
+            let write = plan(
+                &server,
+                FieldChange::RemoveSchemeFields {
+                    scheme: "1".to_string(),
+                    fields: texts(&["customfield_3"]),
+                },
+            )
+            .await
+            .unwrap();
+            assert!(
+                write.notes.iter().any(|n| n == expected),
+                "{:?}",
+                write.notes
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn too_many_projects_are_refused_before_anything_is_read() {
+        let server = site().await;
+        let many: Vec<String> = (0..=MAX_PROJECTS).map(|n| format!("P{n}")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        assert!(refusal(&server, assign("7", &many))
+            .await
+            .starts_with("Name at most"));
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
 }

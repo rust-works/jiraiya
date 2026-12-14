@@ -1298,6 +1298,7 @@ mod tests {
             &["associate", field, "--project", "OWN", "--dry-run"],
             &["scheme", "list"],
             &["scheme", "show", "7"],
+            &["scheme", "show", "7", "-o", "jsonl"],
             &["scheme", "clone", "7", "--name", "n", "--dry-run"],
             &["scheme", "assign", "7", "--project", "NEW", "--dry-run"],
             &[

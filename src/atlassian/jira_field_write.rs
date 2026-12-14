@@ -2279,4 +2279,109 @@ mod tests {
         assert!(client.get_jira_field_scheme("1", None).await.is_err());
         assert!(server.received_requests().await.unwrap().is_empty());
     }
+
+    /// Answers `at` with the page of `values` in place of what the site says.
+    async fn answer_instead(server: &wiremock::MockServer, at: &str, values: Value) {
+        Mock::given(method("GET"))
+            .and(path(at))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"values": values})))
+            .with_priority(1)
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_project_removed_from_a_context_goes_back_to_the_global_one() {
+        let server = site().await;
+        answer_instead(
+            &server,
+            "/rest/api/3/field/customfield_1/context/projectmapping",
+            json!([
+                {"contextId": "100", "isGlobalContext": true},
+                {"contextId": "200", "projectId": "10001"},
+                {"contextId": "200", "projectId": "10003"},
+            ]),
+        )
+        .await;
+        let write = plan(&server, remove_projects("200", &["NEW"]))
+            .await
+            .unwrap();
+        assert!(
+            write.notes[0].starts_with("NEW then use(s) the global context \"Everyone\" (100)"),
+            "{:?}",
+            write.notes
+        );
+    }
+
+    #[tokio::test]
+    async fn deleting_an_empty_context_says_it_holds_nothing() {
+        let server = site().await;
+        let context = "/rest/api/3/field/customfield_1/context";
+        answer_instead(&server, context, json!([{"id": "200", "name": "Ours"}])).await;
+        answer_instead(&server, &format!("{context}/projectmapping"), json!([])).await;
+        answer_instead(&server, &format!("{context}/200/option"), json!([])).await;
+        let write = plan(
+            &server,
+            FieldChange::DeleteContext {
+                field: text(FIELD),
+                context: text("200"),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            write.notes,
+            [
+                "Its projects (none) are left without a context.",
+                "It has no options."
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn optional_parts_are_sent_and_a_locked_field_is_said() {
+        let server = site().await;
+        let write = plan(
+            &server,
+            FieldChange::AddOptions {
+                field: text(FIELD),
+                context: Some(text("200")),
+                values: texts(&["Pear"]),
+                parent: None,
+                disabled: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            write.body,
+            Some(json!({"options": [{"value": "Pear", "disabled": true}]}))
+        );
+        let write = plan(
+            &server,
+            FieldChange::CreateField {
+                name: text("Notes"),
+                field_type: text("textarea"),
+                description: Some(text("why")),
+                searcher: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(write.body.unwrap()["description"], "why");
+        answer_instead(
+            &server,
+            "/rest/api/3/field/search",
+            json!([{"id": "customfield_1", "name": "Gate", "isLocked": true}]),
+        )
+        .await;
+        let write = plan(&server, FieldChange::TrashField { field: text(FIELD) })
+            .await
+            .unwrap();
+        assert!(
+            write.notes.iter().any(|n| n.contains("locked")),
+            "{:?}",
+            write.notes
+        );
+    }
 }
