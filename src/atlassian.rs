@@ -52,6 +52,7 @@ pub mod inline_comment;
 pub mod instance_url;
 pub mod interrupt;
 pub mod jira_api;
+pub mod jira_archive;
 pub mod jira_assign;
 pub mod jira_board;
 pub mod jira_bulk;

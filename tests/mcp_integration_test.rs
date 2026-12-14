@@ -624,6 +624,10 @@ async fn every_confirm_tool_runs_without_confirm() -> Result<()> {
         if name == "confluence_watcher_remove" {
             args.insert("content_id".to_string(), serde_json::json!("10001"));
         }
+        // It takes `keys` or `jql`, so neither is required.
+        if name == "jira_archive" {
+            args.insert("keys".to_string(), serde_json::json!(["PROJ-1"]));
+        }
         // It takes a user or a group, so neither is required.
         if name == "confluence_restriction_revoke" || name == "confluence_access_revoke" {
             args.insert(

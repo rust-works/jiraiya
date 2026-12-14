@@ -1,5 +1,6 @@
 //! JIRA CLI subcommands.
 
+pub(crate) mod archive;
 pub(crate) mod assign;
 pub(crate) mod attachment;
 pub(crate) mod backlog;
@@ -196,6 +197,39 @@ pub enum JiraSubcommands {
     Notify(notify::NotifyCommand),
     /// Deletes a JIRA issue (mirrors the `jira_delete` MCP tool).
     Delete(delete::DeleteCommand),
+    /// Archives issues, by key or by JQL (mirrors the `jira_archive` MCP tool).
+    ///
+    /// An archived issue is hidden from search and boards; `jira unarchive`
+    /// brings it back, and its sub-tasks go with it. By key, at most 1,000
+    /// issues are archived at once, and the command fails if Jira did not
+    /// archive them all. With `--jql`, it first says how many issues the query
+    /// matches and names some, then Jira archives up to 100,000 of them as a
+    /// task: pass `--wait`, or see how it went with `jira archive-status`. Asks
+    /// first unless `--force`. Requires the Jira administrator permission and
+    /// a Premium or Enterprise plan. Jira Cloud only. Not tested against a
+    /// site: Atlassian marks the API experimental.
+    Archive(archive::ArchiveCommand),
+    /// Brings archived issues back, by key (mirrors the `jira_unarchive` MCP tool).
+    ///
+    /// At most 1,000 issues at once; the command fails if Jira did not
+    /// unarchive them all. Asks first unless `--force`. Requires the Jira
+    /// administrator permission and a Premium or Enterprise plan. Jira Cloud
+    /// only. Not tested against a site.
+    Unarchive(archive::UnarchiveCommand),
+    /// Shows how an archiving or export task went (mirrors the `jira_archive_status` MCP tool).
+    ///
+    /// Fails for a task that failed or did not archive every issue. Jira
+    /// Cloud only.
+    ArchiveStatus(archive::ArchiveStatusCommand),
+    /// Has Jira email a CSV file of archived issues (mirrors the `jira_export_archived` MCP tool).
+    ///
+    /// No file is written by jiraiya: Jira emails a link to the account that
+    /// asked, when the file is ready. Without filters it exports every
+    /// archived issue on the site. Only system fields and who archived each
+    /// issue and when are in the file. Asks first unless `--force`. Requires
+    /// the Jira administrator permission and a Premium or Enterprise plan.
+    /// Jira Cloud only. Not tested against a site.
+    ExportArchived(archive::ExportArchivedCommand),
     /// Moves issues to another project, issue type or parent (mirrors the `jira_move` MCP tool).
     ///
     /// Runs as a Jira bulk move, which changes what a field edit cannot: the
@@ -342,6 +376,10 @@ impl JiraCommand {
             JiraSubcommands::Comment(cmd) => cmd.execute().await,
             JiraSubcommands::Notify(cmd) => cmd.execute().await,
             JiraSubcommands::Delete(cmd) => cmd.execute().await,
+            JiraSubcommands::Archive(cmd) => cmd.execute().await,
+            JiraSubcommands::Unarchive(cmd) => cmd.execute().await,
+            JiraSubcommands::ArchiveStatus(cmd) => cmd.execute().await,
+            JiraSubcommands::ExportArchived(cmd) => cmd.execute().await,
             JiraSubcommands::Move(cmd) => cmd.execute().await,
             JiraSubcommands::Bulk(cmd) => cmd.execute().await,
             JiraSubcommands::Dev(cmd) => cmd.execute().await,

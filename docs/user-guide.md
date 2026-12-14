@@ -378,6 +378,9 @@ These commands ask for confirmation:
 | `jira form answer`         |                                 |
 | `jira form submit`         |                                 |
 | `jira form reopen`         |                                 |
+| `jira archive`             |                                 |
+| `jira unarchive`           |                                 |
+| `jira export-archived`     |                                 |
 
 `jira form answer` asks only when saving would [overwrite or empty a Jira
 field](#forms-and-jira-fields).
@@ -413,7 +416,8 @@ Delete PROJ-123 (Fix login)? [y/N]
   and `confluence attachment delete` the status.
   `--force` without `--dry-run` skips these reads, as it skips the question,
   except that `jira project delete` always reads the project, to stop a delete
-  of one that is archived or already in the trash, and except the status read of
+  of one that is archived or already in the trash except that `jira archive --jql` always runs the
+  query and says what it reaches, and except the status read of
   a Confluence delete, which stops a delete of what is already in the trash and
   says what a purge has to send, and the read of a label command's content that
   says what it is (a blog post, or a folder that is refused): `confluence
@@ -457,6 +461,7 @@ Delete PROJ-123 (Fix login)? [y/N]
   | `jira sprint close`         | the name, where the open issues would go, or which issues are open, completed or sub-tasks    |
   | `jira project delete`       | the key, name, description, lead, or whether it is in the trash                               |
   | `jira filter delete`        | the name, description or JQL                                                                  |
+  | `jira archive --jql`        | how many issues Jira counts for the query                                                     |
   | `jira link remote delete`   | the title, URL, summary or relationship                                                       |
   | `confluence comment delete` | the body (resolving or reopening alone does not stop it; replies are as [below](#comments-1)) |
 
@@ -1681,6 +1686,50 @@ deleted if it has [changed](#commands-that-ask-first), such as by a sub-task
 added meanwhile. `--force` on its own does not read the issue first,
 so there Jira's refusal is reported with a hint to pass `--delete-subtasks`, and
 `--force --delete-subtasks` reports `Deleted PROJ-123 and any sub-tasks.`
+
+### Archiving issues
+
+```bash
+jiraiya jira archive PROJ-1 PROJ-2 --dry-run
+jiraiya jira archive PROJ-1 PROJ-2                # asks first
+jiraiya jira unarchive PROJ-1 PROJ-2
+jiraiya jira archive --jql "project = PROJ AND updated < -2y" --dry-run
+jiraiya jira archive --jql "project = PROJ AND updated < -2y" --wait
+jiraiya jira archive-status 1010                  # a task's result
+jiraiya jira export-archived --project PROJ --archived-after 2026-01-01 --archived-before 2026-06-30
+```
+
+An archived issue is hidden from search and boards until it is unarchived, and
+its sub-tasks go with it. Jira offers archiving on its Premium and Enterprise
+plans only, to Jira administrators, and Jira Cloud only is supported.
+Atlassian marks these APIs experimental. **These commands are built from
+Atlassian's published API description and have not been run against a site.**
+
+- By key or ID, up to 1,000 issues are changed in one request. Jira answers
+  with success even when it changed only some: the command prints how many it
+  changed (sub-tasks included) and each reason for the rest with its keys, then
+  exits non-zero.
+- `archive --jql` archives up to 100,000 issues. It first prints how many Jira
+  estimates the query matches, among those you can see, and the first ten, and
+  refuses a query that is blank, unbounded or matches nothing. After a `y` the
+  count is taken again, and nothing is archived if it differs.
+- Jira runs an archive by query as a task, one at a time on a site, so the
+  command reports only the task's ID. `--wait` waits for it (up to 10 minutes)
+  and prints its result; `archive-status` shows it later. Atlassian does not say
+  what such a task reports: when jiraiya finds no count in it, it says so
+  instead of calling every issue archived.
+- There is no `unarchive --jql`, as Jira has no such request and search does not
+  find archived issues.
+- `export-archived` writes **no file**. Jira emails a link to download a CSV
+  file to the account that asked, when the file is ready. `--project` (keys),
+  `--archived-by` and `--reporter` (account IDs), `--issue-type` (IDs) and
+  `--archived-after` with `--archived-before` (`YYYY-MM-DD`) narrow it; without
+  any, every archived issue on the site is exported (up to 1,000,000). The file
+  has system fields and who archived each issue and when, no custom fields. Jira
+  runs one export at a time.
+- A blank key, query or filter value, such as an unset shell variable, is
+  refused before anything is sent.
+- With an [OAuth login](oauth.md) these work with the default scopes.
 
 ### Moving issues and bulk changes
 
@@ -3351,6 +3400,8 @@ These are refused until each gets its Server/Data Center form:
 - **A field only Cloud lets an edit set**: `link parent`.
 - **Managing projects**: `project create/update/delete/restore` (Server and
   Data Center have no project trash, and name leads by user name).
+- **Archiving**: `archive`, `unarchive`, `archive-status` and `export-archived`
+  (Server and Data Center archive through other requests).
 - **Account and group IDs**: `assign`, and `filter share add --group-id`
   (groups have only names there).
 - **Whole share lists**: shares or editors on `filter create/update`, which

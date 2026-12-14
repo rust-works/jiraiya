@@ -41,6 +41,9 @@ pub enum ServerDcGap {
     /// A delete on Server/Data Center is permanent, with no trash, and a
     /// project's lead is named there by user name.
     ProjectAdmin,
+    /// Server and Data Center archive issues and projects, but through
+    /// requests of other shapes.
+    Archiving,
 }
 
 impl ServerDcGap {
@@ -71,6 +74,10 @@ impl ServerDcGap {
             Self::ProjectAdmin => {
                 "Server and Data Center have no project trash, so a delete there is permanent, \
                  and they name a project's lead by user name"
+            }
+            Self::Archiving => {
+                "Server and Data Center archive through requests of other shapes, which jiraiya \
+                 does not send"
             }
         }
     }
@@ -366,6 +373,7 @@ mod tests {
             (ServerDcGap::GroupIds, "names a group by ID"),
             (ServerDcGap::ShareLists, "one share at a time"),
             (ServerDcGap::ProjectAdmin, "no project trash"),
+            (ServerDcGap::Archiving, "requests of other shapes"),
         ] {
             let err = server
                 .require_jira_cloud("Reading a Jira thing", gap)

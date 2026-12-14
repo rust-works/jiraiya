@@ -332,7 +332,7 @@ Every tool is in at least one toolset.
 | `jira-worklogs`           | 5     | Work logged on issues                                                                                                  |
 | `jira-watchers`           | 6     | Issue watchers and votes                                                                                               |
 | `jira-projects`           | 25    | Projects, roles, schemes, workflows, screens, issue types, statuses, fields, priorities and resolutions                |
-| `jira-admin`              | 46    | Project create, update, delete and restore; versions and components; writing workflows, screens and screen schemes     |
+| `jira-admin`              | 50    | Project create, update, delete, restore; issue archiving, export; versions; components; workflows; screens             |
 | `jira-filters`            | 10    | Saved filters and their sharing                                                                                        |
 | `jira-dashboards`         | 3     | Dashboards and their gadgets                                                                                           |
 | `jira-bulk`               | 10    | Create, move, transition, edit, watch and delete many issues at once                                                   |
@@ -402,11 +402,12 @@ the query with Jira's JQL parser first, so a query that names an unknown field,
 project or value is an error with Jira's message (`Jira rejected the JQL query:
 ...`), not an empty result. See [Searching](user-guide.md#searching).
 
-### Jira: everything else (165 tools)
+### Jira: everything else (169 tools)
 
 | Family      | Tools                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 |-------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | Delete      | `jira_delete`                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| Archiving   | `jira_archive` (`keys` or `jql`), `jira_unarchive`, `jira_archive_status`, `jira_export_archived` (emails the file). See [Archiving issues](user-guide.md#archiving-issues)                                                                                                                                                                                                                                                                                                         |
 | Projects    | `jira_project_list`, `jira_project_read`, `jira_project_issue_types`, `jira_project_statuses`, `jira_project_create_meta`, `jira_project_roles` (`project` or `global: true`), `jira_project_role_get` (`role` by ID or name, `exclude_inactive`; Cloud only), `jira_project_create`, `jira_project_update`, `jira_project_delete` (`permanent`, `confirm`), `jira_project_restore` (all four take `dry_run`; Cloud only). See [Managing projects](user-guide.md#managing-projects) |
 | Groups      | `jira_group_search` (`query`, `limit`; Cloud only), `jira_group_members` (`group` or `group_id`, `include_inactive`, `limit`; Administer Jira; Cloud only)                                                                                                                                                                                                                                                                                                                          |
 | Priorities  | `jira_priority_list` (all, or one `project`'s)                                                                                                                                                                                                                                                                                                                                                                                                                                      |
@@ -912,8 +913,9 @@ answered before the cancel, then those as abandoned, and none after it.
 Other long-running tools stop at the next safe point:
 
 - `jira_move`, `jira_bulk_transition`, `jira_bulk_edit`, `jira_bulk_delete`,
-  `jira_bulk_watch` and `jira_bulk_unwatch` stop reading what they are to
-  change, such as the pages of a `jql` selection, and submit nothing.
+  `jira_bulk_watch`, `jira_bulk_unwatch` and `jira_archive` by `jql` stop
+  reading what they are to change, such as the pages of a `jql` selection, and
+  submit nothing.
 - The [`confluence_bulk_*`](#confluence-bulk-changes-confluence_bulk_) tools
   stop running the query and reading its matches, and change nothing.
 - `confluence_download` sends no more requests and writes no more pages. Once
@@ -1564,7 +1566,8 @@ These tools accept `dry_run`, mirroring the CLI's `--dry-run`: `jira_create`,
 `jira_project_create`, `jira_project_update`, `jira_project_delete`,
 `jira_project_restore`,
 `jira_workflow_copy`, `jira_workflow_create`, `jira_workflow_update`,
-`jira_workflow_delete`,
+`jira_workflow_delete`, `jira_archive`, `jira_unarchive`,
+`jira_export_archived`,
 `jira_filter_create`, `jira_filter_delete`, `jira_filter_share_remove`, `jira_label_remove`,
 `jira_worklog_delete`, `jira_watcher_remove`, `jira_vote_remove`, `jira_move`,
 `jira_bulk_transition`, `jira_bulk_edit`, `jira_bulk_delete`, `jira_bulk_watch`,
@@ -1614,6 +1617,9 @@ lists under `not_checked` what it does not check; with `shared_with` or a
 `*_scheme` parameter it also warns that sharing is not copying. Those of
 `jira_project_update`, `jira_project_delete` and `jira_project_restore` read
 the project, return an `outcome` that names it, and fail as the call would.
+That of `jira_archive` by `jql` runs the query and returns `issue_count`, which
+the confirmed call takes as `expected_issue_count`, and an `outcome` naming the
+first issues.
 
 The dry runs of `jira_workflow_create` and `jira_workflow_update` call Jira's
 validation endpoint and return its `validation` errors and warnings, and in
@@ -1755,6 +1761,7 @@ where that call would fail before writing. These read from the site:
 | `jira_workflow_create`          | the statuses the definition names by ID                                                                                                                                                                           |
 | `jira_workflow_update`          | the workflow, its statuses, the projects using it                                                                                                                                                                 |
 | `jira_workflow_delete`          | the workflow, and that no project or scheme uses it                                                                                                                                                               |
+| `jira_archive`                  | with `jql`, the count of what it matches and the first ten issues; nothing for `keys`                                                                                                                             |
 | `jira_filter_delete`            | the filter                                                                                                                                                                                                        |
 | `jira_filter_share_remove`      | the filter's share or edit permissions                                                                                                                                                                            |
 | `jira_label_remove`             | the issue's labels                                                                                                                                                                                                |
@@ -1838,6 +1845,11 @@ which needs none:
   `confluence_watcher_remove`, `confluence_restriction_revoke`,
   `confluence_status_clear`, `confluence_access_revoke`,
   `confluence_property_delete`
+
+The archiving tools `jira_archive`, `jira_unarchive` and
+`jira_export_archived` require it too, except for a dry run.
+`jira_archive` by `jql` also requires `expected_issue_count`, the `issue_count`
+its dry run returned.
 
 `confluence_archive` requires it too, as jiraiya cannot unarchive a page, and so
 do `confluence_access_set`, which changes who may reach a piece of content, and

@@ -1015,7 +1015,7 @@ mod server_tests {
 
     /// The tools that change the issues a `jql` query selects, with arguments
     /// that get each as far as running the query.
-    fn changes_by_jql() -> [(&'static str, Value); 6] {
+    fn changes_by_jql() -> [(&'static str, Value); 7] {
         let jql = "project = PROJ";
         [
             (
@@ -1032,6 +1032,10 @@ mod server_tests {
             ),
             (
                 "jira_bulk_delete",
+                json!({"jql": jql, "confirm": true, "expected_issue_count": 1}),
+            ),
+            (
+                "jira_archive",
                 json!({"jql": jql, "confirm": true, "expected_issue_count": 1}),
             ),
             ("jira_bulk_watch", json!({"jql": jql})),
