@@ -25,7 +25,6 @@ use crate::atlassian::adf_schema::drift::hex_encode;
 use crate::atlassian::adf_validated::{fill_missing_local_ids, ValidatedAdfDocument};
 use crate::atlassian::api::{AtlassianApi, ContentItem, ContentMetadata};
 use crate::atlassian::attachment_refs::AttachmentRefs;
-use crate::atlassian::attrs::parse_attrs;
 use crate::atlassian::confluence_api::{
     title_taken, ConfluenceApi, ContentTypeHint, WRITE_CLI, WRITE_MCP,
 };
@@ -1054,10 +1053,8 @@ fn report_inline_local_images(rel_path: &str, body: &str, blocks: &[String], hre
             continue;
         };
         let url = read.url.trim();
-        let after = body[image.start + read.len..].trim_start_matches([' ', '\t']);
         // A file image is found by its `id`, whatever its address.
-        let file = after.starts_with('{')
-            && parse_attrs(after, 0).is_some_and(|(_, attrs)| is_file_image(&attrs));
+        let file = image.attrs.as_ref().is_some_and(is_file_image);
         if file || !matches!(classify_target(url), ImageTarget::LocalPath(_)) {
             continue;
         }
@@ -7003,6 +7000,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         write_file_in(dir.path(), "x.png", "png");
         write_file_in(dir.path(), "f.png", "png");
+        write_file_in(dir.path(), "z.png", "png");
         write_file_in(
             dir.path(),
             "index.md",
@@ -7012,7 +7010,8 @@ mod tests {
              [see ![h](h.png) now](https://example.com) and [big](x.png)\n\n\
              ![i](i.png){type=file id=abc collection=c}\n\n\
              ![j](j.png) {type=file id=abc collection=c}\n\n\
-             ![b](){type=file id=abc collection=c}\n:::caption\n![k](k.png)\n:::\n",
+             ![b](){type=file id=abc collection=c}\n:::caption\n![k](k.png)\n:::\n\n\
+             see ![l](z.png) {type=file id=abc collection=c}\n",
         );
         // The file images are of no page yet.
         let mut options = default_options(dir.path());
@@ -7027,9 +7026,10 @@ mod tests {
             .filter(|w| w.contains("is not on a line of its own"))
             .collect();
         assert!(
-            matches!(warned.as_slice(), [x, y]
+            matches!(warned.as_slice(), [x, y, z]
                 if x.starts_with("index.md: the image \"x.png\"")
-                    && y.starts_with("index.md: the image \"y.png\"")),
+                    && y.starts_with("index.md: the image \"y.png\"")
+                    && z.starts_with("index.md: the image \"z.png\"")),
             "{warnings:?}"
         );
     }

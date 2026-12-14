@@ -251,23 +251,29 @@ pub(crate) fn find_image_refs(markdown: &str) -> Vec<ImageRef<'_>> {
     let kinds = classify_lines(&bare);
     let mut refs = Vec::new();
     let mut offset = 0;
-    // What the line that opened a caption is indented or quoted by.
-    let mut caption: Option<&str> = None;
+    // What the line that opened a caption is indented and quoted by.
+    let mut caption: Option<String> = None;
     for (line, kind) in lines.iter().zip(kinds) {
         if kind == FenceLine::Text {
             // A caption holds no image, so none there is embedded, or uploaded
             // for: the conversion keeps its alt text, and says so.
             let block = line.trim_start_matches([' ', '\t', '>']);
-            let prefix = line[..line.len() - block.len()].trim_end();
+            // The space after a `>` is optional, so it does not tell lines apart.
+            let lead = line[..line.len() - block.len()].replace("> ", ">");
             let block = block.trim_end();
-            // One never closed ends with the quote or list item it is in.
-            caption = caption.filter(|opened| line.starts_with(opened) || line.trim().is_empty());
+            // One never closed ends with the quote or list item it is in: at a
+            // line indented or quoted by less. A blank line can be part of a
+            // list item, but not of a quote.
+            caption = caption.filter(|opened| {
+                let quotes = &opened[..opened.rfind('>').map_or(0, |at| at + 1)];
+                lead.starts_with(opened.as_str()) || block.is_empty() && lead.starts_with(quotes)
+            });
             if caption.is_some() {
                 if is_container_close(block, 3) {
                     caption = None;
                 }
             } else if try_parse_container_open(block).is_some_and(|(d, _)| d.name == "caption") {
-                caption = Some(prefix);
+                caption = Some(lead);
             } else {
                 scan_line(line, offset, &mut refs);
             }
@@ -277,16 +283,31 @@ pub(crate) fn find_image_refs(markdown: &str) -> Vec<ImageRef<'_>> {
     refs
 }
 
-/// Whether the brackets of `image`, read from `line`, pair, or it is a block of
-/// its own, where the alt text may hold a lone `[`. A stray `![` among text is
-/// otherwise text, and takes no later link or image for its own.
-fn reads_as_image(line: &str, image: &ImageRef<'_>) -> bool {
-    let paired = find_closing_bracket(&line[image.start + 1..]) == Some(image.alt.len() + 1);
-    let before = &line[..image.start];
+/// Reads the image at `start` of `line` (the `!`), if the conversion to ADF
+/// reads one there.
+///
+/// Its brackets must pair, or it must be a block of its own, where the alt text
+/// may hold a lone `[`: a stray `![` among text is otherwise text, and takes no
+/// later link or image for its own. A block of its own also takes an attribute
+/// block that spaces set off; among text, that is text.
+fn image_at(line: &str, start: usize) -> Option<ImageRef<'_>> {
+    let mut image = parse_image_at(line, start)?;
+    let before = &line[..start];
+    let starts_line = before.chars().all(|c| " \t>-*+.)[0123456789".contains(c));
+    if starts_line && image.attrs.is_none() {
+        let rest = line[image.end..].trim_start();
+        if let Some((end, attrs)) = parse_attrs(rest, 0) {
+            if matches!(rest[end..].trim(), "" | "\\") {
+                image.end = line.len() - rest.len() + end;
+                image.attrs = Some(attrs);
+            }
+        }
+    }
+    let paired = find_closing_bracket(&line[start + 1..]) == Some(image.alt.len() + 1);
     let after = line[image.end..].trim();
-    paired
-        || before.chars().all(|c| " \t>-*+.)[0123456789".contains(c))
-            && (matches!(after, "" | "\\") || before.ends_with('[') && after.starts_with("]("))
+    let block = starts_line
+        && (matches!(after, "" | "\\") || before.ends_with('[') && after.starts_with("]("));
+    (paired || block).then_some(image)
 }
 
 /// Collects the images of one line, outside code spans.
@@ -298,9 +319,7 @@ fn scan_line<'a>(line: &'a str, offset: usize, refs: &mut Vec<ImageRef<'a>>) {
             b'\\' => i += 2,
             b'`' => i = skip_code_span(line, i),
             b'!' if bytes.get(i + 1) == Some(&b'[') => {
-                if let Some(image) =
-                    parse_image_at(line, i).filter(|image| reads_as_image(line, image))
-                {
+                if let Some(image) = image_at(line, i) {
                     i = image.end;
                     refs.push(ImageRef {
                         start: offset + image.start,
@@ -330,12 +349,13 @@ fn skip_code_span(line: &str, start: usize) -> usize {
 /// Reads `![alt](target){attrs}` at `start` (the `!`). The offsets of the
 /// result are relative to `line`.
 fn parse_image_at(line: &str, start: usize) -> Option<ImageRef<'_>> {
+    // Delimited as the conversion delimits it: alt text and a title can hold
+    // brackets and parentheses.
+    let image = read_image(&line[start..])?;
+    let (end, attrs) = attrs_after(line, start + image.len);
     // A filename is matched against the attachments as the content holds it,
     // which is not how JFM writes `a (1).png`.
-    if let Some(image) =
-        read_image(&line[start..]).filter(|image| attachment_spec(image.url.trim()).is_some())
-    {
-        let (end, attrs) = attrs_after(line, start + image.len);
+    if attachment_spec(image.url.trim()).is_some() {
         return Some(ImageRef {
             start,
             end,
@@ -345,21 +365,17 @@ fn parse_image_at(line: &str, start: usize) -> Option<ImageRef<'_>> {
             attrs,
         });
     }
-    let alt_start = start + 2;
-    let alt_len = line[alt_start..].find("](")?;
-    let alt = &line[alt_start..alt_start + alt_len];
-    let paren_open = alt_start + alt_len + 1;
-    let paren_close = find_closing_paren(line, paren_open)?;
-    let raw_target = line[paren_open + 1..paren_close].trim();
+    // A path is taken as written, so that `\` can separate its folders.
+    let paren_open = start + "![".len() + image.alt.len() + 1;
+    let raw_target = line[paren_open + 1..start + image.len - 1].trim();
     let target = raw_target
         .strip_prefix('<')
         .and_then(|t| t.strip_suffix('>'))
         .unwrap_or(raw_target);
-    let (end, attrs) = attrs_after(line, paren_close + 1);
     Some(ImageRef {
         start,
         end,
-        alt,
+        alt: image.alt,
         target: Cow::Borrowed(target),
         title: None,
         attrs,
@@ -376,25 +392,6 @@ fn attrs_after(line: &str, end: usize) -> (usize, Option<Attrs>) {
         Some((end, attrs)) => (end, Some(attrs)),
         None => (end, None),
     }
-}
-
-/// The `)` that closes the `(` at `open`, nested parentheses counted.
-fn find_closing_paren(line: &str, open: usize) -> Option<usize> {
-    let mut depth = 0usize;
-    for (index, c) in line[open..].char_indices() {
-        match c {
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(open + index);
-                }
-            }
-            '\n' => return None,
-            _ => {}
-        }
-    }
-    None
 }
 
 /// Whether `markdown` holds an image [`embed_images`] would rewrite: an
@@ -2230,6 +2227,21 @@ mod tests {
             doc["content"][1]["content"][0]["content"][0]["content"][0]["type"], "mediaInline",
             "{doc}"
         );
+
+        // On a line of its own, what spaces set off is the image's too.
+        let outcome = embed_images(
+            &JiraAttachmentStore::new(&client, "PROJ-1"),
+            "![a [b](attachment:a.png) {width=20}\n",
+            EmbedOptions::default(),
+        )
+        .await
+        .unwrap();
+        let doc = serde_json::to_value(markdown_to_adf(&outcome.markdown).unwrap()).unwrap();
+        assert_eq!(doc["content"][0]["type"], "mediaSingle", "{doc}");
+        assert_eq!(
+            doc["content"][0]["content"][0]["attrs"]["width"], 20,
+            "{doc}"
+        );
     }
 
     #[test]
@@ -2265,11 +2277,111 @@ mod tests {
             targets("> ![a](y.png)\n> :::caption\n> text\n\n![e](z.png)\n"),
             ["y.png", "z.png"]
         );
+        // A list item ends at a line indented by less, and a quote at a blank
+        // line too.
+        for (markdown, expected) in [
+            (
+                "- ![a](){type=file id=1}\n  :::caption\n  c\n\n![e](x.png)\n\n\
+                 | h |\n|---|\n| ![d](d.png) |\n",
+                &["", "x.png", "d.png"][..],
+            ),
+            (
+                "- ![a](){type=file id=1}\n  :::caption\n  c\n- ![e](x.png)\n",
+                &["", "x.png"],
+            ),
+            (
+                "- - ![a](){type=file id=1}\n    :::caption\n    c\n\n  ![e](x.png)\n",
+                &["", "x.png"],
+            ),
+            (
+                "> - ![a](){type=file id=1}\n>   :::caption\n>   c\n>\n> ![e](x.png)\n",
+                &["", "x.png"],
+            ),
+            ("> :::caption\n> c\n\n> ![e](x.png)\n", &["x.png"]),
+            // Neither a blank line in the item nor the optional space after a
+            // `>` ends it.
+            (
+                "- ![a](){type=file id=1}\n  :::caption\n\n  ![c](x.png)\n  :::\n",
+                &[""],
+            ),
+            (
+                "> ![a](){type=file id=1}\n> :::caption\n>![c](x.png)\n> :::\n",
+                &[""],
+            ),
+        ] {
+            assert_eq!(targets(markdown), expected, "{markdown}");
+        }
         // And the images after a caption are found again.
         assert_eq!(
             targets("![a](y.png)\n:::caption\n![c](x.png)\n:::\n![e](z.png)\n"),
             ["y.png", "z.png"]
         );
+    }
+
+    #[test]
+    fn find_image_refs_reads_block_images_as_the_conversion_does() {
+        // Issue rust-works/jiraiya#947. How many images the conversion reads as
+        // a block of their own: external ones, and embedded ones.
+        fn blocks(markdown: &str) -> (usize, usize) {
+            fn count(node: &serde_json::Value, found: &mut (usize, usize)) {
+                if node["type"] == "media" {
+                    match node["attrs"]["type"].as_str() {
+                        Some("external") => found.0 += 1,
+                        _ => found.1 += 1,
+                    }
+                }
+                for child in node["content"].as_array().into_iter().flatten() {
+                    count(child, found);
+                }
+            }
+            let adf = crate::atlassian::convert::markdown_to_adf(markdown).unwrap();
+            let mut found = (0, 0);
+            count(&serde_json::to_value(adf).unwrap(), &mut found);
+            found
+        }
+        for shape in [
+            "![a](x.png)",
+            "![a](x.png) {width=2}",
+            "![a](x.png){width=2} \\",
+            "![a](x.png \"a ) b\") {width=2}",
+            "![a](x.png\\))",
+            "![a](<x y.png>)",
+            "![see [x](y)](z.png)",
+            "![see [x](y)](attachment:z.png)",
+            "![a [b](x.png) {width=2}",
+            "![a [b](attachment:x.png) {width=2}",
+            "![a [b](x.png)  {width=2} \\",
+            "![a ![c](d.png)](x.png)",
+            "![a `](q)` b](x.png)",
+            "[![see [x](y)](z.png)](https://example.com)",
+            // Text follows, so none of these is a block.
+            "![a](x.png) {width=2} more",
+            "![a [b](x.png) {width=2} more",
+            "![a](x.png) {not attrs",
+        ] {
+            for frame in ["{}\n", "- {}\n", "1. {}\n", "> {}\n", "- a\n\n  {}\n"] {
+                let markdown = frame.replace("{}", shape);
+                let (external, _) = blocks(&markdown);
+                let refs = find_image_refs(&markdown);
+                if external == 0 {
+                    assert!(refs.len() <= 1, "{markdown}");
+                    continue;
+                }
+                assert_eq!((external, refs.len()), (1, 1), "{markdown}");
+                // What is embedded in its place is a block too.
+                let mut embedded = markdown.clone();
+                let image = &refs[0];
+                let attrs = image.attrs.as_ref().map_or("", |_| " width=2");
+                embedded.replace_range(
+                    image.start..image.end,
+                    &format!("![](){{type=file id=1{attrs}}}"),
+                );
+                assert_eq!(blocks(&embedded), (0, 1), "{embedded}");
+            }
+        }
+        // Among text, what spaces set off is text.
+        let refs = find_image_refs("see ![a](x.png) {width=2}\n");
+        assert!(matches!(refs.as_slice(), [image] if image.attrs.is_none()));
     }
 
     #[tokio::test]
