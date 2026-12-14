@@ -655,12 +655,9 @@ impl AtlassianClient {
             .get_board_configuration(board_id)
             .await
             .with_context(|| format!("Failed to read the configuration of board {board_id}"))?;
+        // With no limit, every page is read.
         let quick_filters = match self.get_board_quick_filters(board_id, 0).await {
-            Ok(list) if !list.has_more => Ok(list.quick_filters),
-            Ok(list) => Err(format!(
-                "Jira returned only {} of them",
-                list.quick_filters.len()
-            )),
+            Ok(list) => Ok(list.quick_filters),
             Err(err)
                 if matches!(
                     err.downcast_ref::<AtlassianError>(),
