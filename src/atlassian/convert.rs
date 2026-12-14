@@ -72,6 +72,22 @@ thread_local! {
     static IN_CAPTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Sets [`IN_CAPTION`] until dropped, so that a panic cannot leave it set.
+struct ReadingCaption;
+
+impl ReadingCaption {
+    fn enter() -> Self {
+        IN_CAPTION.set(true);
+        Self
+    }
+}
+
+impl Drop for ReadingCaption {
+    fn drop(&mut self) {
+        IN_CAPTION.set(false);
+    }
+}
+
 /// Records `message` about the construct `written` as the conversion's error,
 /// unless one is recorded.
 fn report_inline_error(message: String, written: String) {
@@ -1720,9 +1736,11 @@ fn parse_caption(text: &str, dir_attrs: &Option<Attrs>) -> AdfNode {
             report_old_final_hard_break(before);
         }
     }
-    IN_CAPTION.set(true);
-    let mut caption = AdfNode::caption(parse_inline(text));
-    IN_CAPTION.set(false);
+    let content = {
+        let _reading = ReadingCaption::enter();
+        parse_inline(text)
+    };
+    let mut caption = AdfNode::caption(content);
     if caption.content.as_ref().is_some_and(Vec::is_empty) {
         caption.content = None;
     }
@@ -4293,6 +4311,15 @@ fn parse_link_nodes(link_text: &str, written: &str, depth: usize) -> Option<Vec<
         return Some(vec![AdfNode::text_with_marks(link_text, vec![mark])]);
     }
     let mut nodes = parse_inline_impl(&images_as_link_text(link_text), false, depth + 1);
+    if nodes.is_empty() && !href.is_empty() {
+        // As where there is no text, such as after an image with no alt text
+        // that a caption cannot hold: the URL shows, so the link is not lost.
+        warnings::report(format!(
+            "A link left with no text shows its address instead: {}",
+            excerpt(&href)
+        ));
+        return Some(vec![AdfNode::text_with_marks(&href, vec![mark])]);
+    }
     if nodes.iter().any(|node| has_mark(node, "link")) {
         // As in CommonMark, a link cannot contain another: the inner one is
         // the link, and the outer brackets and destination are text.

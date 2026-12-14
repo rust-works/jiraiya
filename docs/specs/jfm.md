@@ -3693,6 +3693,11 @@ Caption text with **formatting**
 
 The caption's `localId` is optional.
 
+A caption holds no picture of a file, so a `type=file`, `attachment:` or local
+image in one is read as its alt text, with a warning, and is not embedded. A
+link on the image or around it is kept, and shows its address where there is no
+alt text.
+
 ### `mediaInline`
 
 Inline media uses the `:media-inline` directive, with `type`, `id`,
