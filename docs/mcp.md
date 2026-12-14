@@ -332,7 +332,7 @@ Every tool is in at least one toolset.
 | `jira-worklogs`           | 5     | Work logged on issues                                                                                                  |
 | `jira-watchers`           | 6     | Issue watchers and votes                                                                                               |
 | `jira-projects`           | 25    | Projects, roles, schemes, workflows, screens, issue types, statuses, fields, priorities and resolutions                |
-| `jira-admin`              | 46    | Creating, updating, deleting and restoring projects; versions and components; writing workflows; screens and screen schemes|
+| `jira-admin`              | 46    | Project create, update, delete and restore; versions and components; writing workflows, screens and screen schemes     |
 | `jira-filters`            | 10    | Saved filters and their sharing                                                                                        |
 | `jira-dashboards`         | 3     | Dashboards and their gadgets                                                                                           |
 | `jira-bulk`               | 10    | Create, move, transition, edit, watch and delete many issues at once                                                   |
