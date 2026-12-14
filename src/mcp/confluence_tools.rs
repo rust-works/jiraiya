@@ -1609,6 +1609,10 @@ pub struct ConfluenceCompareSectionParams {
 struct DownloadSummary {
     output_dir: String,
     page_count: usize,
+    /// How many of `pages` `resume` skipped; only for a `resume`. Ahead of
+    /// `pages`, so that the response size cap leaves it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skipped_by_resume: Option<usize>,
     pages: Vec<DownloadSummaryEntry>,
     /// What became of the old files of pages put in another directory.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1620,6 +1624,9 @@ struct DownloadSummaryEntry {
     id: String,
     title: String,
     path: String,
+    /// `resume` found the page's files and did not read it again.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    skipped_by_resume: bool,
 }
 
 /// A children-tree entry returned by `confluence_children`.
@@ -1847,11 +1854,16 @@ fn serialize_search_results(
 }
 
 /// Build the download summary from the pages `run_download` reports.
-fn build_download_summary(output_dir: &std::path::Path, downloaded: Downloaded) -> Result<String> {
+fn build_download_summary(
+    output_dir: &std::path::Path,
+    downloaded: Downloaded,
+    resume: bool,
+) -> Result<String> {
     let pages: Vec<DownloadSummaryEntry> = downloaded
         .pages
         .into_iter()
         .map(|(id, entry)| DownloadSummaryEntry {
+            skipped_by_resume: downloaded.resumed.contains(&id),
             id,
             title: entry.title,
             path: entry.path,
@@ -1861,6 +1873,7 @@ fn build_download_summary(output_dir: &std::path::Path, downloaded: Downloaded) 
     let summary = DownloadSummary {
         output_dir: output_dir.to_string_lossy().to_string(),
         page_count: pages.len(),
+        skipped_by_resume: resume.then_some(downloaded.resumed.len()),
         pages,
         old_copies: downloaded.old_copies,
     };
@@ -4717,8 +4730,10 @@ impl JiraiyaServer {
                        binaries into an `attachments/` subdirectory beside its content file. \
                        Set `resume: true`, with the `output_dir` of an earlier download, to \
                        skip the pages already there (changes made to them since are not \
-                       fetched) and restore deleted ones; a `manifest.json` that is a symbolic \
-                       link, or is not a regular file, is refused. \
+                       fetched; `skipped_by_resume` counts and marks them) and restore deleted \
+                       ones; a `manifest.json` that holds something else resumes nothing, with a \
+                       warning, and one that is a symbolic link, or is not a regular file, is \
+                       refused. \
                        Pages inside folders are included. Fails if any page could not be \
                        downloaded or any children could not be listed. \
                        Returns a YAML summary of the downloaded pages. To read a single \
@@ -7704,7 +7719,7 @@ async fn run_confluence_download(
             Ok(cancelled) => Cancelled(cancelled.to_string()).into(),
             Err(e) => e,
         })?;
-    build_download_summary(&output_dir, downloaded)
+    build_download_summary(&output_dir, downloaded, download_params.resume)
 }
 
 #[cfg(test)]
@@ -7922,7 +7937,7 @@ mod tests {
     #[test]
     fn build_download_summary_without_pages_is_empty() {
         let tmp = tempfile::tempdir().unwrap();
-        let yaml = build_download_summary(tmp.path(), Downloaded::default()).unwrap();
+        let yaml = build_download_summary(tmp.path(), Downloaded::default(), false).unwrap();
         assert!(yaml.contains("page_count: 0"));
         assert!(!yaml.contains("old_copies"), "{yaml}");
     }
@@ -7953,8 +7968,9 @@ mod tests {
         let downloaded = Downloaded {
             pages,
             old_copies: Vec::new(),
+            resumed: std::collections::BTreeSet::new(),
         };
-        let yaml = build_download_summary(tmp.path(), downloaded).unwrap();
+        let yaml = build_download_summary(tmp.path(), downloaded, false).unwrap();
         assert!(yaml.contains("page_count: 2"), "{yaml}");
         assert!(yaml.contains("Root Page"), "{yaml}");
         assert!(yaml.contains("Child"), "{yaml}");
@@ -13014,19 +13030,88 @@ mod tests {
                     .unwrap()
             }
         };
-        download(false).await;
+        let text = |result: CallToolResult| result.content[0].as_text().unwrap().text.clone();
+        // A download that resumes nothing says nothing of resume.
+        let fresh = text(download(false).await);
+        assert!(!fresh.contains("skipped_by_resume"), "{fresh}");
         let file = tmp.path().join("12345-mock-page/index.md");
         std::fs::write(&file, "kept").unwrap();
 
-        let result = download(true).await;
+        let yaml = text(download(true).await);
 
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "kept");
-        let yaml = result.content[0].as_text().unwrap().text.clone();
         assert!(yaml.contains("page_count: 1"), "{yaml}");
+        assert!(yaml.contains("skipped_by_resume: 1\n"), "{yaml}");
+        assert!(yaml.contains("  skipped_by_resume: true\n"), "{yaml}");
 
         std::fs::remove_file(&file).unwrap();
-        download(true).await;
+        let yaml = text(download(true).await);
         assert!(std::fs::read_to_string(&file).unwrap().contains("Mocked"));
+        assert!(yaml.contains("skipped_by_resume: 0\n"), "{yaml}");
+        assert!(!yaml.contains("skipped_by_resume: true"), "{yaml}");
+    }
+
+    /// The warning of a `manifest.json` that is not a download manifest reaches
+    /// the client, which never sees the server's stderr.
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_download_warns_of_a_manifest_it_cannot_resume_from() {
+        use rmcp::{model::CallToolRequestParams, service::ServiceExt};
+
+        let _lock = env_lock();
+        let srv = wiremock::MockServer::start().await;
+        mock_page(&srv, "12345").await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/wiki/api/v2/pages/12345/direct-children",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": []})),
+            )
+            .mount(&srv)
+            .await;
+        let _env = EnvGuard::set(&srv.uri());
+        let tmp = tempfile::tempdir().unwrap();
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let (mcp, client) = tokio::join!(
+            crate::mcp::JiraiyaServer::new().serve(server_io),
+            ().serve(client_io)
+        );
+        let (mcp, client) = (mcp.unwrap(), client.unwrap());
+
+        for (resume, said) in [
+            (true, "so no page was skipped by resume; it is backed up"),
+            (false, "was not a download manifest; it is backed up"),
+        ] {
+            std::fs::write(tmp.path().join("manifest.json"), "{\"12345\":").unwrap();
+            let result = client
+                .call_tool(
+                    CallToolRequestParams::new("confluence_download").with_arguments(
+                        serde_json::json!({
+                            "id": "12345",
+                            "output_dir": tmp.path().to_string_lossy(),
+                            "resume": resume,
+                        })
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                    ),
+                )
+                .await
+                .unwrap();
+            let blocks: Vec<&str> = result
+                .content
+                .iter()
+                .map(|block| block.as_text().unwrap().text.as_str())
+                .collect();
+            let all = blocks.join("\n");
+            assert!(all.contains("warnings:"), "{all}");
+            assert!(all.contains(said), "{all}");
+            assert_eq!(all.contains("skipped_by_resume: 0"), resume, "{all}");
+        }
+
+        client.cancel().await.unwrap();
+        mcp.cancel().await.unwrap();
     }
 
     #[tokio::test(flavor = "current_thread")]

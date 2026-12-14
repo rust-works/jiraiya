@@ -1236,10 +1236,14 @@ place.
 `confluence_download` with `resume: true` takes up an earlier download, as
 [`--resume`](user-guide.md#bulk-download) does: it skips the pages whose files
 are already in `output_dir`, without fetching the changes made to them since,
-and restores deleted pages and attachments. It needs `output_dir`, and is
-refused without it. With or without `resume`, a `manifest.json` in the output
-directory that is a symbolic link, or is not a regular file, is not read: the
-call fails before anything is requested.
+and restores deleted pages, and, with `include_attachments: true`, deleted
+attachments. It needs `output_dir`, and is refused without it. The result's
+`skipped_by_resume` counts the pages skipped, and each of them in `pages` has
+`skipped_by_resume: true`. A `manifest.json` that holds something else, as a
+damaged one does, resumes nothing: it is backed up under `.backups/`, and a
+[warning](#warnings) says so. With or without `resume`, a `manifest.json` in the
+output directory that is a symbolic link, or is not a regular file, is not read:
+the call fails before anything is requested.
 
 When `confluence_download` writes into a directory that holds an earlier copy of
 a page since renamed or moved, it moves the old files under `.backups/` once the
