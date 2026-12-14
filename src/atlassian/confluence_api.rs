@@ -5118,9 +5118,23 @@ impl ConfluenceApi {
     ) -> Result<(ContentRemoval, Option<ContentParent>)> {
         self.ensure_removal_supported(draft)?;
         let (status, parent) = self.content_state(content_type, id).await?;
-        if self.client.is_confluence_server_dc() && status == "draft" {
-            // [`ContentRemoval::plan`] would point to `--draft`, which is
-            // refused there.
+        let removal = self.plan_content_removal(content_type, id, &status, purge, draft)?;
+        Ok((removal, parent))
+    }
+
+    /// [`ContentRemoval::plan`] for the deployment this client talks to. Every
+    /// plan of a page or blog post that has been read is made here: on Server
+    /// and Data Center, where a draft cannot be discarded, refusing to delete
+    /// one must not point to `--draft`.
+    pub(crate) fn plan_content_removal(
+        &self,
+        content_type: ConfluenceContentType,
+        id: &str,
+        status: &str,
+        purge: bool,
+        draft: bool,
+    ) -> Result<ContentRemoval> {
+        if self.client.is_confluence_server_dc() && status == "draft" && !draft {
             anyhow::bail!(
                 "{} {id} is a draft that has never been published, so it was not deleted: \
                  jiraiya cannot discard a draft on Confluence Server/Data Center, so discard \
@@ -5128,8 +5142,7 @@ impl ConfluenceApi {
                 content_type.capitalized()
             );
         }
-        let removal = ContentRemoval::plan(content_type, id, &status, purge, draft)?;
-        Ok((removal, parent))
+        ContentRemoval::plan(content_type, id, status, purge, draft)
     }
 
     /// Sends the `DELETE` requests of `removal`, planned by
