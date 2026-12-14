@@ -2159,6 +2159,45 @@ mod tests {
         }
     }
 
+    /// An image among other text is embedded as inline media, the uploaded
+    /// local one as well (rust-works/jiraiya#947).
+    #[tokio::test]
+    async fn embed_images_among_text_become_inline_media() {
+        let server = MockServer::start().await;
+        mount_attachments(
+            &server,
+            serde_json::json!([{"id": "100", "filename": "a.png", "mimeType": "image/png",
+                                "size": 1, "content": "https://x/100"}]),
+        )
+        .await;
+        mount_upload_of_x(&server).await;
+        mount_media_redirect(&server, "100", MEDIA_ID).await;
+        mount_media_redirect(&server, "300", MEDIA_ID).await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("x.png"), b"png").unwrap();
+        let client = client(&server);
+
+        let outcome = embed_images(
+            &JiraAttachmentStore::new(&client, "PROJ-1"),
+            "a ![one](attachment:a.png){width=20} b\n\n- ![two](x.png) c\n",
+            with_upload(dir.path(), false),
+        )
+        .await
+        .unwrap();
+
+        let doc = serde_json::to_value(markdown_to_adf(&outcome.markdown).unwrap()).unwrap();
+        assert_eq!(
+            doc["content"][0]["content"][1],
+            serde_json::json!({"type": "mediaInline", "attrs": {
+                "type": "image", "id": MEDIA_ID, "collection": "", "alt": "one", "width": 20
+            }})
+        );
+        assert_eq!(
+            doc["content"][1]["content"][0]["content"][0]["content"][0]["type"], "mediaInline",
+            "{doc}"
+        );
+    }
+
     #[tokio::test]
     async fn embed_images_resolves_a_filename_jfm_writes_with_escapes() {
         let server = MockServer::start().await;

@@ -1,5 +1,6 @@
 //! `mediaSingle` ↔ an image on a line of its own, `![alt](url){…}`, with an
-//! optional `:::caption` under it.
+//! optional `:::caption` under it, and `mediaInline` ↔ `:media-inline`. A file
+//! image among other text is read as a `mediaInline` too ([`InlineImage`]).
 //!
 //! The `{…}` block holds what the image syntax cannot: the attributes of the
 //! `mediaSingle` and of its `media`, and their marks.  An image that carries
@@ -13,11 +14,13 @@ use super::escape::{
 };
 use super::{
     excerpt, find_link_end, fmt_numeric_attr, image_alt_end, link_mark, maybe_push_local_id,
-    parse_image_syntax, parse_numeric_attr, render_caption_content, report_ignored_attrs,
-    try_parse_link, unescape_destination, unless_number, AttrsRead, RenderOptions,
+    parse_image_syntax, parse_numeric_attr, read_image, render_caption_content,
+    report_ignored_attrs, try_parse_link, unescape_destination, unless_number, AttrsRead,
+    RenderOptions,
 };
 use crate::atlassian::adf::{is_editor_attr, AdfMark, AdfNode};
 use crate::atlassian::attrs::{format_kv, format_quoted, parse_attrs, Attrs};
+use crate::atlassian::media_embed::attachment_spec;
 use crate::atlassian::warnings;
 
 /// The key of a link on the `media`.
@@ -188,6 +191,11 @@ impl ImageWarnings {
     }
 }
 
+/// Whether an image with the attributes `attrs` shows a stored file.
+fn is_file_image(attrs: &Attrs) -> bool {
+    attrs.get("type") == Some("file") || attrs.get("id").is_some()
+}
+
 /// Tries to parse a line as a block-level image and return a mediaSingle ADF node.
 /// Used by both block parsing and list item parsing.
 ///
@@ -230,7 +238,7 @@ pub(super) fn parse_media_single_from_line(line: &str) -> Option<(AdfNode, Image
     });
 
     // Confluence file attachment, or an external image.
-    let is_file = attrs.get("type") == Some("file") || attrs.get("id").is_some();
+    let is_file = is_file_image(&attrs);
     let mut media = Map::new();
     let mut single = Map::new();
     if is_file {
@@ -355,6 +363,100 @@ fn media_marks(attrs: &Attrs) -> Vec<AdfMark> {
         }
     }
     marks
+}
+
+// ── An image among other text → mediaInline ─────────────────────────
+
+/// An image among other text that is inline media rather than a link to its
+/// address: a file image, or an `attachment:` one that nothing embedded
+/// (rust-works/jiraiya#947).
+pub(super) struct InlineImage {
+    /// How many bytes of the text the image and its attributes take.
+    pub(super) len: usize,
+    /// The address of an `attachment:` image that nothing embedded.
+    attachment: Option<String>,
+}
+
+impl InlineImage {
+    /// The image that `text` starts with, if it is one of these. It reports
+    /// nothing, so it also answers whether text would read as one.
+    pub(super) fn read(text: &str) -> Option<Self> {
+        let image = read_image(text)?;
+        let (len, attrs) = text[image.len..]
+            .starts_with('{')
+            .then(|| parse_attrs(text, image.len))
+            .flatten()
+            .unwrap_or_else(|| (image.len, Attrs::default()));
+        if is_file_image(&attrs) {
+            return Some(Self {
+                len,
+                attachment: None,
+            });
+        }
+        let url = image.url.trim();
+        attachment_spec(url).is_some().then(|| Self {
+            len,
+            attachment: Some(url.to_string()),
+        })
+    }
+
+    /// The `mediaInline` for the image, `text` being what [`Self::read`] was
+    /// given. Reports what it cannot hold.
+    pub(super) fn into_node(self, text: &str) -> Option<AdfNode> {
+        let written = &text[..self.len];
+        if let Some(url) = self.attachment {
+            // It is kept as media with that address, so that a write refuses
+            // it as it does a block one (see `attachment_refs`).
+            let mut attrs = Map::new();
+            attrs.insert("type".to_string(), json!("external"));
+            attrs.insert("url".to_string(), json!(url));
+            let alt = unescape_directive_text(read_image(written)?.alt);
+            if !alt.is_empty() {
+                attrs.insert("alt".to_string(), json!(alt));
+            }
+            return Some(AdfNode::media_inline(Value::Object(attrs)));
+        }
+
+        // Read as the block image it would be on a line of its own.
+        let (single, warnings) = parse_media_single_from_line(written)?;
+        let named = match single.content.as_ref()?.first()?.attrs.as_ref()?["alt"].as_str() {
+            Some(alt) => format!("The image {:?}", excerpt(alt)),
+            None => "An image with no alt text".to_string(),
+        };
+        let dropped: Vec<&str> = ["layout", "mediaWidth", "widthType", "mode"]
+            .into_iter()
+            .filter(|&key| {
+                let value = warnings.attrs.get(key);
+                value.is_some_and(|value| key != "layout" || value != "center")
+            })
+            .collect();
+        warnings.report();
+        warnings::report(format!(
+            "{named} is not on a line of its own, so it is written as an inline image \
+             (`mediaInline`), which shows among the text; for a block image, put it on a line \
+             of its own"
+        ));
+        if !dropped.is_empty() {
+            warnings::report(format!(
+                "{named} is written inline, where it cannot have these, so they are dropped: \
+                 `{}`",
+                dropped.join("`, `")
+            ));
+        }
+
+        let mut media = single.content?.into_iter().next()?;
+        let mut attrs = media.attrs.take()?;
+        // `image` is the type both products show as a picture in the line.
+        attrs["type"] = json!("image");
+        let mut marks = media.marks.take().unwrap_or_default();
+        // A `mediaLink` is the same link here: there is one node to carry it.
+        if !marks.iter().any(|mark| mark.mark_type == "link") {
+            marks.extend(single.marks.into_iter().flatten());
+        }
+        let mut node = AdfNode::media_inline(attrs);
+        node.marks = (!marks.is_empty()).then_some(marks);
+        Some(node)
+    }
 }
 
 // ── ADF → JFM ───────────────────────────────────────────────────────
@@ -757,5 +859,208 @@ mod tests {
         let mut names = INLINE_ATTRS.to_vec();
         names.push("localId");
         assert_eq!(MEDIA_INLINE_READS.names, names);
+    }
+
+    /// The nodes of every paragraph, heading and task item of `md`.
+    fn inline_nodes(md: &str) -> Vec<AdfNode> {
+        fn walk(node: &AdfNode, out: &mut Vec<AdfNode>) {
+            if matches!(
+                node.node_type.as_str(),
+                "paragraph" | "heading" | "taskItem"
+            ) {
+                out.extend(node.content.iter().flatten().cloned());
+            }
+            for child in node.content.iter().flatten() {
+                walk(child, out);
+            }
+        }
+        let doc = crate::atlassian::convert::markdown_to_adf(md).unwrap();
+        let mut out = Vec::new();
+        for node in &doc.content {
+            walk(node, &mut out);
+        }
+        out
+    }
+
+    fn inline_media(md: &str) -> Vec<AdfNode> {
+        inline_nodes(md)
+            .into_iter()
+            .filter(|node| node.node_type == "mediaInline")
+            .collect()
+    }
+
+    /// A file image that shares its line is inline media wherever it is, not
+    /// `!`, a link with no address and the braces as text
+    /// (rust-works/jiraiya#947).
+    #[test]
+    fn a_file_image_among_text_is_inline_media() {
+        const IMAGE: &str = "![a](){type=file id=abc collection=c}";
+        for md in [
+            "text IMG more",
+            "IMG more",
+            "text IMG",
+            "IMGIMG",
+            "## IMG",
+            "- text IMG",
+            "- IMG text",
+            "1. text IMG",
+            "- [ ] IMG",
+            "> text IMG",
+            ":::panel{type=info}\ntext IMG\n:::",
+            "| IMG |\n| --- |\n| x |",
+            "| h |\n| --- |\n| IMG |",
+            "**bold IMG text**",
+        ] {
+            let md = md.replace("IMG", IMAGE);
+            let (media, warnings) = warnings::collect_sync(|| inline_media(&md));
+            assert_eq!(media.len(), md.matches(IMAGE).count(), "{md}");
+            for node in media {
+                assert_eq!(
+                    node.attrs.unwrap(),
+                    json!({"type": "image", "id": "abc", "collection": "c", "alt": "a"}),
+                    "{md}"
+                );
+                assert_eq!(node.marks, None, "{md}");
+            }
+            assert!(
+                matches!(warnings.as_slice(), [one] if one.starts_with("The image \"a\" is not on a line of its own")),
+                "{md}: {warnings:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_file_image_on_its_own_line_stays_a_block() {
+        for md in [
+            "![a](){type=file id=abc collection=c}",
+            "- ![a](){type=file id=abc collection=c}",
+            "> ![a](){type=file id=abc collection=c}",
+        ] {
+            let (media, warnings) = warnings::collect_sync(|| inline_media(md));
+            assert!(media.is_empty(), "{md}: {media:?}");
+            assert!(warnings.is_empty(), "{md}: {warnings:?}");
+        }
+    }
+
+    #[test]
+    fn inline_media_keeps_its_size_and_marks_and_says_what_it_drops() {
+        let md = "a ![](){id=abc collection=c occurrenceKey=k width=40 height=24 localId=l1 \
+                  layout=wide mediaWidth=50 widthType=pixel mediaLink=https://example.com/m \
+                  annotation-id=n1 border-color=#ff0000} b";
+        let (media, warnings) = warnings::collect_sync(|| inline_media(md));
+        let [node] = media.as_slice() else {
+            panic!("{media:?}");
+        };
+        assert_eq!(
+            node.attrs.as_ref().unwrap(),
+            &json!({"type": "image", "id": "abc", "collection": "c", "occurrenceKey": "k",
+                    "width": 40, "height": 24, "localId": "l1"})
+        );
+        let marks: Vec<&str> = node
+            .marks
+            .iter()
+            .flatten()
+            .map(|mark| mark.mark_type.as_str())
+            .collect();
+        assert_eq!(marks, ["annotation", "border", "link"]);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.starts_with("An image with no alt text")
+                    && w.ends_with("they are dropped: `layout`, `mediaWidth`, `widthType`")),
+            "{warnings:?}"
+        );
+
+        // The layout an image has when none is written is nothing to lose.
+        let (_, warnings) = warnings::collect_sync(|| {
+            inline_media("a ![](){type=file id=abc collection=c layout=center}")
+        });
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+    }
+
+    #[test]
+    fn a_link_or_comment_around_an_inline_image_goes_on_it() {
+        for (md, mark) in [
+            (
+                "see [![a](){type=file id=abc collection=c}](https://example.com)",
+                "link",
+            ),
+            (
+                "see ![a](){type=file id=abc collection=c link=https://example.com}",
+                "link",
+            ),
+            (
+                "see [![a](){type=file id=abc collection=c}]{annotation-id=n1}",
+                "annotation",
+            ),
+            ("see [![a](attachment:a.png)](https://example.com)", "link"),
+        ] {
+            let media = inline_media(md);
+            let [node] = media.as_slice() else {
+                panic!("{md}: {media:?}");
+            };
+            let marks: Vec<&str> = node
+                .marks
+                .iter()
+                .flatten()
+                .map(|m| m.mark_type.as_str())
+                .collect();
+            assert_eq!(marks, [mark], "{md}");
+        }
+    }
+
+    /// One that nothing embedded is refused as a block one is, not sent as a
+    /// link to `attachment:…`.
+    #[test]
+    fn an_attachment_image_among_text_is_refused_if_nothing_embeds_it() {
+        use crate::atlassian::adf_validated::ValidatedAdfDocument;
+        for md in [
+            "see ![a](attachment:a.png){width=20} here",
+            "| ![](Attachment:a.png) |\n| --- |",
+            "# ![a](<attachment:my file.png>)",
+            "see [![a](attachment:a.png)](https://example.com)",
+        ] {
+            let doc = crate::atlassian::convert::markdown_to_adf(md).unwrap();
+            let err = ValidatedAdfDocument::try_new(doc).unwrap_err().to_string();
+            assert!(err.to_lowercase().contains("`attachment:"), "{md}: {err}");
+        }
+    }
+
+    #[test]
+    fn an_image_with_another_address_among_text_is_still_a_link() {
+        for url in ["https://example.com/a.png", "a.png"] {
+            let md = format!("see ![a]({url}) here");
+            assert!(inline_media(&md).is_empty(), "{md}");
+        }
+    }
+
+    /// What was written reads back as `:media-inline`, which writes the same
+    /// document; and text that looks like such an image, such as what earlier
+    /// versions wrote for one, is escaped, so that it reads back unchanged.
+    #[test]
+    fn inline_images_and_text_like_them_round_trip() {
+        use crate::atlassian::convert::{adf_to_markdown, markdown_to_adf};
+        let written = markdown_to_adf(
+            "a ![x](){type=file id=abc collection=c} b\n\n| ![x](){type=file id=abc collection=} |\n| --- |\n",
+        )
+        .unwrap();
+        let read = adf_to_markdown(&written).unwrap();
+        assert!(read.contains(":media-inline[]{type=image id=abc"), "{read}");
+        assert_eq!(markdown_to_adf(&read).unwrap(), written, "{read}");
+
+        for (href, rest) in [("", "{type=file id=abc collection=}"), ("", "{id=abc}")] {
+            let junk = AdfNode::paragraph(vec![
+                AdfNode::text("text !"),
+                AdfNode::text_with_marks("a", vec![AdfMark::link(href)]),
+                AdfNode::text(rest),
+            ]);
+            let doc = crate::atlassian::adf::AdfDocument {
+                content: vec![junk],
+                ..crate::atlassian::adf::AdfDocument::new()
+            };
+            let read = adf_to_markdown(&doc).unwrap();
+            assert!(read.starts_with("text \\!"), "{read}");
+            assert_eq!(markdown_to_adf(&read).unwrap(), doc, "{read}");
+        }
     }
 }

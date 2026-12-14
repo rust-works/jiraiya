@@ -2819,10 +2819,23 @@ fn parse_inline_impl(text: &str, auto_inline_card: bool, depth: usize) -> Vec<Ad
                 }
                 chars.next();
             }
+            // A file image, or an `attachment:` one, among other text.
+            '!' if media::InlineImage::read(&text[i..]).is_some() => {
+                if let Some(image) = media::InlineImage::read(&text[i..]) {
+                    let end = i + image.len;
+                    flush_plain(text, plain_start, i, &mut nodes);
+                    nodes.extend(image.into_node(&text[i..]));
+                    while chars.peek().is_some_and(|&(idx, _)| idx < end) {
+                        chars.next();
+                    }
+                    bounds.mark(i, end);
+                    plain_start = end;
+                }
+            }
             '!' if try_parse_inline_image(text, i).is_some() => {
                 // Images at block level are handled by try_image.  An inline
-                // one degrades to a link, since inline media is complex: the
-                // `!` is dropped, and with no alt text the URL is the text.
+                // one with any other address degrades to a link: the `!` is
+                // dropped, and with no alt text the URL is the text.
                 flush_plain(text, plain_start, i, &mut nodes);
                 chars.next(); // consume the '!'
                 plain_start = i + 1;
@@ -4170,7 +4183,8 @@ fn link_mark(written: &str) -> AdfMark {
 
 /// A link's text with each image in it replaced by what a link can hold of one:
 /// its alt text, or without any, its URL.  A link cannot hold another, so the
-/// image's address is otherwise dropped, with a warning.
+/// image's address is otherwise dropped, with a warning.  An image that is
+/// inline media ([`media::InlineImage`]) stays, as that takes the link.
 fn images_as_link_text(link_text: &str) -> Cow<'_, str> {
     if !link_text.contains("![") {
         return Cow::Borrowed(link_text);
@@ -4192,7 +4206,9 @@ fn images_as_link_text(link_text: &str) -> Cow<'_, str> {
                 }
             }
             '!' => {
-                if let Some((end, alt, written)) = try_parse_inline_image(link_text, i) {
+                let image = try_parse_inline_image(link_text, i)
+                    .filter(|_| media::InlineImage::read(&link_text[i..]).is_none());
+                if let Some((end, alt, written)) = image {
                     out.push_str(&link_text[copied..i]);
                     let url = unescape_destination(split_destination(written).0);
                     if alt.is_empty() {
