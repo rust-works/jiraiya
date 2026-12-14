@@ -24,6 +24,7 @@ mod delimiters;
 mod emphasis;
 mod escape;
 mod extensions;
+mod mark_order;
 mod media;
 
 pub(crate) use media::is_file_image;
@@ -6044,6 +6045,10 @@ const PRESERVING_ROUNDS: usize = 8;
 /// Renders a run of inline nodes, escaped as a whole; `bracketed` is for
 /// content written between brackets.
 ///
+/// Bold, italic and link marks are taken in the order that reads tidiest (see
+/// [`mark_order`]), and as given where delimiters in that order would not read
+/// back, or would take more of [`delimiters::SEPARATOR`].
+///
 /// Where no choice of delimiters and escapes reads back as the marks given,
 /// the text beside the delimiters that would be misread is preserved as
 /// `:adf-unsupported[]`, so that what is written is never read otherwise
@@ -6087,19 +6092,24 @@ fn render_inline_into<'a>(
             preserved: false,
         })
         .collect();
+    if let Some(tidied) = mark_order::tidied(&inlines) {
+        let (written, misread) = write_inlines(&tidied, new_buf, opts);
+        // Where delimiters in that order need the empty span between them, and
+        // more of it than in the order given, that order is the tidier.
+        let spans = |text: &str| text.matches(delimiters::SEPARATOR).count();
+        if misread.is_empty()
+            && (spans(&written) == 0 || {
+                let (given, misread) = write_inlines(&inlines, new_buf, opts);
+                !misread.is_empty() || spans(&written) <= spans(&given)
+            })
+        {
+            return written;
+        }
+    }
     let mut round = 0;
     loop {
-        let mut buf = new_buf();
-        let bracketed = buf.is_bracketed();
-        render_emphasis_level(&inlines, 0, None, &mut buf, opts);
-        let (mut written, misread) = buf.finish();
+        let (written, misread) = write_inlines(&inlines, new_buf, opts);
         if misread.is_empty() {
-            // A `\` that ends a block is text, so a hardBreak there gets a line
-            // after it that holds nothing.  Only a hardBreak ends in a line
-            // break, and content between brackets ends no block.
-            if !bracketed && written.ends_with("\\\n") {
-                written.push_str(delimiters::SEPARATOR);
-            }
             return written;
         }
         round += 1;
@@ -6107,6 +6117,26 @@ fn render_inline_into<'a>(
         // misread, so this ends.
         preserve(&mut inlines, &misread, round >= PRESERVING_ROUNDS);
     }
+}
+
+/// Writes `inlines` as they are into a buffer made by `new_buf`, and gives the
+/// places of the nodes beside any delimiters that would be misread.
+fn write_inlines(
+    inlines: &[Inline],
+    new_buf: fn() -> InlineBuf,
+    opts: &RenderOptions,
+) -> (String, Vec<usize>) {
+    let mut buf = new_buf();
+    let bracketed = buf.is_bracketed();
+    render_emphasis_level(inlines, 0, None, &mut buf, opts);
+    let (mut written, misread) = buf.finish();
+    // A `\` that ends a block is text, so a hardBreak there gets a line after it
+    // that holds nothing.  Only a hardBreak ends in a line break, and content
+    // between brackets ends no block.
+    if !bracketed && written.ends_with("\\\n") {
+        written.push_str(delimiters::SEPARATOR);
+    }
+    (written, misread)
 }
 
 /// Marks as preserved the formatted text at the places in `misread`, or all of
@@ -17591,7 +17621,8 @@ x
 
     #[test]
     fn em_strong_round_trip_em_first() {
-        // Issue #549: [em, strong] mark order must be preserved on round-trip.
+        // Issue #549: neither mark may be lost.  Their order says nothing, and
+        // bold is written first (rust-works/jiraiya#567).
         let adf_json = r#"{"version":1,"type":"doc","content":[{"type":"paragraph","content":[
           {"type":"text","text":"italic and bold","marks":[{"type":"em"},{"type":"strong"}]}
         ]}]}"#;
@@ -17609,8 +17640,8 @@ x
             .collect();
         assert_eq!(
             mark_types,
-            vec!["em", "strong"],
-            "mark order [em, strong] should be preserved, got: {mark_types:?}"
+            vec!["strong", "em"],
+            "bold italic should read back with both marks, got: {mark_types:?}"
         );
     }
 
@@ -17642,8 +17673,9 @@ x
 
     #[test]
     fn round_trip_em_strong_mark_order() {
-        // Issue #549: em + strong in either order must round-trip.
-        assert_mark_order_round_trip(vec![AdfMark::em(), AdfMark::strong()], &["em", "strong"]);
+        // Issue #549: em + strong in either order must round-trip.  Bold is
+        // written first, so that is the order read (rust-works/jiraiya#567).
+        assert_mark_order_round_trip(vec![AdfMark::em(), AdfMark::strong()], &["strong", "em"]);
         assert_mark_order_round_trip(vec![AdfMark::strong(), AdfMark::em()], &["strong", "em"]);
     }
 
@@ -17674,16 +17706,16 @@ x
 
     #[test]
     fn round_trip_strike_strong_em_permutations() {
-        // Each permutation of {strike, strong, em} must round-trip the mark order
-        // exactly, because the Atlassian ADF spec does not define a canonical mark
-        // ordering and we preserve whatever ordering Jira delivered.
+        // Each permutation of {strike, strong, em} must round-trip the mark order,
+        // but for that of strong and em where they are next to each other, which
+        // says nothing: bold is written first (rust-works/jiraiya#567).
         assert_mark_order_round_trip(
             vec![AdfMark::strike(), AdfMark::strong(), AdfMark::em()],
             &["strike", "strong", "em"],
         );
         assert_mark_order_round_trip(
             vec![AdfMark::strike(), AdfMark::em(), AdfMark::strong()],
-            &["strike", "em", "strong"],
+            &["strike", "strong", "em"],
         );
         assert_mark_order_round_trip(
             vec![AdfMark::strong(), AdfMark::strike(), AdfMark::em()],
@@ -17699,7 +17731,7 @@ x
         );
         assert_mark_order_round_trip(
             vec![AdfMark::em(), AdfMark::strong(), AdfMark::strike()],
-            &["em", "strong", "strike"],
+            &["strong", "em", "strike"],
         );
     }
 
@@ -17793,7 +17825,7 @@ x
             .iter()
             .map(|m| m.mark_type.as_str())
             .collect();
-        assert_eq!(mark_types, vec!["em", "strong"]);
+        assert_eq!(mark_types, vec!["strong", "em"]);
     }
 
     #[test]
@@ -17814,7 +17846,7 @@ x
                 AdfMark::strong(),
                 AdfMark::link("https://example.com"),
             ],
-            &["em", "strong", "link"],
+            &["strong", "em", "link"],
         );
         assert_mark_order_round_trip(
             vec![

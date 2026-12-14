@@ -1947,14 +1947,33 @@ JFM departs from CommonMark in these ways:
   marks** above).
 
 ADF to JFM conversion writes bold as `**`, italic as `*` and strikethrough as
-`~~`, and neighbouring text that shares a mark under one pair (`**a *b***`). So
-that what it writes reads back as it was, it also:
+`~~`, and neighbouring text that shares a mark under one pair (`**a *b***`).
+
+The order of a text's `strong`, `em` and `link` marks carries no meaning, and
+Confluence stores them in an order of its own, so the conversion chooses it
+where they are next to each other in the ADF:
+
+- the mark that the most neighbouring text shares goes outermost, so bold `a `
+  then italic and bold `b` is `**a *b***`, and a link inside bold is
+  `**see [docs](url) now**`;
+- otherwise bold goes outside italic, so that bold italic is `***both***`; and
+- otherwise the marks keep their order: `**[a](url)**` and `[**a**](url)` each
+  stay as written.
+
+Reading the JFM back can so give these three marks in another order than the
+ADF had, which a comparison with the stored document ignores. No mark changes
+places with one of any other type. Where the chosen order has no delimiters
+that read back, or needs the empty span described below more often than the
+order the ADF has, the ADF's order is written.
+
+So that what it writes reads back with the same marks, the conversion also:
 
 - escapes a space or punctuation character at the edge of the text
   (`**Note:\ **text`);
 - writes a pair with `_` instead, where a `*` pair would run into the one
-  before it (`**a**__b__`) or would pair wrongly, and one of the two for italic
-  holding only bold (`_**a**_`, or `*__a__*` beside a letter); and
+  before it (`**a**__b__`) or would pair wrongly, and, where the ADF's order is
+  written, one of the two for italic holding only bold (`_**a**_`, or `*__a__*`
+  beside a letter); and
 - where nothing else will do, writes the empty span `[]{underline}`, which adds
   nothing, beside a delimiter. A letter or digit has no escape, so this takes
   an `_` pair that must open or close next to one, as formatting that changes

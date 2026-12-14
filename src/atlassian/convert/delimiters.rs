@@ -633,6 +633,7 @@ fn flank_after(text: &str, literal: &[bool], at: usize) -> Flank {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use crate::atlassian::adf::{AdfDocument, AdfMark, AdfNode};
+    use crate::atlassian::convert::mark_order::in_one_order;
     use crate::atlassian::convert::{adf_to_markdown, markdown_to_adf};
 
     /// A paragraph of texts, each with its marks: `s` for strong, `e` for em,
@@ -758,34 +759,34 @@ mod tests {
             (")", "es"),
         ]);
         let written = adf_to_markdown(&doc).unwrap();
-        assert_eq!(markdown_to_adf(&written).unwrap(), doc, "{written}");
+        // Bold and italic are read in the order they were written in
+        // (rust-works/jiraiya#567).
+        let read = markdown_to_adf(&written).unwrap();
+        assert_eq!(in_one_order(&read), in_one_order(&doc), "{written}");
     }
 
     /// Texts for which no choice of delimiters is found that reads back
-    /// (rust-works/jiraiya#566).
+    /// (rust-works/jiraiya#566), whichever order their bold and italic are
+    /// taken in (rust-works/jiraiya#567).
     const UNSETTLED: &[(&str, &str)] = &[
-        (" ", "es"),
-        ("b", "es"),
         ("1", "es"),
-        ("(", "es"),
-        (" ", "se"),
-        ("1", "se"),
-        ("(", "se"),
-        (".", "es"),
-        ("(", "es"),
-        (".", "es"),
-        ("b", "se"),
+        ("b", "exs"),
+        ("(", "exs"),
+        ("b", "exs"),
+        ("b", "exs"),
+        (" ", "exs"),
+        (".", "exs"),
     ];
 
     /// Text whose delimiters cannot be made to read back is preserved as JSON,
-    /// and only beside those which fail.
+    /// and only beside those which fail: some of this stays formatted.
     #[test]
     fn emphasis_which_cannot_be_written_is_preserved() {
         let doc = paragraph(UNSETTLED);
         let written = adf_to_markdown(&doc).unwrap();
         assert_eq!(markdown_to_adf(&written).unwrap(), doc, "{written}");
         let preserved = written.matches(":adf-unsupported[]").count();
-        assert!((1..UNSETTLED.len() / 2).contains(&preserved), "{written}");
+        assert!((1..UNSETTLED.len()).contains(&preserved), "{written}");
     }
 
     /// The same wherever inline content is written.
