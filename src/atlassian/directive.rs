@@ -103,7 +103,10 @@ pub(crate) fn find_closing_bracket(text: &str) -> Option<usize> {
 }
 
 /// The indexes of the `[` and `]` of `text` which [`find_closing_bracket`]
-/// pairs: those neither escaped nor inside a code span.
+/// pairs when it starts ahead of them: those neither escaped nor inside a code
+/// span.  Each listed `[` is paired as it would be by a scan from it.  One left
+/// out may still be paired by a scan from it, which does not see a backtick
+/// before it.
 pub(crate) fn unescaped_brackets(text: &str) -> Vec<usize> {
     let bytes = text.as_bytes();
     let mut found = Vec::new();

@@ -366,26 +366,38 @@ impl Rendered {
         // Right to left, so that what follows a `[` is final when it is
         // considered, and an escape moves nothing still to be seen.  The `]`
         // not yet matched are kept by their distance from the end, which an
-        // escape before them leaves as it is, so that only a `[` whose own
-        // could make a link or a span is parsed from.
+        // escape before them leaves as it is, so that a `[` whose own `]`
+        // could make no link or span is not parsed from.
+        let mut paired = unescaped_brackets(&self.text).into_iter().rev().peekable();
         let mut closers = Vec::new();
-        for i in unescaped_brackets(&self.text).into_iter().rev() {
-            if self.text.as_bytes()[i] == b']' {
+        for i in (0..self.literal.len()).rev() {
+            let listed = paired.next_if_eq(&i).is_some();
+            let byte = self.text.as_bytes()[i];
+            if listed && byte == b']' {
                 closers.push(self.text.len() - i);
                 continue;
             }
-            let Some(&from_end) = closers.last() else {
+            if byte != b'[' {
                 continue;
-            };
-            let after = self.text.as_bytes().get(self.text.len() - from_end + 1);
-            if self.literal[i]
-                && matches!(after, Some(b'(' | b'{'))
+            }
+            // A `[` left out of the list is after a backtick which opens a
+            // code span for a scan from the start, but may not for one from
+            // the `[`, as when it is in a link's destination.  Nothing is
+            // known of its `]`, so it is parsed from whatever follows.
+            let could_open = !listed
+                || closers.last().is_some_and(|&from_end| {
+                    let after = self.text.as_bytes().get(self.text.len() - from_end + 1);
+                    matches!(after, Some(b'(' | b'{'))
+                });
+            if could_open
+                && self.literal[i]
+                && !is_escaped(&self.text, i)
                 && opens_link_or_span(&self.text, i)
             {
                 // It is no bracket once escaped, and leaves the `]` to an
                 // earlier one.
                 self.escape_at(i);
-            } else {
+            } else if listed {
                 closers.pop();
             }
         }
@@ -798,17 +810,21 @@ mod tests {
             [("[x](a", ""), ("(", "s"), ("b)", "")],
         ];
         for content in contents {
-            assert_reads_back_in_each_block(content);
+            assert_reads_back_in_each_block(&inline_of(content));
         }
     }
 
-    /// Asserts that `content` reads back wherever inline content is written.
-    fn assert_reads_back_in_each_block(content: &[(&str, &str)]) {
-        let inline = paragraph(content).content[0].content.clone().unwrap();
-        let paragraph = || AdfNode::paragraph(inline.clone());
+    /// The inline nodes of [`paragraph`].
+    fn inline_of(content: &[(&str, &str)]) -> Vec<AdfNode> {
+        paragraph(content).content[0].content.clone().unwrap()
+    }
+
+    /// Asserts that `inline` reads back wherever inline content is written.
+    fn assert_reads_back_in_each_block(inline: &[AdfNode]) {
+        let paragraph = || AdfNode::paragraph(inline.to_vec());
         for block in [
             paragraph(),
-            AdfNode::heading(2, inline.clone()),
+            AdfNode::heading(2, inline.to_vec()),
             AdfNode::bullet_list(vec![AdfNode::list_item(vec![paragraph()])]),
             AdfNode::table(vec![AdfNode::table_row(vec![AdfNode::table_header(vec![
                 paragraph(),
@@ -820,6 +836,38 @@ mod tests {
             let read =
                 markdown_to_adf(&written).unwrap_or_else(|error| panic!("{error}: {written}"));
             assert_eq!(in_one_order(&read), in_one_order(&doc), "{written}");
+        }
+    }
+
+    /// A backtick written as it is inside syntax pairs with a later one for a
+    /// scan from the start of the text, but not for one from a `[` after it,
+    /// which is how the reader takes it: the brackets between are still judged.
+    #[test]
+    fn a_backtick_inside_syntax_hides_no_bracket() {
+        let link = serde_json::json!(
+            {"type": "text", "text": "link", "marks": [
+                {"type": "link", "attrs": {"href": "https://e.com/`"}}]});
+        let leads = [
+            link,
+            serde_json::json!({"type": "mention", "attrs": {"id": "`", "text": "@a"}}),
+            serde_json::json!(
+                {"type": "status", "attrs": {"text": "s", "color": "neutral", "style": "`"}}),
+            serde_json::json!({"type": "inlineCard", "attrs": {"url": "https://e.com/`"}}),
+            serde_json::json!({"type": "emoji", "attrs": {"shortName": ":a:", "id": "`"}}),
+            serde_json::json!({"type": "unknownInline", "attrs": {"x": "`"}}),
+        ];
+        let code = AdfNode::text_with_marks("c", vec![AdfMark::code()]);
+        for lead in leads {
+            for bracketed in [
+                [(" [x", ""), ("]", "es"), ("](v) ", "")],
+                [(" [x", ""), ("]", "s"), (" y]{underline} ", "")],
+            ] {
+                let mut inline: Vec<AdfNode> = vec![AdfNode::text("a")];
+                inline.push(serde_json::from_value(lead.clone()).unwrap());
+                inline.extend(inline_of(&bracketed));
+                inline.push(code.clone());
+                assert_reads_back_in_each_block(&inline);
+            }
         }
     }
 
@@ -839,9 +887,11 @@ mod tests {
             &[("see :date[2026-02-30] then", "s")],
             &[(":date[", ""), ("x", "s"), ("]", "")],
             &[("a :date", ""), ("docs", "l"), (" b", "")],
+            &[(":date[[x", ""), ("]", "es"), ("](u)", "")],
+            &[(":date[[x", ""), ("]", "es"), ("](u) y]", "")],
         ];
         for content in contents {
-            assert_reads_back_in_each_block(content);
+            assert_reads_back_in_each_block(&inline_of(content));
         }
     }
 
@@ -856,8 +906,8 @@ mod tests {
             ":::layout",
             ":::table",
         ] {
-            assert_reads_back_in_each_block(&[(text, "")]);
-            assert_reads_back_in_each_block(&[(text, "s")]);
+            assert_reads_back_in_each_block(&inline_of(&[(text, "")]));
+            assert_reads_back_in_each_block(&inline_of(&[(text, "s")]));
         }
     }
 
