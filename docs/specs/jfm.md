@@ -3454,13 +3454,15 @@ is sent as
   is that file, so `shot#2.png` is the file `shot#2.png`. Otherwise the parts of
   the target before each `?` and `#` are read the same way, the longest first,
   and the first that names such a file is used, so `shot#2.png?v=2` is also
-  `shot#2.png`. When none names a file, the error is about the shortest part
-  with an image extension (`gone.png?v=2` reports that `gone.png` does not
-  exist), or about the whole path when no part has one. Only a `?` or `#`
-  written as itself counts: `%3F` and `%23` are characters of a name. A target
-  that starts with `#`, such as `#top`, is an anchor and is not uploaded unless
-  it has an image extension (`#1.png`); `confluence push` refuses an anchor used
-  as an image. The rules above apply to whichever path is used.
+  `shot#2.png`. A path with a `..` after its first `?` or `#` is not picked over
+  a shorter one, so `shot.png#/../other.png` is `shot.png`. When none names a
+  file, the error is about the shortest part with an image extension
+  (`gone.png?v=2` reports that `gone.png` does not exist), or about the whole
+  path when no part has one. Only a `?` or `#` written as itself counts: `%3F`
+  and `%23` are characters of a name. A target that starts with `#`, such as
+  `#top`, is an anchor and is not uploaded unless it, or a part of it before a
+  later `?` or `#`, has an image extension (`#1.png`); `confluence push` refuses
+  an anchor used as an image. The rules above apply to whichever path is used.
 
   A file of the same name and size as an attachment already there reuses it,
   and a file named twice is uploaded once.
