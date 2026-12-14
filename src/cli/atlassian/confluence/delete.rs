@@ -103,20 +103,20 @@ impl DeleteCommand {
                 )
                 .await?;
             let status = &subject.status;
-            let removal =
-                ContentRemoval::plan(content_type, &self.id, status, self.purge, self.draft)
-                    .map_err(|e| {
-                        if self.dry_run {
-                            let verb = if self.draft { "Discarding" } else { "Deleting" };
-                            e.context(format!(
-                                "{verb} {content_type} {} ({}) would be refused",
-                                self.id,
-                                terminal::line(&subject.title)
-                            ))
-                        } else {
-                            e
-                        }
-                    })?;
+            let removal = api
+                .plan_content_removal(content_type, &self.id, status, self.purge, self.draft)
+                .map_err(|e| {
+                    if self.dry_run {
+                        let verb = if self.draft { "Discarding" } else { "Deleting" };
+                        e.context(format!(
+                            "{verb} {content_type} {} ({}) would be refused",
+                            self.id,
+                            terminal::line(&subject.title)
+                        ))
+                    } else {
+                        e
+                    }
+                })?;
             // A dry run asks nothing, so nothing is read for it to be held to.
             let about = if self.dry_run {
                 None
@@ -418,6 +418,46 @@ mod tests {
         let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
         let api = ConfluenceApi::new(client);
         (server, api)
+    }
+
+    /// A draft cannot be discarded on Server and Data Center, so no refusal to
+    /// delete one points to `--draft`: in a dry run, before the question, or
+    /// when the content is read again after it.
+    #[tokio::test]
+    async fn a_refused_draft_under_a_pat_is_not_sent_to_the_draft_flag() {
+        for (dry_run, published_reads) in [(true, 0), (false, 0), (false, 1)] {
+            let server = MockServer::start().await;
+            for (status, times) in [("current", published_reads), ("draft", u64::MAX)] {
+                if times == 0 {
+                    continue;
+                }
+                Mock::given(method("GET"))
+                    .and(path("/rest/api/content/12345"))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "id": "12345", "type": "page", "status": status, "title": "D"
+                    })))
+                    .up_to_n_times(times)
+                    .mount(&server)
+                    .await;
+            }
+            let api = ConfluenceApi::new(crate::test_support::pat_client(&server.uri()));
+            let cmd = DeleteCommand {
+                id: "12345".to_string(),
+                force: false,
+                dry_run,
+                purge: false,
+                draft: false,
+                recursive: false,
+                expect_count: None,
+            };
+
+            let (result, _) = run_as(ConfluenceContentType::Page, &api, cmd, b"y\n").await;
+
+            let err = format!("{:#}", result.unwrap_err());
+            assert!(err.contains("discard it in Confluence itself"), "{err}");
+            assert!(!err.contains("--draft"), "{err}");
+            assert!(deletes(&server).await.is_empty());
+        }
     }
 
     #[tokio::test]

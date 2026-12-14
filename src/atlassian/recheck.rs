@@ -478,7 +478,7 @@ pub async fn recheck_removal(
     let discard = asked.removal == ContentRemoval::Discard;
     let purge = purges(asked.removal);
     let now = api.removal_subject(content_type, id).await?;
-    let removal = ContentRemoval::plan(content_type, id, &now.status, purge, discard)?;
+    let removal = api.plan_content_removal(content_type, id, &now.status, purge, discard)?;
     if removal != asked.removal {
         anyhow::bail!(
             "{} {id} changed while you were asked, so nothing was deleted: it would now be {}, \

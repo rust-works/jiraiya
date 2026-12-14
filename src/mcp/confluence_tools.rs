@@ -7430,7 +7430,8 @@ async fn delete_or_discard_with(
                 DELETE_MCP,
             )
             .await?;
-        let removal = ContentRemoval::plan(content_type, id, &subject.status, purge, draft)
+        let removal = api
+            .plan_content_removal(content_type, id, &subject.status, purge, draft)
             .with_context(|| {
                 let verb = if draft { "Discarding" } else { "Deleting" };
                 format!("{verb} {content_type} {id} would be refused")
@@ -10896,6 +10897,30 @@ mod tests {
         assert!(yaml.contains("Home"), "{yaml}");
         assert!(yaml.contains("authorId: alice"), "{yaml}");
         assert!(yaml.contains("next_cursor: \"6\""), "{yaml}");
+    }
+
+    /// The delete dry run under a PAT does not send a draft to `draft: true`,
+    /// which is refused there.
+    #[tokio::test]
+    async fn a_server_dc_delete_dry_run_of_a_draft_does_not_name_the_draft_flag() {
+        let srv = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/content/1"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "1", "type": "page", "status": "draft", "title": "D"
+                })),
+            )
+            .mount(&srv)
+            .await;
+        let api = ConfluenceApi::new(crate::test_support::pat_client(&srv.uri()));
+        let err =
+            delete_or_discard_with(&api, ConfluenceContentType::Page, "1", false, false, true)
+                .await
+                .unwrap_err();
+        let err = format!("{err:#}");
+        assert!(err.contains("discard it in Confluence itself"), "{err}");
+        assert!(!err.contains("--draft"), "{err}");
     }
 
     /// The user lookup and the watcher dry run under a PAT name users by user
