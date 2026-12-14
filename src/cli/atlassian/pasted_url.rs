@@ -620,11 +620,13 @@ mod tests {
     /// Arguments with a name in [`NAMES`] that hold no issue, page, blog
     /// post, space, board, sprint, filter or project: command path and
     /// argument.
-    const NOT_URL: [(&str, &str); 14] = [
+    const NOT_URL: [(&str, &str); 15] = [
         // A new project's key.
         ("jiraiya jira project create", "key"),
         // A workflow scheme ID.
         ("jiraiya jira workflow-scheme show", "id"),
+        // A field ID.
+        ("jiraiya jira screen field move", "after"),
         // A filename filter.
         ("jiraiya jira attachment download", "filter"),
         // A comment ID.

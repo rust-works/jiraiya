@@ -380,14 +380,20 @@ default set includes these:
   (`jira workflow list`, `show`, `export` and `capabilities`), and the
   workflow, issue type, issue type screen and field scheme reads (`jira project
   schemes`, `jira project create --shared-with` and `jira workflow-scheme
-  list|show`); and the workflow writes (`jira workflow copy`, `create`,
-  `update`, `validate` and `delete`, with `GET /rest/api/3/statuses` and the
-  workflow usage reads);
+  list|show`); the workflow writes (`jira workflow copy`, `create`, `update`,
+  `validate` and `delete`, with `GET /rest/api/3/statuses` and the workflow
+  usage reads); creating and changing screen schemes (`jira screen-scheme
+  create|update`), reading, changing and assigning issue type screen schemes
+  (`jira issue-type-screen-scheme`), and finding what a screen or screen scheme
+  change reaches;
 - `manage:jira-project`: `GET /rest/api/3/screens`,
   `GET /rest/api/3/screens/{screenId}/tabs` and
   `GET /rest/api/3/screens/{screenId}/tabs/{tabId}/fields` (`jira screen list`
-  and `jira screen show`, read-only), `GET /rest/api/3/screenscheme` (`jira
-  project schemes`), plus creating, changing, merging and
+  and `jira screen show`), `GET /rest/api/3/screenscheme` (`jira project
+  schemes` and `jira screen-scheme list`), creating, changing and deleting
+  screens, their tabs and fields (`jira screen
+  create|update|delete|tab|field`), deleting screen schemes (`jira
+  screen-scheme delete`), plus creating, changing, merging and
   deleting project components and versions, and setting or deleting project
   entity properties (`jira property set|delete --project`) and updating a
   project (`jira project update`). A token with it

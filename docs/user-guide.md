@@ -2377,6 +2377,70 @@ refuses a workflow that a project or workflow scheme uses, and names them; a
 deleted workflow cannot be restored, so export it first. Statuses that a create
 or update made stay on the site.
 
+### Changing screens and screen schemes
+
+On a company-managed Jira Cloud project, a screen holds fields on tabs, a screen
+scheme says which screen is shown to create, edit and view an issue, and an
+issue type screen scheme says which screen scheme each issue type uses. All
+three can be shared, so one change can show in many projects.
+
+```bash
+jiraiya jira screen create --name "PROJ bug screen"          # with one empty tab
+jiraiya jira screen update 10001 --description "Bugs"
+jiraiya jira screen delete 10001                             # only while unused
+jiraiya jira screen tab add 10001 --name Details
+jiraiya jira screen tab rename 10001 Details --name More     # a tab by name or ID
+jiraiya jira screen tab move 10001 More --position 0
+jiraiya jira screen tab delete 10001 More
+jiraiya jira screen field available 10001                    # fields that can be added
+jiraiya jira screen field add 10001 duedate --tab Details    # --tab: needed with several tabs
+jiraiya jira screen field move 10001 duedate --after summary # or --first|--last|--earlier|--later
+jiraiya jira screen field remove 10001 duedate
+
+jiraiya jira screen-scheme list
+jiraiya jira screen-scheme create --name "PROJ bugs" --default 10001 --create 10002
+jiraiya jira screen-scheme update 10001 --edit 10003 --create none   # none: use the default screen
+jiraiya jira screen-scheme delete 10001                      # only while unmapped
+
+jiraiya jira issue-type-screen-scheme list
+jiraiya jira issue-type-screen-scheme show 10001             # mappings and projects
+jiraiya jira issue-type-screen-scheme create --name PROJ --default 10001 --map 10004=10002
+jiraiya jira issue-type-screen-scheme update 10001 --name "PROJ screens"
+jiraiya jira issue-type-screen-scheme set-default 10001 10002
+jiraiya jira issue-type-screen-scheme map 10001 10004=10002  # ISSUE_TYPE_ID=SCREEN_SCHEME_ID
+jiraiya jira issue-type-screen-scheme unmap 10001 10004
+jiraiya jira issue-type-screen-scheme assign 10001 PROJ
+jiraiya jira issue-type-screen-scheme delete 10001           # only while no project uses it
+```
+
+Every command that writes takes `--dry-run`, which prints what the change does,
+what it reaches and the request, and sends nothing. Before writing, jiraiya
+follows the screen or scheme to the screen schemes, issue type screen schemes,
+workflows and projects that use it, and names them. Where a lookup fails or
+Jira answers it only in part, the reach is reported as unknown, never as none.
+
+It asks before a change that replaces or removes configuration, and before any
+change that reaches more than one project, reaches one through a default scheme,
+is to the Default Screen, or whose reach is not known. So adding a field or a tab
+to a screen of one project goes ahead without a question, and creating something
+never asks. `--force` skips the question; what the change reaches is still
+printed.
+
+- Team-managed projects keep their screens in the project, not in schemes: their
+  screens are refused, and so is assigning a scheme to them.
+- A screen that a screen scheme or a workflow transition uses, a screen scheme
+  that an issue type screen scheme maps, and an issue type screen scheme that a
+  project uses are not deleted. A project in the trash still counts, so its
+  schemes can be deleted only once it is gone for good.
+- Workflow drafts are not read, so a screen that only a draft shows is named as
+  unused; Jira then refuses to delete it.
+- `map` adds mappings only. An issue type already mapped is unmapped first.
+- Adding a custom field to a screen does not add it to a project's field
+  schemes; a field hidden there is not shown.
+- Atlassian marks creating, updating and deleting screens experimental.
+
+All of these need the *Administer Jira* global permission.
+
 ### Boards and sprints
 
 ```bash
@@ -3272,7 +3336,8 @@ These are refused until each gets its Server/Data Center form:
   `filter list --mine` (Server and Data Center list only favourite filters:
   use `--favourite`), `dashboard` (`list`, `show` and `gadgets`), `group`
   (`search` and `members`), `project roles` and `project role`, `workflow`
-  (`list` and `show`), `screen` (`list` and `show`), `version related-work`,
+  (`list` and `show`), `screen`, `screen-scheme`,
+  `issue-type-screen-scheme`, `version related-work`,
   `version release-notes`, `form` (Jira Forms), `move` and every
   `bulk` command (the bulk endpoints are
   Cloud-only, even when the issues are picked with `--jql`).

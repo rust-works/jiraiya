@@ -41,7 +41,7 @@ const PAGE_SIZE: u64 = 100;
 const IDS_PER_REQUEST: usize = 50;
 
 /// The `style` Jira gives a team-managed project.
-const TEAM_MANAGED: &str = "next-gen";
+pub(crate) const TEAM_MANAGED: &str = "next-gen";
 
 /// What a note says where a site has no field schemes to read.
 pub(crate) const FIELD_SCHEMES_UNSERVED: &str =
@@ -225,18 +225,18 @@ pub struct JiraWorkflowScheme {
 
 /// One page of a `startAt` listing.
 #[derive(Deserialize)]
-struct PageWire<T> {
+pub(crate) struct PageWire<T> {
     #[serde(default = "Vec::new")]
-    values: Vec<T>,
+    pub(crate) values: Vec<T>,
     #[serde(rename = "isLast", default)]
     is_last: Option<bool>,
     #[serde(default)]
-    total: Option<u64>,
+    pub(crate) total: Option<u64>,
 }
 
 impl<T> PageWire<T> {
     /// Whether Jira has nothing after this page, `seen` items into the listing.
-    fn is_final(&self, seen: u64) -> bool {
+    pub(crate) fn is_final(&self, seen: u64) -> bool {
         self.values.is_empty()
             || match (self.is_last, self.total) {
                 (Some(last), _) => last,
@@ -249,15 +249,15 @@ impl<T> PageWire<T> {
 /// A scheme as most of these endpoints give one: the ID is a number from some
 /// and a string from others.
 #[derive(Debug, Clone, Deserialize)]
-struct SchemeWire {
+pub(crate) struct SchemeWire {
     #[serde(default, deserialize_with = "string_or_number")]
-    id: Option<String>,
+    pub(crate) id: Option<String>,
     #[serde(default)]
-    name: Option<String>,
+    pub(crate) name: Option<String>,
 }
 
 impl SchemeWire {
-    fn into_ref(self, what: &str) -> Result<JiraSchemeRef> {
+    pub(crate) fn into_ref(self, what: &str) -> Result<JiraSchemeRef> {
         Ok(JiraSchemeRef {
             id: numeric_id(what, self.id.as_deref())?,
             name: self.name.filter(|n| !n.is_empty()),
@@ -306,38 +306,46 @@ struct IssueTypeScreenSchemeProjectsWire {
 }
 
 #[derive(Deserialize)]
-struct ScreenSchemeItemWire {
+pub(crate) struct ScreenSchemeItemWire {
+    #[serde(
+        rename = "issueTypeScreenSchemeId",
+        default,
+        deserialize_with = "string_or_number"
+    )]
+    pub(crate) issue_type_screen_scheme_id: Option<String>,
     #[serde(rename = "issueTypeId")]
-    issue_type_id: String,
+    pub(crate) issue_type_id: String,
     #[serde(
         rename = "screenSchemeId",
         default,
         deserialize_with = "string_or_number"
     )]
-    screen_scheme_id: Option<String>,
+    pub(crate) screen_scheme_id: Option<String>,
 }
 
-#[derive(Deserialize)]
-struct ScreenSchemeWire {
-    id: u64,
+#[derive(Clone, Deserialize)]
+pub(crate) struct ScreenSchemeWire {
+    pub(crate) id: u64,
     #[serde(default)]
-    name: Option<String>,
+    pub(crate) name: Option<String>,
     #[serde(default)]
-    screens: ScreenTypesWire,
+    pub(crate) description: Option<String>,
+    #[serde(default)]
+    pub(crate) screens: ScreenTypesWire,
 }
 
 /// The screens of a screen scheme. An operation with none of its own uses the
 /// default.
 #[derive(Default, Clone, Copy, Deserialize)]
-struct ScreenTypesWire {
+pub(crate) struct ScreenTypesWire {
     #[serde(default)]
-    default: Option<u64>,
+    pub(crate) default: Option<u64>,
     #[serde(default)]
-    create: Option<u64>,
+    pub(crate) create: Option<u64>,
     #[serde(default)]
-    edit: Option<u64>,
+    pub(crate) edit: Option<u64>,
     #[serde(default)]
-    view: Option<u64>,
+    pub(crate) view: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -434,7 +442,7 @@ struct ProjectLookup {
 }
 
 /// Jira's numeric ID of `what`, which it sends as a number or as a string.
-fn numeric_id(what: &str, id: Option<&str>) -> Result<u64> {
+pub(crate) fn numeric_id(what: &str, id: Option<&str>) -> Result<u64> {
     let id = id.ok_or_else(|| anyhow!("Jira returned a {what} without an ID"))?;
     id.parse().with_context(|| {
         format!("Jira returned a {what} with the ID {id:?}, which is not a number")
@@ -450,7 +458,7 @@ fn answered(error: &anyhow::Error, wanted: u16) -> bool {
 }
 
 /// Names the permission a refusal is for.
-fn needs_administer_jira(error: anyhow::Error) -> anyhow::Error {
+pub(crate) fn needs_administer_jira(error: anyhow::Error) -> anyhow::Error {
     if answered(&error, 403) {
         error.context("Reading Jira's schemes takes the Administer Jira global permission")
     } else {
@@ -459,7 +467,7 @@ fn needs_administer_jira(error: anyhow::Error) -> anyhow::Error {
 }
 
 /// Query pairs that repeat `name` for each of `ids`, a chunk at a time.
-fn id_queries(name: &str, ids: &BTreeSet<u64>) -> Vec<String> {
+pub(crate) fn id_queries(name: &str, ids: &BTreeSet<u64>) -> Vec<String> {
     let ids: Vec<String> = ids.iter().map(|id| format!("{name}={id}")).collect();
     ids.chunks(IDS_PER_REQUEST).map(|c| c.join("&")).collect()
 }
@@ -488,7 +496,10 @@ fn workflow_by_name(scheme: &WorkflowSchemeWire, issue_type: &str) -> Option<Jir
 }
 
 impl AtlassianClient {
-    async fn get_scheme_json<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
+    pub(crate) async fn get_scheme_json<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+    ) -> Result<T> {
         let url = format!("{}{path}", self.instance_url());
         let response = self.get_json(&url).await?;
         Self::parse_json(
@@ -500,7 +511,7 @@ impl AtlassianClient {
 
     /// Every item of the listing at `path`, whose query may already hold
     /// filters.
-    async fn get_all_scheme_pages<T: serde::de::DeserializeOwned>(
+    pub(crate) async fn get_all_scheme_pages<T: serde::de::DeserializeOwned>(
         &self,
         path: &str,
     ) -> Result<Vec<T>> {

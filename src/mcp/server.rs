@@ -67,6 +67,7 @@ impl JiraiyaServer {
             + Self::jira_project_tool_router()
             + Self::jira_property_tool_router()
             + Self::jira_scheme_tool_router()
+            + Self::jira_screen_tool_router()
             + Self::jira_form_tool_router()
             + Self::jira_sprint_report_tool_router()
             + Self::jira_time_in_status_tool_router()

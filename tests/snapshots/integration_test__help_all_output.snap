@@ -2821,55 +2821,57 @@ JIRA issue management, search, agile boards, and more
 Usage: jira [OPTIONS] <COMMAND>
 
 Commands:
-  read             Fetches JIRA issues and outputs them as JFM markdown or ADF JSON (mirrors the `jira_read` and `jira_read_many` MCP tools)
-  open             Opens a JIRA issue in the web browser, or prints its URL
-  write            Pushes content to a JIRA issue (mirrors the `jira_write` MCP tool)
-  patch            Edits one section of a JIRA issue's description or rich-text field in place (mirrors the `jira_patch` MCP tool)
-  edit             Interactive fetch-edit-push cycle for a JIRA issue
-  edit-meta        Shows the edit-screen fields and allowed values for a JIRA issue (mirrors the `jira_edit_meta` MCP tool)
-  search           Searches JIRA issues using JQL (mirrors the `jira_search` MCP tool)
-  pick             Suggests JIRA Cloud issues from partial text or a key (mirrors the `jira_pick` MCP tool)
-  jql              Checks JQL queries and looks up their fields, functions and values
-  create           Creates a new JIRA issue (mirrors the `jira_create` MCP tool)
-  clone            Clones a JIRA issue, optionally with its sub-tasks, links and attachments (mirrors the `jira_clone` MCP tool)
-  transition       Lists or executes workflow transitions on a JIRA issue
-  assign           Assigns a JIRA issue, unassigns it, or gives it the project's default assignee (mirrors the `jira_assign` MCP tool)
-  comment          Manages comments on a JIRA issue
-  notify           Emails people about a JIRA issue without adding a comment (mirrors the `jira_notify` MCP tool)
-  delete           Deletes a JIRA issue (mirrors the `jira_delete` MCP tool)
-  move             Moves issues to another project, issue type or parent (mirrors the `jira_move` MCP tool)
-  bulk             Applies one transition or field edit to many issues, and creates issues in bulk
-  dev              Shows development status (linked PRs, branches, repositories) for a JIRA issue (mirrors the `jira_dev` MCP tool)
-  project          Lists and manages JIRA projects, and shows one project's details, issue types, statuses, create screen and schemes
-  property         Manages JIRA entity properties on issues, projects, comments and users
-  form             Reads, answers, submits and reopens the forms on a JIRA issue (Jira Forms, formerly ProForma)
-  priority         Lists JIRA issue priorities
-  resolution       Lists JIRA issue resolutions
-  field            Manages JIRA field definitions and options
-  workflow         Lists, inspects, exports and writes JIRA Cloud workflows, and lists the rules they may use
-  workflow-scheme  Lists and shows the workflow schemes of company-managed JIRA Cloud projects
-  screen           Lists, searches and inspects JIRA Cloud screens (tabs and fields)
-  board            Manages JIRA agile boards
-  epic             Shows JIRA Cloud epic progress, hierarchy and cross-project dependencies
-  sprint           Manages JIRA agile sprints
-  backlog          Manages the JIRA Software backlog
-  rank             Ranks issues before or after another issue (mirrors the `jira_issue_rank` MCP tool)
-  link             Manages JIRA issue links
-  label            Lists site labels, and adds or removes labels on a JIRA issue incrementally
-  changelog        Shows change history for JIRA issues (mirrors the `jira_changelog` and `jira_changelog_many` MCP tools)
-  time-in-status   Computes time in status, cycle time and lead time from JIRA issue changelogs (mirrors the `jira_time_in_status` MCP tool)
-  attachment       Lists, uploads, downloads and deletes JIRA issue attachments
-  watcher          Manages watchers on a JIRA issue
-  vote             Reads, adds and withdraws your vote on a JIRA issue
-  worklog          Manages worklogs (time tracking) on JIRA issues and cross-issue timesheets
-  user             JIRA user operations (search by name or email)
-  group            Lists and searches JIRA Cloud groups and their members
-  version          Manages JIRA project versions (release versions)
-  component        Manages JIRA project components
-  filter           Manages saved JIRA filters
-  dashboard        Lists, searches and inspects JIRA Cloud dashboards and their gadgets
-  permissions      Checks the authenticated user's JIRA permissions globally, on a project, or on an issue (mirrors the `jira_permissions` MCP tool)
-  help             Print this message or the help of the given subcommand(s)
+  read                      Fetches JIRA issues and outputs them as JFM markdown or ADF JSON (mirrors the `jira_read` and `jira_read_many` MCP tools)
+  open                      Opens a JIRA issue in the web browser, or prints its URL
+  write                     Pushes content to a JIRA issue (mirrors the `jira_write` MCP tool)
+  patch                     Edits one section of a JIRA issue's description or rich-text field in place (mirrors the `jira_patch` MCP tool)
+  edit                      Interactive fetch-edit-push cycle for a JIRA issue
+  edit-meta                 Shows the edit-screen fields and allowed values for a JIRA issue (mirrors the `jira_edit_meta` MCP tool)
+  search                    Searches JIRA issues using JQL (mirrors the `jira_search` MCP tool)
+  pick                      Suggests JIRA Cloud issues from partial text or a key (mirrors the `jira_pick` MCP tool)
+  jql                       Checks JQL queries and looks up their fields, functions and values
+  create                    Creates a new JIRA issue (mirrors the `jira_create` MCP tool)
+  clone                     Clones a JIRA issue, optionally with its sub-tasks, links and attachments (mirrors the `jira_clone` MCP tool)
+  transition                Lists or executes workflow transitions on a JIRA issue
+  assign                    Assigns a JIRA issue, unassigns it, or gives it the project's default assignee (mirrors the `jira_assign` MCP tool)
+  comment                   Manages comments on a JIRA issue
+  notify                    Emails people about a JIRA issue without adding a comment (mirrors the `jira_notify` MCP tool)
+  delete                    Deletes a JIRA issue (mirrors the `jira_delete` MCP tool)
+  move                      Moves issues to another project, issue type or parent (mirrors the `jira_move` MCP tool)
+  bulk                      Applies one transition or field edit to many issues, and creates issues in bulk
+  dev                       Shows development status (linked PRs, branches, repositories) for a JIRA issue (mirrors the `jira_dev` MCP tool)
+  project                   Lists and manages JIRA projects, and shows one project's details, issue types, statuses, create screen and schemes
+  property                  Manages JIRA entity properties on issues, projects, comments and users
+  form                      Reads, answers, submits and reopens the forms on a JIRA issue (Jira Forms, formerly ProForma)
+  priority                  Lists JIRA issue priorities
+  resolution                Lists JIRA issue resolutions
+  field                     Manages JIRA field definitions and options
+  workflow                  Lists, inspects, exports and writes JIRA Cloud workflows, and lists the rules they may use
+  workflow-scheme           Lists and shows the workflow schemes of company-managed JIRA Cloud projects
+  screen                    Lists, inspects and changes JIRA Cloud screens (tabs and fields)
+  screen-scheme             Lists and manages the screen schemes of company-managed JIRA Cloud projects
+  issue-type-screen-scheme  Lists, manages and assigns the issue type screen schemes of company-managed JIRA Cloud projects
+  board                     Manages JIRA agile boards
+  epic                      Shows JIRA Cloud epic progress, hierarchy and cross-project dependencies
+  sprint                    Manages JIRA agile sprints
+  backlog                   Manages the JIRA Software backlog
+  rank                      Ranks issues before or after another issue (mirrors the `jira_issue_rank` MCP tool)
+  link                      Manages JIRA issue links
+  label                     Lists site labels, and adds or removes labels on a JIRA issue incrementally
+  changelog                 Shows change history for JIRA issues (mirrors the `jira_changelog` and `jira_changelog_many` MCP tools)
+  time-in-status            Computes time in status, cycle time and lead time from JIRA issue changelogs (mirrors the `jira_time_in_status` MCP tool)
+  attachment                Lists, uploads, downloads and deletes JIRA issue attachments
+  watcher                   Manages watchers on a JIRA issue
+  vote                      Reads, adds and withdraws your vote on a JIRA issue
+  worklog                   Manages worklogs (time tracking) on JIRA issues and cross-issue timesheets
+  user                      JIRA user operations (search by name or email)
+  group                     Lists and searches JIRA Cloud groups and their members
+  version                   Manages JIRA project versions (release versions)
+  component                 Manages JIRA project components
+  filter                    Manages saved JIRA filters
+  dashboard                 Lists, searches and inspects JIRA Cloud dashboards and their gadgets
+  permissions               Checks the authenticated user's JIRA permissions globally, on a project, or on an issue (mirrors the `jira_permissions` MCP tool)
+  help                      Print this message or the help of the given subcommand(s)
 
 Options:
       --instance <URL>  Overrides the Atlassian instance URL (e.g. `https://org.atlassian.net`) for this JIRA/Confluence command
@@ -4455,6 +4457,191 @@ Options:
 
 ================================================================================
 
+jiraiya jira issue-type-screen-scheme - Lists, manages and assigns the issue type screen schemes of company-managed JIRA Cloud projects
+
+Lists, manages and assigns the issue type screen schemes of company-managed JIRA Cloud projects
+
+Usage: issue-type-screen-scheme <COMMAND>
+
+Commands:
+  list         Lists the issue type screen schemes of company-managed projects (mirrors the `jira_issue_type_screen_scheme_list` MCP tool)
+  show         Shows one scheme's screen scheme for each issue type, and its projects (mirrors the `jira_issue_type_screen_scheme_get` MCP tool)
+  create       Creates an issue type screen scheme (mirrors the `jira_issue_type_screen_scheme_create` MCP tool)
+  update       Changes a scheme's name or description (mirrors the `jira_issue_type_screen_scheme_update` MCP tool)
+  set-default  Changes the screen scheme of the issue types not mapped (mirrors the `jira_issue_type_screen_scheme_set_default` MCP tool)
+  map          Gives issue types screen schemes of their own (mirrors the `jira_issue_type_screen_scheme_map` MCP tool)
+  unmap        Returns issue types to the default screen scheme (mirrors the `jira_issue_type_screen_scheme_unmap` MCP tool)
+  delete       Deletes a scheme no project uses (mirrors the `jira_issue_type_screen_scheme_delete` MCP tool)
+  assign       Gives a company-managed project an issue type screen scheme (mirrors the `jira_issue_type_screen_scheme_assign` MCP tool)
+  help         Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+
+
+================================================================================
+
+jiraiya jira issue-type-screen-scheme assign - Gives a company-managed project an issue type screen scheme (mirrors the `jira_issue_type_screen_scheme_assign` MCP tool)
+
+Gives a company-managed project an issue type screen scheme (mirrors the `jira_issue_type_screen_scheme_assign` MCP tool)
+
+Usage: assign [OPTIONS] <SCHEME_ID> <PROJECT>
+
+Arguments:
+  <SCHEME_ID>  Numeric scheme ID
+  <PROJECT>    Project key, numeric ID, or URL
+
+Options:
+      --force    Skips the confirmation prompt. What the change reaches is still printed
+      --dry-run  Reads what the change touches and prints the request without sending it
+  -h, --help     Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira issue-type-screen-scheme create - Creates an issue type screen scheme (mirrors the `jira_issue_type_screen_scheme_create` MCP tool)
+
+Creates an issue type screen scheme (mirrors the `jira_issue_type_screen_scheme_create` MCP tool)
+
+Usage: create [OPTIONS] --name <NAME> --default <SCREEN_SCHEME_ID>
+
+Options:
+      --name <NAME>
+          Name of the new scheme
+      --description <DESCRIPTION>
+          Scheme description
+      --default <SCREEN_SCHEME_ID>
+          Screen scheme ID for the issue types not mapped
+      --map <ISSUE_TYPE_ID=SCREEN_SCHEME_ID>
+          An issue type's own screen scheme; repeat for several
+      --dry-run
+          Reads what the change touches and prints the request without sending it
+  -h, --help
+          Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira issue-type-screen-scheme delete - Deletes a scheme no project uses (mirrors the `jira_issue_type_screen_scheme_delete` MCP tool)
+
+Deletes a scheme no project uses (mirrors the `jira_issue_type_screen_scheme_delete` MCP tool)
+
+Usage: delete [OPTIONS] <SCHEME_ID>
+
+Arguments:
+  <SCHEME_ID>  Numeric scheme ID
+
+Options:
+      --force    Skips the confirmation prompt. What the change reaches is still printed
+      --dry-run  Reads what the change touches and prints the request without sending it
+  -h, --help     Print help
+
+
+================================================================================
+
+jiraiya jira issue-type-screen-scheme list - Lists the issue type screen schemes of company-managed projects (mirrors the `jira_issue_type_screen_scheme_list` MCP tool)
+
+Lists the issue type screen schemes of company-managed projects (mirrors the `jira_issue_type_screen_scheme_list` MCP tool)
+
+Usage: list [OPTIONS]
+
+Options:
+      --query <TEXT>     Substring to match anywhere in a scheme name, ignoring case
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira issue-type-screen-scheme map - Gives issue types screen schemes of their own (mirrors the `jira_issue_type_screen_scheme_map` MCP tool)
+
+Gives issue types screen schemes of their own (mirrors the `jira_issue_type_screen_scheme_map` MCP tool)
+
+Usage: map [OPTIONS] <SCHEME_ID> <ISSUE_TYPE_ID=SCREEN_SCHEME_ID>...
+
+Arguments:
+  <SCHEME_ID>                          Numeric scheme ID
+  <ISSUE_TYPE_ID=SCREEN_SCHEME_ID>...  Each an issue type and its screen scheme
+
+Options:
+      --force    Skips the confirmation prompt. What the change reaches is still printed
+      --dry-run  Reads what the change touches and prints the request without sending it
+  -h, --help     Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira issue-type-screen-scheme set-default - Changes the screen scheme of the issue types not mapped (mirrors the `jira_issue_type_screen_scheme_set_default` MCP tool)
+
+Changes the screen scheme of the issue types not mapped (mirrors the `jira_issue_type_screen_scheme_set_default` MCP tool)
+
+Usage: set-default [OPTIONS] <SCHEME_ID> <SCREEN_SCHEME_ID>
+
+Arguments:
+  <SCHEME_ID>         Numeric scheme ID
+  <SCREEN_SCHEME_ID>  Screen scheme ID
+
+Options:
+      --force    Skips the confirmation prompt. What the change reaches is still printed
+      --dry-run  Reads what the change touches and prints the request without sending it
+  -h, --help     Print help
+
+
+================================================================================
+
+jiraiya jira issue-type-screen-scheme show - Shows one scheme's screen scheme for each issue type, and its projects (mirrors the `jira_issue_type_screen_scheme_get` MCP tool)
+
+Shows one scheme's screen scheme for each issue type, and its projects (mirrors the `jira_issue_type_screen_scheme_get` MCP tool)
+
+Usage: show [OPTIONS] <SCHEME_ID>
+
+Arguments:
+  <SCHEME_ID>  Numeric scheme ID (from `jira issue-type-screen-scheme list`)
+
+Options:
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira issue-type-screen-scheme unmap - Returns issue types to the default screen scheme (mirrors the `jira_issue_type_screen_scheme_unmap` MCP tool)
+
+Returns issue types to the default screen scheme (mirrors the `jira_issue_type_screen_scheme_unmap` MCP tool)
+
+Usage: unmap [OPTIONS] <SCHEME_ID> <ISSUE_TYPE_ID>...
+
+Arguments:
+  <SCHEME_ID>         Numeric scheme ID
+  <ISSUE_TYPE_ID>...  Issue type IDs
+
+Options:
+      --force    Skips the confirmation prompt. What the change reaches is still printed
+      --dry-run  Reads what the change touches and prints the request without sending it
+  -h, --help     Print help
+
+
+================================================================================
+
+jiraiya jira issue-type-screen-scheme update - Changes a scheme's name or description (mirrors the `jira_issue_type_screen_scheme_update` MCP tool)
+
+Changes a scheme's name or description (mirrors the `jira_issue_type_screen_scheme_update` MCP tool)
+
+Usage: update [OPTIONS] <--name <NAME>|--description <DESCRIPTION>> <SCHEME_ID>
+
+Arguments:
+  <SCHEME_ID>  Numeric scheme ID
+
+Options:
+      --name <NAME>                New name
+      --description <DESCRIPTION>  New description; "" clears it
+      --force                      Skips the confirmation prompt. What the change reaches is still printed
+      --dry-run                    Reads what the change touches and prints the request without sending it
+  -h, --help                       Print help
+
+
+================================================================================
+
 jiraiya jira jql - Checks JQL queries and looks up their fields, functions and values
 
 Checks JQL queries and looks up their fields, functions and values
@@ -5382,19 +5569,153 @@ Options:
 
 ================================================================================
 
-jiraiya jira screen - Lists, searches and inspects JIRA Cloud screens (tabs and fields)
+jiraiya jira screen - Lists, inspects and changes JIRA Cloud screens (tabs and fields)
 
-Lists, searches and inspects JIRA Cloud screens (tabs and fields)
+Lists, inspects and changes JIRA Cloud screens (tabs and fields)
 
 Usage: screen <COMMAND>
 
 Commands:
-  list  Lists or searches JIRA Cloud screens (mirrors the `jira_screen_list` MCP tool)
-  show  Shows one JIRA Cloud screen with its tabs and fields (mirrors the `jira_screen_get` MCP tool)
-  help  Print this message or the help of the given subcommand(s)
+  list    Lists or searches JIRA Cloud screens (mirrors the `jira_screen_list` MCP tool)
+  show    Shows one JIRA Cloud screen with its tabs and fields (mirrors the `jira_screen_get` MCP tool)
+  create  Creates a screen, with one empty tab (mirrors the `jira_screen_create` MCP tool)
+  update  Changes a screen's name or description (mirrors the `jira_screen_update` MCP tool)
+  delete  Deletes a screen that no screen scheme or workflow uses (mirrors the `jira_screen_delete` MCP tool)
+  tab     Adds, renames, moves and deletes the tabs of a screen
+  field   Adds, removes and moves the fields on a screen, and lists those that can be added
+  help    Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help  Print help
+
+
+================================================================================
+
+jiraiya jira screen create - Creates a screen, with one empty tab (mirrors the `jira_screen_create` MCP tool)
+
+Creates a screen, with one empty tab (mirrors the `jira_screen_create` MCP tool)
+
+Usage: create [OPTIONS] --name <NAME>
+
+Options:
+      --name <NAME>                Name of the new screen
+      --description <DESCRIPTION>  Screen description
+      --dry-run                    Reads what the change touches and prints the request without sending it
+  -h, --help                       Print help
+
+
+================================================================================
+
+jiraiya jira screen delete - Deletes a screen that no screen scheme or workflow uses (mirrors the `jira_screen_delete` MCP tool)
+
+Deletes a screen that no screen scheme or workflow uses (mirrors the `jira_screen_delete` MCP tool)
+
+Usage: delete [OPTIONS] <SCREEN_ID>
+
+Arguments:
+  <SCREEN_ID>  Numeric screen ID (from `jira screen list`)
+
+Options:
+      --force    Skips the confirmation prompt. What the change reaches is still printed
+      --dry-run  Reads what the change touches and prints the request without sending it
+  -h, --help     Print help
+
+
+================================================================================
+
+jiraiya jira screen field - Adds, removes and moves the fields on a screen, and lists those that can be added
+
+Adds, removes and moves the fields on a screen, and lists those that can be added
+
+Usage: field <COMMAND>
+
+Commands:
+  available  Lists the fields that can still be added to a screen (mirrors the `jira_screen_available_fields` MCP tool)
+  add        Puts a field on a tab of a screen (mirrors the `jira_screen_field_add` MCP tool)
+  remove     Takes a field off a screen (mirrors the `jira_screen_field_remove` MCP tool)
+  move       Moves a field within its tab (mirrors the `jira_screen_field_move` MCP tool)
+  help       Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+
+
+================================================================================
+
+jiraiya jira screen field add - Puts a field on a tab of a screen (mirrors the `jira_screen_field_add` MCP tool)
+
+Puts a field on a tab of a screen (mirrors the `jira_screen_field_add` MCP tool)
+
+Usage: add [OPTIONS] <SCREEN_ID> <FIELD_ID>
+
+Arguments:
+  <SCREEN_ID>  Numeric screen ID (from `jira screen list`)
+  <FIELD_ID>   Field ID (e.g., "duedate" or "customfield_10001")
+
+Options:
+      --tab <TAB>  Tab ID or name; may be left out when the screen has one tab
+      --force      Skips the confirmation prompt. What the change reaches is still printed
+      --dry-run    Reads what the change touches and prints the request without sending it
+  -h, --help       Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira screen field available - Lists the fields that can still be added to a screen (mirrors the `jira_screen_available_fields` MCP tool)
+
+Lists the fields that can still be added to a screen (mirrors the `jira_screen_available_fields` MCP tool)
+
+Usage: available [OPTIONS] <SCREEN_ID>
+
+Arguments:
+  <SCREEN_ID>  Numeric screen ID (from `jira screen list`)
+
+Options:
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira screen field move - Moves a field within its tab (mirrors the `jira_screen_field_move` MCP tool)
+
+Moves a field within its tab (mirrors the `jira_screen_field_move` MCP tool)
+
+Usage: move [OPTIONS] <--first|--last|--earlier|--later|--after <FIELD_ID>> <SCREEN_ID> <FIELD_ID>
+
+Arguments:
+  <SCREEN_ID>  Numeric screen ID (from `jira screen list`)
+  <FIELD_ID>   Field ID (e.g., "duedate" or "customfield_10001")
+
+Options:
+      --first             To the top of the tab
+      --last              To the bottom of the tab
+      --earlier           One place up
+      --later             One place down
+      --after <FIELD_ID>  Directly after this field of the same tab
+      --tab <TAB>         Tab ID or name to look on (default: whichever holds the field)
+      --force             Skips the confirmation prompt. What the change reaches is still printed
+      --dry-run           Reads what the change touches and prints the request without sending it
+  -h, --help              Print help
+
+
+================================================================================
+
+jiraiya jira screen field remove - Takes a field off a screen (mirrors the `jira_screen_field_remove` MCP tool)
+
+Takes a field off a screen (mirrors the `jira_screen_field_remove` MCP tool)
+
+Usage: remove [OPTIONS] <SCREEN_ID> <FIELD_ID>
+
+Arguments:
+  <SCREEN_ID>  Numeric screen ID (from `jira screen list`)
+  <FIELD_ID>   Field ID (e.g., "duedate" or "customfield_10001")
+
+Options:
+      --tab <TAB>  Tab ID or name to look on (default: whichever holds the field)
+      --force      Skips the confirmation prompt. What the change reaches is still printed
+      --dry-run    Reads what the change touches and prints the request without sending it
+  -h, --help       Print help
 
 
 ================================================================================
@@ -5429,6 +5750,210 @@ Options:
       --tab <TAB>          Filter to a single tab by numeric ID or name (matched ignoring case)
   -o, --output <OUTPUT>    Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help               Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira screen tab - Adds, renames, moves and deletes the tabs of a screen
+
+Adds, renames, moves and deletes the tabs of a screen
+
+Usage: tab <COMMAND>
+
+Commands:
+  add     Adds a tab to a screen (mirrors the `jira_screen_tab_add` MCP tool)
+  rename  Renames a tab (mirrors the `jira_screen_tab_rename` MCP tool)
+  move    Moves a tab to another position (mirrors the `jira_screen_tab_move` MCP tool)
+  delete  Deletes a tab, taking its fields off the screen (mirrors the `jira_screen_tab_delete` MCP tool)
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+
+
+================================================================================
+
+jiraiya jira screen tab add - Adds a tab to a screen (mirrors the `jira_screen_tab_add` MCP tool)
+
+Adds a tab to a screen (mirrors the `jira_screen_tab_add` MCP tool)
+
+Usage: add [OPTIONS] --name <NAME> <SCREEN_ID>
+
+Arguments:
+  <SCREEN_ID>  Numeric screen ID (from `jira screen list`)
+
+Options:
+      --name <NAME>  Name of the new tab
+      --force        Skips the confirmation prompt. What the change reaches is still printed
+      --dry-run      Reads what the change touches and prints the request without sending it
+  -h, --help         Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira screen tab delete - Deletes a tab, taking its fields off the screen (mirrors the `jira_screen_tab_delete` MCP tool)
+
+Deletes a tab, taking its fields off the screen (mirrors the `jira_screen_tab_delete` MCP tool)
+
+Usage: delete [OPTIONS] <SCREEN_ID> <TAB>
+
+Arguments:
+  <SCREEN_ID>  Numeric screen ID (from `jira screen list`)
+  <TAB>        Tab ID or name (from `jira screen show`)
+
+Options:
+      --force    Skips the confirmation prompt. What the change reaches is still printed
+      --dry-run  Reads what the change touches and prints the request without sending it
+  -h, --help     Print help
+
+
+================================================================================
+
+jiraiya jira screen tab move - Moves a tab to another position (mirrors the `jira_screen_tab_move` MCP tool)
+
+Moves a tab to another position (mirrors the `jira_screen_tab_move` MCP tool)
+
+Usage: move [OPTIONS] --position <POSITION> <SCREEN_ID> <TAB>
+
+Arguments:
+  <SCREEN_ID>  Numeric screen ID (from `jira screen list`)
+  <TAB>        Tab ID or name (from `jira screen show`)
+
+Options:
+      --position <POSITION>  New position, 0 being the first
+      --force                Skips the confirmation prompt. What the change reaches is still printed
+      --dry-run              Reads what the change touches and prints the request without sending it
+  -h, --help                 Print help
+
+
+================================================================================
+
+jiraiya jira screen tab rename - Renames a tab (mirrors the `jira_screen_tab_rename` MCP tool)
+
+Renames a tab (mirrors the `jira_screen_tab_rename` MCP tool)
+
+Usage: rename [OPTIONS] --name <NAME> <SCREEN_ID> <TAB>
+
+Arguments:
+  <SCREEN_ID>  Numeric screen ID (from `jira screen list`)
+  <TAB>        Tab ID or name (from `jira screen show`)
+
+Options:
+      --name <NAME>  New name
+      --force        Skips the confirmation prompt. What the change reaches is still printed
+      --dry-run      Reads what the change touches and prints the request without sending it
+  -h, --help         Print help
+
+
+================================================================================
+
+jiraiya jira screen update - Changes a screen's name or description (mirrors the `jira_screen_update` MCP tool)
+
+Changes a screen's name or description (mirrors the `jira_screen_update` MCP tool)
+
+Usage: update [OPTIONS] <--name <NAME>|--description <DESCRIPTION>> <SCREEN_ID>
+
+Arguments:
+  <SCREEN_ID>  Numeric screen ID (from `jira screen list`)
+
+Options:
+      --name <NAME>                New name
+      --description <DESCRIPTION>  New description; "" clears it
+      --force                      Skips the confirmation prompt. What the change reaches is still printed
+      --dry-run                    Reads what the change touches and prints the request without sending it
+  -h, --help                       Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira screen-scheme - Lists and manages the screen schemes of company-managed JIRA Cloud projects
+
+Lists and manages the screen schemes of company-managed JIRA Cloud projects
+
+Usage: screen-scheme <COMMAND>
+
+Commands:
+  list    Lists the screen schemes of company-managed projects and their screens (mirrors the `jira_screen_scheme_list` MCP tool)
+  create  Creates a screen scheme (mirrors the `jira_screen_scheme_create` MCP tool)
+  update  Changes a screen scheme's name, description or screens (mirrors the `jira_screen_scheme_update` MCP tool)
+  delete  Deletes a screen scheme no issue type screen scheme maps (mirrors the `jira_screen_scheme_delete` MCP tool)
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+
+
+================================================================================
+
+jiraiya jira screen-scheme create - Creates a screen scheme (mirrors the `jira_screen_scheme_create` MCP tool)
+
+Creates a screen scheme (mirrors the `jira_screen_scheme_create` MCP tool)
+
+Usage: create [OPTIONS] --name <NAME> --default <SCREEN_ID>
+
+Options:
+      --name <NAME>                Name of the new screen scheme
+      --description <DESCRIPTION>  Scheme description
+      --default <SCREEN_ID>        Screen ID of the default screen
+      --create <SCREEN_ID>         Screen ID of the create screen (default: the default screen)
+      --edit <SCREEN_ID>           Screen ID of the edit screen (default: the default screen)
+      --view <SCREEN_ID>           Screen ID of the view screen (default: the default screen)
+      --dry-run                    Reads what the change touches and prints the request without sending it
+  -h, --help                       Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira screen-scheme delete - Deletes a screen scheme no issue type screen scheme maps (mirrors the `jira_screen_scheme_delete` MCP tool)
+
+Deletes a screen scheme no issue type screen scheme maps (mirrors the `jira_screen_scheme_delete` MCP tool)
+
+Usage: delete [OPTIONS] <SCHEME_ID>
+
+Arguments:
+  <SCHEME_ID>  Numeric screen scheme ID (from `jira screen-scheme list`)
+
+Options:
+      --force    Skips the confirmation prompt. What the change reaches is still printed
+      --dry-run  Reads what the change touches and prints the request without sending it
+  -h, --help     Print help
+
+
+================================================================================
+
+jiraiya jira screen-scheme list - Lists the screen schemes of company-managed projects and their screens (mirrors the `jira_screen_scheme_list` MCP tool)
+
+Lists the screen schemes of company-managed projects and their screens (mirrors the `jira_screen_scheme_list` MCP tool)
+
+Usage: list [OPTIONS]
+
+Options:
+      --query <TEXT>     Substring to match anywhere in a scheme name, ignoring case
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira screen-scheme update - Changes a screen scheme's name, description or screens (mirrors the `jira_screen_scheme_update` MCP tool)
+
+Changes a screen scheme's name, description or screens (mirrors the `jira_screen_scheme_update` MCP tool)
+
+Usage: update [OPTIONS] <--name <NAME>|--description <DESCRIPTION>|--default <SCREEN_ID>|--create <SCREEN_ID>|--edit <SCREEN_ID>|--view <SCREEN_ID>> <SCHEME_ID>
+
+Arguments:
+  <SCHEME_ID>  Numeric screen scheme ID (from `jira screen-scheme list`)
+
+Options:
+      --name <NAME>                New name
+      --description <DESCRIPTION>  New description; "" clears it
+      --default <SCREEN_ID>        Screen ID of the new default screen
+      --create <SCREEN_ID>         Screen ID of the create screen, or `none` to use the default screen
+      --edit <SCREEN_ID>           Screen ID of the edit screen, or `none` to use the default screen
+      --view <SCREEN_ID>           Screen ID of the view screen, or `none` to use the default screen
+      --force                      Skips the confirmation prompt. What the change reaches is still printed
+      --dry-run                    Reads what the change touches and prints the request without sending it
+  -h, --help                       Print help (see more with '--help')
 
 
 ================================================================================
