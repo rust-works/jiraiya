@@ -103,7 +103,7 @@ pub struct JiraProjectSchemeRefs {
     /// The notification scheme; a project may have none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notification_scheme: Option<JiraSchemeRef>,
-    /// Why anything above is absent.
+    /// Why anything above, or of an issue type, is absent or incomplete.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
 }
@@ -433,13 +433,17 @@ fn numeric_id(what: &str, id: Option<&str>) -> Result<u64> {
     })
 }
 
+/// Whether Jira answered the request behind `error` with `wanted`.
+fn answered(error: &anyhow::Error, wanted: u16) -> bool {
+    matches!(
+        error.downcast_ref::<AtlassianError>(),
+        Some(AtlassianError::ApiRequestFailed { status, .. }) if *status == wanted
+    )
+}
+
 /// Names the permission a refusal is for.
 fn needs_administer_jira(error: anyhow::Error) -> anyhow::Error {
-    let forbidden = matches!(
-        error.downcast_ref::<AtlassianError>(),
-        Some(AtlassianError::ApiRequestFailed { status: 403, .. })
-    );
-    if forbidden {
+    if answered(&error, 403) {
         error.context("Reading Jira's schemes takes the Administer Jira global permission")
     } else {
         error
@@ -515,11 +519,19 @@ impl AtlassianClient {
             workflow_scheme_ids: vec![id.to_string()],
         };
         let response = self.post_json(&url, &body).await?;
-        let schemes: Vec<WorkflowSchemeReadWire> = Self::parse_json(
-            Self::ensure_success(response).await?,
-            "Failed to parse Jira workflow scheme response",
-        )
-        .await?;
+        // This endpoint answers 401, not 403, without the permission.
+        let response = Self::ensure_success(response).await.map_err(|error| {
+            if answered(&error, 401) {
+                error.context(
+                    "Jira answers 401 to a workflow scheme read without the Administer Jira \
+                     global permission",
+                )
+            } else {
+                needs_administer_jira(error)
+            }
+        })?;
+        let schemes: Vec<WorkflowSchemeReadWire> =
+            Self::parse_json(response, "Failed to parse Jira workflow scheme response").await?;
         let wanted = id.to_string();
         Ok(schemes
             .into_iter()
@@ -714,14 +726,20 @@ impl AtlassianClient {
     pub async fn get_jira_project_schemes(&self, project: &str) -> Result<JiraProjectSchemes> {
         let ProjectLookup {
             project,
-            refs,
+            mut refs,
             workflow_scheme,
         } = self.lookup_project_schemes(project).await?;
 
-        let read = match refs.workflow_scheme.as_ref().and_then(|s| s.id) {
-            Some(id) => self.read_workflow_scheme(id).await?,
-            None => None,
-        };
+        let mut read = None;
+        if let Some(id) = refs.workflow_scheme.as_ref().and_then(|s| s.id) {
+            read = self.read_workflow_scheme(id).await?;
+            if read.is_none() {
+                refs.notes.push(format!(
+                    "Jira did not return workflow scheme {id} when asked for its workflows, so \
+                     they are named without IDs."
+                ));
+            }
+        }
 
         // Issue type ID (or `default`) to screen scheme ID.
         let mut screen_scheme_of: HashMap<String, u64> = HashMap::new();
@@ -746,6 +764,22 @@ impl AtlassianClient {
                 .copied()
         };
 
+        if refs.issue_type_screen_scheme.is_some() {
+            let unmapped: Vec<&str> = project
+                .issue_types
+                .iter()
+                .filter(|t| screen_scheme_for(&t.id).is_none())
+                .map(|t| t.name.as_str())
+                .collect();
+            if !unmapped.is_empty() {
+                refs.notes.push(format!(
+                    "The issue type screen scheme maps no screen scheme to {}, and has no \
+                     default, so no screens are shown there.",
+                    unmapped.join(", ")
+                ));
+            }
+        }
+
         let wanted: BTreeSet<u64> = project
             .issue_types
             .iter()
@@ -757,6 +791,11 @@ impl AtlassianClient {
                 .get_all_scheme_pages(&format!("/rest/api/3/screenscheme?{query}"))
                 .await?;
             screen_schemes.extend(found.into_iter().map(|s| (s.id, s)));
+        }
+        for id in wanted.iter().filter(|id| !screen_schemes.contains_key(id)) {
+            refs.notes.push(format!(
+                "Jira did not return screen scheme {id}, so its screens are not shown."
+            ));
         }
 
         let wanted: BTreeSet<u64> = screen_schemes
@@ -1342,6 +1381,90 @@ pub(crate) mod tests {
             .await
             .is_err());
         assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_workflow_scheme_jira_does_not_return_is_noted() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/workflowscheme/read"))
+            .respond_with(ok(&json!([])))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        mount_resolution(&server).await;
+
+        let schemes = client(&server)
+            .get_jira_project_schemes("PROJ")
+            .await
+            .unwrap();
+
+        assert_eq!(schemes.issue_types[0].workflow, flow(None, "Bug flow"));
+        assert_eq!(schemes.issue_types[1].workflow, flow(None, "Default flow"));
+        let notes = schemes.schemes.notes.join("\n");
+        assert!(
+            notes.contains("did not return workflow scheme 500"),
+            "{notes}"
+        );
+    }
+
+    #[tokio::test]
+    async fn screens_that_cannot_be_resolved_are_noted() {
+        let server = MockServer::start().await;
+        // No default, and only Bug is mapped, to a scheme Jira leaves out.
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issuetypescreenscheme/mapping"))
+            .respond_with(ok(&page(json!([
+                { "issueTypeScreenSchemeId": "700", "issueTypeId": "1", "screenSchemeId": "11" }
+            ]))))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/screenscheme"))
+            .respond_with(ok(&page(json!([]))))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        mount_resolution(&server).await;
+
+        let schemes = client(&server)
+            .get_jira_project_schemes("PROJ")
+            .await
+            .unwrap();
+
+        let [bug, task] = schemes.issue_types.as_slice() else {
+            panic!("{:?}", schemes.issue_types);
+        };
+        assert_eq!(
+            bug.screen_scheme,
+            Some(JiraSchemeRef { id: 11, name: None })
+        );
+        assert_eq!(bug.create_screen, None);
+        assert_eq!(task.screen_scheme, None);
+        let notes = schemes.schemes.notes.join("\n");
+        assert!(notes.contains("did not return screen scheme 11"), "{notes}");
+        assert!(notes.contains("no screen scheme to Task,"), "{notes}");
+    }
+
+    #[tokio::test]
+    async fn a_refused_scheme_read_names_the_permission() {
+        for status in [401, 403] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(status))
+                .mount(&server)
+                .await;
+
+            let error = client(&server)
+                .get_jira_workflow_scheme(7)
+                .await
+                .unwrap_err();
+
+            let said = format!("{error:#}");
+            assert!(said.contains("Administer Jira"), "{said}");
+            assert!(said.contains(&status.to_string()), "{said}");
+        }
     }
 
     fn listed(id: u64) -> Value {
