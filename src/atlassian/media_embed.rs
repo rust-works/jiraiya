@@ -2152,6 +2152,13 @@ mod tests {
         }
     }
 
+    #[test]
+    fn read_image_reads_only_an_image() {
+        for text in ["[a](b)", "![a]", "![a](b"] {
+            assert!(read_image(text).is_none(), "{text}");
+        }
+    }
+
     #[tokio::test]
     async fn embed_images_resolves_a_filename_jfm_writes_with_escapes() {
         let server = MockServer::start().await;
