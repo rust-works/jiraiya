@@ -56,6 +56,7 @@ use crate::atlassian::jira_board::{
     AgileBoardSummary, AgileBoardVersionList, AgileQuickFilterList,
 };
 use crate::atlassian::jira_board_compare::BoardComparison;
+use crate::atlassian::jira_field_scheme::JiraFieldSchemeDetail;
 use crate::atlassian::jira_form::JiraForm;
 use crate::atlassian::jira_label::JiraLabelList;
 use crate::atlassian::jira_permissions::JiraPermissionsCheck;
@@ -679,6 +680,12 @@ pub fn print_listing<T: Serialize + JsonlSerialize>(
     listing: impl FnOnce() -> Listing,
 ) -> Result<()> {
     write_listing(data, format, &mut std::io::stdout().lock(), listing)
+}
+
+impl JsonlSerialize for JiraFieldSchemeDetail {
+    fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
+        write_scalar_jsonl(self, out)
+    }
 }
 
 impl JsonlSerialize for JqlCheck {

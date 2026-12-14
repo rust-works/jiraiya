@@ -3959,3 +3959,270 @@ pub(crate) mod wiki {
         })
     }
 }
+
+/// A site for the field, context, option and field scheme writes
+/// (rust-works/jiraiya#959).
+///
+/// Custom field `customfield_1` ("Gate") is a select with the global context
+/// `100` (options `1` and `2`) and the context `200` of project 10001 (option
+/// `3`, with the child `4`). Project `OWN` (10001) is on field scheme 7,
+/// which `OTHER` (10002) shares; `NEW` (10003) is on the default scheme 1,
+/// which `OLD` shares; `TEAM` is team-managed. Scheme 7 has `customfield_2`
+/// and `summary`; scheme 1 has `customfield_3`.
+pub(crate) mod field_site {
+    use serde_json::{json, Value};
+    use wiremock::matchers::{method, path, path_regex, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// Answers `verb at` with `body`.
+    pub(crate) async fn mount(server: &MockServer, verb: &str, at: &str, body: Value) {
+        Mock::given(method(verb))
+            .and(path(at))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(server)
+            .await;
+    }
+
+    fn page(values: Value) -> Value {
+        json!({ "isLast": true, "values": values })
+    }
+
+    /// The site described by the module.
+    pub(crate) async fn site() -> MockServer {
+        let server = MockServer::start().await;
+        let field = json!({
+            "id": "customfield_1", "name": "Gate", "description": "old words",
+            "searcherKey": "com.atlassian.jira.plugin.system.customfieldtypes:multiselectsearcher",
+            "projectsCount": 2, "contextsCount": 2, "screensCount": 1,
+            "schema": {"custom": "com.atlassian.jira.plugin.system.customfieldtypes:select"},
+        });
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/field/search"))
+            .and(query_param("id", "customfield_1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(page(json!([field]))))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/field/search"))
+            .and(query_param("query", "gate"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(page(json!([
+                field,
+                {"id": "customfield_9", "name": "Gate keeper"},
+            ]))))
+            .mount(&server)
+            .await;
+        mount(&server, "GET", "/rest/api/3/field/search", page(json!([]))).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/field/search/trashed"))
+            .and(query_param("id", "customfield_8"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(page(json!([{"id": "customfield_8", "name": "Gone"}]))),
+            )
+            .mount(&server)
+            .await;
+        mount(
+            &server,
+            "GET",
+            "/rest/api/3/field/search/trashed",
+            page(json!([])),
+        )
+        .await;
+        mount(
+            &server,
+            "GET",
+            "/rest/api/3/field",
+            json!([
+                {"id": "summary", "name": "Summary", "custom": false},
+                {"id": "customfield_2", "name": "Team size", "custom": true},
+                {"id": "customfield_3", "name": "Region", "custom": true},
+            ]),
+        )
+        .await;
+
+        let context = "/rest/api/3/field/customfield_1/context";
+        mount(
+            &server,
+            "GET",
+            context,
+            page(json!([
+                {"id": "100", "name": "Everyone", "isGlobalContext": true, "isAnyIssueType": true},
+                {"id": "200", "name": "Ours", "description": "mine", "isAnyIssueType": false},
+            ])),
+        )
+        .await;
+        mount(
+            &server,
+            "GET",
+            &format!("{context}/projectmapping"),
+            page(json!([
+                {"contextId": "100", "isGlobalContext": true},
+                {"contextId": "200", "projectId": "10001"},
+            ])),
+        )
+        .await;
+        mount(
+            &server,
+            "GET",
+            &format!("{context}/issuetypemapping"),
+            page(json!([
+                {"contextId": "100", "isAnyIssueType": true},
+                {"contextId": "200", "issueTypeId": "3"},
+            ])),
+        )
+        .await;
+        mount(
+            &server,
+            "GET",
+            &format!("{context}/100/option"),
+            page(json!([{"id": "1", "value": "Yes"}, {"id": "2", "value": "No"}])),
+        )
+        .await;
+        mount(
+            &server,
+            "GET",
+            &format!("{context}/200/option"),
+            page(json!([
+                {"id": "3", "value": "Fruit"},
+                {"id": "4", "value": "Apple", "optionId": "3"},
+            ])),
+        )
+        .await;
+
+        for (id, key, style) in [
+            ("10001", "OWN", "classic"),
+            ("10002", "OTHER", "classic"),
+            ("10003", "NEW", "classic"),
+            ("10009", "TEAM", "next-gen"),
+        ] {
+            let project = json!({"id": id, "key": key, "name": key, "style": style});
+            for by in [key, id] {
+                mount(
+                    &server,
+                    "GET",
+                    &format!("/rest/api/3/project/{by}"),
+                    project.clone(),
+                )
+                .await;
+            }
+        }
+        mount(
+            &server,
+            "GET",
+            "/rest/api/3/project/search",
+            page(json!([{"id": "10001", "key": "OWN"}])),
+        )
+        .await;
+        mount(
+            &server,
+            "POST",
+            "/rest/api/3/search/approximate-count",
+            json!({"count": 5}),
+        )
+        .await;
+
+        let schemes = "/rest/api/3/config/fieldschemes";
+        let default = json!({"id": 1, "name": "Default", "isDefault": true, "fieldsCount": 1});
+        let own = json!({"id": "7", "name": "Ours", "description": "d", "fieldsCount": 2});
+        mount(&server, "GET", schemes, page(json!([default, own]))).await;
+        mount(&server, "GET", &format!("{schemes}/1"), default).await;
+        mount(&server, "GET", &format!("{schemes}/7"), own).await;
+        Mock::given(method("GET"))
+            .and(path(format!("{schemes}/projects")))
+            .respond_with(|request: &wiremock::Request| {
+                let values: Vec<Value> = request
+                    .url
+                    .query_pairs()
+                    .filter(|(name, _)| name == "projectId")
+                    .filter_map(|(_, id)| id.parse::<u64>().ok())
+                    .map(|id| {
+                        let scheme = if id == 10003 { 1 } else { 7 };
+                        json!({"projectId": id, "schemeId": scheme})
+                    })
+                    .collect();
+                ResponseTemplate::new(200).set_body_json(page(json!(values)))
+            })
+            .mount(&server)
+            .await;
+        mount(
+            &server,
+            "GET",
+            &format!("{schemes}/7/projects"),
+            page(json!([
+                {"id": "10001", "key": "OWN", "name": "Own"},
+                {"id": "10002", "key": "OTHER", "name": "Other"},
+            ])),
+        )
+        .await;
+        mount(
+            &server,
+            "GET",
+            &format!("{schemes}/1/projects"),
+            page(json!([
+                {"id": "10003", "key": "NEW", "name": "New"},
+                {"id": "10004", "key": "OLD", "name": "Old", "deleted": true},
+            ])),
+        )
+        .await;
+        mount(
+            &server,
+            "GET",
+            &format!("{schemes}/7/fields"),
+            page(json!([
+                {
+                    "fieldId": "customfield_2",
+                    "allowedOperations": ["REMOVE", "CHANGE_REQUIRED", "CHANGE_DESCRIPTION"],
+                    "parameters": {"isRequired": false, "description": "how many"},
+                    "restrictedToWorkTypes": ["3"],
+                    "workTypeParameters": [{"workTypeId": 3, "isRequired": true}],
+                },
+                {"fieldId": "summary", "allowedOperations": [], "parameters": {"isRequired": true}},
+            ])),
+        )
+        .await;
+        mount(
+            &server,
+            "GET",
+            &format!("{schemes}/1/fields"),
+            page(json!([
+                {"fieldId": "customfield_3", "parameters": {"isRequired": true}},
+                {"fieldId": "summary", "parameters": {"isRequired": false}},
+            ])),
+        )
+        .await;
+        // Anything else read is a 404, as for something the site does not have.
+        Mock::given(method("GET"))
+            .and(path_regex(".*"))
+            .respond_with(
+                ResponseTemplate::new(404)
+                    .set_body_json(json!({"errorMessages": ["not on this site"]})),
+            )
+            .with_priority(200)
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// The writes `server` received: every request but a `GET` and the issue
+    /// count, which is a `POST` that reads.
+    pub(crate) async fn writes(server: &MockServer) -> Vec<String> {
+        super::writes_sent(server)
+            .await
+            .into_iter()
+            .filter(|w| !w.ends_with("/search/approximate-count"))
+            .collect()
+    }
+
+    /// The body of the last write `server` received.
+    pub(crate) async fn last_body(server: &MockServer) -> Value {
+        server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .rev()
+            .find(|r| r.method.as_str() != "GET" && !r.url.path().ends_with("approximate-count"))
+            .and_then(|r| serde_json::from_slice(&r.body).ok())
+            .unwrap_or(Value::Null)
+    }
+}

@@ -60,6 +60,7 @@ impl JiraiyaServer {
             + Self::jira_clone_tool_router()
             + Self::jira_dashboard_tool_router()
             + Self::jira_epic_tool_router()
+            + Self::jira_field_tool_router()
             + Self::jira_filter_tool_router()
             + Self::jira_filter_share_tool_router()
             + Self::jira_group_role_tool_router()
