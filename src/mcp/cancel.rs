@@ -1067,12 +1067,11 @@ mod server_tests {
                 "{tool}: {:?}",
                 record.error
             );
-            let submitted = site
-                .received_requests()
-                .await
-                .unwrap()
-                .iter()
-                .any(|r| r.url.path().starts_with("/rest/api/3/bulk"));
+            let submitted = site.received_requests().await.unwrap().iter().any(|r| {
+                r.url.path().starts_with("/rest/api/3/bulk")
+                    || r.url.path() == "/rest/api/3/issue/archive"
+                        && matches!(r.method.as_str(), "POST" | "PUT")
+            });
             assert!(!submitted, "{tool} submitted");
         }
     }

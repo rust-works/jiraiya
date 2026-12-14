@@ -21,7 +21,7 @@ use super::truncate::write_result;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_archive::{
     ArchiveAction, ArchiveFailure, ArchiveTask, ArchivedExportSubmitted, ArchivedIssueFilters,
-    IssueArchiveReport, EXPORT_DELIVERY, UNREPORTED,
+    IssueArchiveReport, EXPORT_DELIVERY,
 };
 use crate::cli::atlassian::helpers::create_client;
 
@@ -37,6 +37,7 @@ pub struct ArchiveParams {
     pub jql: Option<String>,
     /// The `issue_count` a `dry_run` of this `jql` returned. Required with
     /// `jql`: the call is refused if the query now matches another number.
+    /// Only the number is compared, not which issues match.
     #[serde(default)]
     pub expected_issue_count: Option<u64>,
     /// Must be `true` to authorise archiving. Not needed with `dry_run`.
@@ -131,8 +132,9 @@ fn check_archive_params(params: &ArchiveParams) -> Result<()> {
     if params.jql.is_some() && params.expected_issue_count.is_none() && !params.dry_run {
         bail!(
             "Refusing to archive by `jql` without `expected_issue_count`: run the call with \
-             `dry_run: true` first and pass the `issue_count` it returns, so issues that start \
-             matching after the preview are not archived unseen."
+             `dry_run: true` first and pass the `issue_count` it returns, so that nothing is \
+             archived when the number of matches has changed since (which issues match is not \
+             compared)."
         );
     }
     Ok(())
@@ -223,7 +225,7 @@ pub(crate) async fn archive_yaml(
         return by_key(client, ArchiveAction::Archive, keys, params.dry_run).await;
     };
     let plan = TaskCall::current()
-        .read_before_submitting(client.plan_jql_archive(jql))
+        .read_before_submitting(client.plan_jql_archive(jql, false))
         .await?;
     if params.dry_run {
         return Ok(serde_norway::to_string(&JqlPreview {
@@ -270,8 +272,6 @@ pub(crate) async fn unarchive_yaml(
 struct StatusAnswer {
     #[serde(skip_serializing_if = "Option::is_none")]
     problem: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    note: Option<&'static str>,
     #[serde(flatten)]
     task: ArchiveTask,
 }
@@ -281,10 +281,8 @@ pub(crate) async fn archive_status_yaml(
     params: &ArchiveStatusParams,
 ) -> Result<String> {
     let task = client.archive_task(&params.task_id).await?;
-    let unreported = task.status == "COMPLETE" && task.report.is_none();
     Ok(serde_norway::to_string(&StatusAnswer {
         problem: task.problem(),
-        note: unreported.then_some(UNREPORTED),
         task,
     })?)
 }
@@ -342,7 +340,9 @@ impl JiraiyaServer {
                        `keys` (at most 1,000) or `jql` (at most 100,000). Ask the user before \
                        archiving. Requires `confirm: true`. With `jql`, first call with \
                        `dry_run: true`, show the user what it reaches, then pass the \
-                       `issue_count` it returns as `expected_issue_count`. By `keys`, returns \
+                       `issue_count` it returns as `expected_issue_count`; only that number \
+                       is compared, so a different set of the same size is not detected. By \
+                       `keys`, returns \
                        YAML `{status, problem, requested, updated, failures}`, where `status` \
                        is `ok` only when every issue was archived. By `jql`, returns \
                        `{status: submitted, task_id}`: nothing is archived yet, so check with \
