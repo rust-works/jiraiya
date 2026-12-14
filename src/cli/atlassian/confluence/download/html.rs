@@ -8,24 +8,25 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, MutexGuard, PoisonError};
 
 use anyhow::{Context, Result};
-use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
-use tokio::sync::Mutex;
+use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
+use tokio::sync::{Mutex, OnceCell};
 
 use super::old_copies::download_file_name;
 use super::{
-    directory_of, download_page_attachments, drain_attachments, join_portable, DownloadConfig,
-    LogEntry, ManifestEntry, OnConflict, ATTACHMENTS_DIR,
+    directory_of, download_page_attachments, join_portable, Attachments, DownloadConfig,
+    DownloadStats, LogEntry, ManifestEntry, OnConflict, ATTACHMENTS_DIR,
 };
 use crate::atlassian::confluence_api::ConfluenceApi;
 use crate::atlassian::confluence_types::{ConfluenceAttachment, ConfluenceContentType};
 use crate::atlassian::rendered_html::export::{
-    clean_body, contents_document, AttachmentRef, CleanBody, LocalFile, LocalFiles, NavLink,
-    PageDocument, CONTENTS_MARK,
+    clean_body, contents_document, is_to_be_rewritten, mark_incomplete, relink, AttachmentRef,
+    CleanBody, LocalFile, LocalFiles, NavLink, PageDocument, CONTENTS_MARK,
 };
 use crate::utils::download::replace_file;
-use crate::utils::path::attachment_destinations;
 
 /// The content file of an exported page, and the contents page of an export.
 pub(super) const HTML_FILE: &str = "index.html";
@@ -46,6 +47,15 @@ pub(super) struct ExportSet {
     by_directory: HashMap<String, usize>,
     /// The pages directly below each page, in the order the site lists them.
     below: HashMap<usize, Vec<usize>>,
+    /// The attachments of the pages they were needed of, by page ID.
+    attachments: std::sync::Mutex<HashMap<String, Arc<OnceCell<Arc<Attachments>>>>>,
+    /// The IDs of the pages this run wrote.
+    written: std::sync::Mutex<Vec<String>>,
+}
+
+/// What `mutex` holds. A task that panicked holding it left it whole.
+fn locked<T>(mutex: &std::sync::Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[derive(Debug, Clone)]
@@ -55,6 +65,8 @@ pub(super) struct ExportedPage {
     pub(super) content_type: ConfluenceContentType,
     /// The content file below the output directory, as the manifest records it.
     pub(super) path: String,
+    /// Whether a resume leaves it as it is.
+    pub(super) kept: bool,
 }
 
 impl ExportSet {
@@ -91,6 +103,11 @@ impl ExportSet {
 
     fn page(&self, id: &str) -> Option<&ExportedPage> {
         self.by_id.get(id).map(|&index| &self.pages[index])
+    }
+
+    /// Records that this run wrote page `id`.
+    pub(super) fn wrote(&self, id: &str) {
+        locked(&self.written).push(id.to_string());
     }
 
     fn link(&self, from: &str, index: usize) -> NavLink {
@@ -172,7 +189,7 @@ struct PageFiles<'a> {
     set: &'a ExportSet,
     from: &'a str,
     /// The attachment files of the pages looked into, by page ID.
-    attachments: HashMap<String, Vec<SavedAttachment>>,
+    attachments: HashMap<String, Arc<Attachments>>,
 }
 
 impl LocalFiles for PageFiles<'_> {
@@ -186,6 +203,7 @@ impl LocalFiles for PageFiles<'_> {
         let file = self
             .attachments
             .get(&wanted.container)?
+            .files
             .iter()
             .filter_map(|file| Some((file.rank(wanted)?, file)))
             .min_by_key(|(rank, _)| *rank)?
@@ -201,11 +219,52 @@ impl LocalFiles for PageFiles<'_> {
     }
 }
 
+/// The attachments of exported page `id`, saved below its directory. A page can
+/// show another's, so they are downloaded once in a run, by whichever task
+/// needs them first. `None` when `id` is not a page of the export.
+pub(super) async fn attachments_of(
+    api: &ConfluenceApi,
+    config: &DownloadConfig,
+    id: &str,
+    stats: &DownloadStats,
+    log_entries: &Mutex<Vec<LogEntry>>,
+) -> Option<Arc<Attachments>> {
+    let set = config.export.get()?;
+    let page = set.page(id)?;
+    let cell = Arc::clone(locked(&set.attachments).entry(page.id.clone()).or_default());
+    let attachments = cell
+        .get_or_init(|| async {
+            let dir = join_portable(&config.output_dir, directory_of(&page.path));
+            // A resume leaves what a page it keeps already has.
+            let on_conflict = if page.kept {
+                OnConflict::Skip
+            } else {
+                config.on_conflict.clone()
+            };
+            let attachments = download_page_attachments(
+                api,
+                page.content_type,
+                &page.id,
+                &page.title,
+                &dir,
+                config,
+                &on_conflict,
+                log_entries,
+            )
+            .await;
+            stats
+                .attachments_failed
+                .fetch_add(attachments.failures, Ordering::Relaxed);
+            Arc::new(attachments)
+        })
+        .await;
+    Some(Arc::clone(attachments))
+}
+
 /// The page or blog post written for an export.
 pub(super) struct Composed {
     pub(super) html: String,
     pub(super) images_left_out: usize,
-    pub(super) attachments_failed: usize,
 }
 
 /// Reads page or blog post `id` as it shows, saves its attachments if asked,
@@ -214,9 +273,8 @@ pub(super) async fn compose(
     api: &ConfluenceApi,
     content_type: ConfluenceContentType,
     id: &str,
-    title: &str,
-    dir: &Path,
     config: &DownloadConfig,
+    stats: &DownloadStats,
     log_entries: &Mutex<Vec<LogEntry>>,
 ) -> Result<Composed> {
     let set = config
@@ -237,43 +295,30 @@ pub(super) async fn compose(
         from: directory,
         attachments: HashMap::new(),
     };
-    let mut attachments_failed = 0;
     if config.include_attachments {
-        let outcome = download_page_attachments(
-            api,
-            content_type,
-            id,
-            title,
-            dir,
-            config,
-            &config.on_conflict,
-            log_entries,
-        )
-        .await;
-        attachments_failed = outcome.failures;
-        files.attachments.insert(id.to_string(), outcome.files);
+        if let Some(saved) = attachments_of(api, config, id, stats, log_entries).await {
+            files.attachments.insert(id.to_string(), saved);
+        }
     }
 
     let clean = |files: &PageFiles<'_>| -> CleanBody {
         clean_body(&content.html, &config.instance_url, id, files)
     };
     let mut body = clean(&files);
-    // A page can show another's attachments. That page's run saves them, under
-    // the names its listing gives.
+    // A page can show another's attachments.
     if config.include_attachments {
-        let others: Vec<&ExportedPage> = body
+        let mut found = false;
+        for other in body
             .missing_from
             .iter()
             .filter(|other| other.as_str() != id)
-            .filter_map(|other| set.page(other))
-            .collect();
-        for other in &others {
-            files.attachments.insert(
-                other.id.clone(),
-                expected_attachments(api, config, other).await,
-            );
+        {
+            if let Some(saved) = attachments_of(api, config, other, stats, log_entries).await {
+                files.attachments.insert(other.clone(), saved);
+                found = true;
+            }
         }
-        if !others.is_empty() {
+        if found {
             body = clean(&files);
         }
     }
@@ -283,7 +328,7 @@ pub(super) async fn compose(
         .attachments
         .get(id)
         .into_iter()
-        .flatten()
+        .flat_map(|saved| &saved.files)
         .map(|file| LocalFile {
             href: relative(
                 directory,
@@ -305,11 +350,7 @@ pub(super) async fn compose(
             .collect(),
         space_key: &content.space_key,
         version: content.version,
-        on_site: format!(
-            "{}/wiki/pages/viewpage.action?pageId={}",
-            config.instance_url.trim_end_matches('/'),
-            utf8_percent_encode(id, PATH_PART)
-        ),
+        on_site: on_site(&config.instance_url, id),
         body: &body.html,
         cut: body.cut,
         below: set
@@ -320,38 +361,82 @@ pub(super) async fn compose(
             .map(|&below| set.link(directory, below))
             .collect(),
         attachments,
+        incomplete: files.attachments.values().any(|saved| saved.failures > 0),
     }
     .render();
 
     Ok(Composed {
         html,
         images_left_out: body.images_left_out,
-        attachments_failed,
     })
 }
 
-/// The files that downloading the attachments of `page` saves. Empty when they
-/// cannot be listed, which that page's own download reports.
-async fn expected_attachments(
-    api: &ConfluenceApi,
-    config: &DownloadConfig,
-    page: &ExportedPage,
-) -> Vec<SavedAttachment> {
-    let Ok(listed) = drain_attachments(api, page.content_type, &page.id).await else {
-        return Vec::new();
+/// Page or blog post `id` on the site.
+fn on_site(instance_url: &str, id: &str) -> String {
+    format!(
+        "{}/wiki/pages/viewpage.action?pageId={}",
+        instance_url.trim_end_matches('/'),
+        utf8_percent_encode(id, PATH_PART)
+    )
+}
+
+/// Whether a resume is to write the exported page at `path` again, for what
+/// the run that wrote it could not save or link to.
+pub(super) fn is_incomplete(path: &Path, with_attachments: bool) -> bool {
+    std::fs::read_to_string(path)
+        .is_ok_and(|document| is_to_be_rewritten(&document, with_attachments))
+}
+
+/// Once every page is written, points the links of those this run wrote that
+/// lead to a page with no file at that page on the site, and marks them for a
+/// resume to write again.
+pub(super) fn relink_missing(config: &DownloadConfig) -> Result<()> {
+    let Some(set) = config.export.get() else {
+        return Ok(());
     };
-    let dir = join_portable(&config.output_dir, directory_of(&page.path)).join(ATTACHMENTS_DIR);
-    let destinations = attachment_destinations(
-        &dir,
-        listed
-            .iter()
-            .map(|att| (att.title.as_str(), att.id.as_str())),
-    );
-    listed
+    let missing: HashMap<&str, &str> = set
+        .pages
         .iter()
-        .zip(destinations)
-        .filter_map(|(attachment, destination)| SavedAttachment::new(attachment, &destination))
-        .collect()
+        .filter(|page| !join_portable(&config.output_dir, &page.path).is_file())
+        .map(|page| (page.path.as_str(), page.id.as_str()))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let written = locked(&set.written).clone();
+    for page in written.iter().filter_map(|id| set.page(id)) {
+        let path = join_portable(&config.output_dir, &page.path);
+        let document = std::fs::read_to_string(&path)
+            .with_context(|| format!("Failed to read {}", path.display()))?;
+        let from = directory_of(&page.path);
+        let relinked = relink(&document, |address| {
+            missing
+                .get(resolved(from, address).as_str())
+                .map(|id| on_site(&config.instance_url, id))
+        });
+        if let Some(relinked) = relinked {
+            let marked = mark_incomplete(&relinked, config.include_attachments);
+            replace_file(&path, marked.as_bytes())
+                .with_context(|| format!("Failed to write {}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// The path below the output directory that `address` leads to from a page in
+/// directory `from`: what [`relative`] was given.
+fn resolved(from: &str, address: &str) -> String {
+    let mut parts: Vec<&str> = from.split('/').filter(|part| !part.is_empty()).collect();
+    for part in address.split('/') {
+        if part == ".." {
+            parts.pop();
+        } else {
+            parts.push(part);
+        }
+    }
+    percent_decode_str(&parts.join("/"))
+        .decode_utf8_lossy()
+        .into_owned()
 }
 
 /// Whether the export has a contents page in `output_dir`, and whether this run
@@ -367,13 +452,22 @@ pub(super) fn contents_page(output_dir: &Path, on_conflict: &OnConflict) -> (boo
     (ours, ours && !matches!(on_conflict, OnConflict::Skip))
 }
 
+/// The contents page a run wrote.
+pub(super) struct Contents {
+    pub(super) path: PathBuf,
+    /// Where the one it replaced was copied.
+    pub(super) backup: Option<PathBuf>,
+}
+
 /// Writes the contents page of the export in `output_dir`: every exported page
 /// that `manifest` records, those of this run in the order the site lists them.
+/// A different one there is first copied into `backup_dir`, if given.
 pub(super) fn write_contents(
     output_dir: &Path,
+    backup_dir: Option<&Path>,
     manifest: &BTreeMap<String, ManifestEntry>,
     set: &ExportSet,
-) -> Result<PathBuf> {
+) -> Result<Contents> {
     // The manifest is a file anyone can edit, so only a path a download writes
     // is linked.
     let mut listed: Vec<(Vec<&str>, &str, NavLink)> = manifest
@@ -426,14 +520,45 @@ pub(super) fn write_contents(
         .collect();
 
     let path = output_dir.join(HTML_FILE);
-    replace_file(&path, contents_document(&pages).as_bytes())
+    let document = contents_document(&pages);
+    let replaced = std::fs::read(&path)
+        .ok()
+        .filter(|old| old != document.as_bytes());
+    let backup = match (backup_dir, replaced) {
+        (Some(backup_dir), Some(old)) => Some(back_up_contents(backup_dir, &old)?),
+        _ => None,
+    };
+    replace_file(&path, document.as_bytes())
         .with_context(|| format!("Failed to write {}", path.display()))?;
-    Ok(path)
+    Ok(Contents { path, backup })
+}
+
+/// Copies the contents page `old` into the run's directory under `.backups`.
+/// Either may be a link someone else put there, and nothing is written through
+/// one.
+fn back_up_contents(backup_dir: &Path, old: &[u8]) -> Result<PathBuf> {
+    for dir in [backup_dir.parent(), Some(backup_dir)]
+        .into_iter()
+        .flatten()
+    {
+        if std::fs::symlink_metadata(dir).is_ok_and(|entry| entry.is_symlink()) {
+            anyhow::bail!(
+                "{} is a symbolic link, so no backup is written through it",
+                dir.display()
+            );
+        }
+    }
+    let copy = backup_dir.join(HTML_FILE);
+    std::fs::create_dir_all(backup_dir)
+        .and_then(|()| replace_file(&copy, old))
+        .with_context(|| format!("Failed to back up to {}", copy.display()))?;
+    Ok(copy)
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
 
     use serde_json::json;
@@ -462,6 +587,22 @@ mod tests {
             ),
         ] {
             assert_eq!(relative(from, target), address, "{from} {target}");
+        }
+    }
+
+    #[test]
+    fn an_address_of_the_export_resolves_to_the_path_it_was_made_from() {
+        for (from, target) in [
+            ("1-a", "1-a/2-b/index.html"),
+            ("1-a/2-b", "3-c/index.html"),
+            ("", "1-a/index.html"),
+            ("1-a", "1-a/attachments/x: y#?%\"é.png"),
+        ] {
+            assert_eq!(
+                resolved(from, &relative(from, target)),
+                target,
+                "{from} {target}"
+            );
         }
     }
 
@@ -499,6 +640,7 @@ mod tests {
             title: format!("T{id}"),
             content_type: ConfluenceContentType::Page,
             path: path.to_string(),
+            kept: false,
         }
     }
 
@@ -544,9 +686,9 @@ mod tests {
             page("2", "1-home/2-second/index.html"),
         ]);
 
-        let path = write_contents(out.path(), &manifest, &set).unwrap();
+        let written = write_contents(out.path(), None, &manifest, &set).unwrap();
 
-        let text = std::fs::read_to_string(path).unwrap();
+        let text = std::fs::read_to_string(written.path).unwrap();
         let at = |title: &str| text.find(&format!(">{title}</a>")).unwrap();
         assert!(at("Home") < at("First") && at("First") < at("Second"));
         assert!(at("Second") < at("Old"));
@@ -714,6 +856,193 @@ mod tests {
         fn read(&self, relative: &str) -> String {
             std::fs::read_to_string(join_portable(self.out.path(), relative)).unwrap()
         }
+
+        /// How many requests were made for `at`.
+        async fn requests(&self, at: &str) -> usize {
+            let requests = self.server.received_requests().await.unwrap();
+            requests.iter().filter(|r| r.url.path() == at).count()
+        }
+
+        /// Refuses requests for `at` while the returned flag is set.
+        async fn refusing(&self, at: &str) -> Arc<AtomicBool> {
+            let refusing = Arc::new(AtomicBool::new(true));
+            let flag = Arc::clone(&refusing);
+            // Not a scoped mock: wiremock loses track of one when priorities
+            // differ.
+            Mock::given(method("GET"))
+                .and(path(at))
+                .and(move |_: &wiremock::Request| flag.load(Ordering::Relaxed))
+                .respond_with(ResponseTemplate::new(403))
+                .with_priority(1)
+                .mount(&self.server)
+                .await;
+            refusing
+        }
+
+        /// The contents pages the runs replaced and kept.
+        fn contents_backups(&self) -> Vec<String> {
+            std::fs::read_dir(self.out.path().join(".backups"))
+                .into_iter()
+                .flatten()
+                .filter_map(|run| std::fs::read_to_string(run.unwrap().path().join(HTML_FILE)).ok())
+                .collect()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_link_to_a_page_that_failed_goes_to_the_site_until_it_is_resumed() {
+        let export = Export::new().await;
+        let refused = export.refusing("/wiki/api/v2/pages/200").await;
+
+        let err = run_download(&export.api, &export.params())
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("1 page(s) failed"), "{err}");
+        let home = export.read(HOME);
+        assert!(!home.contains("200-child"), "{home}");
+        // The link of the body and the one to the page below.
+        assert_eq!(
+            home.matches("/wiki/pages/viewpage.action?pageId=200\" rel=")
+                .count(),
+            2,
+            "{home}"
+        );
+
+        refused.store(false, Ordering::Relaxed);
+        let resumed = DownloadParams {
+            resume: true,
+            ..export.params()
+        };
+        let downloaded = run_download(&export.api, &resumed).await.unwrap();
+
+        assert!(downloaded.resumed.is_empty(), "{:?}", downloaded.resumed);
+        let home = export.read(HOME);
+        assert!(
+            home.contains("href=\"200-child/index.html\">child</a>"),
+            "{home}"
+        );
+        assert!(!home.contains("jiraiya-export-incomplete"), "{home}");
+        assert!(export.read("download.log").contains("[incomplete]  100"));
+    }
+
+    #[tokio::test]
+    async fn a_link_to_a_page_that_failed_keeps_leading_to_an_earlier_copy() {
+        let export = Export::new().await;
+        run_download(&export.api, &export.params()).await.unwrap();
+        export.refusing("/wiki/api/v2/pages/200").await;
+
+        run_download(&export.api, &export.params())
+            .await
+            .unwrap_err();
+
+        let home = export.read(HOME);
+        assert!(
+            home.contains("href=\"200-child/index.html\">child</a>"),
+            "{home}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_page_whose_attachment_failed_is_written_again_by_a_resume() {
+        let export = Export::new().await;
+        let refused = export.refusing("/wiki/files/100/0").await;
+
+        let err = run_download(&export.api, &export.params())
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("1 attachment"), "{err}");
+        // Neither the page holding the file nor the one showing it is left
+        // with an image of a file that is not there.
+        for page in [HOME, CHILD] {
+            let text = export.read(page);
+            assert!(!text.contains("<img"), "{text}");
+            assert!(text.contains("jiraiya-export-incomplete"), "{text}");
+        }
+        refused.store(false, Ordering::Relaxed);
+
+        // Neither of these could write it with more than it has.
+        let resumed = DownloadParams {
+            resume: true,
+            ..export.params()
+        };
+        for params in [
+            DownloadParams {
+                on_conflict: OnConflict::Skip,
+                ..resumed
+            },
+            DownloadParams {
+                resume: true,
+                include_attachments: false,
+                ..export.params()
+            },
+        ] {
+            let downloaded = run_download(&export.api, &params).await.unwrap();
+            assert_eq!(downloaded.resumed.len(), 2);
+            assert!(!export.read(HOME).contains("<img"));
+        }
+
+        let resumed = DownloadParams {
+            resume: true,
+            ..export.params()
+        };
+        let downloaded = run_download(&export.api, &resumed).await.unwrap();
+
+        assert!(downloaded.resumed.is_empty(), "{:?}", downloaded.resumed);
+        for page in [HOME, CHILD] {
+            let text = export.read(page);
+            assert!(text.contains("<img"), "{text}");
+            assert!(!text.contains("jiraiya-export-incomplete"), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_replaced_contents_page_is_backed_up() {
+        let export = Export::new().await;
+        let index = export.out.path().join(HTML_FILE);
+        let old = contents_document(&[]);
+        std::fs::write(&index, &old).unwrap();
+
+        run_download(&export.api, &export.params()).await.unwrap();
+
+        assert_eq!(export.contents_backups(), std::slice::from_ref(&old));
+        assert!(export
+            .read("download.log")
+            .contains("[clobbered]  contents"));
+
+        // One that is the same is not copied, nor is any with `overwrite`.
+        run_download(&export.api, &export.params()).await.unwrap();
+        std::fs::write(&index, &old).unwrap();
+        let overwriting = DownloadParams {
+            on_conflict: OnConflict::Overwrite,
+            ..export.params()
+        };
+        run_download(&export.api, &overwriting).await.unwrap();
+        assert_eq!(export.contents_backups(), [old]);
+        assert_ne!(export.read(HTML_FILE), contents_document(&[]));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn no_contents_backup_is_written_through_a_link() {
+        let export = Export::new().await;
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), export.out.path().join(".backups")).unwrap();
+        let index = export.out.path().join(HTML_FILE);
+        let old = contents_document(&[]);
+        std::fs::write(&index, &old).unwrap();
+
+        let err = run_download(&export.api, &export.params())
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("symbolic link"), "{err}");
+        assert_eq!(export.read(HTML_FILE), old);
+        assert!(std::fs::read_dir(elsewhere.path())
+            .unwrap()
+            .next()
+            .is_none());
     }
 
     #[tokio::test]
@@ -752,6 +1081,13 @@ mod tests {
             child.contains("href=\"../../index.html\">Contents</a> / <a href=\"../index.html\">"),
             "{child}"
         );
+        assert!(!home.contains("jiraiya-export-incomplete"), "{home}");
+        // Both pages show page 100's file, which is listed and fetched once.
+        assert_eq!(
+            export.requests("/wiki/api/v2/pages/100/attachments").await,
+            1
+        );
+        assert_eq!(export.requests("/wiki/files/100/0").await, 1);
 
         assert_eq!(export.read("100-home/attachments/a b.png"), "a b.png");
         let contents = export.read("index.html");
@@ -918,6 +1254,7 @@ mod tests {
             .contains("<h1>(untitled)</h1>"));
         let child = export.read("100-/200-child/index.html");
         assert!(child.contains(">a b.png</a>]"), "{child}");
+        assert!(child.contains("jiraiya-export-incomplete"), "{child}");
     }
 
     #[tokio::test]

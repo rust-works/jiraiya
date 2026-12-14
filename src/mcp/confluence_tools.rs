@@ -811,8 +811,8 @@ pub struct ConfluenceDownloadParams {
     pub max_depth: Option<u32>,
     /// Output format: `"jfm"` (default), `"adf"`, or `"html"` for pages to
     /// open in a browser, with an `index.html` listing them. HTML is a
-    /// read-only export of what each page shows; its images work offline with
-    /// `include_attachments`.
+    /// read-only export of what each page shows; with `include_attachments`
+    /// its attached raster images (not SVG) work offline.
     #[serde(default)]
     pub format: Option<String>,
     /// Also download each page's attachment binaries into an `attachments/`
