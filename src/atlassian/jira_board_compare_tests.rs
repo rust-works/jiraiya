@@ -364,7 +364,7 @@ async fn a_limit_type_or_estimation_jira_does_not_report_is_not_read() {
     assert_eq!(comparison.result, ComparisonResult::Incomplete);
     assert_eq!(
         comparison.not_read[1].reason,
-        "Jira reported none for scrum board 1 and 2"
+        "Jira reported none for board 1 and 2, which is not a kanban board"
     );
     assert!(!comparison.compared.contains(&COLUMN_LIMITS));
     assert!(!comparison.compared.contains(&ESTIMATION));
@@ -538,4 +538,208 @@ async fn what_jira_names_only_in_part_is_shown_with_what_it_has() {
         .not_compared
         .join("\n")
         .contains("board 1 names no filter, board 2 uses filter 102"));
+}
+
+/// Sets the statuses of column `at` of `config`.
+fn map(config: &mut Value, at: usize, ids: &[&str]) {
+    let statuses: Vec<Value> = ids.iter().map(|id| json!({"id": id})).collect();
+    config["columnConfig"]["columns"][at]["statuses"] = Value::Array(statuses);
+}
+
+#[tokio::test]
+async fn over_one_filter_another_id_is_another_status() {
+    // Two team-managed projects in one filter, each with its own "Done".
+    let comparison = compare_configs(|board, with| {
+        with["filter"] = board["filter"].clone();
+        map(with, 1, &["20"]);
+    })
+    .await;
+    assert_eq!(comparison.result, ComparisonResult::Different);
+    assert_eq!(settings(&comparison), ["statuses of column \"Done\""]);
+    assert!(comparison.matched_by_name.is_empty());
+
+    // The two swapped between columns, so every issue changes column.
+    let comparison = compare_configs(|board, with| {
+        with["filter"] = board["filter"].clone();
+        map(board, 0, &["10"]);
+        map(board, 1, &["20"]);
+        map(with, 0, &["20"]);
+        map(with, 1, &["10"]);
+    })
+    .await;
+    assert_eq!(
+        settings(&comparison),
+        [
+            "statuses of column \"To Do\"",
+            "statuses of column \"Done\""
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_status_the_other_board_maps_elsewhere_is_not_matched_by_name() {
+    // Two filters, and both boards know both "Done" statuses.
+    let comparison = compare_configs(|board, with| {
+        map(board, 0, &["10"]);
+        map(board, 1, &["20"]);
+        map(with, 0, &["20"]);
+        map(with, 1, &["10"]);
+    })
+    .await;
+    assert_eq!(comparison.result, ComparisonResult::Different);
+    assert_eq!(comparison.differences.len(), 2);
+    assert!(comparison.matched_by_name.is_empty());
+
+    // Only the first board has 20 elsewhere; only the other has 10.
+    for side in [0, 1] {
+        let comparison = compare_configs(|board, with| {
+            let (first, other) = if side == 0 {
+                (board, with)
+            } else {
+                (with, board)
+            };
+            map(first, 0, &["20"]);
+            map(other, 1, &["20"]);
+        })
+        .await;
+        assert!(comparison.matched_by_name.is_empty(), "{comparison:?}");
+        assert_eq!(comparison.result, ComparisonResult::Different);
+    }
+}
+
+#[tokio::test]
+async fn a_match_by_name_says_what_it_cannot_see() {
+    let ambiguity = "whether the statuses under `matched_by_name` stand for each other";
+    let comparison = compare_configs(|_, with| map(with, 1, &["20"])).await;
+    assert_eq!(
+        comparison.result,
+        ComparisonResult::NoDifferencesInComparedSettings
+    );
+    assert_eq!(comparison.matched_by_name.len(), 1);
+    assert!(comparison.not_compared.join("\n").contains(ambiguity));
+
+    let comparison = compare_configs(|_, _| {}).await;
+    assert!(!comparison.not_compared.join("\n").contains(ambiguity));
+}
+
+#[tokio::test]
+async fn without_both_filters_another_id_is_not_read() {
+    let comparison = compare_configs(|board, with| {
+        board.as_object_mut().unwrap().remove("filter");
+        map(with, 1, &["20"]);
+    })
+    .await;
+    assert_eq!(comparison.result, ComparisonResult::Incomplete);
+    assert!(comparison.not_read[0]
+        .reason
+        .starts_with("Jira did not report both boards' filters"));
+    assert!(comparison.matched_by_name.is_empty());
+}
+
+#[tokio::test]
+async fn an_unnamed_status_does_not_hide_a_difference_beside_it() {
+    // 404 is on both at one place, so only Done against Closed needs judging.
+    let comparison = compare_configs(|board, with| {
+        map(board, 1, &["10", "404"]);
+        map(with, 1, &["30", "404"]);
+    })
+    .await;
+    assert_eq!(comparison.result, ComparisonResult::Different);
+    assert!(comparison.not_read.is_empty(), "{comparison:?}");
+
+    // Even with another unnamed pair beside the named mismatch.
+    let comparison = compare_configs(|board, with| {
+        map(board, 1, &["10", "404"]);
+        map(with, 1, &["30", "405"]);
+    })
+    .await;
+    assert_eq!(comparison.result, ComparisonResult::Different);
+
+    // An unnamed status both boards hold at one place is judged by its ID.
+    let comparison = compare_configs(|board, with| {
+        map(board, 1, &["10", "404"]);
+        map(with, 1, &["20", "404"]);
+    })
+    .await;
+    assert_eq!(
+        comparison.result,
+        ComparisonResult::NoDifferencesInComparedSettings
+    );
+}
+
+#[tokio::test]
+async fn a_quick_filter_without_its_jql_is_not_read() {
+    let without = json!({"id": 1, "name": "Mine"});
+    for (board, with) in [
+        (without.clone(), without.clone()),
+        (quick_filter(2, "Mine", "a = 1"), without.clone()),
+    ] {
+        let comparison = compare_edited(|_, _| {}, json!([board]), json!([with])).await;
+        assert_eq!(comparison.result, ComparisonResult::Incomplete);
+        assert_eq!(
+            comparison.not_read[0].setting,
+            "JQL of quick filter \"Mine\""
+        );
+        assert!(!comparison.compared.contains(&QUICK_FILTERS));
+    }
+    let comparison = compare_edited(|_, _| {}, json!([without]), json!([])).await;
+    assert_eq!(
+        difference(&comparison, "quick filter \"Mine\"").board,
+        "JQL: not reported"
+    );
+}
+
+#[tokio::test]
+async fn only_a_kanban_board_may_leave_estimation_out() {
+    // A team-managed board may have sprints.
+    let comparison = compare_configs(|board, with| {
+        for config in [board, with] {
+            config["type"] = json!("simple");
+            config.as_object_mut().unwrap().remove("estimation");
+        }
+    })
+    .await;
+    assert_eq!(comparison.result, ComparisonResult::Incomplete);
+    assert!(!comparison.compared.contains(&ESTIMATION));
+}
+
+#[tokio::test]
+async fn credentials_jira_rejects_on_the_quick_filters_fail_the_comparison() {
+    for status in [200, 401] {
+        let server = MockServer::start().await;
+        mount_statuses(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/agile/1.0/board/1/quickfilter"))
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .insert_header("x-seraph-loginreason", "AUTHENTICATED_FAILED")
+                    .set_body_json(json!({"values": [], "isLast": true})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/agile/1.0/board/1/configuration"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(config(1)))
+            .mount(&server)
+            .await;
+        let err = client(&server).compare_boards(1, 2).await.unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<AtlassianError>(),
+                Some(AtlassianError::CredentialsRejected { .. })
+            ),
+            "{status}: {err:#}"
+        );
+    }
+}
+
+#[test]
+fn the_result_word_is_the_one_serialized() {
+    for result in [
+        ComparisonResult::Different,
+        ComparisonResult::NoDifferencesInComparedSettings,
+        ComparisonResult::Incomplete,
+    ] {
+        assert_eq!(serde_json::to_value(result).unwrap(), result.as_str());
+    }
 }
