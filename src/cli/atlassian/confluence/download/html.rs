@@ -6,13 +6,13 @@
 //! [`export`](crate::atlassian::rendered_html::export)'s; this is where its
 //! links lead.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, MutexGuard, PoisonError};
 
 use anyhow::{Context, Result};
-use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
+use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use tokio::sync::{Mutex, OnceCell};
 
 use super::old_copies::download_file_name;
@@ -23,8 +23,8 @@ use super::{
 use crate::atlassian::confluence_api::ConfluenceApi;
 use crate::atlassian::confluence_types::{ConfluenceAttachment, ConfluenceContentType};
 use crate::atlassian::rendered_html::export::{
-    clean_body, contents_document, is_to_be_rewritten, mark_incomplete, relink, AttachmentRef,
-    CleanBody, LocalFile, LocalFiles, NavLink, PageDocument, CONTENTS_MARK,
+    clean_body, contents_document, is_contents_document, is_to_be_rewritten, mark_incomplete,
+    relink, AttachmentRef, CleanBody, LocalFile, LocalFiles, NavLink, PageDocument, PageLink,
 };
 use crate::utils::download::replace_file;
 
@@ -49,8 +49,8 @@ pub(super) struct ExportSet {
     below: HashMap<usize, Vec<usize>>,
     /// The attachments of the pages they were needed of, by page ID.
     attachments: std::sync::Mutex<HashMap<String, Arc<OnceCell<Arc<Attachments>>>>>,
-    /// The IDs of the pages this run wrote.
-    written: std::sync::Mutex<Vec<String>>,
+    /// The pages this run wrote, and their links to other pages.
+    written: std::sync::Mutex<Vec<(String, Vec<PageLink>)>>,
 }
 
 /// What `mutex` holds. A task that panicked holding it left it whole.
@@ -105,14 +105,15 @@ impl ExportSet {
         self.by_id.get(id).map(|&index| &self.pages[index])
     }
 
-    /// Records that this run wrote page `id`.
-    pub(super) fn wrote(&self, id: &str) {
-        locked(&self.written).push(id.to_string());
+    /// Records that this run wrote page `id`, holding `links`.
+    pub(super) fn wrote(&self, id: &str, links: Vec<PageLink>) {
+        locked(&self.written).push((id.to_string(), links));
     }
 
     fn link(&self, from: &str, index: usize) -> NavLink {
         let page = &self.pages[index];
         NavLink {
+            id: page.id.clone(),
             title: shown_title(&page.title),
             href: relative(from, &page.path),
         }
@@ -264,6 +265,8 @@ pub(super) async fn attachments_of(
 /// The page or blog post written for an export.
 pub(super) struct Composed {
     pub(super) html: String,
+    /// Its links to other pages of the export.
+    pub(super) links: Vec<PageLink>,
     pub(super) images_left_out: usize,
 }
 
@@ -340,7 +343,7 @@ pub(super) async fn compose(
     attachments.sort_by(|a, b| a.name.cmp(&b.name));
 
     let shown = shown_title(&content.title);
-    let html = PageDocument {
+    let (html, links) = PageDocument {
         title: &shown,
         contents: config.contents.then(|| relative(directory, HTML_FILE)),
         above: set
@@ -351,8 +354,7 @@ pub(super) async fn compose(
         space_key: &content.space_key,
         version: content.version,
         on_site: on_site(&config.instance_url, id),
-        body: &body.html,
-        cut: body.cut,
+        body: &body,
         below: set
             .below
             .get(&index)
@@ -367,6 +369,7 @@ pub(super) async fn compose(
 
     Ok(Composed {
         html,
+        links,
         images_left_out: body.images_left_out,
     })
 }
@@ -394,25 +397,29 @@ pub(super) fn relink_missing(config: &DownloadConfig) -> Result<()> {
     let Some(set) = config.export.get() else {
         return Ok(());
     };
-    let missing: HashMap<&str, &str> = set
+    let missing: HashSet<&str> = set
         .pages
         .iter()
         .filter(|page| !join_portable(&config.output_dir, &page.path).is_file())
-        .map(|page| (page.path.as_str(), page.id.as_str()))
+        .map(|page| page.id.as_str())
         .collect();
     if missing.is_empty() {
         return Ok(());
     }
-    let written = locked(&set.written).clone();
-    for page in written.iter().filter_map(|id| set.page(id)) {
+    for (id, links) in locked(&set.written).iter() {
+        if !links.iter().any(|link| missing.contains(link.id.as_str())) {
+            continue;
+        }
+        let Some(page) = set.page(id) else {
+            continue;
+        };
         let path = join_portable(&config.output_dir, &page.path);
         let document = std::fs::read_to_string(&path)
             .with_context(|| format!("Failed to read {}", path.display()))?;
-        let from = directory_of(&page.path);
-        let relinked = relink(&document, |address| {
+        let relinked = relink(&document, links, |id| {
             missing
-                .get(resolved(from, address).as_str())
-                .map(|id| on_site(&config.instance_url, id))
+                .contains(id)
+                .then(|| on_site(&config.instance_url, id))
         });
         if let Some(relinked) = relinked {
             let marked = mark_incomplete(&relinked, config.include_attachments);
@@ -421,22 +428,6 @@ pub(super) fn relink_missing(config: &DownloadConfig) -> Result<()> {
         }
     }
     Ok(())
-}
-
-/// The path below the output directory that `address` leads to from a page in
-/// directory `from`: what [`relative`] was given.
-fn resolved(from: &str, address: &str) -> String {
-    let mut parts: Vec<&str> = from.split('/').filter(|part| !part.is_empty()).collect();
-    for part in address.split('/') {
-        if part == ".." {
-            parts.pop();
-        } else {
-            parts.push(part);
-        }
-    }
-    percent_decode_str(&parts.join("/"))
-        .decode_utf8_lossy()
-        .into_owned()
 }
 
 /// Whether the export has a contents page in `output_dir`, and whether this run
@@ -448,7 +439,7 @@ pub(super) fn contents_page(output_dir: &Path, on_conflict: &OnConflict) -> (boo
         return (true, true);
     };
     let ours = entry.is_file()
-        && std::fs::read_to_string(&path).is_ok_and(|text| text.contains(CONTENTS_MARK));
+        && std::fs::read_to_string(&path).is_ok_and(|text| is_contents_document(&text));
     (ours, ours && !matches!(on_conflict, OnConflict::Skip))
 }
 
@@ -478,6 +469,7 @@ pub(super) fn write_contents(
                 directory_of(&entry.path).split('/').collect(),
                 id.as_str(),
                 NavLink {
+                    id: id.clone(),
                     title: shown_title(&entry.title),
                     href: relative("", &entry.path),
                 },
@@ -587,22 +579,6 @@ mod tests {
             ),
         ] {
             assert_eq!(relative(from, target), address, "{from} {target}");
-        }
-    }
-
-    #[test]
-    fn an_address_of_the_export_resolves_to_the_path_it_was_made_from() {
-        for (from, target) in [
-            ("1-a", "1-a/2-b/index.html"),
-            ("1-a/2-b", "3-c/index.html"),
-            ("", "1-a/index.html"),
-            ("1-a", "1-a/attachments/x: y#?%\"é.png"),
-        ] {
-            assert_eq!(
-                resolved(from, &relative(from, target)),
-                target,
-                "{from} {target}"
-            );
         }
     }
 
@@ -924,6 +900,40 @@ mod tests {
         );
         assert!(!home.contains("jiraiya-export-incomplete"), "{home}");
         assert!(export.read("download.log").contains("[incomplete]  100"));
+    }
+
+    #[tokio::test]
+    async fn text_that_looks_like_a_link_is_left_as_text_when_links_are_moved() {
+        let export = Export::new().await;
+        export.server.reset().await;
+        mount_page(
+            &export.server,
+            "100",
+            "Home",
+            "<p title=\"x href=\">/../200-child/index.html#<b title=\"z onfocus=alert(1) \
+             tabindex=1 autofocus srcset=https://evil.example/t.png\">bold</b> after</p>\
+             <p title=\"a href=\"><a href=\"/wiki/spaces/K/pages/200/Child\">child</a></p>",
+            &[("200", "Child")],
+        )
+        .await;
+        get(&export.server, "/wiki/api/v2/spaces/9", json!({"key": "K"})).await;
+        mount_attachments(&export.server, "100", &[]).await;
+
+        run_download(&export.api, &export.params())
+            .await
+            .unwrap_err();
+
+        let home = export.read(HOME);
+        assert!(
+            home.contains(
+                "<p title=\"x href=\">/../200-child/index.html#<b title=\"z onfocus=alert(1) \
+                 tabindex=1 autofocus srcset=https://evil.example/t.png\">bold</b> after</p>"
+            ),
+            "{home}"
+        );
+        assert!(!home.contains("href=\"200-child/"), "{home}");
+        assert!(home.contains("pageId=200\" rel="), "{home}");
+        assert!(home.contains("jiraiya-export-incomplete"), "{home}");
     }
 
     #[tokio::test]

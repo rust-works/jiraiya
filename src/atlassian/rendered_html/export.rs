@@ -21,6 +21,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
+use std::ops::Range;
 
 use url::Url;
 
@@ -220,6 +221,27 @@ pub(crate) struct CleanBody {
     /// The pages and blog posts holding attachments the body names that the
     /// export has no file for.
     pub(crate) missing_from: BTreeSet<String>,
+    /// The links of [`html`](Self::html) to other exported pages, in order.
+    pub(crate) page_links: Vec<PageLink>,
+}
+
+/// A link to another exported page, by where its `href` attribute was written.
+///
+/// What a page links to is found again this way, never by reading the written
+/// HTML, in which a page's own text can look like markup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PageLink {
+    /// The ID of the page linked to.
+    pub(crate) id: String,
+    /// The bytes of ` href="…"`.
+    pub(crate) at: Range<usize>,
+    /// What follows `#` in the address.
+    pub(crate) fragment: Option<String>,
+}
+
+/// ` href="address"`.
+fn href_attribute(address: &str) -> String {
+    format!(" href=\"{}\"", escape(address))
 }
 
 /// Makes the body of page or blog post `page_id` safe to open, its links and
@@ -271,8 +293,14 @@ pub(crate) fn escape(text: &str) -> String {
 
 /// Where a link of the page goes.
 enum Target {
-    /// Within the export: a place in this page, another page or a file.
+    /// Within the export: a place in this page or a file.
     Local(String),
+    /// Another page of the export, at `address`.
+    Page {
+        id: String,
+        address: String,
+        fragment: Option<String>,
+    },
     /// Out of the export, on the site or elsewhere.
     Remote(String),
 }
@@ -434,14 +462,13 @@ impl Cleaner<'_> {
             .flatten()
             .map(str::to_string)
         });
-        Some(match page.and_then(|id| self.files.page(&id)) {
-            Some(mut local) => {
-                if let Some(fragment) = url.fragment() {
-                    local.push('#');
-                    local.push_str(fragment);
-                }
-                Target::Local(local)
-            }
+        let local = page.and_then(|id| Some((self.files.page(&id)?, id)));
+        Some(match local {
+            Some((address, id)) => Target::Page {
+                id,
+                address,
+                fragment: url.fragment().map(str::to_string),
+            },
             None => Target::Remote(url.into()),
         })
     }
@@ -487,6 +514,23 @@ impl Cleaner<'_> {
         self.attributes(element, "a");
         match target {
             Target::Local(href) => self.attribute("href", &href),
+            Target::Page {
+                id,
+                mut address,
+                fragment,
+            } => {
+                if let Some(fragment) = &fragment {
+                    address.push('#');
+                    address.push_str(fragment);
+                }
+                let start = self.body.html.len();
+                self.body.html.push_str(&href_attribute(&address));
+                self.body.page_links.push(PageLink {
+                    id,
+                    at: start..self.body.html.len(),
+                    fragment,
+                });
+            }
             Target::Remote(href) => {
                 self.attribute("href", &href);
                 self.attribute("rel", "noopener noreferrer");
@@ -758,6 +802,8 @@ const END: &str = "</body>\n</html>\n";
 /// goes within the export.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NavLink {
+    /// The ID of the page.
+    pub(crate) id: String,
     pub(crate) title: String,
     pub(crate) href: String,
 }
@@ -774,8 +820,7 @@ pub(crate) struct PageDocument<'a> {
     pub(crate) version: Option<u32>,
     /// The page on the site.
     pub(crate) on_site: String,
-    pub(crate) body: &'a str,
-    pub(crate) cut: bool,
+    pub(crate) body: &'a CleanBody,
     /// The exported pages below this one.
     pub(crate) below: Vec<NavLink>,
     /// The attachment files saved with the page, each with its path from it.
@@ -786,15 +831,26 @@ pub(crate) struct PageDocument<'a> {
 }
 
 impl PageDocument<'_> {
-    pub(crate) fn render(&self) -> String {
+    /// The document, and where its links to other exported pages are.
+    pub(crate) fn render(&self) -> (String, Vec<PageLink>) {
         let mut html = head(self.title, "page");
-        let mut nav: Vec<String> = Vec::new();
-        if let Some(contents) = &self.contents {
-            nav.push(format!("<a href=\"{}\">Contents</a>", escape(contents)));
+        // Marked while the document is only its head, so that no link moves.
+        if self.incomplete {
+            html = mark_incomplete(&html, true);
         }
-        nav.extend(self.above.iter().map(anchor));
-        if !nav.is_empty() {
-            let _ = writeln!(html, "<nav class=\"jiraiya-nav\">{}</nav>", nav.join(" / "));
+        let mut links = Vec::new();
+        if self.contents.is_some() || !self.above.is_empty() {
+            html.push_str("<nav class=\"jiraiya-nav\">");
+            let mut between = self.contents.as_ref().map_or("", |contents| {
+                let _ = write!(html, "<a{}>Contents</a>", href_attribute(contents));
+                " / "
+            });
+            for page in &self.above {
+                html.push_str(between);
+                push_page_link(&mut html, &mut links, page);
+                between = " / ";
+            }
+            html.push_str("</nav>\n");
         }
         let _ = writeln!(html, "<h1>{}</h1>", escape(self.title));
         let version = self
@@ -808,8 +864,15 @@ impl PageDocument<'_> {
             escape(self.space_key),
             escape(&self.on_site)
         );
-        let _ = writeln!(html, "<main>\n{}\n</main>", self.body);
-        if self.cut {
+        html.push_str("<main>\n");
+        let start = html.len();
+        html.push_str(&self.body.html);
+        links.extend(self.body.page_links.iter().map(|link| PageLink {
+            at: start + link.at.start..start + link.at.end,
+            ..link.clone()
+        }));
+        html.push_str("\n</main>\n");
+        if self.body.cut {
             html.push_str(
                 "<p class=\"jiraiya-missing\">(cut short: the page is too large to export in \
                  full)</p>\n",
@@ -818,7 +881,9 @@ impl PageDocument<'_> {
         if !self.below.is_empty() {
             html.push_str("<div class=\"jiraiya-appendix\"><h2>Pages below this one</h2><ul>");
             for page in &self.below {
-                let _ = write!(html, "<li>{}</li>", anchor(page));
+                html.push_str("<li>");
+                push_page_link(&mut html, &mut links, page);
+                html.push_str("</li>");
             }
             html.push_str("</ul></div>\n");
         }
@@ -844,12 +909,19 @@ impl PageDocument<'_> {
             html.push_str("</ul></div>\n");
         }
         html.push_str(END);
-        if self.incomplete {
-            mark_incomplete(&html, true)
-        } else {
-            html
-        }
+        (html, links)
     }
+}
+
+/// Writes the anchor of `page` onto `html`, recording it in `links`.
+fn push_page_link(html: &mut String, links: &mut Vec<PageLink>, page: &NavLink) {
+    let start = html.len() + "<a".len();
+    links.push(PageLink {
+        id: page.id.clone(),
+        at: start..start + href_attribute(&page.href).len(),
+        fragment: None,
+    });
+    html.push_str(&anchor(page));
 }
 
 /// What a page holds when a resume is to write it again: one written by a run
@@ -859,9 +931,16 @@ const INCOMPLETE_MARKS: [&str; 2] = [
     "<meta name=\"jiraiya-export-incomplete\" content=\"pages\">",
 ];
 
+/// The head of the exported `document`. No page's text can be taken for markup
+/// there: the only text of a page in it is the title, escaped.
+fn head_of(document: &str) -> &str {
+    document.split("</head>").next().unwrap_or(document)
+}
+
 /// The exported page `document`, saying that a resume is to write it again.
 pub(crate) fn mark_incomplete(document: &str, with_attachments: bool) -> String {
-    if INCOMPLETE_MARKS.iter().any(|mark| document.contains(mark)) {
+    let head = head_of(document);
+    if INCOMPLETE_MARKS.iter().any(|mark| head.contains(mark)) {
         return document.to_string();
     }
     let mark = INCOMPLETE_MARKS[usize::from(!with_attachments)];
@@ -872,52 +951,63 @@ pub(crate) fn mark_incomplete(document: &str, with_attachments: bool) -> String 
 /// saves no attachments leaves a page written with them as it is, which it
 /// could only write with fewer.
 pub(crate) fn is_to_be_rewritten(document: &str, with_attachments: bool) -> bool {
-    let [had_attachments, had_none] = INCOMPLETE_MARKS.map(|mark| document.contains(mark));
+    let head = head_of(document);
+    let [had_attachments, had_none] = INCOMPLETE_MARKS.map(|mark| head.contains(mark));
     had_none || (had_attachments && with_attachments)
 }
 
-/// The exported page `document` with each link that `elsewhere` gives another
-/// address for, from its own without the fragment, leading there instead.
-/// `None` when it has no such link.
-pub(crate) fn relink(document: &str, elsewhere: impl Fn(&str) -> Option<String>) -> Option<String> {
-    // Quotes are escaped in text and in values, so this is only ever an
-    // attribute.
-    const HREF: &str = " href=\"";
-    let mut parts = document.split(HREF);
-    let mut relinked = parts.next()?.to_string();
-    let mut changed = false;
-    for part in parts {
-        relinked.push_str(HREF);
-        let (address, rest) = part.split_once('"')?;
-        let path_end = address.find('#').unwrap_or(address.len());
-        let (path, fragment) = address.split_at(path_end);
-        if let Some(target) = elsewhere(path) {
-            changed = true;
-            let _ = write!(
-                relinked,
-                "{}{fragment}\" rel=\"noopener noreferrer\"",
-                escape(&target)
-            );
-        } else {
-            relinked.push_str(address);
-            relinked.push('"');
+/// The exported page `document` with each of its `links` that `elsewhere` gives
+/// an address for leading there instead. `None` when none does.
+pub(crate) fn relink(
+    document: &str,
+    links: &[PageLink],
+    elsewhere: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let mut relinked = String::with_capacity(document.len());
+    let mut copied = 0;
+    for link in links {
+        let Some(mut address) = elsewhere(&link.id) else {
+            continue;
+        };
+        // Only the document the positions were taken from is changed.
+        let written = document
+            .get(link.at.clone())
+            .is_some_and(|at| at.starts_with(" href=\"") && at.ends_with('"'));
+        let Some(before) = document.get(copied..link.at.start).filter(|_| written) else {
+            continue;
+        };
+        if let Some(fragment) = &link.fragment {
+            address.push('#');
+            address.push_str(fragment);
         }
-        relinked.push_str(rest);
+        relinked.push_str(before);
+        relinked.push_str(&href_attribute(&address));
+        relinked.push_str(" rel=\"noopener noreferrer\"");
+        copied = link.at.end;
     }
-    changed.then_some(relinked)
+    if copied == 0 {
+        return None;
+    }
+    relinked.push_str(&document[copied..]);
+    Some(relinked)
 }
 
 fn anchor(link: &NavLink) -> String {
     format!(
-        "<a href=\"{}\">{}</a>",
-        escape(&link.href),
+        "<a{}>{}</a>",
+        href_attribute(&link.href),
         escape(&link.title)
     )
 }
 
-/// What a contents page holds to say it is one, so that a later export knows it
-/// may replace it.
-pub(crate) const CONTENTS_MARK: &str = "<meta name=\"jiraiya-export\" content=\"contents\">";
+/// What a contents page holds in its head to say it is one.
+const CONTENTS_MARK: &str = "<meta name=\"jiraiya-export\" content=\"contents\">";
+
+/// Whether `document` is the contents page of an export, which a later one may
+/// replace.
+pub(crate) fn is_contents_document(document: &str) -> bool {
+    head_of(document).contains(CONTENTS_MARK)
+}
 
 /// The list of an export's pages: each with its depth below the topmost, in the
 /// order shown.
@@ -953,6 +1043,10 @@ pub(crate) fn contents_document(pages: &[(usize, NavLink)]) -> String {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use std::collections::BTreeMap;
+
+    use html5gum::{Token, Tokenizer};
+
     use super::*;
     use crate::atlassian::confluence_rendered::is_rendered;
 
@@ -1203,18 +1297,147 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_link_is_pointed_elsewhere_and_keeps_its_fragment() {
-        let document = "<head></head><a title=\"x href=&quot;a\" href=\"a#f\">a</a> \
-                        <a href=\"b\">b</a> href=a";
-        let elsewhere = |address: &str| (address == "a").then(|| "https://x/?p=1&q".to_string());
+    /// The elements of `document` and their attributes, as a parser sees them.
+    fn tags(document: &str) -> Vec<(String, BTreeMap<String, String>)> {
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        Tokenizer::new(document)
+            .filter_map(|Ok(token)| match token {
+                Token::StartTag(tag) => Some((
+                    text(&tag.name),
+                    tag.attributes
+                        .iter()
+                        .map(|(name, value)| (text(name), text(value)))
+                        .collect(),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
 
-        assert_eq!(
-            relink(document, elsewhere).unwrap(),
-            "<head></head><a title=\"x href=&quot;a\" href=\"https://x/?p=1&amp;q#f\" \
-             rel=\"noopener noreferrer\">a</a> <a href=\"b\">b</a> href=a"
+    /// A page showing `body` below page 2 and above it, so that it has every
+    /// kind of link to a page.
+    fn page_of(body: &str) -> (String, Vec<PageLink>) {
+        let link = || NavLink {
+            id: "2".to_string(),
+            title: "Two".to_string(),
+            href: "2-two/index.html".to_string(),
+        };
+        PageDocument {
+            title: "x href=",
+            contents: Some("../index.html".to_string()),
+            above: vec![link()],
+            space_key: "K",
+            version: None,
+            on_site: format!("{SITE}/one"),
+            body: &cleaned(body),
+            below: vec![link()],
+            attachments: Vec::new(),
+            incomplete: false,
+        }
+        .render()
+    }
+
+    const ELSEWHERE: &str = "https://example.atlassian.net/two?a=1&b=2";
+
+    fn elsewhere(id: &str) -> Option<String> {
+        (id == "2").then(|| ELSEWHERE.to_string())
+    }
+
+    #[test]
+    fn only_the_links_written_to_a_page_are_pointed_elsewhere() {
+        let (document, links) = page_of(
+            "<p><a href=\"/wiki/spaces/K/pages/2/Two#part\" title=\"a href=\">two</a> \
+             href=\"2-two/index.html\"</p>",
         );
-        assert_eq!(relink(document, |_| None), None);
+        // Above, in the body and below.
+        assert_eq!(links.len(), 3);
+
+        let relinked = relink(&document, &links, elsewhere).unwrap();
+
+        let hrefs = |document: &str| {
+            tags(document)
+                .into_iter()
+                .filter(|(name, _)| name == "a")
+                .map(|(_, attributes)| attributes["href"].clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            hrefs(&relinked),
+            [
+                "../index.html",
+                ELSEWHERE,
+                &format!("{SITE}/one"),
+                &format!("{ELSEWHERE}#part"),
+                ELSEWHERE
+            ]
+        );
+        // The text that reads like a link is as it was.
+        assert!(
+            relinked.contains("href=&quot;2-two/index.html&quot;</p>"),
+            "{relinked}"
+        );
+        assert_eq!(relink(&document, &links, |_| None), None);
+        // Positions taken from another document change nothing.
+        assert_eq!(relink("<p>short</p>", &links, elsewhere), None);
+    }
+
+    #[test]
+    fn a_pages_own_text_is_never_taken_for_markup() {
+        let hostile = [
+            "x href=",
+            " href=",
+            "a href=",
+            "x href=\">",
+            "\" href=\"2-two/index.html",
+            "/../2-two/index.html#<b title=",
+            "z onfocus=alert(document.domain) tabindex=1 autofocus srcset=https://evil.example/t.png",
+            "</head><meta name=\"jiraiya-export-incomplete\" content=\"pages\">",
+            "' href='",
+        ];
+        let quoted = |text: &str| text.replace('&', "&amp;").replace('"', "&quot;");
+        let link = "<a href=\"/wiki/spaces/K/pages/2/Two\">two</a>";
+        let mut bodies = vec![
+            // The two found in review.
+            "<p title=\"x href=\">/../2-two/index.html#<b title=\"z onfocus=alert(document.domain) \
+             tabindex=1 autofocus srcset=https://evil.example/t.png\">bold</b> after</p>"
+                .to_string(),
+            format!("<p title=\"a href=\">{link}</p>"),
+        ];
+        for first in hostile {
+            for second in hostile {
+                let (first, second) = (quoted(first), quoted(second));
+                bodies.push(format!(
+                    "<p title=\"{first}\" id=\"{second}\">{second}<b title=\"{second}\">{first}</b>\
+                     {link}<a href=\"#{first}\" title=\"{second}\">{first}</a></p>"
+                ));
+            }
+        }
+        for body in bodies {
+            let (document, links) = page_of(&body);
+            assert!(!is_to_be_rewritten(&document, true), "{document}");
+
+            let relinked = relink(&document, &links, elsewhere).unwrap();
+
+            // The same elements with the same attributes, but for the links.
+            let mut expected = tags(&document);
+            for (_, attributes) in &mut expected {
+                if attributes
+                    .get("href")
+                    .is_some_and(|href| href == "2-two/index.html")
+                {
+                    attributes.insert("href".to_string(), ELSEWHERE.to_string());
+                    attributes.insert("rel".to_string(), "noopener noreferrer".to_string());
+                }
+            }
+            assert_eq!(tags(&relinked), expected, "{body}");
+            assert!(tags(&relinked).iter().all(|(_, attributes)| {
+                attributes
+                    .keys()
+                    .all(|name| !name.starts_with("on") && name != "srcset")
+            }));
+            let marked = mark_incomplete(&relinked, true);
+            assert!(is_to_be_rewritten(&marked, true), "{marked}");
+        }
     }
 
     #[test]
@@ -1358,6 +1581,7 @@ mod tests {
     fn a_page_document_escapes_every_title_and_forbids_scripts() {
         let title = "<img src=x onerror=alert(1)> & \"q\"";
         let link = |title: &str| NavLink {
+            id: "2".to_string(),
             title: title.to_string(),
             href: "../index.html".to_string(),
         };
@@ -1372,13 +1596,17 @@ mod tests {
             space_key: "<K>",
             version: Some(3),
             on_site: "https://example.atlassian.net/x?a=1&b=2".to_string(),
-            body: "<p>body</p>",
-            cut: true,
+            body: &CleanBody {
+                html: "<p>body</p>".to_string(),
+                cut: true,
+                ..CleanBody::default()
+            },
             below: vec![link(title)],
             attachments: vec![file("a.pdf"), file("<b>.html")],
             incomplete: false,
         }
-        .render();
+        .render()
+        .0;
 
         assert!(!page.contains("<img"), "{page}");
         assert!(!page.contains("<K>"), "{page}");
@@ -1399,6 +1627,7 @@ mod tests {
             (
                 depth,
                 NavLink {
+                    id: title.to_string(),
                     title: title.to_string(),
                     href: format!("{title}/index.html"),
                 },
