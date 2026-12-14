@@ -166,6 +166,7 @@ mod tests {
 
     use super::*;
     use crate::atlassian::jira_scheme::tests::mount_resolution;
+    use crate::test_support::atlassian_env::AtlassianEnvGuard;
 
     #[tokio::test]
     async fn the_tools_return_yaml() {
@@ -207,5 +208,35 @@ mod tests {
                 .await
                 .unwrap();
         assert!(yaml.contains("name: Bug flow"), "{yaml}");
+    }
+
+    #[tokio::test]
+    async fn the_tool_handlers_use_the_configured_site() {
+        let server = MockServer::start().await;
+        mount_resolution(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/workflowscheme"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "values": [] })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issuetype"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .mount(&server)
+            .await;
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@example.com", "tok");
+        let mcp = JiraiyaServer::new();
+
+        let project = JiraProjectSchemesParams {
+            project: "PROJ".to_string(),
+        };
+        let shown = mcp.jira_project_schemes(Parameters(project)).await;
+        assert!(shown.is_ok(), "{shown:?}");
+        let list = JiraWorkflowSchemeListParams { limit: 0 };
+        let shown = mcp.jira_workflow_scheme_list(Parameters(list)).await;
+        assert!(shown.is_ok(), "{shown:?}");
+        let get = JiraWorkflowSchemeGetParams { scheme_id: 500 };
+        let shown = mcp.jira_workflow_scheme_get(Parameters(get)).await;
+        assert!(shown.is_ok(), "{shown:?}");
     }
 }

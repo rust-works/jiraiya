@@ -399,6 +399,7 @@ mod tests {
 
     use super::*;
     use crate::atlassian::jira_scheme::tests::{mount_get, mount_project, mount_resolution};
+    use crate::test_support::atlassian_env::AtlassianEnvGuard;
 
     fn client(server: &MockServer) -> AtlassianClient {
         AtlassianClient::new(&server.uri(), "u@example.com", "tok").unwrap()
@@ -598,5 +599,42 @@ mod tests {
             .unwrap();
         let jsonl = String::from_utf8(out).unwrap();
         assert!(jsonl.contains(r#""name":"Shared""#), "{jsonl}");
+    }
+
+    #[tokio::test]
+    async fn the_commands_use_the_configured_site() {
+        let server = MockServer::start().await;
+        mount_resolution(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/workflowscheme"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "values": [] })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issuetype"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .mount(&server)
+            .await;
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@example.com", "tok");
+
+        SchemesCommand {
+            project: "PROJ".to_string(),
+            output: OutputFormat::Table,
+        }
+        .execute()
+        .await
+        .unwrap();
+        for command in [
+            WorkflowSchemeSubcommands::List(ListCommand {
+                limit: 0,
+                output: OutputFormat::Table,
+            }),
+            WorkflowSchemeSubcommands::Show(ShowCommand {
+                id: 500,
+                output: OutputFormat::Table,
+            }),
+        ] {
+            WorkflowSchemeCommand { command }.execute().await.unwrap();
+        }
     }
 }
