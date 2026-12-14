@@ -1409,13 +1409,13 @@ async fn download_page(
                 stats
                     .images_left_out
                     .fetch_add(page.images_left_out, Ordering::Relaxed);
-                page.html
+                (page.html, page.links)
             }),
-        DownloadFormat::Jfm | DownloadFormat::Adf => {
-            source_content(api, content_type, id, config).await
-        }
+        DownloadFormat::Jfm | DownloadFormat::Adf => source_content(api, content_type, id, config)
+            .await
+            .map(|source| (source, Vec::new())),
     };
-    let content = match content {
+    let (content, links) = match content {
         Ok(content) => content,
         Err(e) => {
             stats.failed.fetch_add(1, Ordering::Relaxed);
@@ -1446,7 +1446,7 @@ async fn download_page(
     // Recorded with no `.await` since the write, so a cancelled run knows of
     // every page it wrote.
     if let Some(set) = config.export.get() {
-        set.wrote(id);
+        set.wrote(id, links);
     }
 
     // Write meta.json
