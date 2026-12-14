@@ -37,15 +37,17 @@ use crate::atlassian::confluence_types::{
 use crate::atlassian::confluence_write::{
     check_frontmatter_keys, check_version_message, draft_message_warning, same_site,
 };
-use crate::atlassian::convert::markdown_to_adf;
+use crate::atlassian::convert::{markdown_to_adf, read_image};
 use crate::atlassian::create::{Creates, DocumentSite};
 use crate::atlassian::document::{split_frontmatter, strip_bom, ConfluenceFrontmatter};
 use crate::atlassian::editor_draft::{check_write_draft, OnEditorDraft};
 use crate::atlassian::inline_comment::{check_write_anchors, OnDetach};
 use crate::atlassian::interrupt::{self, Cancelled};
 use crate::atlassian::media_embed::{
-    percent_decode, read_image_file, resolve_image_file, ImageDir,
+    classify_target, find_image_refs, percent_decode, read_image_file, resolve_image_file,
+    ImageDir, ImageTarget,
 };
+use crate::atlassian::warnings;
 use crate::utils::checked_file::{read_resolved_to_string, CheckedFile};
 use crate::utils::download::replace_file;
 use crate::utils::path::display_path;
@@ -1066,6 +1068,34 @@ fn collect_local_image_urls(nodes: &[AdfNode], out: &mut Vec<String>) {
     }
 }
 
+/// Warns of the local images of `body` that are among other text, which push
+/// does not upload: each is converted to a link to its path. `blocks` holds
+/// the paths of the images on lines of their own, once for each.
+fn report_inline_local_images(rel_path: &str, body: &str, blocks: &[String]) {
+    let mut unmatched: Vec<&str> = blocks.iter().map(String::as_str).collect();
+    for image in find_image_refs(body) {
+        // A linked one is kept as its alt text, which the conversion reports.
+        if body[..image.start].ends_with('[') {
+            continue;
+        }
+        let Some(read) = read_image(&body[image.start..]) else {
+            continue;
+        };
+        let url = read.url.trim();
+        if !matches!(classify_target(url), ImageTarget::LocalPath(_)) {
+            continue;
+        }
+        if let Some(block) = unmatched.iter().position(|block| *block == url) {
+            unmatched.swap_remove(block);
+            continue;
+        }
+        warnings::report(format!(
+            "{rel_path}: the image {url:?} is not on a line of its own, so it is not uploaded, \
+             and is written as a link to that path; put it on a line of its own to publish it"
+        ));
+    }
+}
+
 fn collect_link_hrefs(nodes: &[AdfNode], out: &mut Vec<String>) {
     for node in nodes {
         for mark in node.marks.iter().flatten() {
@@ -1684,6 +1714,7 @@ fn parse_all_pages(
         let mut local_images: Vec<LocalImage> = Vec::new();
         let mut by_key_lower: BTreeMap<String, usize> = BTreeMap::new();
         let mut image_url_to_key: BTreeMap<String, String> = BTreeMap::new();
+        let raw_urls_block = raw_urls.clone();
         for raw_url in raw_urls {
             if image_url_to_key.contains_key(&raw_url) {
                 continue;
@@ -1710,6 +1741,8 @@ fn parse_all_pages(
                 local_images.push(resolved);
             }
         }
+
+        report_inline_local_images(&item.rel_path, &body, &raw_urls_block);
 
         let md_links = resolve_internal_links(&item.rel_path, &raw_adf, &by_rel_path)?;
 
@@ -6979,6 +7012,51 @@ mod tests {
     }
 
     // ── an `attachment:` image nothing embeds (rust-works/jiraiya#915) ──
+
+    #[tokio::test]
+    async fn push_warns_of_a_local_image_among_text() {
+        // Issue rust-works/jiraiya#947.
+        let dir = TempDir::new().unwrap();
+        write_file_in(dir.path(), "x.png", "png");
+        write_file_in(dir.path(), "f.png", "png");
+        write_file_in(
+            dir.path(),
+            "index.md",
+            "# T\n\n![a](x.png)\n\nsee ![b](x.png) here, ![c](y.png) there, \
+             ![d](https://example.com/d.png) and `![e](e.png)`\n\n\
+             [![f](f.png)](https://example.com)\n\nsee [![g](g.png)](https://example.com)\n",
+        );
+        let (plan, warnings) = Box::pin(crate::atlassian::warnings::collect(plan_push(
+            None,
+            default_options(dir.path()),
+        )))
+        .await;
+        plan.unwrap();
+        let warned: Vec<&String> = warnings
+            .iter()
+            .filter(|w| w.contains("is not on a line of its own"))
+            .collect();
+        assert!(
+            matches!(warned.as_slice(), [x, y]
+                if x.starts_with("index.md: the image \"x.png\"")
+                    && y.starts_with("index.md: the image \"y.png\"")),
+            "{warnings:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn push_refuses_an_attachment_image_among_text() {
+        let dir = TempDir::new().unwrap();
+        write_file_in(
+            dir.path(),
+            "index.md",
+            "# T\n\nsee ![a](attachment:a.png)\n",
+        );
+        let err = plan_push(None, default_options(dir.path()))
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("`attachment:a.png`"), "{err:#}");
+    }
 
     #[tokio::test]
     async fn push_keeps_the_attachment_image_a_page_holds_and_adds_none() {

@@ -2144,8 +2144,10 @@ the outer brackets and destination are text: `[a [b](https://example.com/in) c](
 is the text `[a `, `b` linked to `https://example.com/in`, and
 ` c](https://example.com/out)`.
 
-A link cannot hold an image, so one in a link's text is replaced by its alt
-text, or without any by its URL: `see [![logo](https://example.com/a.png)](https://example.com) now`
+A link cannot hold an image shown from an address, so one in a link's text is
+replaced by its alt text, or without any by its URL (a
+[file or `attachment:` image](#an-image-among-other-text) is inline media, which
+takes the link): `see [![logo](https://example.com/a.png)](https://example.com) now`
 is the text `logo` linked to `https://example.com`, and the image's address is
 dropped, with a warning. Put a linked image on a line of its own to keep both
 (see [Images](#links-and-comments-on-media)).
@@ -3403,6 +3405,8 @@ is sent as
 ![Step 2](){type=file id=7d3b9c4e-aaaa-bbbb-cccc-ddddeeeeffff collection=}
 ```
 
+- An image that shares its line with other text is embedded as
+  [inline media](#an-image-among-other-text).
 - An ID is matched first, then an exact filename. Several Jira attachments of
   one name resolve to the newest (the highest ID), with a warning. Confluence
   holds one attachment per name on a page.
@@ -3549,6 +3553,9 @@ External media:
 ![alt](https://example.com/image.png){layout=center width=600 widthType=pixel}
 ```
 
+A file image is a `mediaSingle` only on a line of its own. See
+[An image among other text](#an-image-among-other-text).
+
 Confluence keeps a `mediaSingle` for an image or a video. One holding any other
 file, such as a text file, a PDF or an audio file, it stores as a file card,
 saying the write succeeded, on a page write and in a comment
@@ -3602,6 +3609,38 @@ a link, put it in the text, or put an image in a `mediaSingle` with `link=`.
 In the alt text, as in directive content, a backslash before `\`, `[`, `]` or a
 backtick stands for that character and `\n` for a line break. Brackets that
 pair up need no escape.
+
+### An image among other text
+
+An image that shows a file (`type=file` or an `id`), and is not on a line of
+its own, is a `mediaInline` of `type` `image`, with a warning
+(rust-works/jiraiya#947). That is one beside text or another image, in a
+heading, in a pipe table cell or in a task item:
+
+```markdown warns
+Before ![shot](){type=file id=UUID collection=NAME width=40} after.
+```
+
+An [`attachment:`](#embedding-attachments-by-name) image and an uploaded local
+one are written the same way. It reads back as
+`:media-inline[]{type=image …}`, which writes the same node. Its `id`,
+`collection`, `occurrenceKey`, `alt`, `width`, `height`, `localId`, `link` (or
+`mediaLink`), `border-*` and `annotation-*` are kept; a `layout` other than
+`center`, `mediaWidth`, `widthType` and `mode` belong to a `mediaSingle`, and
+are dropped with a warning. A linked one reads back as `:adf-unsupported[]`,
+as any [`mediaInline`](#mediainline) with a link does.
+
+Jira and Confluence both store the node. Confluence shows the image in the line
+and adds its `width` and `height`; Jira's `renderedFields` shows a link to the
+attachment. Image syntax writes `type` `image` whatever the file is:
+Confluence keeps another kind of file on a page as a file card without the
+`type` or `alt`, and [moves it out of its text](#inline-files-in-comments) in a
+comment. Write `:media-inline[]{type=file …}` for such a file, which a comment
+write warns of.
+
+An image with any other address among text is not inline media: it is written
+as a link to the address, with the `!` dropped. `confluence push` uploads only
+the local images that are on lines of their own, and warns of the others.
 
 ### `mediaSingle` with Caption
 

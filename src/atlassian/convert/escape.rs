@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use super::delimiters::{Delimiter, Rendered};
+use super::media::InlineImage;
 use super::{
     escape_list_marker, is_directive_block, is_horizontal_rule, is_leaf_block, is_list_start,
     is_table_separator, names_emoji, shortcode_reads_as_emoji, split_leading_item_ids,
@@ -196,7 +197,10 @@ impl InlineBuf {
                     // before: if they do not parse, neither does it.
                     b'{' => i > 0 && text.as_bytes()[i - 1] == b']' && !literal[i - 1],
                     // Would make an image of the link after it, and be lost.
-                    b'!' => try_parse_inline_image(text, i).is_some(),
+                    b'!' => {
+                        try_parse_inline_image(text, i).is_some()
+                            || InlineImage::read(&text[i..]).is_some()
+                    }
                     // Two tildes start or end a strikethrough or a fence.
                     b'~' => {
                         let after = &text[i + 1..];

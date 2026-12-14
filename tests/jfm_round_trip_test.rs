@@ -2337,12 +2337,16 @@ fn an_image_among_text_is_a_link() {
     ] {
         assert_eq!(read(&jfm)[0]["content"], content, "{jfm:?}");
     }
-    // A file attachment cannot be a link, and stays as it was written.
-    let attachment = read("see ![a](){type=file id=x}");
-    assert!(attachment[0]["content"][0]["text"]
-        .as_str()
-        .unwrap()
-        .contains('!'));
+    // A file image cannot be a link: it is inline media
+    // (rust-works/jiraiya#947).
+    assert_eq!(
+        read("see ![a](){type=file id=x collection=}")[0]["content"],
+        json!([
+            text("see "),
+            {"type": "mediaInline",
+             "attrs": {"type": "image", "id": "x", "collection": "", "alt": "a"}},
+        ])
+    );
 }
 
 #[test]
