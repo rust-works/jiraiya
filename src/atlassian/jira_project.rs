@@ -1,9 +1,11 @@
-//! Creating, updating, deleting and restoring a Jira Cloud project
+//! Creating, updating, deleting, archiving and restoring a Jira Cloud project
 //! (rust-works/jiraiya#472):
 //! - `POST /rest/api/3/project`
 //! - `PUT /rest/api/3/project/{projectIdOrKey}`
 //! - `DELETE /rest/api/3/project/{projectIdOrKey}?enableUndo=…`
-//! - `POST /rest/api/3/project/{projectIdOrKey}/restore`
+//! - `POST /rest/api/3/project/{projectIdOrKey}/archive`
+//! - `POST /rest/api/3/project/{projectIdOrKey}/restore`, from the trash or the
+//!   archive
 //!
 //! A delete moves the project to Jira's trash, which keeps it for 60 days,
 //! unless it is asked to be permanent. `GET /rest/api/3/project/{key}` answers
@@ -20,8 +22,11 @@
 //! from another project (rust-works/jiraiya#954). That shares them and copies
 //! nothing. The new project's schemes are read back afterwards.
 //!
-//! Archived projects are not handled: Jira does not delete one, and restoring
-//! one needs a plan that has archiving.
+//! Jira does not delete an archived project, so it is restored first. Archiving
+//! needs a Premium or Enterprise plan, so archiving a project and restoring an
+//! archived one are tested against mocks only. Atlassian's `OpenAPI` document
+//! says both that the restore request restores an archived project and, under
+//! the archive request, to restore one in the Jira UI.
 //!
 //! Server and Data Center are not supported: they have no project trash, so a
 //! delete there is permanent, and they name a lead by user name. Every method
@@ -425,7 +430,7 @@ pub(crate) enum ProjectState {
     Archived,
 }
 
-/// A project as read before a delete or a restore.
+/// A project as read before a delete, an archive or a restore.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FoundProject {
     /// Project ID, which the request names it by.
@@ -448,6 +453,40 @@ impl FoundProject {
     /// `project KEY (Name)`.
     pub fn named(&self) -> String {
         format!("project {} ({})", self.key, terminal::line(&self.name))
+    }
+
+    /// Jira's count of its issues as a sentence and a space, or nothing.
+    fn counted(&self) -> String {
+        match self.issues {
+            Some(1) => "Jira counts 1 issue in it. ".to_string(),
+            Some(count) => format!("Jira counts {count} issues in it. "),
+            None => String::new(),
+        }
+    }
+
+    /// Fails when `found`, read after a question was answered, is not as this
+    /// was when the question named it. `done` is what was not done.
+    fn ensure_unchanged(&self, found: &Self, done: &str) -> Result<()> {
+        let changed: Vec<&str> = [
+            ("ID", self.id != found.id),
+            ("key", self.key != found.key),
+            ("name", self.name != found.name),
+            ("description", self.description != found.description),
+            ("lead", self.lead != found.lead),
+            ("state", self.state != found.state),
+        ]
+        .into_iter()
+        .filter_map(|(label, changed)| changed.then_some(label))
+        .collect();
+        if changed.is_empty() {
+            return Ok(());
+        }
+        bail!(
+            "Nothing was {done}: the {} of project {} changed while you were asked. Look at it, \
+             then run the command again",
+            changed.join(", "),
+            self.key
+        )
     }
 }
 
@@ -479,11 +518,7 @@ impl ProjectDeletePlan {
     /// What the delete takes with it, and whether it can be taken back.
     /// `restore` names what brings a project back from the trash, quoted.
     pub fn consequences(&self, restore: &str) -> String {
-        let counted = match self.project.issues {
-            Some(1) => "Jira counts 1 issue in it. ".to_string(),
-            Some(count) => format!("Jira counts {count} issues in it. "),
-            None => String::new(),
-        };
+        let counted = self.project.counted();
         if self.permanent {
             format!("{counted}Everything in it is lost and cannot be restored.")
         } else {
@@ -515,31 +550,44 @@ impl ProjectDeletePlan {
     /// When the second read failed or found something else.
     pub fn recheck(&self, now: Result<Self>) -> Result<()> {
         let now = now.context(UNREAD_AFTER_ANSWER)?;
-        let (asked, found) = (&self.project, &now.project);
-        let changed: Vec<&str> = [
-            ("ID", asked.id != found.id),
-            ("key", asked.key != found.key),
-            ("name", asked.name != found.name),
-            ("description", asked.description != found.description),
-            ("lead", asked.lead != found.lead),
-            ("state", asked.state != found.state),
-        ]
-        .into_iter()
-        .filter_map(|(label, changed)| changed.then_some(label))
-        .collect();
-        if changed.is_empty() {
-            return Ok(());
-        }
-        bail!(
-            "Nothing was deleted: the {} of project {} changed while you were asked. Look at it, \
-             then run the command again",
-            changed.join(", "),
-            asked.key
-        )
+        self.project.ensure_unchanged(&now.project, "deleted")
     }
 }
 
-/// A restore of a project from the trash that may go ahead.
+/// An archive of a project that may go ahead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProjectArchivePlan {
+    /// The project.
+    pub project: FoundProject,
+    /// The request's path.
+    pub path: String,
+}
+
+impl ProjectArchivePlan {
+    /// What archiving does. `restore` names what brings the project back,
+    /// quoted.
+    pub fn consequences(&self, restore: &str) -> String {
+        format!(
+            "{}The project and its issues are taken out of use until {restore} (or the Jira UI) \
+             brings it back.",
+            self.project.counted()
+        )
+    }
+
+    /// Checks `now`, the same read made after a question was answered,
+    /// against what the question named.
+    ///
+    /// # Errors
+    ///
+    /// When the second read failed or found something else.
+    pub fn recheck(&self, now: Result<Self>) -> Result<()> {
+        let now =
+            now.context("Nothing was archived: the read made again after your answer failed")?;
+        self.project.ensure_unchanged(&now.project, "archived")
+    }
+}
+
+/// A restore of a project from the trash or the archive that may go ahead.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ProjectRestorePlan {
     /// The project.
@@ -648,12 +696,15 @@ fn require_name(name: &str) -> Result<()> {
 /// What a delete takes.
 const DELETE_PERMISSION: &str = "the Administer Jira permission";
 
+/// What an archive takes.
+const ARCHIVE_PERMISSION: &str = "the Administer Jira permission";
+
 /// What a restore takes.
 const RESTORE_PERMISSION: &str =
     "the Administer Jira permission, or for a team-managed project its Administer Projects \
      permission";
 
-/// Explains a delete or restore Jira answered with `404` for a project that
+/// Explains a delete, archive or restore Jira answered with `404` for a project that
 /// was just read, which it also answers without the permission to do it,
 /// named by `permission`.
 fn refused_for_permission(error: anyhow::Error, what: &str, permission: &str) -> anyhow::Error {
@@ -1185,7 +1236,8 @@ impl AtlassianClient {
         match found.state {
             ProjectState::Archived => bail!(
                 "Project {} is archived, and Jira does not delete an archived project; restore it \
-                 in Jira first. Nothing was deleted",
+                 first with `jira project restore` (MCP: `jira_project_restore`). Nothing was \
+                 deleted",
                 found.key
             ),
             ProjectState::Trashed if !permanent => bail!(
@@ -1250,24 +1302,77 @@ impl AtlassianClient {
         Ok(())
     }
 
-    /// Reads `project` and builds the request that would take it out of the
-    /// trash.
+    /// Reads `project` and builds the request that would archive it.
     ///
     /// # Errors
     ///
-    /// When the project is not found or is not in the trash.
+    /// When the project is not found, is in the trash or is already archived.
+    pub(crate) async fn plan_project_archive(&self, project: &str) -> Result<ProjectArchivePlan> {
+        self.require_jira_cloud("Archiving a project", ServerDcGap::Archiving)?;
+        let found = self.find_project(project, "archived").await?;
+        match found.state {
+            ProjectState::Live => {}
+            ProjectState::Trashed => bail!(
+                "Project {} is in the trash, so it cannot be archived; restore it first. Nothing \
+                 was archived",
+                found.key
+            ),
+            ProjectState::Archived => bail!(
+                "Project {} is already archived, so nothing was changed",
+                found.key
+            ),
+        }
+        let path = self.jira_api_path(&format!(
+            "project/{}/archive",
+            path_segment("project ID", &found.id)?
+        ));
+        Ok(ProjectArchivePlan {
+            project: found,
+            path,
+        })
+    }
+
+    /// Sends the `POST` of `plan`.
+    ///
+    /// # Errors
+    ///
+    /// When the archive fails. A failure that may have archived the project all
+    /// the same says so.
+    pub(crate) async fn send_project_archive(&self, plan: &ProjectArchivePlan) -> Result<()> {
+        let url = format!("{}{}", self.instance_url(), plan.path);
+        let key = &plan.project.key;
+        let archive = Create::new(
+            format!("Project {key} may have been archived"),
+            format!(
+                "with `jira project archive {key} --dry-run` (MCP: `jira_project_archive` with \
+                 `dry_run`), which refuses a project that is already archived"
+            ),
+        );
+        let response = self
+            .post_json(&url, &serde_json::json!({}))
+            .await
+            .map_err(|error| archive.send_failed(error))?;
+        Self::ensure_created(response, &archive)
+            .await
+            .map_err(|error| {
+                refused_for_permission(error, "archive the project", ARCHIVE_PERMISSION)
+            })?;
+        Ok(())
+    }
+
+    /// Reads `project` and builds the request that would take it out of the
+    /// trash or the archive.
+    ///
+    /// # Errors
+    ///
+    /// When the project is not found or is in neither.
     pub(crate) async fn plan_project_restore(&self, project: &str) -> Result<ProjectRestorePlan> {
         self.require_cloud_project_admin("Restoring a project")?;
         let found = self.find_project(project, "restored").await?;
         match found.state {
-            ProjectState::Trashed => {}
+            ProjectState::Trashed | ProjectState::Archived => {}
             ProjectState::Live => bail!(
-                "Project {} is not in the trash, so there is nothing to restore",
-                found.key
-            ),
-            ProjectState::Archived => bail!(
-                "Project {} is archived, not in the trash, and jiraiya does not restore archived \
-                 projects; restore it in Jira. Nothing was restored",
+                "Project {} is not in the trash or archived, so there is nothing to restore",
                 found.key
             ),
         }
@@ -1290,13 +1395,18 @@ impl AtlassianClient {
     pub(crate) async fn send_project_restore(&self, plan: &ProjectRestorePlan) -> Result<()> {
         let url = format!("{}{}", self.instance_url(), plan.path);
         let key = &plan.project.key;
-        let restore = Create::new(
-            format!("Project {key} may have been restored"),
+        let check = if plan.project.state == ProjectState::Archived {
+            format!(
+                "with `jira project restore {key} --dry-run` (MCP: `jira_project_restore` with \
+                 `dry_run`), which refuses a project that has been restored"
+            )
+        } else {
             format!(
                 "with `jira project read {key}` (MCP: `jira_project_read`), which finds it only \
                  once it is out of the trash"
-            ),
-        );
+            )
+        };
+        let restore = Create::new(format!("Project {key} may have been restored"), check);
         let response = self
             .post_json(&url, &serde_json::json!({}))
             .await
@@ -2200,7 +2310,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn an_archived_or_missing_project_is_neither_deleted_nor_restored() {
+    async fn an_archived_or_missing_project_is_not_deleted_and_a_missing_one_not_restored() {
         let server = MockServer::start().await;
         mount_found(&server, json!({"archived": true})).await;
         Mock::given(method("GET"))
@@ -2213,10 +2323,73 @@ pub(crate) mod tests {
         for (project, why) in [("NEW", "is archived"), ("999", "does not exist")] {
             let delete = client.plan_project_delete(project, true).await.unwrap_err();
             assert!(delete.to_string().contains(why), "{delete}");
-            let restore = client.plan_project_restore(project).await.unwrap_err();
-            assert!(restore.to_string().contains(why), "{restore}");
         }
+        let missing = client.plan_project_restore("999").await.unwrap_err();
+        assert!(missing.to_string().contains("does not exist"), "{missing}");
+        let archived = client.plan_project_restore("NEW").await.unwrap();
+        assert_eq!(archived.path, "/rest/api/3/project/10005/restore");
         assert!(crate::test_support::writes_sent(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn only_a_live_project_is_archived() {
+        for (state, why) in [
+            (json!({"archived": true}), "already archived"),
+            (json!({"deleted": true}), "in the trash"),
+        ] {
+            let server = MockServer::start().await;
+            mount_found(&server, state).await;
+            let err = client(&server)
+                .plan_project_archive("NEW")
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains(why), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_archive_says_whether_it_may_have_happened() {
+        for (status, said) in [
+            (400, "400"),
+            (404, "when you lack the Administer Jira permission"),
+            (500, "may have been archived"),
+        ] {
+            let server = MockServer::start().await;
+            mount_found(&server, json!({})).await;
+            Mock::given(method("POST"))
+                .and(path("/rest/api/3/project/10005/archive"))
+                .respond_with(ResponseTemplate::new(status))
+                .mount(&server)
+                .await;
+            let client = client(&server);
+            let plan = client.plan_project_archive("NEW").await.unwrap();
+            assert!(plan
+                .consequences("`x`")
+                .starts_with("Jira counts 3 issues in it. "));
+            let err = format!(
+                "{:#}",
+                client.send_project_archive(&plan).await.unwrap_err()
+            );
+            assert!(err.contains(said), "{status}: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lost_restore_of_an_archived_project_says_how_to_check() {
+        let server = MockServer::start().await;
+        mount_found(&server, json!({"archived": true})).await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/project/10005/restore"))
+            .respond_with(ResponseTemplate::new(502))
+            .mount(&server)
+            .await;
+        let client = client(&server);
+        let plan = client.plan_project_restore("NEW").await.unwrap();
+        let err = format!(
+            "{:#}",
+            client.send_project_restore(&plan).await.unwrap_err()
+        );
+        assert!(err.contains("jira project restore NEW --dry-run"), "{err}");
     }
 
     #[tokio::test]

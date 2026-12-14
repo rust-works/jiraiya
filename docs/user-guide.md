@@ -381,9 +381,11 @@ These commands ask for confirmation:
 | `jira archive`             |                                 |
 | `jira unarchive`           |                                 |
 | `jira export-archived`     |                                 |
+| `jira project archive`     |                                 |
 
 `jira form answer` asks only when saving would [overwrite or empty a Jira
-field](#forms-and-jira-fields).
+field](#forms-and-jira-fields). `jira project restore` asks only for an
+[archived project](#managing-projects).
 
 ```text
 Delete PROJ-123 (Fix login)? [y/N]
@@ -416,7 +418,8 @@ Delete PROJ-123 (Fix login)? [y/N]
   and `confluence attachment delete` the status.
   `--force` without `--dry-run` skips these reads, as it skips the question,
   except that `jira project delete` always reads the project, to stop a delete
-  of one that is archived or already in the trash except that `jira archive --jql` always runs the
+  of one that is archived or already in the trash (`jira project archive` and
+  `restore` read it too), except that `jira archive --jql` always runs the
   query and says what it reaches, and except the status read of
   a Confluence delete, which stops a delete of what is already in the trash and
   says what a purge has to send, and the read of a label command's content that
@@ -462,6 +465,7 @@ Delete PROJ-123 (Fix login)? [y/N]
   | `jira project delete`       | the key, name, description, lead, or whether it is in the trash                               |
   | `jira filter delete`        | the name, description or JQL                                                                  |
   | `jira archive --jql`        | how many issues Jira counts for the query                                                     |
+  | `jira project archive`      | the key, name, description, lead, or whether it is in the trash or archived                   |
   | `jira link remote delete`   | the title, URL, summary or relationship                                                       |
   | `confluence comment delete` | the body (resolving or reopening alone does not stop it; replies are as [below](#comments-1)) |
 
@@ -2132,12 +2136,14 @@ jiraiya jira project update SHOP --name "Online shop" --lead me
 jiraiya jira project delete SHOP                # to the trash
 jiraiya jira project restore SHOP
 jiraiya jira project delete SHOP --permanent    # for good, also from the trash
+jiraiya jira project archive SHOP               # Premium or Enterprise
+jiraiya jira project restore SHOP               # also from the archive
 ```
 
-Jira Cloud only. Creating, deleting and restoring need the *Administer Jira*
+Jira Cloud only. Creating, deleting, archiving and restoring need the *Administer Jira*
 global permission (restoring a team-managed project also allows its
 administrators), and updating needs *Administer Projects* in the project. With
-an [OAuth login](oauth.md) all four work with the default scopes.
+an [OAuth login](oauth.md) all of them work with the default scopes.
 
 - `create` takes `--type` (`business`, `software`, `service-desk` or
   `customer-service`), a `--template` key, or both; the site must have the
@@ -2170,9 +2176,16 @@ an [OAuth login](oauth.md) all four work with the default scopes.
   does not remove them; an administrator can, in Jira's settings.
 - A project in the trash keeps its key and name, so neither can be reused until
   it is deleted permanently.
-- An archived project is refused by `delete` and `restore`: jiraiya neither
-  archives projects nor restores archived ones (archiving needs a Jira Premium
-  or Enterprise plan).
+- `archive` takes a project and its issues out of use, and needs a Jira Premium
+  or Enterprise plan. It takes the project's own key, ID or URL, as `delete`
+  does, shows Jira's issue count, asks first and reads the project again after
+  a `y`. An archived or trashed project is refused.
+- `restore` brings an archived project back too, after asking (`--force` skips
+  the question; one in the trash is restored without it). `delete` refuses an
+  archived project: restore it first. **Archiving, and restoring an archived
+  project, have not been run against a site.** Atlassian's API description says
+  both that the restore request restores an archived project and that one is
+  restored in the Jira UI; if Jira refuses, restore it there.
 
 #### Sharing another project's schemes
 
@@ -3400,8 +3413,8 @@ These are refused until each gets its Server/Data Center form:
 - **A field only Cloud lets an edit set**: `link parent`.
 - **Managing projects**: `project create/update/delete/restore` (Server and
   Data Center have no project trash, and name leads by user name).
-- **Archiving**: `archive`, `unarchive`, `archive-status` and `export-archived`
-  (Server and Data Center archive through other requests).
+- **Archiving**: `archive`, `unarchive`, `archive-status`, `export-archived` and
+  `project archive` (Server and Data Center archive through other requests).
 - **Account and group IDs**: `assign`, and `filter share add --group-id`
   (groups have only names there).
 - **Whole share lists**: shares or editors on `filter create/update`, which

@@ -5237,11 +5237,29 @@ Commands:
   create       Creates a project (mirrors the `jira_project_create` MCP tool)
   update       Updates a project's name, description, URL, lead or default assignee (mirrors the `jira_project_update` MCP tool)
   delete       Moves a project to the trash, or deletes it for good (mirrors the `jira_project_delete` MCP tool)
-  restore      Restores a project from the trash (mirrors the `jira_project_restore` MCP tool)
+  archive      Archives a project (mirrors the `jira_project_archive` MCP tool)
+  restore      Restores a project from the trash or the archive (mirrors the `jira_project_restore` MCP tool)
   help         Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help  Print help
+
+
+================================================================================
+
+jiraiya jira project archive - Archives a project (mirrors the `jira_project_archive` MCP tool)
+
+Archives a project (mirrors the `jira_project_archive` MCP tool)
+
+Usage: archive [OPTIONS] <PROJECT>
+
+Arguments:
+  <PROJECT>  Project key (e.g., "PROJ") or ID. Also takes the project's own URL, not one of something inside it
+
+Options:
+      --force    Skips the confirmation prompt
+      --dry-run  Reads the project and prints what would be archived without doing it
+  -h, --help     Print help (see more with '--help')
 
 
 ================================================================================
@@ -5355,9 +5373,9 @@ Options:
 
 ================================================================================
 
-jiraiya jira project restore - Restores a project from the trash (mirrors the `jira_project_restore` MCP tool)
+jiraiya jira project restore - Restores a project from the trash or the archive (mirrors the `jira_project_restore` MCP tool)
 
-Restores a project from the trash (mirrors the `jira_project_restore` MCP tool)
+Restores a project from the trash or the archive (mirrors the `jira_project_restore` MCP tool)
 
 Usage: restore [OPTIONS] <PROJECT>
 
@@ -5365,6 +5383,7 @@ Arguments:
   <PROJECT>  Project key (e.g., "PROJ") or ID. Also takes the project's URL
 
 Options:
+      --force    Skips the confirmation prompt, which restoring an archived project asks
       --dry-run  Reads the project and prints what would be restored without doing it
   -h, --help     Print help (see more with '--help')
 

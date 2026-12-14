@@ -108,7 +108,9 @@ pub fn kind_of(tool: &str, param: &str) -> Option<RefKind> {
             "sprint_id" | "with_sprint_id" | "move_to" => Some(RefKind::Sprint),
             "filter_id" => Some(RefKind::Filter),
             "dashboard_id" => Some(RefKind::Dashboard),
-            "project" if tool == "jira_project_delete" => Some(RefKind::OwnProject),
+            "project" if matches!(tool, "jira_project_delete" | "jira_project_archive") => {
+                Some(RefKind::OwnProject)
+            }
             "project" | "projects" | "shared_with" => Some(RefKind::Project),
             "page_id" => Some(RefKind::Page),
             _ => None,
@@ -335,6 +337,7 @@ mod tests {
             ("jira_search", "filter_id", Some(RefKind::Filter)),
             ("jira_search", "project", Some(RefKind::Project)),
             ("jira_project_delete", "project", Some(RefKind::OwnProject)),
+            ("jira_project_archive", "project", Some(RefKind::OwnProject)),
             ("jira_project_restore", "project", Some(RefKind::Project)),
             ("jira_user_assignable", "projects", Some(RefKind::Project)),
             ("jira_attachment_download", "filter", None),
