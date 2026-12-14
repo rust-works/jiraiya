@@ -43,6 +43,11 @@ const IDS_PER_REQUEST: usize = 50;
 /// The `style` Jira gives a team-managed project.
 const TEAM_MANAGED: &str = "next-gen";
 
+/// What a note says where a site has no field schemes to read.
+pub(crate) const FIELD_SCHEMES_UNSERVED: &str =
+    "This site does not serve field schemes (HTTP 404). It may use a field configuration scheme \
+     instead, which jiraiya does not read.";
+
 /// The name of the workflow scheme that has no ID.
 const DEFAULT_WORKFLOW_SCHEME: &str = "Default Workflow Scheme";
 
@@ -714,11 +719,7 @@ impl AtlassianClient {
                     Some(AtlassianError::ApiRequestFailed { status: 404, .. })
                 ) =>
             {
-                notes.push(
-                    "This site does not serve field schemes (HTTP 404). It may use a field \
-                     configuration scheme instead, which jiraiya does not read."
-                        .to_string(),
-                );
+                notes.push(FIELD_SCHEMES_UNSERVED.to_string());
                 return Ok(None);
             }
             Err(error) => return Err(needs_administer_jira(error)),

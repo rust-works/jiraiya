@@ -80,9 +80,9 @@ pub enum ProjectSubcommands {
     /// `--shared-with` gives the new project the schemes of a company-managed
     /// one, and the `--*-scheme` flags name existing schemes by ID. Sharing is
     /// not copying: a later change to a shared workflow or screen changes
-    /// every project that uses it. Jira takes no `--template` with
-    /// `--shared-with` or a workflow, issue type, issue type screen or field
-    /// scheme.
+    /// every project that uses it. The priority scheme is not shared, as Jira's
+    /// create takes none. Jira takes no `--template` with `--shared-with` or a
+    /// workflow, issue type, issue type screen or field scheme.
     ///
     /// Requires the Administer Jira global permission. Jira Cloud only.
     Create(CreateCommand),

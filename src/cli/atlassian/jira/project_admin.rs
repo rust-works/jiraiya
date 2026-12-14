@@ -207,14 +207,17 @@ impl CreateCommand {
         )?;
         if let Some(sharing) = &plan.sharing {
             // Reading them back can fail, after the project is there.
-            let notes = client.confirm_project_schemes(&plan, &created).await?;
-            safe_writeln!(
-                out,
-                "\nIt was created {}.\n{}",
-                sharing.heading(),
-                schemes_text(sharing)
-            )?;
-            for note in notes {
+            let check = client.confirm_project_schemes(&plan, &created).await?;
+            let said = if check.confirmed {
+                format!("It was created {}.", sharing.heading())
+            } else {
+                format!(
+                    "It was asked to be created {}, but that could not be confirmed.",
+                    sharing.heading()
+                )
+            };
+            safe_writeln!(out, "\n{said}\n{}", schemes_text(sharing))?;
+            for note in check.notes {
                 safe_writeln!(out, "{}", terminal::line(&note))?;
             }
         }
@@ -684,6 +687,14 @@ mod tests {
             .unwrap();
         let out = String::from_utf8(out).unwrap();
         assert!(out.contains("could not be read back"), "{out}");
+        assert!(
+            out.contains(
+                "It was asked to be created sharing schemes with PROJ (Project), but that could \
+                 not be confirmed."
+            ),
+            "{out}"
+        );
+        assert!(!out.contains("It was created"), "{out}");
     }
 
     #[tokio::test]

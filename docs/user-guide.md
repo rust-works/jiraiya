@@ -2147,14 +2147,17 @@ change to one of them, or to a workflow or screen it uses, changes both.
   source to take it from.
 - A scheme of the source that cannot be read stops the command before anything
   is created. A source without a notification or issue security scheme sends
-  none; so does one on Jira's default workflow scheme, which has no ID. A site
-  that does not serve field schemes needs `--field-scheme`.
+  none; so does one on Jira's default workflow scheme, which has no ID.
+- `--shared-with` is not supported on a site that does not serve field schemes,
+  which has no field scheme ID to give. Give the other schemes by ID instead;
+  the new project then gets the default field configuration.
 - After the create, the new project's schemes are read back. If it does not use
   one that was asked for, the command fails, saying that the project was
   created.
-- Only schemes are shared. Role members, components, versions, the default
-  assignee and boards are not, and a custom field whose context is limited to
-  some projects does not reach the new one. In a live create, Jira made no
+- Only the schemes named above are shared. The priority scheme is not (Jira's
+  create takes none), and neither are role members, components, versions, the
+  default assignee or boards. A custom field whose context is limited to some
+  projects does not reach the new one. In a live create, Jira made no
   board for the new project; [`board create`](#boards-and-sprints) makes one.
 
 ### Priorities and resolutions

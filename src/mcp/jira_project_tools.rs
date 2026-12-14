@@ -236,6 +236,8 @@ struct ProjectCreatedSharing<'a> {
     shared_with: Option<&'a str>,
     schemes: Vec<String>,
     sharing: &'static str,
+    /// Whether the schemes were read back as asked for.
+    confirmed: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     notes: Vec<String>,
 }
@@ -288,13 +290,14 @@ pub(crate) async fn project_create_yaml(
     let Some(sharing) = &plan.sharing else {
         return Ok(serde_norway::to_string(&created)?);
     };
-    let notes = client.confirm_project_schemes(&plan, &created).await?;
+    let check = client.confirm_project_schemes(&plan, &created).await?;
     Ok(serde_norway::to_string(&ProjectCreatedSharing {
         created: &created,
         shared_with: sharing.source.as_ref().map(|(key, _)| key.as_str()),
         schemes: sharing.lines(),
         sharing: SHARING_IS_NOT_COPYING,
-        notes,
+        confirmed: check.confirmed,
+        notes: check.notes,
     })?)
 }
 
@@ -406,6 +409,7 @@ impl JiraiyaServer {
                        goes with `shared_with` or the workflow, issue type, issue type screen \
                        or field scheme. Sharing is not copying: a later change to a shared \
                        workflow or screen changes every project that uses it, so tell the user. \
+                       The priority scheme is not shared, as Jira's create takes none. \
                        Requires the Administer Jira permission. Returns YAML `{id, key}`, with \
                        the schemes and any `notes` when it was given schemes. Set \
                        `dry_run: true` to check that the key and name are free and return the \
@@ -668,6 +672,7 @@ mod tests {
             "- 'workflow scheme: 500 (PROJ workflows)'",
             "- 'permission scheme: 900, as given'",
             "sharing: ",
+            "confirmed: true",
         ] {
             assert!(created.contains(said), "{said}: {created}");
         }
