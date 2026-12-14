@@ -1080,9 +1080,15 @@ impl AtlassianClient {
 
     /// Posts a `POST /rest/api/3/workflows` bulk-get request and returns the
     /// response as Jira sent it.
+    ///
+    /// Jira Cloud answers `404` when it finds none of the workflows asked for,
+    /// which reads here as a response holding none.
     async fn bulk_get_workflows(&self, body: &WorkflowReadRequestWire) -> Result<Value> {
         let url = format!("{}/rest/api/3/workflows", self.instance_url());
         let response = self.post_json(&url, body).await?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(serde_json::json!({"statuses": [], "workflows": []}));
+        }
         Self::parse_json(
             Self::ensure_success(response).await?,
             "Failed to parse Jira workflow response",
