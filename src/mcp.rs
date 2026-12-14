@@ -43,6 +43,7 @@ pub mod jira_time_in_status_tools;
 pub mod jira_timesheet_tools;
 pub mod jira_tools;
 pub mod jira_workflow_screen_tools;
+pub mod jira_workflow_write_tools;
 pub mod local_path;
 pub mod log_tools;
 pub mod output_file;

@@ -1,6 +1,7 @@
 //! CLI commands for JIRA Cloud workflows: listing/searching workflows,
 //! inspecting one workflow's statuses, transitions and rules, exporting it,
-//! and listing the rules it may use.
+//! and listing the rules it may use. The commands that write workflows are in
+//! [`super::workflow_write`].
 
 use std::collections::BTreeMap;
 use std::io::{self, Write};
@@ -8,6 +9,10 @@ use std::io::{self, Write};
 use anyhow::{bail, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
+use super::workflow_write::{
+    WorkflowCopyCommand, WorkflowCreateCommand, WorkflowDeleteCommand, WorkflowUpdateCommand,
+    WorkflowValidateCommand,
+};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_workflow_screen::{
     workflow_export_json, JiraWorkflow, JiraWorkflowCapabilities, JiraWorkflowCapabilityRule,
@@ -22,7 +27,7 @@ use crate::cli::atlassian::helpers::{create_client, output_text};
 use crate::cli::atlassian::pasted_url;
 use crate::utils::terminal::{self, safe_eprintln, Document};
 
-/// Lists, searches, inspects and exports JIRA Cloud workflows, and lists the rules they may use.
+/// Lists, inspects, exports and writes JIRA Cloud workflows, and lists the rules they may use.
 #[derive(Parser)]
 pub struct WorkflowCommand {
     /// The workflow subcommand to execute.
@@ -89,6 +94,47 @@ pub enum WorkflowSubcommands {
     /// `fieldMatchesRegularExpression`, `dateFieldComparison` or
     /// `windowDateComparison`. Jira Cloud only.
     Capabilities(WorkflowCapabilitiesCommand),
+    /// Copies a JIRA Cloud workflow (mirrors the `jira_workflow_copy` MCP tool).
+    ///
+    /// The copy has the source's statuses, transitions and rules, and no
+    /// project uses it. It is the simplest way to get a workflow of your own
+    /// with the same rules. Name the source, or the project and issue type it
+    /// serves. Jira Cloud only.
+    Copy(WorkflowCopyCommand),
+    /// Creates a JIRA Cloud workflow from a definition (mirrors the `jira_workflow_create` MCP tool).
+    ///
+    /// The definition is what `jira workflow export` writes: `statuses` and one
+    /// workflow. Its IDs of one site (statuses, fields, screens, groups) must
+    /// exist on this one. A status with an `id` must be given as the site has
+    /// it, since Jira would otherwise change it for every workflow that uses
+    /// it; a status without an `id` is created. A field jiraiya does not know is
+    /// refused, since Jira ignores some without a word. Jira Cloud only.
+    Create(WorkflowCreateCommand),
+    /// Replaces a JIRA Cloud workflow with an edited export of it (mirrors the `jira_workflow_update` MCP tool).
+    ///
+    /// Export the workflow, edit the file and pass it here. The statuses and
+    /// transitions in the file replace the workflow's, so a transition or rule
+    /// left out is removed, and a description left out is cleared. The change
+    /// applies at once to every project using the workflow: what changes and
+    /// those projects are shown before you are asked. A file exported before
+    /// the workflow last changed is refused. A status with an `id` must be
+    /// given as the site has it. To move issues out of a status that is
+    /// removed, add Jira's `statusMappings` or `defaultStatusMappings` to the
+    /// workflow in the file. Jira Cloud only.
+    Update(WorkflowUpdateCommand),
+    /// Validates a JIRA Cloud workflow definition without writing it (mirrors the `jira_workflow_validate` MCP tool).
+    ///
+    /// Prints the errors and warnings Jira gives for the definition as a new
+    /// workflow (`--for create`) or as the update of the workflow it was
+    /// exported from (`--for update`), and what jiraiya itself would refuse.
+    /// Fails when there is an error. Jira Cloud only.
+    Validate(WorkflowValidateCommand),
+    /// Deletes an inactive JIRA Cloud workflow (mirrors the `jira_workflow_delete` MCP tool).
+    ///
+    /// A workflow that a project or a workflow scheme uses is refused, with
+    /// their names. A deleted workflow cannot be restored. Statuses it used
+    /// stay on the site. Needs the Administer Jira permission. Jira Cloud only.
+    Delete(WorkflowDeleteCommand),
 }
 
 impl WorkflowCommand {
@@ -99,6 +145,11 @@ impl WorkflowCommand {
             WorkflowSubcommands::Show(cmd) => cmd.execute().await,
             WorkflowSubcommands::Export(cmd) => cmd.execute().await,
             WorkflowSubcommands::Capabilities(cmd) => cmd.execute().await,
+            WorkflowSubcommands::Copy(cmd) => cmd.execute().await,
+            WorkflowSubcommands::Create(cmd) => cmd.execute().await,
+            WorkflowSubcommands::Update(cmd) => cmd.execute().await,
+            WorkflowSubcommands::Validate(cmd) => cmd.execute().await,
+            WorkflowSubcommands::Delete(cmd) => cmd.execute().await,
         }
     }
 }
@@ -192,7 +243,7 @@ pub struct WorkflowSelectorArgs {
 }
 
 impl WorkflowSelectorArgs {
-    fn selector(&self) -> Result<WorkflowSelector> {
+    pub(super) fn selector(&self) -> Result<WorkflowSelector> {
         match (&self.workflow, &self.project, &self.issue_type) {
             (Some(wf), None, None) => Ok(WorkflowSelector::NameOrId(wf.clone())),
             (None, Some(project), Some(issue_type)) => Ok(WorkflowSelector::ProjectAndIssueType {

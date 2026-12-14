@@ -50,6 +50,7 @@ pub(crate) mod visibility;
 pub(crate) mod vote;
 pub(crate) mod watcher;
 pub(crate) mod workflow;
+pub(crate) mod workflow_write;
 pub(crate) mod worklog;
 pub(crate) mod write;
 
@@ -227,7 +228,7 @@ pub enum JiraSubcommands {
     Resolution(resolution::ResolutionCommand),
     /// Manages JIRA field definitions and options.
     Field(field::FieldCommand),
-    /// Lists, searches, inspects and exports JIRA Cloud workflows, and lists the rules they may use.
+    /// Lists, inspects, exports and writes JIRA Cloud workflows, and lists the rules they may use.
     Workflow(workflow::WorkflowCommand),
     /// Lists and shows the workflow schemes of company-managed JIRA Cloud projects.
     WorkflowScheme(scheme::WorkflowSchemeCommand),

@@ -934,6 +934,53 @@ mod tests {
                 "/rest/api/3/workflows/capabilities",
                 "manage:jira-configuration",
             ),
+            // rust-works/jiraiya#956: the workflow writes and what they read.
+            (
+                "POST",
+                "/rest/api/3/workflows/copy",
+                "manage:jira-configuration",
+            ),
+            (
+                "POST",
+                "/rest/api/3/workflows/create",
+                "manage:jira-configuration",
+            ),
+            (
+                "POST",
+                "/rest/api/3/workflows/create/validation",
+                "manage:jira-configuration",
+            ),
+            (
+                "POST",
+                "/rest/api/3/workflows/update",
+                "manage:jira-configuration",
+            ),
+            (
+                "POST",
+                "/rest/api/3/workflows/update/validation",
+                "manage:jira-configuration",
+            ),
+            (
+                "DELETE",
+                "/rest/api/3/workflow/3f2a0000-0000-0000-0000-000000000000",
+                "manage:jira-configuration",
+            ),
+            (
+                "GET",
+                "/rest/api/3/workflow/10001/projectUsages",
+                "manage:jira-configuration",
+            ),
+            (
+                "GET",
+                "/rest/api/3/workflow/10001/workflowSchemes",
+                "manage:jira-configuration",
+            ),
+            (
+                "GET",
+                "/rest/api/3/workflowscheme/10001",
+                "manage:jira-configuration",
+            ),
+            ("GET", "/rest/api/3/statuses", "manage:jira-configuration"),
             ("GET", "/rest/api/3/screens", "manage:jira-project"),
             (
                 "GET",

@@ -144,6 +144,8 @@ jira-platform	GET	/rest/api/3/screenscheme	manage:jira-project	spec
 jira-platform	POST	/rest/api/3/search/approximate-count	read:jira-work	spec
 jira-platform	POST	/rest/api/3/search/jql	read:jira-work	spec
 jira-platform	GET	/rest/api/3/status	read:jira-work	spec
+jira-platform	GET	/rest/api/3/statuses	manage:jira-configuration	spec
+jira-platform	GET	/rest/api/3/task/{taskId}	read:jira-work	spec
 jira-platform	GET	/rest/api/3/user	read:jira-user	spec
 jira-platform	GET	/rest/api/3/user/assignable/multiProjectSearch	read:jira-user	spec
 jira-platform	GET	/rest/api/3/user/assignable/search	read:jira-user	spec
@@ -160,12 +162,21 @@ jira-platform	GET	/rest/api/3/version/{id}/relatedIssueCounts	read:jira-work	spe
 jira-platform	GET	/rest/api/3/version/{id}/relatedwork	read:jira-work	spec
 jira-platform	POST	/rest/api/3/version/{id}/removeAndSwap	manage:jira-project	spec
 jira-platform	GET	/rest/api/3/version/{id}/unresolvedIssueCount	read:jira-work	spec
+jira-platform	DELETE	/rest/api/3/workflow/{entityId}	manage:jira-configuration	spec
+jira-platform	GET	/rest/api/3/workflow/{workflowId}/projectUsages	manage:jira-configuration	spec
+jira-platform	GET	/rest/api/3/workflow/{workflowId}/workflowSchemes	manage:jira-configuration	spec
 jira-platform	POST	/rest/api/3/workflows	manage:jira-configuration	spec
 jira-platform	GET	/rest/api/3/workflows/capabilities	manage:jira-configuration	spec
+jira-platform	POST	/rest/api/3/workflows/copy	manage:jira-configuration	spec
+jira-platform	POST	/rest/api/3/workflows/create	manage:jira-configuration	spec
+jira-platform	POST	/rest/api/3/workflows/create/validation	manage:jira-configuration	spec
 jira-platform	GET	/rest/api/3/workflows/search	manage:jira-configuration	spec
+jira-platform	POST	/rest/api/3/workflows/update	manage:jira-configuration	spec
+jira-platform	POST	/rest/api/3/workflows/update/validation	manage:jira-configuration	spec
 jira-platform	GET	/rest/api/3/workflowscheme	manage:jira-configuration	spec
 jira-platform	GET	/rest/api/3/workflowscheme/project	manage:jira-configuration	spec
 jira-platform	POST	/rest/api/3/workflowscheme/read	manage:jira-configuration	spec
+jira-platform	GET	/rest/api/3/workflowscheme/{id}	manage:jira-configuration	spec
 jira-platform	GET	/rest/dev-status/1.0/issue/detail	read:jira-work	assumed: not in the published spec (an undocumented endpoint); listed with the work scope, and not supported with OAuth (see summary)
 jira-platform	GET	/rest/dev-status/1.0/issue/summary	read:jira-work	assumed: not in the published spec (an undocumented endpoint); listed with the work scope, but a token holding it was refused
 jira-software	POST	/rest/agile/1.0/backlog/issue	write:board-scope:jira-software	spec

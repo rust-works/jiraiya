@@ -239,7 +239,7 @@ pub const TOOLSETS: &[Toolset] = &[
     },
     Toolset {
         name: "jira-admin",
-        description: "Creating, updating, deleting and restoring projects, and project versions and components",
+        description: "Creating, updating, deleting and restoring projects; project versions and components; writing workflows",
         tools: &[
             "jira_version_list",
             "jira_version_get",
@@ -262,6 +262,11 @@ pub const TOOLSETS: &[Toolset] = &[
             "jira_project_update",
             "jira_project_delete",
             "jira_project_restore",
+            "jira_workflow_copy",
+            "jira_workflow_create",
+            "jira_workflow_update",
+            "jira_workflow_validate",
+            "jira_workflow_delete",
         ],
     },
     Toolset {
