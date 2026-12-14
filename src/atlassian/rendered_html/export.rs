@@ -1185,7 +1185,30 @@ mod tests {
     }
 
     #[test]
+    fn what_names_nothing_is_left_as_it_is() {
+        // An address that does not parse, and a preview of nothing.
+        assert_eq!(clean("<a href=\"http://[x\">t</a>"), "t");
+        assert!(clean("<a href=\"/wiki/x?preview=%2F1\">t</a>").contains("rel="));
+        // A container named beside a picture of another address.
+        let written = cleaned(
+            "<img src=\"https://api.media.atlassian.com/other/f-7\" \
+             data-linked-resource-container-id=1 data-linked-resource-id=att7>",
+        );
+        assert!(written.html.starts_with("<img src="), "{}", written.html);
+        assert!(clean("<img class=wysiwyg-unknown-macro src=x>").contains(": unknown]"));
+        // A style's colours, and what is no declaration of one.
+        assert_eq!(
+            clean("<p style=\"nonsense;color: rgb(1, 2, 3)\">t</p>"),
+            "<p style=\"color:rgb(1, 2, 3);\">t</p>"
+        );
+        assert!(!is_colour("rgb(url(x))"));
+    }
+
+    #[test]
     fn a_page_too_large_says_it_was_cut() {
+        // Cut in the middle of a character.
+        let long = "\u{e9}".repeat(Limits::default().html_bytes / 2);
+        assert!(cleaned(&format!("a{long}")).cut);
         let html = "<p>x</p>".repeat(Limits::default().nodes);
         assert!(cleaned(&html).cut);
         assert!(!cleaned("<p>x</p>").cut);

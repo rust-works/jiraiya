@@ -886,6 +886,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_untitled_page_and_another_pages_unlisted_files_are_still_exported() {
+        let export = Export::new().await;
+        export.server.reset().await;
+        mount_page(
+            &export.server,
+            "100",
+            " ",
+            "<p>home</p>",
+            &[("200", "Child")],
+        )
+        .await;
+        mount_page(
+            &export.server,
+            "200",
+            "Child",
+            "<p><img src=\"/wiki/download/attachments/100/a%20b.png\"></p>",
+            &[],
+        )
+        .await;
+        get(&export.server, "/wiki/api/v2/spaces/9", json!({"key": "K"})).await;
+        mount_attachments(&export.server, "200", &[]).await;
+
+        let err = run_download(&export.api, &export.params())
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("attachment"), "{err}");
+        assert!(export
+            .read("100-/index.html")
+            .contains("<h1>(untitled)</h1>"));
+        let child = export.read("100-/200-child/index.html");
+        assert!(child.contains(">a b.png</a>]"), "{child}");
+    }
+
+    #[tokio::test]
+    async fn a_contents_page_that_cannot_be_written_fails_the_export() {
+        let export = Export::new().await;
+        let index = export.out.path().join(HTML_FILE);
+        std::fs::write(&index, contents_document(&[])).unwrap();
+        let mut permissions = std::fs::metadata(&index).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&index, permissions.clone()).unwrap();
+
+        let err = run_download(&export.api, &export.params())
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("contents page"), "{err}");
+        assert!(export.read(HOME).contains("<main>"));
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&index, permissions).unwrap();
+    }
+
+    #[tokio::test]
     async fn a_cancelled_export_downloads_nothing() {
         let export = Export::new().await;
         let cancel = tokio_util::sync::CancellationToken::new();
