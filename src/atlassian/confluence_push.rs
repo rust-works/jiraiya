@@ -25,6 +25,7 @@ use crate::atlassian::adf_schema::drift::hex_encode;
 use crate::atlassian::adf_validated::{fill_missing_local_ids, ValidatedAdfDocument};
 use crate::atlassian::api::{AtlassianApi, ContentItem, ContentMetadata};
 use crate::atlassian::attachment_refs::AttachmentRefs;
+use crate::atlassian::attrs::parse_attrs;
 use crate::atlassian::confluence_api::{
     title_taken, ConfluenceApi, ContentTypeHint, WRITE_CLI, WRITE_MCP,
 };
@@ -37,7 +38,7 @@ use crate::atlassian::confluence_types::{
 use crate::atlassian::confluence_write::{
     check_frontmatter_keys, check_version_message, draft_message_warning, same_site,
 };
-use crate::atlassian::convert::{markdown_to_adf, read_image};
+use crate::atlassian::convert::{is_file_image, markdown_to_adf, read_image};
 use crate::atlassian::create::{Creates, DocumentSite};
 use crate::atlassian::document::{split_frontmatter, strip_bom, ConfluenceFrontmatter};
 use crate::atlassian::editor_draft::{check_write_draft, OnEditorDraft};
@@ -1044,29 +1045,35 @@ fn collect_local_image_urls(nodes: &[AdfNode], out: &mut Vec<String>) {
 
 /// Warns of the local images of `body` that are among other text, which push
 /// does not upload: each is converted to a link to its path. `blocks` holds
-/// the paths of the images on lines of their own, once for each.
-fn report_inline_local_images(rel_path: &str, body: &str, blocks: &[String]) {
+/// the paths of the images on lines of their own, once for each, and `hrefs`
+/// the addresses of the links of the converted body.
+fn report_inline_local_images(rel_path: &str, body: &str, blocks: &[String], hrefs: &[String]) {
     let mut unmatched: Vec<&str> = blocks.iter().map(String::as_str).collect();
     for image in find_image_refs(body) {
-        // A linked one is kept as its alt text, which the conversion reports.
-        if body[..image.start].ends_with('[') {
-            continue;
-        }
         let Some(read) = read_image(&body[image.start..]) else {
             continue;
         };
         let url = read.url.trim();
-        if !matches!(classify_target(url), ImageTarget::LocalPath(_)) {
+        let after = body[image.start + read.len..].trim_start_matches([' ', '\t']);
+        // A file image is found by its `id`, whatever its address.
+        let file = after.starts_with('{')
+            && parse_attrs(after, 0).is_some_and(|(_, attrs)| is_file_image(&attrs));
+        if file || !matches!(classify_target(url), ImageTarget::LocalPath(_)) {
             continue;
         }
         if let Some(block) = unmatched.iter().position(|block| *block == url) {
             unmatched.swap_remove(block);
             continue;
         }
-        warnings::report(format!(
-            "{rel_path}: the image {url:?} is not on a line of its own, so it is not uploaded, \
-             and is written as a link to that path; put it on a line of its own to publish it"
-        ));
+        // One inside a link keeps only its alt text, which the conversion
+        // reports.
+        if hrefs.iter().any(|href| href == url) {
+            warnings::report(format!(
+                "{rel_path}: the image {url:?} is not on a line of its own, so it is not \
+                 uploaded, and is written as a link to that path; put it on a line of its own to \
+                 publish it"
+            ));
+        }
     }
 }
 
@@ -1654,6 +1661,9 @@ fn parse_all_pages(
         let mut raw_adf =
             markdown_to_adf(&body).with_context(|| format!("in {}", item.rel_path))?;
         check_attributes(&raw_adf).with_context(|| format!("in {}", item.rel_path))?;
+        // Before the leading heading is taken for the title.
+        let mut body_hrefs = Vec::new();
+        collect_link_hrefs(&raw_adf.content, &mut body_hrefs);
 
         let base_title = if !fm.title.trim().is_empty() {
             fm.title.clone()
@@ -1716,7 +1726,7 @@ fn parse_all_pages(
             }
         }
 
-        report_inline_local_images(&item.rel_path, &body, &raw_urls_block);
+        report_inline_local_images(&item.rel_path, &body, &raw_urls_block, &body_hrefs);
 
         let md_links = resolve_internal_links(&item.rel_path, &raw_adf, &by_rel_path)?;
 
@@ -6998,11 +7008,17 @@ mod tests {
             "index.md",
             "# T\n\n![a](x.png)\n\nsee ![b](x.png) here, ![c](y.png) there, \
              ![d](https://example.com/d.png) and `![e](e.png)`\n\n\
-             [![f](f.png)](https://example.com)\n\nsee [![g](g.png)](https://example.com)\n",
+             [![f](f.png)](https://example.com)\n\nsee [![g](g.png)](https://example.com)\n\n\
+             [see ![h](h.png) now](https://example.com) and [big](x.png)\n\n\
+             ![i](i.png){type=file id=abc collection=c}\n\n\
+             ![j](j.png) {type=file id=abc collection=c}\n\n\
+             ![b](){type=file id=abc collection=c}\n:::caption\n![k](k.png)\n:::\n",
         );
+        // The file images are of no page yet.
+        let mut options = default_options(dir.path());
+        options.unlink_media = true;
         let (plan, warnings) = Box::pin(crate::atlassian::warnings::collect(plan_push(
-            None,
-            default_options(dir.path()),
+            None, options,
         )))
         .await;
         plan.unwrap();
@@ -7019,17 +7035,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn push_refuses_an_attachment_image_among_text() {
+    async fn push_warns_of_an_attachment_image_among_text() {
         let dir = TempDir::new().unwrap();
         write_file_in(
             dir.path(),
             "index.md",
             "# T\n\nsee ![a](attachment:a.png)\n",
         );
-        let err = plan_push(None, default_options(dir.path()))
-            .await
-            .unwrap_err();
-        assert!(format!("{err:#}").contains("`attachment:a.png`"), "{err:#}");
+        let (plan, warnings) = Box::pin(crate::atlassian::warnings::collect(plan_push(
+            None,
+            default_options(dir.path()),
+        )))
+        .await;
+        plan.unwrap();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.starts_with("`attachment:a.png` is not embedded here")),
+            "{warnings:?}"
+        );
     }
 
     #[tokio::test]

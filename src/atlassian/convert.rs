@@ -26,6 +26,8 @@ mod escape;
 mod extensions;
 mod media;
 
+pub(crate) use media::is_file_image;
+
 use emphasis::{
     char_flank, push_tilde_runs, resolve_emphasis, DelimiterRun, Flank, OpenEmphasis, SyntaxBounds,
 };
@@ -1713,7 +1715,7 @@ fn parse_caption(text: &str, dir_attrs: &Option<Attrs>) -> AdfNode {
             report_old_final_hard_break(before);
         }
     }
-    let mut caption = AdfNode::caption(parse_inline(text));
+    let mut caption = AdfNode::caption(parse_inline(&media::caption_text(text)));
     if caption.content.as_ref().is_some_and(Vec::is_empty) {
         caption.content = None;
     }
@@ -2819,7 +2821,7 @@ fn parse_inline_impl(text: &str, auto_inline_card: bool, depth: usize) -> Vec<Ad
                 }
                 chars.next();
             }
-            // A file image, or an `attachment:` one, among other text.
+            // A file image among other text.
             '!' if media::InlineImage::read(&text[i..]).is_some() => {
                 if let Some(image) = media::InlineImage::read(&text[i..]) {
                     let end = i + image.len;
@@ -2837,6 +2839,9 @@ fn parse_inline_impl(text: &str, auto_inline_card: bool, depth: usize) -> Vec<Ad
                 // one with any other address degrades to a link: the `!` is
                 // dropped, and with no alt text the URL is the text.
                 flush_plain(text, plain_start, i, &mut nodes);
+                if let Some((_, _, written)) = try_parse_inline_image(text, i) {
+                    media::report_unembedded_attachment(written);
+                }
                 chars.next(); // consume the '!'
                 plain_start = i + 1;
                 // The `!` is syntax beside a delimiter run before it.

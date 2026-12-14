@@ -39,6 +39,9 @@ use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_api::{storable_attachment_name, ConfluenceApi};
 use crate::atlassian::confluence_types::{ConfluenceAttachment, ConfluenceContentType};
 use crate::atlassian::convert::read_image;
+use crate::atlassian::directive::{
+    find_closing_bracket, is_container_close, try_parse_container_open,
+};
 use crate::atlassian::fence::{classify_lines, FenceLine};
 use crate::atlassian::jira_types::JiraAttachment;
 use crate::atlassian::warnings;
@@ -237,8 +240,8 @@ fn has_url_scheme(target: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
 }
 
-/// Finds every image in `markdown` outside fenced code blocks and inline code
-/// spans.
+/// Finds every image in `markdown` outside fenced code blocks, inline code
+/// spans and captions.
 pub(crate) fn find_image_refs(markdown: &str) -> Vec<ImageRef<'_>> {
     let lines: Vec<&str> = markdown.split_inclusive('\n').collect();
     let bare: Vec<&str> = lines
@@ -248,13 +251,42 @@ pub(crate) fn find_image_refs(markdown: &str) -> Vec<ImageRef<'_>> {
     let kinds = classify_lines(&bare);
     let mut refs = Vec::new();
     let mut offset = 0;
+    // What the line that opened a caption is indented or quoted by.
+    let mut caption: Option<&str> = None;
     for (line, kind) in lines.iter().zip(kinds) {
         if kind == FenceLine::Text {
-            scan_line(line, offset, &mut refs);
+            // A caption holds no image, so none there is embedded, or uploaded
+            // for: the conversion keeps its alt text, and says so.
+            let block = line.trim_start_matches([' ', '\t', '>']);
+            let prefix = line[..line.len() - block.len()].trim_end();
+            let block = block.trim_end();
+            // One never closed ends with the quote or list item it is in.
+            caption = caption.filter(|opened| line.starts_with(opened) || line.trim().is_empty());
+            if caption.is_some() {
+                if is_container_close(block, 3) {
+                    caption = None;
+                }
+            } else if try_parse_container_open(block).is_some_and(|(d, _)| d.name == "caption") {
+                caption = Some(prefix);
+            } else {
+                scan_line(line, offset, &mut refs);
+            }
         }
         offset += line.len();
     }
     refs
+}
+
+/// Whether the brackets of `image`, read from `line`, pair, or it is a block of
+/// its own, where the alt text may hold a lone `[`. A stray `![` among text is
+/// otherwise text, and takes no later link or image for its own.
+fn reads_as_image(line: &str, image: &ImageRef<'_>) -> bool {
+    let paired = find_closing_bracket(&line[image.start + 1..]) == Some(image.alt.len() + 1);
+    let before = &line[..image.start];
+    let after = line[image.end..].trim();
+    paired
+        || before.chars().all(|c| " \t>-*+.)[0123456789".contains(c))
+            && (matches!(after, "" | "\\") || before.ends_with('[') && after.starts_with("]("))
 }
 
 /// Collects the images of one line, outside code spans.
@@ -266,7 +298,9 @@ fn scan_line<'a>(line: &'a str, offset: usize, refs: &mut Vec<ImageRef<'a>>) {
             b'\\' => i += 2,
             b'`' => i = skip_code_span(line, i),
             b'!' if bytes.get(i + 1) == Some(&b'[') => {
-                if let Some(image) = parse_image_at(line, i) {
+                if let Some(image) =
+                    parse_image_at(line, i).filter(|image| reads_as_image(line, image))
+                {
                     i = image.end;
                     refs.push(ImageRef {
                         start: offset + image.start,
@@ -2195,6 +2229,46 @@ mod tests {
         assert_eq!(
             doc["content"][1]["content"][0]["content"][0]["content"][0]["type"], "mediaInline",
             "{doc}"
+        );
+    }
+
+    #[test]
+    fn find_image_refs_leaves_captions_and_stray_openers_alone() {
+        for markdown in [
+            "![a](){type=file id=1}\n:::caption\n![c](x.png) and ![d](attachment:d.png)\n:::\n",
+            "> ![a](){type=file id=1}\n> :::caption\n> ![c](x.png)\n> :::\n",
+            "- ![a](){type=file id=1}\n  :::caption\n  ![c](x.png)\n  :::\n",
+            "> ![a](){type=file id=1}\n> :::caption\n>\n> ![c](x.png)\n> :::\n",
+        ] {
+            let targets: Vec<_> = find_image_refs(markdown)
+                .into_iter()
+                .map(|r| r.target)
+                .collect();
+            assert_eq!(targets, [""], "{markdown}");
+        }
+        let targets = |markdown: &str| -> Vec<String> {
+            find_image_refs(markdown)
+                .into_iter()
+                .map(|r| r.target.into_owned())
+                .collect()
+        };
+        assert!(targets("Wow![ see [docs](attachment:x) ok").is_empty());
+        assert!(targets("![ see [docs](x.png) ok").is_empty());
+        assert_eq!(
+            targets("Note![1 then ![a](attachment:a.png)"),
+            ["attachment:a.png"]
+        );
+        // On a line of its own, an unmatched `[` is still part of the alt text.
+        assert_eq!(targets("- ![a [b](x.png){width=2}\n"), ["x.png"]);
+        // One never closed ends with what it is in.
+        assert_eq!(
+            targets("> ![a](y.png)\n> :::caption\n> text\n\n![e](z.png)\n"),
+            ["y.png", "z.png"]
+        );
+        // And the images after a caption are found again.
+        assert_eq!(
+            targets("![a](y.png)\n:::caption\n![c](x.png)\n:::\n![e](z.png)\n"),
+            ["y.png", "z.png"]
         );
     }
 
