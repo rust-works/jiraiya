@@ -118,7 +118,7 @@ show.
 | `jira changelog`                                                     | `KEY`, `DATE`, `AUTHOR`, `FIELD`, `FROM`, `TO`: a row for each changed field                                                                        |
 | `jira time-in-status`                                                | `KEY`, `CURRENT_STATUS`, `LEAD_TIME_SECONDS`, `CYCLE_TIME_SECONDS`, `STATUS`, `CATEGORY`, `DURATION`, `SECONDS`, `VISITS`, `CURRENT`: one row per issue and status |
 | `jira board config`                                                  | The board's columns: `COLUMN`, `MIN`, `MAX`, `STATUSES`. The other settings are in `json` and `yaml`             |
-| `jira board compare`                                                 | `RESULT`, `SETTING`, `BOARD`, `WITH`, `NOTE`: a row for each difference and each setting not compared            |
+| `jira board compare`                                                 | `RESULT`, `SETTING`, `BOARD`, `WITH`, `NOTE`: the outcome, each difference and each setting not compared         |
 | `jira dev`                                                           | One table of every kind, named in `TYPE`: `pullrequest`, `branch`, `repository` and `commit`                     |
 | `jira bulk transitions`                                              | `ISSUES`, `ID`, `NAME`, `TO STATUS`: a row for each transition of each workflow                                  |
 | `confluence children --recursive`                                    | `ID`, `STATUS`, `TITLE`, `PARENT`: a row for each page, parents first                                            |
@@ -2666,20 +2666,32 @@ out:
 
 Status, quick filter and filter IDs differ between projects, so "the same" means:
 
-- statuses have one ID on both boards, or the same name (case included) and
-  status category; the output lists those taken to be the same under different
-  IDs. A column's statuses are compared in order. When Jira's status list names
-  neither of two different IDs, the column is reported as not compared;
+- a column's statuses are compared in order, and one status ID on both boards is
+  the same status;
+- two different status IDs are the same only when the boards use two filters,
+  neither ID is in any column of the other board, and their names (case included)
+  and status categories are equal. Boards over one filter hold the same issues,
+  so there another ID is another status. The output lists the pairs taken to be
+  the same. Only their names and categories are equal: if the boards' issues can
+  have both statuses, each is shown on one board and not on the other;
+- where the IDs differ and nothing else shows a difference, a column is reported
+  as not compared when Jira's status list does not give a name and category for
+  either one of the two;
 - columns and quick filters are matched by name, the second of a repeated name
   with the second;
-- the estimation and rank fields are the same when their field IDs are;
+- the estimation and rank fields are the same when their field IDs are. A kanban
+  board has no estimation; when Jira reports none for a scrum or team-managed
+  board, estimation is not compared;
 - sub-queries and quick filter JQL are compared as text, so `project = AAA` and
   `project = BBB` differ.
 
-In `csv` and `plain` output there is a row for each difference, each setting
-that could not be compared and each thing not compared, with the columns
-`RESULT`, `SETTING`, `BOARD`, `WITH` and `NOTE`. The command exits with status 0
-whatever it finds, unless a board's configuration cannot be read.
+In `csv` and `plain` output the columns are `RESULT`, `SETTING`, `BOARD`, `WITH`
+and `NOTE`. The first row is the `outcome`, with the result under `SETTING` and
+the two board IDs. A row follows for each difference, each setting that could not
+be compared, each pair of statuses taken as the same by name (`same by name`) and
+each thing not compared. The command exits with status 0 whatever it finds,
+unless a read fails: a board's configuration, or any read Jira refuses the
+credentials for.
 
 `board delete` cannot be undone. The board's columns, quick filters and other
 settings go with it. Its filter and issues are kept, **and so are the sprints

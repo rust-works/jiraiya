@@ -277,8 +277,10 @@ impl JiraiyaServer {
                        `no_differences_in_compared_settings` or `incomplete` (no difference \
                        found, but something could not be read), never that the boards match: \
                        swimlanes, card layout and whatever else Jira's public API does not \
-                       expose are not compared, and `not_compared` names them. Statuses are the \
-                       same by ID, or by name and status category; `matching` states the rules. \
+                       expose are not compared, and `not_compared` names them. One status ID is \
+                       the same status; two IDs are the same only across two filters, by name \
+                       and status category, when neither is mapped on the other board; \
+                       `matching` states the rules. \
                        Mirrors `jiraiya jira board compare`.",
         annotations(
             title = "Compare Jira board settings",

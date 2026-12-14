@@ -13,6 +13,8 @@
 //! Status and quick filter IDs differ between projects, so "the same" is
 //! decided as [`MATCHING`] says.
 
+use std::collections::HashSet;
+
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
 
@@ -24,11 +26,15 @@ use crate::atlassian::jira_types::{
 };
 
 /// How "the same" is decided, as every comparison says.
-pub const MATCHING: [&str; 4] = [
+pub const MATCHING: [&str; 5] = [
     "Columns and quick filters are matched by name (the second of a repeated name with the \
      second), and their names and order must be equal, case and spaces included.",
-    "Statuses are the same when both boards map one status ID, or when their names (case \
-     included) and status categories are equal, column by column and in the column's order.",
+    "Statuses are compared column by column and in the column's order. One status ID on both \
+     boards is the same status.",
+    "Two different status IDs are the same only when the boards use two filters, neither ID is \
+     in any column of the other board, and their names (case included) and status categories \
+     are equal. Boards over one filter hold the same issues, so there another ID is another \
+     status.",
     "Estimation and rank fields are the same when their field IDs are.",
     "Sub-queries and quick filter JQL are compared as text, leading and trailing space aside: \
      queries that mean the same but are written differently, or that name each board's own \
@@ -59,6 +65,18 @@ pub enum ComparisonResult {
     /// No difference was found, but some settings could not be read, so the
     /// boards may differ in them.
     Incomplete,
+}
+
+impl ComparisonResult {
+    /// The word the serialized formats give it.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Different => "different",
+            Self::NoDifferencesInComparedSettings => "no_differences_in_compared_settings",
+            Self::Incomplete => "incomplete",
+        }
+    }
 }
 
 /// A board that was compared.
@@ -308,9 +326,51 @@ fn statuses_shown(statuses: &[AgileBoardColumnStatus]) -> String {
     each.join(", ")
 }
 
+/// Whether the two boards use one saved filter, and so hold the same issues.
+#[derive(Debug, Clone, Copy)]
+enum Filters {
+    One,
+    Two,
+    /// Jira did not report both.
+    Unknown,
+}
+
+/// What, besides its own column, says whether two status IDs can be the same
+/// status.
+struct Mapping<'a> {
+    filters: Filters,
+    /// The IDs in any column of the first board.
+    board: HashSet<&'a str>,
+    /// The IDs in any column of the other.
+    with: HashSet<&'a str>,
+}
+
+impl<'a> Mapping<'a> {
+    fn new(board: &'a AgileBoardConfig, with: &'a AgileBoardConfig) -> Self {
+        let ids = |config: &'a AgileBoardConfig| {
+            config
+                .columns
+                .iter()
+                .flat_map(|column| &column.statuses)
+                .map(|status| status.id.as_str())
+                .collect()
+        };
+        Self {
+            filters: match (&board.filter_id, &with.filter_id) {
+                (Some(a), Some(b)) if a == b => Filters::One,
+                (Some(_), Some(_)) => Filters::Two,
+                _ => Filters::Unknown,
+            },
+            board: ids(board),
+            with: ids(with),
+        }
+    }
+}
+
 /// Compares the statuses of a column both boards have.
 fn compare_statuses(
     findings: &mut Findings,
+    mapping: &Mapping<'_>,
     column: &str,
     board: &[AgileBoardColumnStatus],
     with: &[AgileBoardColumnStatus],
@@ -323,38 +383,59 @@ fn compare_statuses(
         differ(findings);
         return;
     }
-    if board.iter().zip(with).all(|(a, b)| a.id == b.id) {
+    // The places where the two IDs differ: only these need a judgement.
+    let others: Vec<_> = board
+        .iter()
+        .zip(with)
+        .filter(|(a, b)| a.id != b.id)
+        .collect();
+    if others.is_empty() {
         return;
     }
-    let unnamed: Vec<&str> = board
+    let named =
+        |status: &AgileBoardColumnStatus| status.name.is_some() && status.category.is_some();
+    // What is known to differ comes before what is unknown, so that an unnamed
+    // status never hides a difference beside it.
+    let differs = matches!(mapping.filters, Filters::One)
+        || others.iter().any(|(a, b)| {
+            // The other board has this very status, and has it elsewhere.
+            mapping.with.contains(a.id.as_str())
+                || mapping.board.contains(b.id.as_str())
+                || (named(a) && named(b) && (a.name != b.name || a.category != b.category))
+        });
+    if differs {
+        differ(findings);
+        return;
+    }
+    let unnamed: Vec<&str> = others
         .iter()
-        .chain(with)
-        .filter(|status| status.name.is_none() || status.category.is_none())
+        .flat_map(|(a, b)| [*a, *b])
+        .filter(|status| !named(status))
         .map(|status| status.id.as_str())
         .collect();
-    if !unnamed.is_empty() {
+    let unknown = if !unnamed.is_empty() {
+        Some(format!(
+            "Jira's status list gave no name or category for status {}",
+            unnamed.join(", ")
+        ))
+    } else if matches!(mapping.filters, Filters::Unknown) {
+        Some("Jira did not report both boards' filters".to_string())
+    } else {
+        None
+    };
+    if let Some(why) = unknown {
         findings.unread(
             &[STATUS_MAPPING],
             setting,
             format!(
-                "Jira's status list gave no name or category for status {}, so whether these \
-                 are the same is unknown: {} against {}",
-                unnamed.join(", "),
+                "{why}, so whether these are the same is unknown: {} against {}",
                 statuses_shown(board),
                 statuses_shown(with)
             ),
         );
         return;
     }
-    if board
-        .iter()
-        .zip(with)
-        .any(|(a, b)| a.id != b.id && (a.name != b.name || a.category != b.category))
-    {
-        differ(findings);
-        return;
-    }
-    for (a, b) in board.iter().zip(with).filter(|(a, b)| a.id != b.id) {
+    for (a, b) in others {
         let matched = StatusMatch {
             status: a.name.clone().unwrap_or_default(),
             board_status_id: a.id.clone(),
@@ -404,11 +485,12 @@ fn compare_columns(findings: &mut Findings, board: &AgileBoardConfig, with: &Agi
         ),
     }
     let name: fn(&AgileBoardColumn) -> &str = |column| &column.name;
+    let mapping = Mapping::new(board, with);
     compare_names(findings, COLUMNS, &board.columns, &with.columns, name);
     for (label, a, b) in paired(&board.columns, &with.columns, name) {
         match (a, b) {
             (Some(a), Some(b)) => {
-                compare_statuses(findings, &label, &a.statuses, &b.statuses);
+                compare_statuses(findings, &mapping, &label, &a.statuses, &b.statuses);
                 for (limit, a, b) in [("minimum", a.min, b.min), ("maximum", a.max, b.max)] {
                     if a != b {
                         findings.differ(format!("{limit} of column {label}"), shown(a), shown(b));
@@ -439,12 +521,13 @@ fn estimation_shown(estimation: Option<&AgileBoardEstimation>) -> String {
 
 /// Compares how the boards estimate.
 fn compare_estimation(findings: &mut Findings, board: &AgileBoardConfig, with: &AgileBoardConfig) {
-    // A scrum board always estimates somehow, if only by "none"; Jira leaves
-    // the setting out for a kanban board, which does not estimate.
+    // Jira leaves the setting out for a kanban board, which does not estimate.
+    // Any other board may estimate (a team-managed one may have sprints), so
+    // there its absence says nothing.
     let missing: Vec<String> = [board, with]
         .iter()
         .filter(|config| {
-            config.estimation.is_none() && config.board_type.as_deref() == Some("scrum")
+            config.estimation.is_none() && config.board_type.as_deref() != Some("kanban")
         })
         .map(|config| config.id.to_string())
         .collect();
@@ -453,7 +536,7 @@ fn compare_estimation(findings: &mut Findings, board: &AgileBoardConfig, with: &
             &[ESTIMATION],
             ESTIMATION,
             format!(
-                "Jira reported none for scrum board {}",
+                "Jira reported none for board {}, which is not a kanban board",
                 missing.join(" and ")
             ),
         );
@@ -498,7 +581,15 @@ fn compare_quick_filters(findings: &mut Findings, board: &BoardSettings, with: &
     for (label, a, b) in paired(a, b, name) {
         match (a, b) {
             (Some(a), Some(b)) => {
-                if a.jql.trim() != b.jql.trim() {
+                // Jira takes no quick filter without JQL, so a blank one was
+                // not reported.
+                if a.jql.trim().is_empty() || b.jql.trim().is_empty() {
+                    findings.unread(
+                        &[QUICK_FILTERS],
+                        format!("JQL of quick filter {label}"),
+                        "Jira did not report it for both boards",
+                    );
+                } else if a.jql.trim() != b.jql.trim() {
                     findings.differ(format!("JQL of quick filter {label}"), &a.jql, &b.jql);
                 }
                 let description = |f: &AgileQuickFilter| {
@@ -522,7 +613,10 @@ fn compare_quick_filters(findings: &mut Findings, board: &BoardSettings, with: &
                 let side = |filter: Option<&AgileQuickFilter>| {
                     filter.map_or_else(
                         || "no such quick filter".to_string(),
-                        |f| format!("JQL: {}", f.jql),
+                        |f| {
+                            let jql = Some(f.jql.as_str()).filter(|q| !q.trim().is_empty());
+                            format!("JQL: {}", jql.unwrap_or("not reported"))
+                        },
                     )
                 };
                 findings.differ(format!("quick filter {label}"), side(a), side(b));
@@ -532,7 +626,11 @@ fn compare_quick_filters(findings: &mut Findings, board: &BoardSettings, with: &
 }
 
 /// What this comparison of the two boards leaves out.
-fn not_compared(board: &AgileBoardConfig, with: &AgileBoardConfig) -> Vec<String> {
+fn not_compared(
+    board: &AgileBoardConfig,
+    with: &AgileBoardConfig,
+    matched_by_name: &[StatusMatch],
+) -> Vec<String> {
     let mut left_out = vec![format!(
         "not in Jira's public API: {}",
         NOT_EXPOSED.join("; ")
@@ -559,6 +657,14 @@ fn not_compared(board: &AgileBoardConfig, with: &AgileBoardConfig) -> Vec<String
         ]
         .map(String::from),
     );
+    if !matched_by_name.is_empty() {
+        left_out.push(
+            "whether the statuses under `matched_by_name` stand for each other: only their \
+             names and categories are equal, so if the issues of the boards can have both, \
+             each is shown on one board and not on the other"
+                .to_string(),
+        );
+    }
     left_out
 }
 
@@ -616,7 +722,7 @@ fn compare(board: &BoardSettings, with: &BoardSettings) -> BoardComparison {
         board: a.into(),
         with: b.into(),
         not_read: findings.not_read,
-        not_compared: not_compared(a, b),
+        not_compared: not_compared(a, b, &findings.matched_by_name),
         compared: SETTINGS
             .into_iter()
             .filter(|setting| !findings.gaps.contains(setting))
@@ -658,10 +764,17 @@ impl AtlassianClient {
         // With no limit, every page is read.
         let quick_filters = match self.get_board_quick_filters(board_id, 0).await {
             Ok(list) => Ok(list.quick_filters),
+            // Credentials Jira does not take are no property of the board.
             Err(err)
                 if matches!(
                     err.downcast_ref::<AtlassianError>(),
-                    Some(AtlassianError::ApiRequestFailed { status: 401, .. })
+                    Some(
+                        AtlassianError::ApiRequestFailed { status: 401, .. }
+                            | AtlassianError::CredentialsRejected { .. }
+                            | AtlassianError::OAuthScopeMismatch(_)
+                            | AtlassianError::OAuthLoginChanged
+                            | AtlassianError::OAuthTokensNotSaved(_)
+                    )
                 ) =>
             {
                 return Err(err)

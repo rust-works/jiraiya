@@ -3804,7 +3804,8 @@ pub(crate) mod board_compare {
             .await;
     }
 
-    /// Statuses 1 and 11 are both "To Do", and 12 is a "To Do" in progress.
+    /// Statuses 1 and 11 are both "To Do", and 12 is a "To Do" in progress; 10
+    /// and 20 are both "Done", and 30 is "Closed".
     pub(crate) async fn mount_statuses(server: &MockServer) {
         let status = |id: &str, name: &str, category: &str| json!({"id": id, "name": name, "statusCategory": {"key": category}});
         serve(
@@ -3816,6 +3817,8 @@ pub(crate) mod board_compare {
                 status("10", "Done", "done"),
                 status("11", "To Do", "new"),
                 status("12", "To Do", "indeterminate"),
+                status("20", "Done", "done"),
+                status("30", "Closed", "done"),
             ]),
         )
         .await;

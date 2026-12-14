@@ -61,10 +61,12 @@ pub enum BoardSubcommands {
     /// not compared (swimlanes, card layout and whatever else Jira's public API
     /// does not expose, among others) and what could not be read.
     ///
-    /// Statuses are the same when both boards map one status ID, or when their
-    /// names (case included) and status categories are equal. Columns and quick
-    /// filters are matched by name. Sub-queries and quick filter JQL are
-    /// compared as text, so one that names its own project differs.
+    /// One status ID is the same status. Two different IDs are the same only
+    /// when the boards use two filters, neither ID is in any column of the other
+    /// board, and their names (case included) and status categories are equal.
+    /// Columns and quick filters are matched by name. Sub-queries and quick
+    /// filter JQL are compared as text, so one that names its own project
+    /// differs.
     Compare(CompareCommand),
     /// Lists the epics on a board (mirrors the `jira_board_epics` MCP tool).
     Epics(EpicsCommand),
@@ -730,9 +732,9 @@ async fn run_board_compare(
 }
 
 /// A comparison of two boards: `table` shows what was found, the differences,
-/// what could not be read and what was not compared. `csv` and `plain` show a
-/// row for each difference, unread setting and thing not compared, so that no
-/// rows never reads as a match.
+/// what could not be read and what was not compared. `csv` and `plain` show a row
+/// for the outcome, then one for each difference, unread setting, status taken
+/// as the same by name and thing not compared.
 fn board_comparison_listing(comparison: &BoardComparison) -> Listing {
     let (board, with) = (&comparison.board, &comparison.with);
     let mut text = String::new();
@@ -764,6 +766,13 @@ fn board_comparison_listing(comparison: &BoardComparison) -> Listing {
     let mut row = |result: &str, setting: &str, board: &str, with: &str, note: &str| {
         rows.push([result, setting, board, with, note].map(Cell::new).to_vec());
     };
+    row(
+        "outcome",
+        comparison.result.as_str(),
+        &board.id.to_string(),
+        &with.id.to_string(),
+        found,
+    );
     if !comparison.differences.is_empty() {
         text.push_str("\nDifferences:\n");
     }
@@ -794,6 +803,15 @@ fn board_comparison_listing(comparison: &BoardComparison) -> Listing {
             terminal::line(&unread.reason)
         ));
         row("not read", &unread.setting, "", "", &unread.reason);
+    }
+    for matched in &comparison.matched_by_name {
+        row(
+            "same by name",
+            &matched.status,
+            &matched.board_status_id,
+            &matched.with_status_id,
+            "",
+        );
     }
     text.push_str("\nNot compared:\n");
     for what in &comparison.not_compared {
@@ -2310,6 +2328,22 @@ mod tests {
         ] {
             assert!(table.contains(line), "{line:?}: {table}");
         }
+        let csv = compared(&server, 2, OutputFormat::Csv).await;
+        let mut lines = csv.lines();
+        assert_eq!(
+            lines.next(),
+            Some("RESULT,SETTING,BOARD,WITH,NOTE"),
+            "{csv}"
+        );
+        assert_eq!(
+            lines.next(),
+            Some("outcome,different,1,2,the boards differ"),
+            "{csv}"
+        );
+        assert!(csv.contains("same by name,To Do,1,11,"), "{csv}");
+        let plain = compared(&server, 2, OutputFormat::Plain).await;
+        assert!(plain.starts_with("outcome\tdifferent\t1\t2\t"), "{plain}");
+        assert!(plain.contains("same by name\tTo Do\t1\t11\t"), "{plain}");
         let json = compared(&server, 2, OutputFormat::Jsonl).await;
         assert_eq!(json.lines().count(), 1, "{json}");
         assert!(json.contains("\"result\":\"different\""), "{json}");
@@ -2332,6 +2366,7 @@ mod tests {
             "{csv}"
         );
         assert!(csv.contains("not compared,"), "{csv}");
+        assert!(csv.contains("outcome,incomplete,1,3,"), "{csv}");
     }
 
     #[test]
@@ -2360,6 +2395,9 @@ mod tests {
             .table_view()
             .contains("Result: no difference in the settings compared; those not compared may"));
         assert!(listing.plain_view().contains("not compared\tswimlanes"));
+        assert!(listing
+            .plain_view()
+            .starts_with("outcome\tno_differences_in_compared_settings\t1\t2\t"));
 
         comparison.result = ComparisonResult::Different;
         comparison.not_read = vec![crate::atlassian::jira_board_compare::UnreadSetting {
