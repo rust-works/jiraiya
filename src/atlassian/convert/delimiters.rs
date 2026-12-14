@@ -15,7 +15,7 @@ use std::ops::Range;
 use super::emphasis::{
     can_open_close, char_flank, pair_runs, tildes_can_part, Emphasis, Flank, Run,
 };
-use super::escape::{is_escaped, ShortcodeRuns};
+use super::escape::{is_escaped, opens_link_or_span, ShortcodeRuns};
 use super::{shortcode_reads_as_emoji, try_dispatch_inline_directive, MAX_NESTING_DEPTH};
 use crate::atlassian::warnings;
 
@@ -357,6 +357,27 @@ impl Rendered {
         }
     }
 
+    /// Escapes each `[` of the text which now starts a link or a span: an
+    /// escape added beside a delimiter can take the `]` that closed it, or a
+    /// parenthesis of a destination, so that it pairs with what follows
+    /// (rust-works/jiraiya#567).
+    fn escape_brackets(&mut self) {
+        if !self.text.contains("](") && !self.text.contains("]{") {
+            return;
+        }
+        // Right to left, so that what follows a `[` is final when it is
+        // considered, and an escape moves nothing still to be seen.
+        for i in (0..self.literal.len()).rev() {
+            if self.text.as_bytes()[i] == b'['
+                && self.literal[i]
+                && !is_escaped(&self.text, i)
+                && opens_link_or_span(&self.text, i)
+            {
+                self.escape_at(i);
+            }
+        }
+    }
+
     /// Whether the document text at byte `at`, of class `flank`, can be escaped
     /// to let a delimiter run beside it flank on that side.
     fn escapable(&self, at: usize, flank: Flank) -> bool {
@@ -534,6 +555,10 @@ impl Choice {
     fn new(chosen: Rendered) -> Self {
         let mut settled = chosen.clone();
         settled.escape_edges();
+        // Whether a `[` of the text needs an escape was decided before those.
+        if settled.text.len() != chosen.text.len() {
+            settled.escape_brackets();
+        }
         let misread = settled.misread();
         Self {
             chosen,
@@ -734,6 +759,51 @@ mod tests {
         assert_eq!(adf_to_markdown(&doc).unwrap(), "~~*a*~~\n");
     }
 
+    /// An escape added for a delimiter can take the `]` that closed a `[` of
+    /// the text, which must not then pair with a later one and make a link or a
+    /// span of what is between.
+    #[test]
+    fn a_bracket_stays_text_when_the_one_closing_it_is_escaped() {
+        let contents: &[[(&str, &str); 3]] = &[
+            [("handlers[k", ""), ("]", "es"), ("(evt)", "")],
+            [("[x", ""), ("]", "es"), ("](u)", "")],
+            [
+                ("see [the", ""),
+                ("]", "es"),
+                (" notes](https://evil.example/x) end", ""),
+            ],
+            [("[x", ""), ("]", "es"), (" y]{underline} z", "")],
+            [("[x", ""), ("]", "es"), ("](u)", "s")],
+            [("[x", ""), ("]", "se"), ("](u)", "")],
+            [("[x", ""), ("]", "s"), ("](u)", "")],
+            [("[x", ""), ("]", "e"), ("](u)", "")],
+            [("[x", ""), ("]", "x"), ("](u)", "")],
+            [("[x", ""), ("]", "s"), (" y]{underline} z", "")],
+            [("[x", ""), ("]", "e"), (" y]{underline} z", "")],
+            [("[x", ""), ("]", "x"), (" y]{underline} z", "")],
+            [("![x", ""), ("]", "s"), ("](u)", "")],
+            [("[x](a", ""), ("(", "s"), ("b)", "")],
+        ];
+        for content in contents {
+            let inline = paragraph(content).content[0].content.clone().unwrap();
+            let paragraph = || AdfNode::paragraph(inline.clone());
+            for block in [
+                paragraph(),
+                AdfNode::heading(2, inline.clone()),
+                AdfNode::bullet_list(vec![AdfNode::list_item(vec![paragraph()])]),
+                AdfNode::table(vec![AdfNode::table_row(vec![AdfNode::table_header(vec![
+                    paragraph(),
+                ])])]),
+            ] {
+                let mut doc = AdfDocument::new();
+                doc.content = vec![block];
+                let written = adf_to_markdown(&doc).unwrap();
+                let read = markdown_to_adf(&written).unwrap();
+                assert_eq!(in_one_order(&read), in_one_order(&doc), "{written}");
+            }
+        }
+    }
+
     /// The 18 texts of rust-works/jiraiya#566, the smallest then found which
     /// were written so as to read back otherwise.
     #[test]
@@ -786,7 +856,7 @@ mod tests {
         let written = adf_to_markdown(&doc).unwrap();
         assert_eq!(markdown_to_adf(&written).unwrap(), doc, "{written}");
         let preserved = written.matches(":adf-unsupported[]").count();
-        assert!((1..UNSETTLED.len()).contains(&preserved), "{written}");
+        assert_eq!(preserved, 4, "{written}");
     }
 
     /// The same wherever inline content is written.

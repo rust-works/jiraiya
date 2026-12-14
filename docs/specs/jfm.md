@@ -1953,7 +1953,8 @@ The order of a text's `strong`, `em` and `link` marks carries no meaning, and
 Confluence stores them in an order of its own, so the conversion chooses it
 where they are next to each other in the ADF:
 
-- the mark that the most neighbouring text shares goes outermost, so bold `a `
+- where it puts more text under one pair of delimiters, the mark that the most
+  neighbouring text shares goes outermost, so bold `a `
   then italic and bold `b` is `**a *b***`, and a link inside bold is
   `**see [docs](url) now**`;
 - otherwise bold goes outside italic, so that bold italic is `***both***`; and
