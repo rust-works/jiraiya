@@ -1536,6 +1536,53 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_source_of_no_known_type_needs_one_given() {
+        let server = MockServer::start().await;
+        mount_myself(&server).await;
+        // Mounted first, to win over the project `mount_schemes` serves.
+        mount_get(
+            &server,
+            "/rest/api/3/project/PROJ",
+            ok(&json!({"id": "10001", "key": "PROJ", "name": "Project", "style": "classic"})),
+        )
+        .await;
+        mount_schemes(&server).await;
+        let client = client(&server);
+        let err = client
+            .plan_project_create(&sharing_project())
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("what type of project PROJ is"),
+            "{err}"
+        );
+
+        let new = JiraNewProject {
+            project_type: Some(JiraProjectType::Software),
+            ..sharing_project()
+        };
+        client.plan_project_create(&new).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_create_without_schemes_reads_nothing_back() {
+        let server = MockServer::start().await;
+        let plan = ProjectCreatePlan {
+            key: "NEW".to_string(),
+            name: "New thing".to_string(),
+            path: String::new(),
+            body: json!({}),
+            sharing: None,
+        };
+        let notes = client(&server)
+            .confirm_project_schemes(&plan, &created())
+            .await
+            .unwrap();
+        assert!(notes.is_empty());
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn what_the_source_does_not_have_is_left_out_and_said() {
         let server = MockServer::start().await;
         mount_myself(&server).await;
