@@ -459,17 +459,31 @@ pub fn read_manifest(input_dir: &Path) -> Result<BTreeMap<String, PushManifestEn
     }
 }
 
-/// [`read_manifest`] of `input_dir`, which was resolved to `canonical_root`:
-/// what is read is the `manifest.json` in that directory, or nothing.
-fn read_manifest_in(
-    input_dir: &Path,
-    canonical_root: &Path,
-) -> Result<BTreeMap<String, PushManifestEntry>> {
+/// The resolved path of the `manifest.json` in `dir`, to be read with
+/// [`read_resolved_to_string`], or `None` when there is none, or no `dir`.
+///
+/// `dir` itself may be reached through links, as the caller names it.
+///
+/// # Errors
+///
+/// When `manifest.json` is a symbolic link or is not a regular file, and when
+/// either cannot be looked at.
+pub(crate) fn locate_manifest(dir: &Path) -> Result<Option<PathBuf>> {
+    match std::fs::canonicalize(dir) {
+        Ok(canonical_root) => locate_manifest_in(dir, &canonical_root),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("Failed to resolve {}", dir.display())),
+    }
+}
+
+/// [`locate_manifest`] of `input_dir`, which was resolved to `canonical_root`:
+/// what is found is the `manifest.json` in that directory, or nothing.
+fn locate_manifest_in(input_dir: &Path, canonical_root: &Path) -> Result<Option<PathBuf>> {
     let path = input_dir.join(MANIFEST_FILE);
     let in_root = canonical_root.join(MANIFEST_FILE);
     let meta = match std::fs::symlink_metadata(&in_root) {
         Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => {
             return Err(err).with_context(|| format!("Failed to inspect {}", path.display()));
         }
@@ -502,6 +516,18 @@ fn read_manifest_in(
             display_path(canonical_root)
         );
     }
+    Ok(Some(resolved))
+}
+
+/// [`read_manifest`] of `input_dir`, which was resolved to `canonical_root`.
+fn read_manifest_in(
+    input_dir: &Path,
+    canonical_root: &Path,
+) -> Result<BTreeMap<String, PushManifestEntry>> {
+    let path = input_dir.join(MANIFEST_FILE);
+    let Some(resolved) = locate_manifest_in(input_dir, canonical_root)? else {
+        return Ok(BTreeMap::new());
+    };
     let text = read_resolved_to_string(&resolved)
         .with_context(|| format!("Failed to read {}", path.display()))?;
     let mut manifest: BTreeMap<String, PushManifestEntry> = serde_json::from_str(&text)

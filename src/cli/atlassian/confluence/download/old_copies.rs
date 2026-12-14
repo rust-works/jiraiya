@@ -592,7 +592,7 @@ mod tests {
             assert!(!tree.at("100-old").exists());
             assert_eq!(tree.backed_up(OLD).as_deref(), Some("local edit"));
             assert!(tree.backed_up(OLD_META).unwrap().contains("Old"));
-            assert_eq!(load_manifest(tree.out.path())["100"].path, NEW);
+            assert_eq!(load_manifest(tree.out.path()).unwrap()["100"].path, NEW);
             let [copy] = downloaded.old_copies.as_slice() else {
                 panic!("{:?}", downloaded.old_copies);
             };
@@ -1062,7 +1062,7 @@ mod tests {
         run_download(&tree.api, &params).await.unwrap_err();
 
         assert!(tree.at(OLD).is_file());
-        assert_eq!(load_manifest(tree.out.path())["100"].path, OLD);
+        assert_eq!(load_manifest(tree.out.path()).unwrap()["100"].path, OLD);
 
         std::fs::remove_dir(tree.at(NEW)).unwrap();
         tree.download(&params).await;
