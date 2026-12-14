@@ -53,6 +53,147 @@ fn a_field_jira_would_ignore_is_refused_wherever_it_is() {
     }
 }
 
+const DONE: &str = "/workflows/0/transitions/1";
+
+/// [`export`] with `value` as the member `key` of the object at `pointer`.
+fn with(pointer: &str, key: &str, value: Value) -> Value {
+    let mut document = export();
+    document.pointer_mut(pointer).unwrap()[key] = value;
+    document
+}
+
+#[test]
+fn conditions_of_the_wrong_shape_are_refused_rather_than_dropped() {
+    let rule = json!({"ruleKey": "system:restrict-issue-transition", "parameters": {}});
+    for conditions in [
+        json!([rule]),
+        rule.clone(),
+        json!({"operator": "ALL", "rules": [rule]}),
+        json!("ALL"),
+        json!([]),
+        json!({"conditions": rule}),
+        json!({"conditionGroups": {"operation": "ALL"}}),
+        json!({"operation": "ALL", "conditionGroups": [[rule]]}),
+        json!({"operation": "ALL", "conditionGroups": [{"rules": [rule]}]}),
+        json!({"operation": "ALL", "conditions": [null]}),
+    ] {
+        let message = refusal(&with(DONE, "conditions", conditions.clone()));
+        assert!(message.contains("conditions"), "{conditions}: {message}");
+    }
+    // Only what says nothing is dropped.
+    for conditions in [
+        json!(null),
+        json!({}),
+        json!({"operation": null, "conditions": null, "conditionGroups": []}),
+    ] {
+        let body = definition(&with(DONE, "conditions", conditions))
+            .update_body()
+            .unwrap();
+        assert!(body["workflows"][0]["transitions"][1]
+            .get("conditions")
+            .is_none());
+    }
+    // A group with rules and no operation is sent, for Jira to refuse.
+    let body = definition(&with(DONE, "conditions", json!({"conditions": [rule]})))
+        .update_body()
+        .unwrap();
+    assert_eq!(
+        body["workflows"][0]["transitions"][1]["conditions"]["conditions"][0],
+        rule
+    );
+}
+
+#[test]
+fn a_value_of_the_wrong_shape_is_refused_wherever_it_is() {
+    for (pointer, key, value) in [
+        (DONE, "validators", json!({"ruleKey": "system:x"})),
+        (DONE, "actions", json!("system:x")),
+        (DONE, "triggers", json!({})),
+        (DONE, "transitionScreen", json!([])),
+        (DONE, "transitionScreen", json!("10000")),
+        (DONE, "properties", json!([])),
+        (DONE, "properties", json!({"a": 1})),
+        (DONE, "links", json!({"fromStatusReference": "1"})),
+        (DONE, "links", json!(["1"])),
+        (DONE, "customIssueEventId", json!(12)),
+        (DONE, "toStatusReference", json!(6)),
+        (DONE, "name", json!(["Done"])),
+        ("/workflows/0/transitions/1/links/0", "fromPort", json!("1")),
+        (
+            "/workflows/0/transitions/1/validators/0",
+            "parameters",
+            json!([]),
+        ),
+        ("/workflows/0", "statusMappings", json!({})),
+        ("/workflows/0", "defaultStatusMappings", json!({})),
+        ("/workflows/0", "description", json!(["x"])),
+        ("/workflows/0", "scope", json!("PROJECT")),
+        ("/workflows/0", "startPointLayout", json!([1, 2])),
+        ("/workflows/0/statuses/0", "properties", json!([])),
+        ("/workflows/0/statuses/0", "layout", json!("0,0")),
+        ("/workflows/0/statuses/0", "deprecated", json!("true")),
+    ] {
+        let message = refusal(&with(pointer, key, value));
+        assert!(
+            message.contains(key) && message.contains("is not"),
+            "{key}: {message}"
+        );
+    }
+    let message = refusal(&with("/workflows/0", "scope", json!({"type": "project"})));
+    assert!(message.contains("`scope.type` is \"project\""), "{message}");
+}
+
+#[test]
+fn an_unknown_field_of_a_nested_object_is_refused() {
+    let mut document = export();
+    document["workflows"][0]["scope"] = json!({"type": "PROJECT", "project": {"id": "10"}});
+    document["workflows"][0]["statuses"][0]["approvalConfiguration"] = json!({"active": "true"});
+    document["workflows"][0]["defaultStatusMappings"] =
+        json!([{"oldStatusReference": "6", "newStatusReference": "1"}]);
+    document["workflows"][0]["statusMappings"] = json!([
+        {"projectId": "10", "issueTypeId": "3", "statusMigrations": [
+            {"oldStatusReference": "6", "newStatusReference": "1"}
+        ]}
+    ]);
+    document["workflows"][0]["transitions"][1]["transitionScreen"] =
+        json!({"ruleKey": "system:transition-screen"});
+    document["workflows"][0]["transitions"][1]["triggers"] =
+        json!([{"ruleKey": "system:x", "parameters": {}}]);
+    document["workflows"][0]["transitions"][1]["conditions"]["conditionGroups"] =
+        json!([{"operation": "ANY", "conditions": [{"ruleKey": "system:x"}]}]);
+    definition(&document);
+
+    for pointer in [
+        "/statuses/0/scope",
+        "/workflows/0/scope",
+        "/workflows/0/scope/project",
+        "/workflows/0/version",
+        "/workflows/0/startPointLayout",
+        "/workflows/0/statuses/0/layout",
+        "/workflows/0/statuses/0/approvalConfiguration",
+        "/workflows/0/defaultStatusMappings/0",
+        "/workflows/0/statusMappings/0",
+        "/workflows/0/statusMappings/0/statusMigrations/0",
+        "/workflows/0/transitions/1/links/0",
+        "/workflows/0/transitions/1/transitionScreen",
+        "/workflows/0/transitions/1/validators/0",
+        "/workflows/0/transitions/1/actions/0",
+        "/workflows/0/transitions/1/triggers/0",
+        "/workflows/0/transitions/1/conditions",
+        "/workflows/0/transitions/1/conditions/conditions/0",
+        "/workflows/0/transitions/1/conditions/conditionGroups/0",
+        "/workflows/0/transitions/1/conditions/conditionGroups/0/conditions/0",
+    ] {
+        let mut document = document.clone();
+        document.pointer_mut(pointer).unwrap()["surprise"] = json!(1);
+        let message = refusal(&document);
+        assert!(
+            message.contains("jiraiya does not know: surprise"),
+            "{pointer}: {message}"
+        );
+    }
+}
+
 #[test]
 fn a_definition_that_is_not_one_workflow_is_refused() {
     assert!(WorkflowDefinition::parse("statuses: []")
@@ -76,7 +217,11 @@ fn a_definition_that_is_not_one_workflow_is_refused() {
     for field in ["id", "name", "description"] {
         let mut document = export();
         document["statuses"][0][field] = json!(1);
-        assert!(refusal(&document).contains(&format!("`{field}` of a status")));
+        let message = refusal(&document);
+        assert!(
+            message.contains(&format!(".{field}` is not text")),
+            "{message}"
+        );
     }
 
     let mut document = export();
@@ -346,6 +491,48 @@ async fn a_copy_keeps_the_sources_description_and_refuses_a_taken_name() {
     assert!(error.contains("already exists"), "{error}");
 }
 
+#[tokio::test]
+async fn a_copy_is_not_sent_unless_the_name_is_known_to_be_free() {
+    for (status, body) in [
+        (403, json!({"errorMessages": ["No"]})),
+        (500, json!({"errorMessages": ["Broken"]})),
+        (200, json!({})),
+    ] {
+        let server = site(&[]).await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/workflows"))
+            .and(wiremock::matchers::body_partial_json(
+                json!({"workflowNames": ["Mine"]}),
+            ))
+            .respond_with(ResponseTemplate::new(status).set_body_json(body))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        let error = client(&server)
+            .plan_workflow_copy(&WorkflowSelector::NameOrId("Gate".into()), "Mine", None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("nothing was copied"), "{status}: {error}");
+    }
+
+    // Jira answers 404 when it has none of the name.
+    let server = site(&[]).await;
+    Mock::given(method("POST"))
+        .and(path("/rest/api/3/workflows"))
+        .and(wiremock::matchers::body_partial_json(
+            json!({"workflowNames": ["Mine"]}),
+        ))
+        .respond_with(ResponseTemplate::new(404))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    client(&server)
+        .plan_workflow_copy(&WorkflowSelector::NameOrId("Gate".into()), "Mine", None)
+        .await
+        .unwrap();
+}
+
 // ── update ──────────────────────────────────────────────────────
 
 #[tokio::test]
@@ -373,10 +560,6 @@ async fn an_unedited_export_changes_nothing_even_with_other_rule_ids() {
             first.as_object_mut().unwrap().remove(field);
         }
         d["workflows"][0]["transitions"]
-            .as_array_mut()
-            .unwrap()
-            .reverse();
-        d["workflows"][0]["statuses"]
             .as_array_mut()
             .unwrap()
             .reverse();
@@ -512,6 +695,84 @@ async fn every_change_to_a_transition_and_workflow_is_named() {
     );
 }
 
+#[tokio::test]
+async fn a_reorder_is_a_change_except_of_the_initial_transition() {
+    // Jira lists the initial transition where it likes.
+    assert_eq!(
+        changes_of(|d| d["workflows"][0]["transitions"]
+            .as_array_mut()
+            .unwrap()
+            .reverse())
+        .await,
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        changes_of(|d| d["workflows"][0]["statuses"]
+            .as_array_mut()
+            .unwrap()
+            .reverse())
+        .await,
+        ["Reorders the statuses"]
+    );
+
+    let mut live = export();
+    let again = json!({"id": "41", "type": "GLOBAL", "toStatusReference": "1", "name": "Again"});
+    live["workflows"][0]["transitions"]
+        .as_array_mut()
+        .unwrap()
+        .push(again);
+    let server = MockServer::start().await;
+    mount_workflow(&server, &live).await;
+    mount_statuses(&server).await;
+    mount_usages(&server, &[], &[]).await;
+    let mut swapped = live.clone();
+    swapped["workflows"][0]["transitions"]
+        .as_array_mut()
+        .unwrap()
+        .swap(1, 2);
+    let plan = client(&server)
+        .plan_workflow_update(&definition(&swapped))
+        .await
+        .unwrap();
+    assert_eq!(plan.changes, ["Reorders the transitions"]);
+}
+
+#[tokio::test]
+async fn a_deprecated_mark_jira_would_ignore_is_refused() {
+    let marked = edited(|d| d["workflows"][0]["statuses"][1]["deprecated"] = json!(true));
+    let server = site(&[]).await;
+    let client_of = client(&server);
+    let update = client_of.plan_workflow_update(&marked).await.unwrap();
+    assert_eq!(
+        update.problems,
+        [
+            "Status \"Done\" has `deprecated` true, which Jira ignores in a create and an update: \
+          leave it as the export has it"
+        ]
+    );
+    let create = client_of
+        .plan_workflow_create(&marked, Some("Copy"))
+        .await
+        .unwrap();
+    assert!(create.problems[0].ends_with("set it to false, or remove it"));
+
+    // Kept as the site has it, it is no problem for an update; unmarked, it is.
+    let mut live = export();
+    live["workflows"][0]["statuses"][1]["deprecated"] = json!(true);
+    let server = MockServer::start().await;
+    mount_workflow(&server, &live).await;
+    mount_statuses(&server).await;
+    mount_usages(&server, &[], &[]).await;
+    let client_of = client(&server);
+    let kept = client_of.plan_workflow_update(&marked).await.unwrap();
+    assert_eq!(kept.problems, Vec::<String>::new());
+    let unmarked = client_of
+        .plan_workflow_update(&definition(&export()))
+        .await
+        .unwrap();
+    assert!(unmarked.problems[0].contains("has `deprecated` false"));
+}
+
 fn done_port(document: &mut Value) {
     done(document)["links"][0]["fromPort"] = json!(7);
 }
@@ -633,9 +894,18 @@ async fn an_update_names_the_projects_it_reaches() {
 
 #[tokio::test]
 async fn usages_that_cannot_be_read_stop_the_update() {
-    for body in [
-        json!({}),
-        json!({"projects": {"values": [], "nextPageToken": "again"}}),
+    for (body, expected) in [
+        (json!({}), "no `projects`"),
+        (json!({"projects": {}}), "Failed to parse"),
+        (
+            json!({"projects": {"nextPageToken": null}}),
+            "Failed to parse",
+        ),
+        (json!({"projects": null}), "Failed to parse"),
+        (
+            json!({"projects": {"values": [], "nextPageToken": "again"}}),
+            "repeated a page",
+        ),
     ] {
         let server = MockServer::start().await;
         mount_workflow(&server, &export()).await;
@@ -646,10 +916,7 @@ async fn usages_that_cannot_be_read_stop_the_update() {
             .await
             .unwrap_err()
             .to_string();
-        assert!(
-            error.contains("no `projects`") || error.contains("repeated a page"),
-            "{error}"
-        );
+        assert!(error.contains(expected), "{error}");
     }
 }
 

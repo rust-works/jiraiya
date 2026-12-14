@@ -2308,7 +2308,10 @@ has it, or the write is refused. For the same reason an export from another site
 needs its IDs replaced: a status without an `id` is created, and field, screen
 and group IDs in rules must be ones this site has. Jira ignores some fields it
 does not know without saying so (a misspelled `validators` would remove them
-all), so jiraiya refuses a field it does not know.
+all), so jiraiya refuses a field it does not know, and a value of the wrong
+shape, such as `conditions` given as a list rather than as a group with an
+`operation`. Jira also ignores a status's `deprecated` mark, so a write that
+would change one is refused.
 
 To remove a status that issues are in, say where they go: add Jira's
 `defaultStatusMappings` (`oldStatusReference`, `newStatusReference`), or

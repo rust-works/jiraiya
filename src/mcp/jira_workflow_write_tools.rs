@@ -515,8 +515,8 @@ impl JiraiyaServer {
                        the JSON `jira_workflow_export` returns, `statuses` and one workflow, \
                        edited as needed; `name` renames it. A status with an `id` must be given \
                        as the site has it (Jira would otherwise change it for every workflow); \
-                       one without an `id` is created. Fields jiraiya does not know are \
-                       refused. Jira validates first. Returns YAML `{status, id, name, \
+                       one without an `id` is created. Fields jiraiya does not know and \
+                       values of the wrong shape are refused. Jira validates first. Returns YAML `{status, id, name, \
                        created_statuses, warnings}`. Set `dry_run: true` to return Jira's \
                        errors and warnings and the request without creating anything. Jira \
                        Cloud only. Mirrors `jiraiya jira workflow create` (and `--dry-run`).",
