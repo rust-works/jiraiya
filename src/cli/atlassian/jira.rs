@@ -187,7 +187,8 @@ pub enum JiraSubcommands {
     /// The body is JFM, read from FILE or standard input, and is sent both as
     /// plain text and as HTML, rendered from it. Name the recipients with
     /// `--to` (the issue's reporter, assignee, watchers or voters), `--user`
-    /// (an account ID) and `--group` (a group name). Jira queues the email and
+    /// (an account ID, or on Server/Data Center a user name) and `--group` (a
+    /// group name). Jira queues the email and
     /// reports no delivery result, and it skips recipients who may not see the
     /// issue. `--dry-run` shows the request and sends nothing.
     Notify(notify::NotifyCommand),
@@ -255,7 +256,8 @@ pub enum JiraSubcommands {
     /// (and has an `error` entry in JSON or YAML output), and the command
     /// exits non-zero. Repeated keys are read once. The table names each
     /// change's author; JSON and YAML output give the display name (`author`)
-    /// and the account ID (`author_account_id`).
+    /// and the account ID (`author_account_id`). Jira Server and Data Center
+    /// have no account IDs: there the user name is `author_name`.
     ///
     /// On Jira Cloud, several keys are read together with Jira's bulk
     /// changelog endpoint, and their times are in UTC; an error from it

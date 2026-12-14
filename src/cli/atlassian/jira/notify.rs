@@ -32,8 +32,8 @@ pub struct NotifyCommand {
     #[arg(long, value_enum, value_delimiter = ',')]
     pub to: Vec<NotifyRole>,
 
-    /// A user to notify, by account ID (repeatable). Find one with `jira user
-    /// search`.
+    /// A user to notify, by account ID, or on Server/Data Center by user name
+    /// (repeatable). Find one with `jira user search`.
     #[arg(long = "user", value_name = "ACCOUNT_ID")]
     pub users: Vec<String>,
 
@@ -92,7 +92,7 @@ pub(crate) async fn run_notify(
     let to = notification.to.describe();
     if dry_run {
         let path = client.notify_issue_path(key, notification)?;
-        let body = serde_json::to_string_pretty(&notification.body())
+        let body = serde_json::to_string_pretty(&notification.body_for(client.jira_user_id()))
             .context("Failed to render the request")?;
         let body = terminal::json(&body);
         safe_writeln!(
@@ -116,8 +116,6 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
-    use crate::atlassian::auth::AtlassianAuth;
-    use crate::atlassian::jira_deployment::{ServerDcGap, ServerDcUnsupported};
 
     const ACCOUNT: &str = "123456:00000000-0000-0000-0000-000000000001";
 
@@ -186,36 +184,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_dry_run_with_a_pat_refuses_users_as_the_send_would() {
+    async fn with_a_pat_users_are_named_by_user_name() {
         let server = MockServer::start().await;
-        let client = AtlassianClient::with_auth(
-            &server.uri(),
-            &AtlassianAuth::Bearer {
-                token: "pat".into(),
-            },
-        )
-        .unwrap();
-        let n = command(vec![], &["ann"], &[]).notification("b").unwrap();
-        let mut out = Vec::new();
-        let err = run_notify(&client, "PROJ-1", &n, true, &mut out)
-            .await
-            .unwrap_err();
-        assert_eq!(
-            err.downcast_ref::<ServerDcUnsupported>().map(|e| e.gap),
-            Some(ServerDcGap::AccountIds)
-        );
-        assert!(out.is_empty());
-
-        let n = command(vec![NotifyRole::Assignee], &[], &[])
-            .notification("b")
+        Mock::given(method("POST"))
+            .and(path("/rest/api/2/issue/PROJ-1/notify"))
+            .and(body_json(serde_json::json!({
+                "subject": "Release 1.2",
+                "to": {"users": [{"name": "ann"}, {"name": "j.doe@example.com"}]},
+            })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = crate::test_support::pat_client(&server.uri());
+        let n = command(vec![], &["ann", "j.doe@example.com"], &[])
+            .notification("")
             .unwrap();
+
+        let mut out = Vec::new();
         run_notify(&client, "PROJ-1", &n, true, &mut out)
             .await
             .unwrap();
-        assert!(String::from_utf8(out)
-            .unwrap()
-            .contains("POST /rest/api/2/issue/PROJ-1/notify"));
+        let shown = String::from_utf8(out).unwrap();
+        assert!(
+            shown.contains("POST /rest/api/2/issue/PROJ-1/notify"),
+            "{shown}"
+        );
+        assert!(shown.contains("\"name\": \"ann\""), "{shown}");
+        assert!(!shown.contains("accountId"), "{shown}");
         assert!(server.received_requests().await.unwrap().is_empty());
+
+        run_notify(&client, "PROJ-1", &n, false, &mut Vec::new())
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

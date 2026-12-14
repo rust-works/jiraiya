@@ -196,12 +196,13 @@ pub(crate) fn contains_adf(value: &serde_json::Value) -> bool {
     }
 }
 
-/// What a refused transition that sets a user field is, for
-/// [`AtlassianClient::require_jira_cloud`].
-pub(crate) const TRANSITION_USER_FIELD: &str = "A transition that sets a user field";
+/// What a refused transition field that names a user by account ID is, for
+/// [`AtlassianClient::require_jira_cloud`]. User fields are resolved to user
+/// names there, so this is a value given as a ready-made object.
+pub(crate) const TRANSITION_USER_FIELD: &str = "A transition field that names a user by account ID";
 
 /// Whether `value` names a user by account ID (an object with an `accountId`)
-/// at any depth, such as a user-valued custom field in a transition.
+/// at any depth, which Server and Data Center cannot read.
 pub(crate) fn names_account_id(value: &serde_json::Value) -> bool {
     match value {
         serde_json::Value::Object(map) => {
@@ -1329,7 +1330,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_notification_routes_unless_it_names_users() {
+    async fn a_notification_routes_whoever_it_names() {
         use crate::atlassian::jira_notify::{JiraNotification, NotifyRecipients, NotifyRole};
         let s = MockServer::start().await;
         let roles = [NotifyRole::Reporter, NotifyRole::Watchers];
@@ -1343,13 +1344,16 @@ mod tests {
             "issue/PROJ-1/notify"
         );
 
+        // Shaped as an account ID, which Cloud requires; a personal access
+        // token takes any name.
         let users = ["123456:00000000-0000-0000-0000-000000000001".to_string()];
         let to_users = NotifyRecipients::new(&[], &users, &[]);
         let named = JiraNotification::from_jfm("s", "b", to_users).unwrap();
-        refused!(
+        routes!(
             s,
             |c| c.notify_issue("PROJ-1", &named),
-            ServerDcGap::AccountIds
+            "POST",
+            "issue/PROJ-1/notify"
         );
     }
 }

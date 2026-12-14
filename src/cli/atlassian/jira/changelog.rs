@@ -336,6 +336,7 @@ mod tests {
             id: id.to_string(),
             author: author.to_string(),
             author_account_id: None,
+            author_name: None,
             created: "2026-04-01T10:00:00.000+0000".to_string(),
             items,
         }
@@ -523,6 +524,36 @@ mod tests {
         for output in [OutputFormat::Table, OutputFormat::Json] {
             run_changelog(&client, &keys, 50, &output).await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn a_server_dc_changelog_gives_each_authors_user_name() {
+        let server = wiremock::MockServer::start().await;
+        for (key, author) in [("PROJ-1", "fred"), ("PROJ-2", "jane")] {
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(format!("/rest/api/2/issue/{key}")))
+                .and(wiremock::matchers::query_param("expand", "changelog"))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"key": key, "fields": {}, "changelog": {"histories": [{
+                        "id": "100",
+                        "author": {"name": author, "key": "JIRAUSER1", "displayName": "D"},
+                        "created": "2026-04-01T10:00:00.000+0000",
+                        "items": []
+                    }]}}),
+                ))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let client = crate::test_support::pat_client(&server.uri());
+        let collected = collect_changelogs(&client, &keys(&["PROJ-1", "PROJ-2"]), 50).await;
+        let json = serde_json::to_value(&collected.changelogs).unwrap();
+        assert_eq!(json[0]["entries"][0]["author_name"], "fred");
+        assert_eq!(json[1]["entries"][0]["author_name"], "jane");
+        assert_eq!(
+            json[1]["entries"][0]["author_account_id"],
+            serde_json::Value::Null
+        );
     }
 
     #[tokio::test]

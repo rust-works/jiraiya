@@ -13,8 +13,7 @@
 //!
 //! Server and Data Center serve the same call at `/rest/api/2` with the same
 //! body, except that they name users by user name (`{"name": ...}`) rather
-//! than account ID. A notification that names no users is sent there as it
-//! is; one that names users is refused (see [`crate::atlassian::jira_deployment`]).
+//! than account ID (see [`crate::atlassian::jira_deployment`]).
 
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
@@ -25,7 +24,7 @@ use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::convert::epoch_ms_to_iso_date;
 use crate::atlassian::document::markdown_body;
 use crate::atlassian::error::AtlassianError;
-use crate::atlassian::jira_deployment::ServerDcGap;
+use crate::atlassian::jira_deployment::JiraUserId;
 use crate::atlassian::request_url::path_segment;
 use crate::atlassian::unconfirmed_create::Create;
 
@@ -58,7 +57,7 @@ pub struct NotifyRecipients {
     pub watchers: bool,
     /// The issue's voters.
     pub voters: bool,
-    /// Users, by account ID.
+    /// Users, by account ID, or by user name on Server and Data Center.
     pub users: Vec<String>,
     /// Groups, by name.
     pub groups: Vec<String>,
@@ -114,8 +113,9 @@ impl NotifyRecipients {
         }
     }
 
-    /// The request's `to` object, naming only what is set.
-    fn to_json(&self) -> serde_json::Value {
+    /// The request's `to` object, naming only what is set, and each user as
+    /// `users` says the site does.
+    fn to_json(&self, users: JiraUserId) -> serde_json::Value {
         let mut to = serde_json::Map::new();
         for (named, key) in [
             (self.reporter, "reporter"),
@@ -128,10 +128,14 @@ impl NotifyRecipients {
             }
         }
         if !self.users.is_empty() {
+            let key = match users {
+                JiraUserId::AccountId => "accountId",
+                JiraUserId::UserName => "name",
+            };
             let users = self
                 .users
                 .iter()
-                .map(|id| serde_json::json!({ "accountId": id }))
+                .map(|id| serde_json::json!({ key: id }))
                 .collect();
             to.insert("users".to_string(), serde_json::Value::Array(users));
         }
@@ -212,9 +216,14 @@ impl JiraNotification {
         })
     }
 
-    /// The request body.
+    /// The request body Jira Cloud takes.
     #[must_use]
     pub fn body(&self) -> serde_json::Value {
+        self.body_for(JiraUserId::AccountId)
+    }
+
+    /// The request body for a site that names users as `users` says.
+    pub(crate) fn body_for(&self, users: JiraUserId) -> serde_json::Value {
         let mut body = serde_json::json!({ "subject": self.subject });
         if let Some(text) = &self.text_body {
             body["textBody"] = serde_json::Value::String(text.clone());
@@ -222,7 +231,7 @@ impl JiraNotification {
         if let Some(html) = &self.html_body {
             body["htmlBody"] = serde_json::Value::String(html.clone());
         }
-        body["to"] = self.to.to_json();
+        body["to"] = self.to.to_json(users);
         body
     }
 }
@@ -233,17 +242,9 @@ impl AtlassianClient {
     ///
     /// # Errors
     ///
-    /// When the key is empty, the notification names users under a personal
-    /// access token (Server and Data Center name users by user name, not
-    /// account ID), or a user is not an account ID.
+    /// When the key is empty, or on Jira Cloud a user is not an account ID.
     pub fn notify_issue_path(&self, key: &str, notification: &JiraNotification) -> Result<String> {
         let key = path_segment("issue key", key)?;
-        if !notification.to.users.is_empty() {
-            self.require_jira_cloud(
-                "A Jira notification to named users",
-                ServerDcGap::AccountIds,
-            )?;
-        }
         for id in &notification.to.users {
             self.require_account_id("The user", id)?;
         }
@@ -273,7 +274,11 @@ impl AtlassianClient {
              notification, so jiraiya cannot look it up",
         );
         let response = self
-            .post_create(&url, &notification.body(), &unconfirmed)
+            .post_create(
+                &url,
+                &notification.body_for(self.jira_user_id()),
+                &unconfirmed,
+            )
             .await?;
         Self::ensure_created(response, &unconfirmed)
             .await
@@ -776,7 +781,6 @@ mod tests {
 
     use super::*;
     use crate::atlassian::auth::AtlassianAuth;
-    use crate::atlassian::jira_deployment::ServerDcUnsupported;
 
     const ACCOUNT: &str = "123456:00000000-0000-0000-0000-000000000001";
 
@@ -1288,17 +1292,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_pat_refuses_a_notification_to_users() {
+    async fn a_pat_names_a_notifications_users_by_user_name() {
         let server = MockServer::start().await;
-        // A user name, as Server and Data Center name users: refused for the
-        // deployment, not for its shape.
-        let to = NotifyRecipients::new(&[], &["ann".into()], &[]);
-        let n = JiraNotification::from_jfm("s", "b", to).unwrap();
-        let err = pat(&server).notify_issue("PROJ-1", &n).await.unwrap_err();
-        let refusal = err.downcast_ref::<ServerDcUnsupported>().unwrap();
-        assert_eq!(refusal.gap, ServerDcGap::AccountIds);
-        assert_eq!(refusal.what, "A Jira notification to named users");
-        assert!(server.received_requests().await.unwrap().is_empty());
+        Mock::given(method("POST"))
+            .and(path("/rest/api/2/issue/PROJ-1/notify"))
+            .and(body_json(serde_json::json!({
+                "subject": "s",
+                "to": {"users": [{"name": "ann"}, {"name": "John Smith"}]},
+            })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        // Named twice, once with spaces around it: sent once.
+        let users = ["ann".into(), " ann ".into(), "John Smith".into()];
+        let to = NotifyRecipients::new(&[], &users, &[]);
+        let n = JiraNotification::from_jfm("s", "", to).unwrap();
+        pat(&server).notify_issue("PROJ-1", &n).await.unwrap();
+        // The public body is Jira Cloud's.
+        assert_eq!(
+            n.body()["to"]["users"][0],
+            serde_json::json!({"accountId": "ann"})
+        );
     }
 
     #[test]

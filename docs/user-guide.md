@@ -672,9 +672,10 @@ and `""` clears `--assignee` and `--reporter`. A user lookup (`user get`) does
 not fail: each value that is not an account ID gets a record with an `error`,
 and the others are looked up. With a personal access token (Server or Data
 Center), where users have no account IDs, the watcher, filter-share, user,
-`notify --user` and Confluence commands are refused for that reason before the
-check; `jira write`, which is refused there anyway, checks `--assignee` and
-`--reporter` first.
+`notify --user` and `transition execute --set-field` user values are user names
+and are [not checked for a shape](#jira-server-and-data-center), and the
+Confluence commands are refused for that reason before the check; `jira write`,
+which is refused there anyway, checks `--assignee` and `--reporter` first.
 
 #### `--set-field`
 
@@ -743,7 +744,9 @@ check; `jira write`, which is refused there anyway, checks `--assignee` and
   `Reviewer=123456:00000000-0000-0000-0000-00000000000a`. A multi-user field
   takes several, comma-separated or as a list, and replaces the field's users.
   A display name is refused, never looked up; `jira user search` finds the ID.
-  See [setting user fields](specs/jfm.md#setting-user-fields).
+  See [setting user fields](specs/jfm.md#setting-user-fields). On Jira Server
+  and Data Center, `transition execute` takes [user
+  names](#jira-server-and-data-center) instead.
 - **Time tracking.** Time tracking takes a mapping with `originalEstimate` and/or
   `remainingEstimate` (or `original_estimate` / `remaining_estimate`):
   `'Time tracking={originalEstimate: 2h, remainingEstimate: 1h}'`. An empty
@@ -1647,7 +1650,9 @@ empty body, or no file from a terminal, sends only the subject. Name at least
 one recipient: `--to` takes any of `reporter`,
 `assignee`, `watchers` and `voters` (comma-separated), `--user` an account ID
 (find one with `jira user search`) and `--group` a group name; both repeat.
-A `--user` that is not an account ID is refused before anything is sent.
+A `--user` that is not an account ID is refused before anything is sent. On Jira
+Server and Data Center `--user` takes a user name instead, which is left to Jira
+to check.
 
 Jira queues the email and reports no delivery result, so a success means only
 that Jira accepted it. It skips recipients who may not see the issue, and it
@@ -3168,8 +3173,10 @@ The `jira_changelog` MCP tool reads one issue, and `jira_changelog_many` reads
 several, as the command does. JSON and YAML output give each
 change's author by name (`author`) and account ID (`author_account_id`), which is
 null for a change Jira made itself, and on Jira Server and Data Center, which
-have no account IDs. Those read an issue's whole history in one request and
-apply `--limit` to it, keeping the oldest changes, as Cloud's paging does.
+have no account IDs. There each change with an author also gives their user name
+(`author_name`, in JSON and YAML output; Cloud's output has no such key). Those
+read an issue's whole history in one request and apply `--limit` to it, keeping
+the oldest changes, as Cloud's paging does.
 
 `jira time-in-status` computes per-status durations, visit counts, issue age,
 lead time and cycle time from issue creation timestamps and status changelogs
@@ -3229,9 +3236,9 @@ These commands, and their MCP tools, work with a personal access token:
 | Area                    | Commands                                                                                                                                                                                       |
 |-------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | Issues                  | `search` (and `--count`), `edit-meta`, `changelog`, `delete`, `label add/remove`, `link create` (without a comment), `link list/remove/types`, `link remote create/list/delete`                 |
-| Transitions             | `transition list`, and `transition execute` without a comment, a rich-text field or a user field                                                                                               |
+| Transitions             | `transition list`, and `transition execute` without a comment or a rich-text field (user fields take user names)                                                                               |
 | Comments and worklogs   | `comment delete`, `worklog add` and `worklog edit` without a comment (the reply shows none), `worklog delete`                                                                                  |
-| Notifications           | `notify` without `--user` (`--to` and `--group`)                                                                                                                                               |
+| Notifications           | `notify` (`--user` takes user names)                                                                                                                                                           |
 | Votes                   | `vote list/add/remove` (voters are named by user name there)                                                                                                                                   |
 | Users and watchers      | `user search/get/assignable`, `watcher list/add/remove` (by user name: see below)                                                                                                              |
 | Attachments             | `attachment list/upload/download/delete`                                                                                                                                                       |
@@ -3270,9 +3277,8 @@ These are refused until each gets its Server/Data Center form:
 - **A field only Cloud lets an edit set**: `link parent`.
 - **Managing projects**: `project create/update/delete/restore` (Server and
   Data Center have no project trash, and name leads by user name).
-- **Account and group IDs**: `assign`, a user field set on `transition
-  execute`, `notify --user`, and `filter share add --group-id` (groups have
-  only names there).
+- **Account and group IDs**: `assign`, and `filter share add --group-id`
+  (groups have only names there).
 - **Whole share lists**: shares or editors on `filter create/update`, which
   Server and Data Center set one share at a time (`filter share add/remove`).
 
@@ -3281,7 +3287,16 @@ account ID on Cloud (`--account-id`, `--user`, `user:` shares, MCP
 `account_id`), give the user name; output shows each user's `name` and `key`
 instead of `account_id`, and tables head that column `USERNAME`. A filter's
 editors are its shares that let edit, so `filter share remove --edit` removes
-the share, view included. `priority list --project` reads
+the share, view included.
+
+`transition execute --set-field` (MCP `jira_transition` `custom_fields`) sends a
+user-valued custom field `{"name": …}`, and `notify --user` (MCP `jira_notify`
+`users`) names each user the same way. Give the user name as text, or as a
+mapping such as `{name: jdoe}`, which may be a record `user search` printed; a
+multi-user field takes several, comma-separated or as a list (quote a name that
+holds a comma: `'Reviewers=["Doe, John"]'`). A user name has no shape to check
+and a display name is not looked up, so Jira decides whether there is such a
+user. `changelog` gives each author's user name as `author_name`. `priority list --project` reads
 `/rest/api/2/priority/page`, which only Data Center 9 and later serve; older
 versions answer with an error that says so.
 

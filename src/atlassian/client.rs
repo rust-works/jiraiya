@@ -1002,11 +1002,19 @@ fn comment_from_entry(entry: JiraCommentEntry) -> JiraComment {
 
 /// A changelog entry as the CLI and MCP report it, from Jira's history entry.
 pub(crate) fn changelog_entry(entry: JiraChangelogEntryResponse) -> JiraChangelogEntry {
+    // Only where there is no account ID, which is Server and Data Center.
+    let author_name = entry
+        .author
+        .as_ref()
+        .filter(|author| author.account_id.is_none())
+        .and_then(|author| author.name.clone())
+        .filter(|name| !name.is_empty());
     let (author, author_account_id) = author_names(entry.author);
     JiraChangelogEntry {
         id: entry.id,
         author,
         author_account_id,
+        author_name,
         created: entry.created.unwrap_or_default(),
         items: entry
             .items
@@ -12917,6 +12925,32 @@ mod tests {
         assert_eq!(entries[1].author, "");
     }
 
+    #[test]
+    fn a_changelog_author_has_a_user_name_only_without_an_account_id() {
+        let entry = |author: serde_json::Value| {
+            let response = serde_json::from_value(serde_json::json!({
+                "id": "1", "author": author, "items": []
+            }))
+            .unwrap();
+            serde_json::to_value(changelog_entry(response)).unwrap()
+        };
+        // Server and Data Center.
+        let server_dc = entry(serde_json::json!({"name": "fred", "displayName": "Fred"}));
+        assert_eq!(server_dc["author_name"], "fred");
+        assert_eq!(server_dc["author_account_id"], serde_json::Value::Null);
+        // Jira Cloud's output is as it was, whatever else the author holds.
+        for author in [
+            serde_json::json!({"accountId": "a1", "name": "fred", "displayName": "Fred"}),
+            serde_json::json!({"accountId": "a1", "displayName": "Fred"}),
+            serde_json::json!({"displayName": "Fred"}),
+            serde_json::json!({"name": "", "displayName": "Fred"}),
+            serde_json::Value::Null,
+        ] {
+            let got = entry(author.clone());
+            assert!(got.get("author_name").is_none(), "{author}: {got}");
+        }
+    }
+
     #[tokio::test]
     async fn get_changelog_empty() {
         let server = wiremock::MockServer::start().await;
@@ -23460,6 +23494,9 @@ mod server_dc_tests {
                 ("10002", "Jane Doe", None, "2023-12-01T09:30:00.000+0000", 2),
             ]
         );
+        // An entry without an author has no user name either.
+        let names: Vec<Option<&str>> = entries.iter().map(|e| e.author_name.as_deref()).collect();
+        assert_eq!(names, [Some("fred"), None, Some("jane")]);
         let status = &entries[0].items[0];
         assert_eq!(status.field, "status");
         assert_eq!(status.from_string.as_deref(), Some("Open"));

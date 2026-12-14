@@ -12,16 +12,18 @@ use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocumen
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::comment_body::check_comment_body;
 use crate::atlassian::convert::adf_to_plain_text;
-use crate::atlassian::custom_fields::{names_user_field, parse_set_fields};
+use crate::atlassian::custom_fields::parse_set_fields;
 use crate::atlassian::error::AtlassianError;
-use crate::atlassian::jira_deployment::{ServerDcGap, TRANSITION_USER_FIELD};
+use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_marks::check_marks;
 use crate::atlassian::jira_named_ids::{check_unlisted_ids, WriteTarget};
 use crate::atlassian::jira_team::offer_teams;
 use crate::atlassian::jira_types::{
     JiraAuthoredComment, JiraComment, JiraTransition, JiraVisibility,
 };
-use crate::atlassian::transition_fields::{resolve_transition_fields, ResolvedTransitionFields};
+use crate::atlassian::transition_fields::{
+    resolve_transition_fields_for, ResolvedTransitionFields,
+};
 use crate::atlassian::unconfirmed_create::is_unconfirmed;
 use crate::cli::atlassian::format::{write_listing, Cell, Column, Listing, OutputFormat, Table};
 use crate::cli::atlassian::helpers::create_client;
@@ -115,7 +117,7 @@ pub struct ExecuteCommand {
     /// Set a transition-screen field inline: `--set-field "NAME=VALUE"`. Can
     /// be used multiple times. VALUE is text, read by the field's type (a
     /// number field takes a number, a user-valued custom field an account
-    /// ID, a version picker a version's name or ID, time tracking
+    /// ID, or on Server/Data Center a user name, a version picker a version's name or ID, time tracking
     /// `{originalEstimate: 2h, remainingEstimate: 1h}`, a cascading select a
     /// parent value or `{value: Parent, child: Child}`, a sprint a numeric
     /// sprint ID, and a team its ID, or its whole name unless Jira may have
@@ -232,20 +234,17 @@ async fn resolve_execute_transition(
     let matched = resolve_transition(transition, &transitions)?;
 
     // Resolve `--set-field` / `--resolution` against this transition's screen.
-    // Server and Data Center name users by user name, not account ID.
-    if names_user_field(&scalars, metas.get(&matched.id)) {
-        client.require_jira_cloud(TRANSITION_USER_FIELD, ServerDcGap::AccountIds)?;
-    }
     let screen = match metas.get(&matched.id) {
         Some(screen) => Some(offer_teams(client, &scalars, screen).await?),
         None => None,
     };
-    let resolved = resolve_transition_fields(
+    let resolved = resolve_transition_fields_for(
         &scalars,
         resolution,
         matched,
         screen.as_deref(),
         "`jira write --set-field`",
+        client.jira_user_id(),
     )?;
     if let Some(screen) = metas.get(&matched.id) {
         check_unlisted_ids(
@@ -1661,12 +1660,10 @@ mod tests {
             .unwrap();
     }
 
-    #[tokio::test]
-    async fn run_execute_transition_refuses_a_user_field_with_a_pat_before_resolving_it() {
-        // Server and Data Center name users by user name, which is no account
-        // ID: the refusal comes first, not an account ID error.
-        use crate::atlassian::jira_deployment::ServerDcUnsupported;
-        let server = wiremock::MockServer::start().await;
+    /// Mounts the v2 transitions of `PROJ-1`, as Server and Data Center list
+    /// them: one with a user picker, a multi-user picker and a text field.
+    async fn mount_server_dc_user_screen(server: &wiremock::MockServer) {
+        let types = "com.atlassian.jira.plugin.system.customfieldtypes";
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path(
                 "/rest/api/2/issue/PROJ-1/transitions",
@@ -1674,22 +1671,85 @@ mod tests {
             .respond_with(
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
                     "transitions": [{"id": "21", "name": "Resolve", "hasScreen": true,
-                        "fields": {"customfield_20": {"name": "Reviewer", "schema": {
-                            "type": "user", "custom":
-                            "com.atlassian.jira.plugin.system.customfieldtypes:userpicker"}}}}]
+                        "fields": {
+                            "customfield_20": {"name": "Reviewer", "schema": {
+                                "type": "user", "custom": format!("{types}:userpicker")}},
+                            "customfield_21": {"name": "Approvers", "schema": {
+                                "type": "array", "items": "user",
+                                "custom": format!("{types}:multiuserpicker")}},
+                            "customfield_30": {"name": "Raw", "schema": {
+                                "type": "string", "custom": format!("{types}:textfield")}}
+                        }}]
                 })),
             )
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_pat_transition_sets_user_fields_by_user_name() {
+        let server = wiremock::MockServer::start().await;
+        mount_server_dc_user_screen(&server).await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/rest/api/2/issue/PROJ-1/transitions",
+            ))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "transition": {"id": "21"},
+                "fields": {
+                    "customfield_20": {"name": "jsmith"},
+                    "customfield_21": [{"name": "ann"}, {"name": "bob"}]
+                }
+            })))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(1)
             .mount(&server)
             .await;
-        let client = AtlassianClient::with_auth(
-            &server.uri(),
-            &crate::atlassian::auth::AtlassianAuth::Bearer {
-                token: "pat".into(),
-            },
+        let client = crate::test_support::pat_client(&server.uri());
+        let set_fields = vec![
+            "Reviewer=jsmith".to_string(),
+            "Approvers=ann,bob".to_string(),
+        ];
+
+        let mut out = Vec::new();
+        run_preview_transition(
+            &client,
+            "PROJ-1",
+            "Resolve",
+            &set_fields,
+            None,
+            None,
+            &mut out,
         )
+        .await
         .unwrap();
-        let set_fields = vec!["Reviewer=jsmith".to_string()];
-        let err = run_execute_transition(&client, "PROJ-1", "Resolve", &set_fields, None, None)
+        let shown = String::from_utf8(out).unwrap();
+        assert!(
+            shown.contains("POST /rest/api/2/issue/PROJ-1/transitions"),
+            "{shown}"
+        );
+        assert!(shown.contains("\"name\": \"jsmith\""), "{shown}");
+        assert!(!shown.contains("accountId"), "{shown}");
+
+        run_execute_transition(&client, "PROJ-1", "Resolve", &set_fields, None, None)
+            .await
+            .unwrap();
+    }
+
+    /// A ready-made object in a field that is not a user field is sent as it
+    /// is, so one that names a user by account ID is still refused.
+    #[tokio::test]
+    async fn a_pat_transition_refuses_a_ready_made_account_id() {
+        use crate::atlassian::jira_deployment::{ServerDcUnsupported, TRANSITION_USER_FIELD};
+        let server = wiremock::MockServer::start().await;
+        mount_server_dc_user_screen(&server).await;
+        let client = crate::test_support::pat_client(&server.uri());
+        let fields = std::collections::BTreeMap::from([(
+            "customfield_30".to_string(),
+            serde_json::json!({"accountId": "a1"}),
+        )]);
+        let err = client
+            .do_transition_with_fields("PROJ-1", "21", &fields, None, None)
             .await
             .unwrap_err();
         assert_eq!(
@@ -1700,8 +1760,7 @@ mod tests {
             }),
             "{err:#}"
         );
-        let requests = server.received_requests().await.unwrap();
-        assert!(requests.iter().all(|r| r.method.as_str() == "GET"));
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     /// A comment on a transition with a screen rides in the transition, with

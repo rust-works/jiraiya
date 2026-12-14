@@ -29,6 +29,7 @@ use crate::atlassian::document::{
 };
 use crate::atlassian::jira_bulk::BulkFieldOption;
 use crate::atlassian::jira_bulk_edit::{pick_option, pick_option_by_name};
+use crate::atlassian::jira_deployment::JiraUserId;
 use crate::atlassian::jira_hierarchy::check_parent_text;
 use crate::atlassian::jira_label::check_label;
 use crate::atlassian::jira_marks::check_marks;
@@ -73,7 +74,19 @@ pub fn resolve_custom_fields(
     sections: &[CustomFieldSection],
     editmeta: &EditMeta,
 ) -> Result<BTreeMap<String, serde_json::Value>> {
-    resolve_fields(scalars, sections, editmeta, Unembedded::Refused)
+    resolve_custom_fields_for(scalars, sections, editmeta, JiraUserId::AccountId)
+}
+
+/// [`resolve_custom_fields`] for a site that names users as `users` says: a
+/// user-valued custom field is sent `{"accountId": ...}` on Jira Cloud, and
+/// `{"name": ...}` on Server and Data Center (see [`user_name_of`]).
+pub(crate) fn resolve_custom_fields_for(
+    scalars: &BTreeMap<String, serde_norway::Value>,
+    sections: &[CustomFieldSection],
+    editmeta: &EditMeta,
+    users: JiraUserId,
+) -> Result<BTreeMap<String, serde_json::Value>> {
+    resolve_fields(scalars, sections, editmeta, Unembedded::Refused, users)
 }
 
 /// [`resolve_custom_fields`] for a write over an issue: a rich-text value may
@@ -89,7 +102,14 @@ pub(crate) fn resolve_custom_fields_over(
     sections: &[CustomFieldSection],
     editmeta: &EditMeta,
 ) -> Result<BTreeMap<String, serde_json::Value>> {
-    resolve_fields(scalars, sections, editmeta, Unembedded::LeftToCaller)
+    resolve_fields(
+        scalars,
+        sections,
+        editmeta,
+        Unembedded::LeftToCaller,
+        // Editing an issue is Jira Cloud only.
+        JiraUserId::AccountId,
+    )
 }
 
 /// What converting a rich-text value does with an `attachment:` image, which
@@ -139,6 +159,7 @@ fn resolve_fields(
     sections: &[CustomFieldSection],
     editmeta: &EditMeta,
     unembedded: Unembedded,
+    users: JiraUserId,
 ) -> Result<BTreeMap<String, serde_json::Value>> {
     let mut out: BTreeMap<String, serde_json::Value> = BTreeMap::new();
     let mut claims = FieldClaims::default();
@@ -151,7 +172,7 @@ fn resolve_fields(
             out.insert(id, payload);
             continue;
         }
-        let mut payload = scalar_to_api_value(value, field, &id).with_context(|| {
+        let mut payload = scalar_to_api_value(value, field, &id, users).with_context(|| {
             let kind = if id.starts_with("customfield_") {
                 "custom field"
             } else {
@@ -875,7 +896,8 @@ pub(crate) fn accepts_document_value(field: &EditMetaField) -> bool {
 /// field takes `YYYY-MM-DD`, a datetime field a date and time with an offset
 /// (sent in JIRA's own form), and text and option fields take it as written.
 /// A labels field rejects a label containing whitespace, as JIRA would. A
-/// user-valued custom field takes account IDs; see [`user_value`]. A version
+/// user-valued custom field takes account IDs, or user names where `users`
+/// says so; see [`user_value`]. A version
 /// picker takes a version's name or ID; see [`version_value`]. A components
 /// or versions list takes one for each element; see [`named_list_value`]. A
 /// Team field takes a team's ID or name; see [`team_value`].
@@ -895,10 +917,11 @@ fn scalar_to_api_value(
     value: &serde_norway::Value,
     field: &EditMetaField,
     id: &str,
+    users: JiraUserId,
 ) -> Result<serde_json::Value> {
     match user_field(field) {
-        Some(UserField::Single) => return user_value(value, field),
-        Some(UserField::Multi) => return user_list_value(value, field),
+        Some(UserField::Single) => return user_value(value, field, users),
+        Some(UserField::Multi) => return user_list_value(value, field, users),
         None => {}
     }
     let kind = field.schema.kind.as_str();
@@ -1189,7 +1212,8 @@ fn looked_up(
 /// Which user-valued custom field `field` is, if it is one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UserField {
-    /// One user, such as a user picker: `{"accountId": ...}`.
+    /// One user, such as a user picker: `{"accountId": ...}`, or
+    /// `{"name": ...}` on Server and Data Center.
     Single,
     /// A list of users, such as a multi-user picker: `[{"accountId": ...}]`.
     Multi,
@@ -1252,25 +1276,45 @@ pub(crate) fn user_without_account_id_warning(name: &str) -> String {
     )
 }
 
-/// A user picker's value, `{"accountId": ...}`, from an account ID (see
-/// [`account_id_of`]). Null or empty text clears the field.
-fn user_value(value: &serde_norway::Value, field: &EditMetaField) -> Result<serde_json::Value> {
+/// A user picker's value: `{"accountId": ...}` from an account ID (see
+/// [`account_id_of`]), or `{"name": ...}` from a user name (see
+/// [`user_name_of`]). Null or empty text clears the field.
+fn user_value(
+    value: &serde_norway::Value,
+    field: &EditMetaField,
+    users: JiraUserId,
+) -> Result<serde_json::Value> {
     if clears(value) {
         return Ok(serde_json::Value::Null);
     }
-    Ok(serde_json::json!({ "accountId": account_id_of(value, &field.name)? }))
+    user_reference(value, &field.name, users)
 }
 
-/// A multi-user field's value, a list of `{"accountId": ...}`: from a YAML
-/// sequence, text written as one (`[a, b]`), comma-separated text, or a single
-/// user. Null or empty text empties the field.
+/// How one user value of user field `field` is sent.
+fn user_reference(
+    value: &serde_norway::Value,
+    field: &str,
+    users: JiraUserId,
+) -> Result<serde_json::Value> {
+    Ok(match users {
+        JiraUserId::AccountId => {
+            serde_json::json!({ "accountId": account_id_of(value, field)? })
+        }
+        JiraUserId::UserName => serde_json::json!({ "name": user_name_of(value, field)? }),
+    })
+}
+
+/// A multi-user field's value, a list of users as [`user_value`] sends one:
+/// from a YAML sequence, text written as one (`[a, b]`), comma-separated text,
+/// or a single user. Null or empty text empties the field.
 fn user_list_value(
     value: &serde_norway::Value,
     field: &EditMetaField,
+    users: JiraUserId,
 ) -> Result<serde_json::Value> {
     user_list_elements(value)
         .iter()
-        .map(|user| Ok(serde_json::json!({ "accountId": account_id_of(user, &field.name)? })))
+        .map(|user| user_reference(user, &field.name, users))
         .collect::<Result<Vec<_>>>()
         .map(serde_json::Value::Array)
 }
@@ -1294,19 +1338,6 @@ pub(crate) fn user_list_elements(value: &serde_norway::Value) -> Vec<serde_norwa
         },
         other => vec![other.clone()],
     }
-}
-
-/// Whether `scalars` set a user-valued custom field of `editmeta`, so that a
-/// caller can refuse them where users have no account IDs before resolving.
-pub(crate) fn names_user_field(
-    scalars: &BTreeMap<String, serde_norway::Value>,
-    editmeta: Option<&EditMeta>,
-) -> bool {
-    editmeta.is_some_and(|editmeta| {
-        scalars.keys().any(|key| {
-            lookup_field(editmeta, key).is_ok_and(|(_, field)| user_field(field).is_some())
-        })
-    })
 }
 
 /// The account ID one user value names: a mapping's `account_id` (as a read
@@ -1362,6 +1393,70 @@ pub(crate) fn account_id_of(value: &serde_norway::Value, field: &str) -> Result<
     } else {
         Err(without(Some(text)))
     }
+}
+
+/// The Server or Data Center user name one user value names: text, sent as
+/// written but for surrounding spaces, or a mapping's `name` (as a user lookup
+/// reports it). A mapping's `account_id` or `accountId` is read as a user name
+/// too, as the other arguments that take an account ID on Jira Cloud are.
+/// Text written as a flow mapping (`{name: ...}`) is read as that mapping.
+///
+/// Whether there is such a user is left to Jira: a user name has no shape to
+/// check, and a user is not looked up by display name.
+///
+/// # Errors
+///
+/// When the value names no user name, or a mapping names two different ones,
+/// such as a display name in `name` beside an account ID.
+fn user_name_of(value: &serde_norway::Value, field: &str) -> Result<String> {
+    use serde_norway::Value as Y;
+    let not_a_user =
+        || anyhow!("expected a user name, or a mapping with `name`, for user field '{field}'");
+    // As for an account ID: only a whole number keeps the digits as written.
+    let text = |value: &Y| -> Result<Option<String>> {
+        let name = match value {
+            Y::Null => return Ok(None),
+            Y::String(s) => s.trim().to_string(),
+            Y::Number(n) if n.is_u64() => n.to_string(),
+            Y::Number(n) => {
+                bail!("the user name {n} for user field '{field}' must be written in quotes")
+            }
+            _ => return Err(not_a_user()),
+        };
+        Ok(Some(name).filter(|name| !name.is_empty()))
+    };
+    let named = match value {
+        Y::String(s) => match flow_collection(s) {
+            Some(user @ Y::Mapping(_)) => return user_name_of(&user, field),
+            Some(_) => return Err(not_a_user()),
+            None => text(value)?,
+        },
+        Y::Number(_) => text(value)?,
+        Y::Mapping(user) => {
+            let mut named: Option<String> = None;
+            for key in ["name", "account_id", "accountId"] {
+                let Some(given) = user.get(key).map(text).transpose()?.flatten() else {
+                    continue;
+                };
+                match &named {
+                    Some(first) if !JiraUserId::UserName.matches(first, &given) => bail!(
+                        "user field '{field}': the value names two users, {first:?} and \
+                         {given:?}; give one user name, alone or as `{{name: ...}}`"
+                    ),
+                    Some(_) => {}
+                    None => named = Some(given),
+                }
+            }
+            named
+        }
+        _ => return Err(not_a_user()),
+    };
+    named.ok_or_else(|| {
+        anyhow!(
+            "user field '{field}': no user name was given. Give the user name, alone or as \
+             `{{name: ...}}`; `jira user search` (MCP: `jira_user_search`) finds it"
+        )
+    })
 }
 
 /// The payload for an issue-link field given as a mapping: `{key: ...}`, or
@@ -2721,7 +2816,7 @@ mod tests {
                     }
                     _ => serde_norway::Value::String("PROJ-1".to_string()),
                 };
-                scalar_to_api_value(&value, field, "f").unwrap();
+                scalar_to_api_value(&value, field, "f", JiraUserId::AccountId).unwrap();
             }
         }
     }
@@ -4545,6 +4640,146 @@ content:
         Ok(out.pop_first().unwrap().1)
     }
 
+    /// As [`user_payload`], for Server and Data Center.
+    fn user_name_payload(name: &str, value: serde_norway::Value) -> Result<serde_json::Value> {
+        let scalars = BTreeMap::from([(name.to_string(), value)]);
+        let mut out = resolve_custom_fields_for(&scalars, &[], &user_meta(), JiraUserId::UserName)?;
+        Ok(out.pop_first().unwrap().1)
+    }
+
+    fn yaml_value(yaml: &str) -> serde_norway::Value {
+        serde_norway::from_str(yaml).unwrap()
+    }
+
+    fn text_value(text: &str) -> serde_norway::Value {
+        serde_norway::Value::String(text.to_string())
+    }
+
+    #[test]
+    fn a_server_dc_user_field_is_sent_the_user_name() {
+        // Text is the name as written, whatever its shape.
+        for text in [
+            "jdoe",
+            " jdoe ",
+            "J.Doe@example.com",
+            "John Smith",
+            "Smith, John",
+            "0012",
+            "-1",
+            "0123456789abcdef01234567",
+        ] {
+            assert_eq!(
+                user_name_payload("Reviewer", text_value(text)).unwrap(),
+                serde_json::json!({"name": text.trim()}),
+                "{text:?}"
+            );
+        }
+        for yaml in [
+            "jdoe",
+            "{name: jdoe}",
+            "{name: jdoe, key: JIRAUSER1, display_name: John Doe, active: true}",
+            "{account_id: jdoe}",
+            "{accountId: jdoe}",
+            "{name: jdoe, account_id: JDoe}",
+            "{name: jdoe, account_id: ''}",
+            "{name: null, account_id: jdoe}",
+        ] {
+            assert_eq!(
+                user_name_payload("Reviewer", yaml_value(yaml)).unwrap(),
+                serde_json::json!({"name": "jdoe"}),
+                "{yaml}"
+            );
+        }
+        // A mapping written as text, and a number without quotes.
+        assert_eq!(
+            user_name_payload("Reviewer", text_value("{name: jdoe}")).unwrap(),
+            serde_json::json!({"name": "jdoe"})
+        );
+        for yaml in ["12345", "{name: 12345}"] {
+            assert_eq!(
+                user_name_payload("Reviewer", yaml_value(yaml)).unwrap(),
+                serde_json::json!({"name": "12345"}),
+                "{yaml}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_server_dc_multi_user_field_is_sent_a_list_of_user_names() {
+        let expected = serde_json::json!([{"name": "jdoe"}, {"name": "asmith"}]);
+        for value in [
+            text_value("jdoe,asmith"),
+            text_value(" jdoe , asmith, "),
+            text_value("[jdoe, asmith]"),
+            yaml_value("[jdoe, asmith]"),
+            yaml_value("[{name: jdoe}, {account_id: asmith}]"),
+        ] {
+            assert_eq!(
+                user_name_payload("Approvers", value.clone()).unwrap(),
+                expected,
+                "{value:?}"
+            );
+        }
+        // A quoted name in a list keeps its comma, and leading zeros stay.
+        assert_eq!(
+            user_name_payload("Approvers", text_value(r#"["Smith, John", 007]"#)).unwrap(),
+            serde_json::json!([{"name": "Smith, John"}, {"name": "007"}])
+        );
+        assert_eq!(
+            user_name_payload("Approvers", text_value("jdoe")).unwrap(),
+            serde_json::json!([{"name": "jdoe"}])
+        );
+    }
+
+    #[test]
+    fn a_server_dc_user_field_is_cleared_as_on_cloud() {
+        for value in [serde_norway::Value::Null, text_value(""), text_value("  ")] {
+            assert_eq!(
+                user_name_payload("Reviewer", value.clone()).unwrap(),
+                serde_json::Value::Null,
+                "{value:?}"
+            );
+            assert_eq!(
+                user_name_payload("Approvers", value.clone()).unwrap(),
+                serde_json::json!([]),
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_value_that_names_no_server_dc_user_is_refused() {
+        for (field, yaml, wanted) in [
+            ("Reviewer", "{key: JIRAUSER1}", "no user name was given"),
+            ("Reviewer", "{display_name: John}", "no user name was given"),
+            ("Reviewer", "{name: ''}", "no user name was given"),
+            ("Approvers", "['']", "no user name was given"),
+            ("Approvers", "[jdoe, ~]", "expected a user name"),
+            ("Reviewer", "true", "expected a user name"),
+            ("Reviewer", "[jdoe]", "expected a user name"),
+            ("Reviewer", "'[jdoe]'", "expected a user name"),
+            ("Reviewer", "{name: [jdoe]}", "expected a user name"),
+            ("Reviewer", "-5", "must be written in quotes"),
+            ("Reviewer", "{name: 1.5}", "must be written in quotes"),
+            // A display name beside an account ID, as a Cloud document has.
+            (
+                "Reviewer",
+                "{name: John Doe, account_id: 0123456789abcdef01234567}",
+                "names two users",
+            ),
+            (
+                "Reviewer",
+                "{account_id: jdoe, accountId: asmith}",
+                "names two users",
+            ),
+        ] {
+            let err = user_name_payload(field, yaml_value(yaml)).unwrap_err();
+            let err = format!("{err:#}");
+            assert!(err.contains(wanted), "{field}={yaml}: {err}");
+            assert!(err.contains(field), "{field}={yaml}: {err}");
+        }
+    }
+
     #[test]
     fn custom_user_fields_take_document_values_and_system_ones_do_not() {
         let editmeta = user_meta();
@@ -4715,29 +4950,6 @@ content:
                 "{yaml}: {err:#}"
             );
         }
-    }
-
-    #[test]
-    fn names_user_field_finds_a_user_field_by_name_or_id() {
-        let editmeta = user_meta();
-        let scalars = |key: &str| BTreeMap::from([(key.to_string(), serde_norway::Value::Null)]);
-        assert!(names_user_field(&scalars("Reviewer"), Some(&editmeta)));
-        assert!(names_user_field(
-            &scalars("customfield_21"),
-            Some(&editmeta)
-        ));
-        assert!(!names_user_field(&scalars("Nobody"), Some(&editmeta)));
-        assert!(!names_user_field(&scalars("Reviewer"), None));
-        let labels = meta_with_schema(
-            "labels",
-            "Labels",
-            EditMetaSchema {
-                kind: "array".to_string(),
-                items: Some("string".to_string()),
-                ..EditMetaSchema::default()
-            },
-        );
-        assert!(!names_user_field(&scalars("Labels"), Some(&labels)));
     }
 
     #[test]

@@ -4852,7 +4852,7 @@ Arguments:
 Options:
       --subject <SUBJECT>  The email's subject
       --to <TO>            The issue's people to notify, comma-separated [possible values: reporter, assignee, watchers, voters]
-      --user <ACCOUNT_ID>  A user to notify, by account ID (repeatable). Find one with `jira user search`
+      --user <ACCOUNT_ID>  A user to notify, by account ID, or on Server/Data Center by user name (repeatable). Find one with `jira user search`
       --group <NAME>       A group to notify, by name (repeatable)
       --dry-run            Shows the request without sending it
   -h, --help               Print help (see more with '--help')
@@ -5704,7 +5704,7 @@ Arguments:
 
 Options:
       --set-field <NAME=VALUE>
-          Set a transition-screen field inline: `--set-field "NAME=VALUE"`. Can be used multiple times. VALUE is text, read by the field's type (a number field takes a number, a user-valued custom field an account ID, a version picker a version's name or ID, time tracking `{originalEstimate: 2h, remainingEstimate: 1h}`, a cascading select a parent value or `{value: Parent, child: Child}`, a sprint a numeric sprint ID, and a team its ID, or its whole name unless Jira may have cut off its list of teams for it, which can miss one created minutes ago). Array fields accept comma-separated values (`Labels=a,b,c`) or a list (`Labels=[a, b]`); components and versions are named or given by ID. Names resolve against the transition's screen fields
+          Set a transition-screen field inline: `--set-field "NAME=VALUE"`. Can be used multiple times. VALUE is text, read by the field's type (a number field takes a number, a user-valued custom field an account ID, or on Server/Data Center a user name, a version picker a version's name or ID, time tracking `{originalEstimate: 2h, remainingEstimate: 1h}`, a cascading select a parent value or `{value: Parent, child: Child}`, a sprint a numeric sprint ID, and a team its ID, or its whole name unless Jira may have cut off its list of teams for it, which can miss one created minutes ago). Array fields accept comma-separated values (`Labels=a,b,c`) or a list (`Labels=[a, b]`); components and versions are named or given by ID. Names resolve against the transition's screen fields
       --resolution <NAME>
           Set the resolution on the transition, e.g. `--resolution Fixed`. Sent as `{"name": "..."}`; the transition screen must accept a resolution
       --comment <JFM>

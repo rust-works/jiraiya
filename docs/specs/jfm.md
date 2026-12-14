@@ -1023,9 +1023,14 @@ rest. `null` or an empty value clears the field (an empty list for a
 multi-user picker).
 
 The assignee and reporter are not set this way: use `assignee_account_id`,
-`--assignee` and `--reporter`. With a personal access token (Jira Server or
-Data Center), which names users by user name, setting a user field is refused
-before anything is sent.
+`--assignee` and `--reporter`.
+
+With a personal access token (Jira Server or Data Center), which names users by
+user name, documents cannot be written yet. `jira transition execute
+--set-field` (MCP: `jira_transition` `custom_fields`) sets these fields there by
+user name, sent as `{"name": ...}`: give the name, or a mapping with `name`, and
+for a multi-user picker a list, or names separated by commas. A user name has no
+shape to check, so Jira decides whether there is such a user.
 
 ### Setting Version Pickers
 
