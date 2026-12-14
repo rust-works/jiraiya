@@ -97,6 +97,7 @@ use super::local_path::resolve_local_path;
 use super::output_file::{prepare_output_file, OutputFile};
 use super::patch_tools::{SectionReadParams, SECTION_NOT_ADF};
 use super::server::JiraiyaServer;
+use super::toolsets::ToolAccess;
 use super::warnings_yaml::prepend_warnings_key;
 
 // ── Parameter structs ───────────────────────────────────────────────
@@ -1750,8 +1751,10 @@ pub(super) enum ReadAs {
     Source(ContentFormat),
     /// One section of its source, which only a section edit takes back.
     Section(SectionSelector),
-    /// It as it shows, with its macros expanded: read-only.
-    Rendered,
+    /// It as it shows, with its macros expanded: read-only. Jira issues are
+    /// filled in only with `jira`, which the server's tool selection gives
+    /// ([`reads_jira`]).
+    Rendered { jira: bool },
     /// Confluence XHTML storage format: read-only.
     Storage,
 }
@@ -1764,7 +1767,11 @@ impl From<ContentFormat> for ReadAs {
 
 /// Parses a read tool's `format` and `rendered` params, which exclude each
 /// other.
-pub(super) fn parse_read_as(format: Option<&str>, rendered: Option<bool>) -> Result<ReadAs> {
+pub(super) fn parse_read_as(
+    format: Option<&str>,
+    rendered: Option<bool>,
+    jira: bool,
+) -> Result<ReadAs> {
     if rendered != Some(true) {
         return match format.map(str::to_ascii_lowercase).as_deref() {
             None | Some("jfm") => Ok(ReadAs::Source(ContentFormat::Jfm)),
@@ -1778,7 +1785,13 @@ pub(super) fn parse_read_as(format: Option<&str>, rendered: Option<bool>) -> Res
     if format.is_some() {
         anyhow::bail!("`rendered` cannot be combined with `format`: it is always markdown");
     }
-    Ok(ReadAs::Rendered)
+    Ok(ReadAs::Rendered { jira })
+}
+
+/// Whether a read may look up the Jira issues a page shows: only on a server
+/// that exposes `jira_read`, as for a `jira://` resource.
+pub(super) fn reads_jira(access: &ToolAccess) -> bool {
+    access.refusal("jira_read").is_none()
 }
 
 /// What a read tool returns for its `format`, `rendered` and `section`
@@ -1787,13 +1800,14 @@ pub(super) fn read_as_of(
     format: Option<&str>,
     rendered: Option<bool>,
     section: &SectionReadParams,
+    access: &ToolAccess,
 ) -> Result<ReadAs> {
-    let read_as = parse_read_as(format, rendered)?;
+    let read_as = parse_read_as(format, rendered, reads_jira(access))?;
     let Some(selector) = section.selector()? else {
         return Ok(read_as);
     };
     match read_as {
-        ReadAs::Rendered => anyhow::bail!(
+        ReadAs::Rendered { .. } => anyhow::bail!(
             "`section` cannot be combined with `rendered`: it returns the source of a section"
         ),
         ReadAs::Storage => anyhow::bail!(
@@ -1811,7 +1825,7 @@ pub(super) fn read_as_of(
 pub(super) fn read_result(read_as: &ReadAs, text: String) -> CallToolResult {
     match read_as {
         ReadAs::Source(_) | ReadAs::Section(_) => whole_document_result(text),
-        ReadAs::Rendered | ReadAs::Storage => build_truncated_result(text),
+        ReadAs::Rendered { .. } | ReadAs::Storage => build_truncated_result(text),
     }
 }
 
@@ -3640,7 +3654,8 @@ impl JiraiyaServer {
                        Confluence into readable markdown: a read-only document that no write \
                        accepts, cut off at the response size limit. Confluence fills in a single \
                        Jira issue's details and a page tree only in a browser, so the server looks \
-                       them up and adds them, marked as added by jiraiya, or says why it could not. \
+                       them up and adds them, marked as added by jiraiya, or says why it could not \
+                       (Jira is read only when `jira_read` is exposed). \
                        Pass `version` to read a specific historical version (an immutable snapshot) instead \
                        of the current head — useful for seeing what a reviewer was reading when they \
                        commented. Pass `section` (a heading, with `level`/`occurrence` to choose among \
@@ -3668,8 +3683,13 @@ impl JiraiyaServer {
         &self,
         Parameters(params): Parameters<ConfluenceReadParams>,
     ) -> Result<CallToolResult, McpError> {
-        let read_as = read_as_of(params.format.as_deref(), params.rendered, &params.section)
-            .map_err(tool_error)?;
+        let read_as = read_as_of(
+            params.format.as_deref(),
+            params.rendered,
+            &params.section,
+            &self.tool_access,
+        )
+        .map_err(tool_error)?;
         let text = run_confluence_read(&params.id, read_as.clone(), None, params.version)
             .await
             .map_err(tool_error)?;
@@ -3704,6 +3724,7 @@ impl JiraiyaServer {
             params.read.format.as_deref(),
             params.read.rendered,
             &params.read.section,
+            &self.tool_access,
         )
         .map_err(tool_error)?;
         let output_file =
@@ -6430,12 +6451,12 @@ pub(super) async fn read_content(
             section_document(&source().await?, &instance_url, &selector)?,
             format_label(&ContentFormat::Jfm),
         ),
-        ReadAs::Rendered => {
+        ReadAs::Rendered { jira } => {
             let content = api.get_rendered_content(content_type, id, version).await;
             let mut content = api
                 .hint_content_type(content, content_type, id, hint)
                 .await?;
-            api.fill_rendered_macros(&mut content).await;
+            api.fill_rendered_macros(&mut content, jira).await;
             (content.to_document(&instance_url)?, "rendered")
         }
         ReadAs::Storage => {
@@ -21299,23 +21320,23 @@ mod tests {
     #[test]
     fn rendered_and_format_exclude_each_other() {
         assert!(matches!(
-            parse_read_as(None, Some(true)).unwrap(),
-            ReadAs::Rendered
+            parse_read_as(None, Some(true), true).unwrap(),
+            ReadAs::Rendered { jira: true }
         ));
         for rendered in [None, Some(false)] {
             assert!(matches!(
-                parse_read_as(Some("adf"), rendered).unwrap(),
+                parse_read_as(Some("adf"), rendered, true).unwrap(),
                 ReadAs::Source(ContentFormat::Adf)
             ));
         }
-        assert!(parse_read_as(Some("xml"), None).is_err());
+        assert!(parse_read_as(Some("xml"), None, true).is_err());
         for format in ["jfm", "adf", "storage"] {
-            let error = parse_read_as(Some(format), Some(true)).unwrap_err();
+            let error = parse_read_as(Some(format), Some(true), true).unwrap_err();
             assert!(error.to_string().contains("cannot be combined"), "{error}");
         }
         for raw in ["storage", "STORAGE"] {
             assert!(matches!(
-                parse_read_as(Some(raw), None).unwrap(),
+                parse_read_as(Some(raw), None, true).unwrap(),
                 ReadAs::Storage
             ));
         }
@@ -21324,7 +21345,8 @@ mod tests {
             level: None,
             occurrence: None,
         };
-        let error = read_as_of(Some("storage"), None, &section).unwrap_err();
+        let error =
+            read_as_of(Some("storage"), None, &section, &ToolAccess::default()).unwrap_err();
         assert!(
             error
                 .to_string()
@@ -21538,11 +21560,125 @@ mod tests {
             let srv = wiremock::MockServer::start().await;
             crate::test_support::mount_browser_macros(&srv, content_type).await;
             let _env = EnvGuard::set(&srv.uri());
-            let text = read_content(content_type, "12345", ReadAs::Rendered, None, None)
-                .await
-                .unwrap();
+            let text = read_content(
+                content_type,
+                "12345",
+                ReadAs::Rendered { jira: true },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
             crate::test_support::assert_filled_macros(&text);
         }
+    }
+
+    /// A server whose tool selection hides `jira_read` reads no issue for a
+    /// rendered read, whichever tool makes it (issue rust-works/jiraiya#569).
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_rendered_read_reads_jira_only_where_jira_read_is_exposed() {
+        use crate::mcp::toolsets::ToolSelection;
+
+        let home = tempfile::tempdir().unwrap();
+        let _lock = env_lock();
+        let srv = wiremock::MockServer::start().await;
+        for content_type in [ConfluenceContentType::Page, ConfluenceContentType::BlogPost] {
+            crate::test_support::mount_browser_macros(&srv, content_type).await;
+        }
+        let _env = EnvGuard::set(&srv.uri());
+        let toolsets = |names: &[&str]| Some(names.iter().map(ToString::to_string).collect());
+        for (selection, reads) in [
+            (ToolSelection::default(), true),
+            (
+                ToolSelection {
+                    read_only: true,
+                    ..ToolSelection::default()
+                },
+                // It keeps `jira_read`.
+                true,
+            ),
+            (
+                ToolSelection {
+                    disabled_tools: vec!["jira_read".to_string()],
+                    ..ToolSelection::default()
+                },
+                false,
+            ),
+            (
+                ToolSelection {
+                    toolsets: toolsets(&["confluence"]),
+                    ..ToolSelection::default()
+                },
+                false,
+            ),
+        ] {
+            let server = JiraiyaServer::with_tool_selection(&selection).unwrap();
+            let asked_before = bulk_reads(&srv).await;
+            let params = || serde_json::json!({"id": "12345", "rendered": true});
+            let mut answers = Vec::new();
+            let inline = server
+                .confluence_read(Parameters(serde_json::from_value(params()).unwrap()))
+                .await
+                .unwrap();
+            answers.push(inline.content[0].as_text().unwrap().text.clone());
+            let blog = server
+                .confluence_blog_read(Parameters(serde_json::from_value(params()).unwrap()))
+                .await
+                .unwrap();
+            answers.push(blog.content[0].as_text().unwrap().text.clone());
+            for (at, blog) in [false, true].into_iter().enumerate() {
+                let out = home.path().join(format!("{at}.md"));
+                let mut to_file = params();
+                to_file["output_file"] = serde_json::json!(out.to_str().unwrap());
+                to_file["overwrite"] = serde_json::json!(true);
+                if blog {
+                    server
+                        .confluence_blog_read_to_file(Parameters(
+                            serde_json::from_value(to_file).unwrap(),
+                        ))
+                        .await
+                        .unwrap();
+                } else {
+                    server
+                        .confluence_read_to_file(Parameters(
+                            serde_json::from_value(to_file).unwrap(),
+                        ))
+                        .await
+                        .unwrap();
+                }
+                answers.push(std::fs::read_to_string(&out).unwrap());
+            }
+            for answer in &answers {
+                if reads {
+                    crate::test_support::assert_filled_macros(answer);
+                } else {
+                    assert!(
+                        answer.contains("this server does not expose jira_read"),
+                        "{answer}"
+                    );
+                    assert!(!answer.contains("Fix the login"), "{answer}");
+                    // The page tree is Confluence's, and still listed.
+                    assert!(answer.contains("- [Child]("), "{answer}");
+                }
+            }
+            let asked = bulk_reads(&srv).await - asked_before;
+            assert_eq!(
+                asked,
+                if reads { answers.len() } else { 0 },
+                "{selection:?}"
+            );
+        }
+    }
+
+    /// How many bulk issue reads `server` has received.
+    async fn bulk_reads(server: &wiremock::MockServer) -> usize {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| request.url.path() == "/rest/api/3/issue/bulkfetch")
+            .count()
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -21584,7 +21720,7 @@ mod tests {
                 let error = read_content(
                     asked,
                     "777",
-                    ReadAs::Rendered,
+                    ReadAs::Rendered { jira: true },
                     to_file.then_some(&output),
                     None,
                 )

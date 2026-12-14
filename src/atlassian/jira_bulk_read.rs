@@ -40,6 +40,7 @@ use anyhow::{bail, Context, Result};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::Value;
+use tokio::time::Instant;
 
 use crate::atlassian::client::{changelog_entry, AtlassianClient};
 use crate::atlassian::jira_bulk::is_missing;
@@ -65,6 +66,11 @@ const CHANGELOG_PAGE_SIZE: u32 = 1000;
 pub const NOT_RETURNED: &str =
     "Jira returned no issue for this key: it does not exist, or you do not have permission to \
      see it";
+
+/// What the reason a key has no issue goes on with when asking for it again,
+/// to find which issue it names, failed.
+pub(crate) const ASKED_AGAIN_FAILED: &str =
+    ". Asking for it again, to find which issue it names, failed: ";
 
 /// What a bulk read found for one issue key.
 #[derive(Debug, Clone)]
@@ -648,7 +654,7 @@ impl AtlassianClient {
             })
             .collect();
         Ok(self
-            .match_chunk(chunk, fetched, response.issue_errors)
+            .match_chunk(chunk, fetched, response.issue_errors, None)
             .await)
     }
 
@@ -710,7 +716,7 @@ impl AtlassianClient {
                 })
                 .collect();
             let (matched, _) = self
-                .match_chunk(chunk, fetched, response.issue_errors)
+                .match_chunk(chunk, fetched, response.issue_errors, None)
                 .await;
             entries.extend(matched);
         }
@@ -799,6 +805,7 @@ impl AtlassianClient {
         chunk: &[String],
         fetched: Vec<Fetched<T>>,
         errors: Vec<BulkIssueError>,
+        deadline: Option<Instant>,
     ) -> (Vec<BulkEntry<T>>, Option<String>) {
         let summary = ["summary".to_string()];
         let again = to_ask_again(chunk, &fetched, &errors);
@@ -808,7 +815,8 @@ impl AtlassianClient {
         // Asking for a single identifier alone is asking for them together.
         if again.together_first && ask.len() > 1 {
             let together: Vec<String> = ask.iter().copied().cloned().collect();
-            match self.post_issue_bulkfetch(&together, &summary, false).await {
+            let answer = self.post_issue_bulkfetch_until(&together, &summary, deadline);
+            match answer.await {
                 Ok(response) if response.is_empty() => ask = &[],
                 Ok(_) => {}
                 Err(error) => {
@@ -819,7 +827,8 @@ impl AtlassianClient {
         }
         for (at, identifier) in ask.iter().enumerate() {
             let alone = std::slice::from_ref(*identifier);
-            match self.post_issue_bulkfetch(alone, &summary, false).await {
+            let answer = self.post_issue_bulkfetch_until(alone, &summary, deadline);
+            match answer.await {
                 Ok(response) => {
                     let id = response
                         .issues
@@ -846,9 +855,8 @@ impl AtlassianClient {
                     BulkOutcome::Failed(reason)
                         if unasked.contains(&wanted) && reason.starts_with(NOT_RETURNED) =>
                     {
-                        reason.push_str(&format!(
-                            ". Asking for it again, to find which issue it names, failed: {why}"
-                        ));
+                        reason.push_str(ASKED_AGAIN_FAILED);
+                        reason.push_str(&why);
                     }
                     _ => {}
                 }
@@ -890,10 +898,30 @@ impl AtlassianClient {
         keys: &[String],
         fields: &[String],
     ) -> Result<Vec<BulkEntry<JiraIssueEnvelope>>> {
+        self.bulk_fetch_issue_envelopes_until(keys, fields, None)
+            .await
+    }
+
+    /// [`Self::bulk_fetch_issue_envelopes`], giving up at `deadline`. A
+    /// further request still unanswered then ends them as one that fails
+    /// does, so that what was already read is returned.
+    ///
+    /// # Errors
+    ///
+    /// Also with [`tokio::time::error::Elapsed`], when the request for a
+    /// chunk of keys is unanswered at `deadline`.
+    pub(crate) async fn bulk_fetch_issue_envelopes_until(
+        &self,
+        keys: &[String],
+        fields: &[String],
+        deadline: Option<Instant>,
+    ) -> Result<Vec<BulkEntry<JiraIssueEnvelope>>> {
         self.require_jira_cloud("Reading Jira issues in bulk", ServerDcGap::CloudOnly)?;
         let mut entries = Vec::with_capacity(keys.len());
         for chunk in keys.chunks(BULK_FETCH_ISSUES_MAX) {
-            let response = self.post_issue_bulkfetch(chunk, fields, false).await?;
+            let response = self
+                .post_issue_bulkfetch_until(chunk, fields, deadline)
+                .await?;
             let fetched = response
                 .issues
                 .into_iter()
@@ -904,11 +932,26 @@ impl AtlassianClient {
                 })
                 .collect();
             let (matched, _) = self
-                .match_chunk(chunk, fetched, response.issue_errors)
+                .match_chunk(chunk, fetched, response.issue_errors, deadline)
                 .await;
             entries.extend(matched);
         }
         Ok(entries)
+    }
+
+    /// [`Self::post_issue_bulkfetch`] without `names`, unanswered at
+    /// `deadline` given up.
+    async fn post_issue_bulkfetch_until(
+        &self,
+        ids: &[String],
+        fields: &[String],
+        deadline: Option<Instant>,
+    ) -> Result<BulkIssuesResponse> {
+        let request = self.post_issue_bulkfetch(ids, fields, false);
+        match deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline, request).await?,
+            None => request.await,
+        }
     }
 
     /// Reads status-only changelogs for `issue_ids` via

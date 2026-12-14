@@ -3312,19 +3312,31 @@ jiraiya looks them up and adds them, saying that it did:
 ```
 
 The summary and status are what Jira has now, even with `--version`. So is the
-tree. A Smart Link to an issue of the site is filled in like a macro. What is
-added is bounded, and a read never fails for want of it:
+tree. A Smart Link to an issue of the site is filled in like a macro. A macro
+that Confluence itself showed more of than the key, such as a summary or an
+error, is left as it is. What is added is bounded, and a read never fails for
+want of it:
 
 - **Issues:** the first 100 distinct keys of a page, read with Jira's bulk
   issue read. Only a macro that links to the key on the site you are signed in
   to is looked up: nothing is asked of another Jira site.
-- **Page trees:** the pages below the root, to 10 levels, at most 200 entries
+- **Page trees:** the pages below the root, to 10 levels (a tree that reaches
+  the tenth says so, as there may be pages further down), at most 200 entries
   over all the trees of a page, and 5 roots. A tree that is cut says so. A tree
   in title order (`sort=natural`) is sorted that way, and any other order is
   the pages' own, reversed if the macro says so. A tree of every page in the
   space (root `@none`) is not listed: use `confluence children --space KEY
   --recursive`.
-- **Time:** 20 seconds for all of it.
+- **Time:** 20 seconds for all of it. What was read by then is kept, which
+  matters where many issues have moved to new keys, as after a project's key
+  changed: each is asked about on its own.
+
+What is added counts towards the limits on the output, so on a page near them it
+pushes the end of the page's own content past the cut: the 2 MiB of markdown a
+rendered read writes, or, for an MCP answer returned inline, the [response size
+cap](mcp.md#response-size-cap) (100 KB by default). A full page tree alone is
+some 20 to 40 KB. The cut says so; `confluence_read_to_file` gets past the MCP
+cap.
 
 What is not filled in stays named as before, with the reason: for example
 `(issue details not rendered by Confluence; jiraiya did not fill them in: Jira
