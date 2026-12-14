@@ -102,6 +102,27 @@ pub(crate) fn find_closing_bracket(text: &str) -> Option<usize> {
     None
 }
 
+/// The indexes of the `[` and `]` of `text` which [`find_closing_bracket`]
+/// pairs: those neither escaped nor inside a code span.
+pub(crate) fn unescaped_brackets(text: &str) -> Vec<usize> {
+    let bytes = text.as_bytes();
+    let mut found = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 1,
+            b'`' => {
+                i = code_span_end(bytes, i);
+                continue;
+            }
+            b'[' | b']' => found.push(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    found
+}
+
 /// Returns the index just past the code span opened by the backtick run at
 /// `start`, or just past the run itself when nothing closes it.
 fn code_span_end(bytes: &[u8], start: usize) -> usize {
@@ -243,6 +264,11 @@ mod tests {
     use super::*;
 
     // ── Inline directives ──────────────────────────────────────────
+
+    #[test]
+    fn unescaped_brackets_are_those_a_closing_bracket_can_pair() {
+        assert_eq!(unescaped_brackets(r"[a\]`]`[b]"), [0, 7, 9]);
+    }
 
     #[test]
     fn inline_card_directive() {

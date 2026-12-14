@@ -15,9 +15,9 @@ use std::ops::Range;
 use super::emphasis::{
     can_open_close, char_flank, pair_runs, tildes_can_part, Emphasis, Flank, Run,
 };
-use super::escape::{is_escaped, opens_link_or_span, ShortcodeRuns};
-use super::{shortcode_reads_as_emoji, try_dispatch_inline_directive, MAX_NESTING_DEPTH};
-use crate::atlassian::warnings;
+use super::escape::{is_escaped, opens_link_or_span, reads_as_directive, ShortcodeRuns};
+use super::shortcode_reads_as_emoji;
+use crate::atlassian::directive::unescaped_brackets;
 
 /// The scope of delimiters outside any brackets.
 const ROOT_SCOPE: usize = 0;
@@ -348,9 +348,7 @@ impl Rendered {
             }
             let reads_as_syntax = run
                 .is_some_and(|(end, named)| shortcode_reads_as_emoji(&self.text, i, end, named))
-                || warnings::discard(|| {
-                    try_dispatch_inline_directive(&self.text, i, MAX_NESTING_DEPTH).is_some()
-                });
+                || reads_as_directive(&self.text, i);
             if reads_as_syntax {
                 self.escape_at(i);
             }
@@ -366,14 +364,29 @@ impl Rendered {
             return;
         }
         // Right to left, so that what follows a `[` is final when it is
-        // considered, and an escape moves nothing still to be seen.
-        for i in (0..self.literal.len()).rev() {
-            if self.text.as_bytes()[i] == b'['
-                && self.literal[i]
-                && !is_escaped(&self.text, i)
+        // considered, and an escape moves nothing still to be seen.  The `]`
+        // not yet matched are kept by their distance from the end, which an
+        // escape before them leaves as it is, so that only a `[` whose own
+        // could make a link or a span is parsed from.
+        let mut closers = Vec::new();
+        for i in unescaped_brackets(&self.text).into_iter().rev() {
+            if self.text.as_bytes()[i] == b']' {
+                closers.push(self.text.len() - i);
+                continue;
+            }
+            let Some(&from_end) = closers.last() else {
+                continue;
+            };
+            let after = self.text.as_bytes().get(self.text.len() - from_end + 1);
+            if self.literal[i]
+                && matches!(after, Some(b'(' | b'{'))
                 && opens_link_or_span(&self.text, i)
             {
+                // It is no bracket once escaped, and leaves the `]` to an
+                // earlier one.
                 self.escape_at(i);
+            } else {
+                closers.pop();
             }
         }
     }
@@ -785,22 +798,92 @@ mod tests {
             [("[x](a", ""), ("(", "s"), ("b)", "")],
         ];
         for content in contents {
-            let inline = paragraph(content).content[0].content.clone().unwrap();
-            let paragraph = || AdfNode::paragraph(inline.clone());
-            for block in [
+            assert_reads_back_in_each_block(content);
+        }
+    }
+
+    /// Asserts that `content` reads back wherever inline content is written.
+    fn assert_reads_back_in_each_block(content: &[(&str, &str)]) {
+        let inline = paragraph(content).content[0].content.clone().unwrap();
+        let paragraph = || AdfNode::paragraph(inline.clone());
+        for block in [
+            paragraph(),
+            AdfNode::heading(2, inline.clone()),
+            AdfNode::bullet_list(vec![AdfNode::list_item(vec![paragraph()])]),
+            AdfNode::table(vec![AdfNode::table_row(vec![AdfNode::table_header(vec![
                 paragraph(),
-                AdfNode::heading(2, inline.clone()),
-                AdfNode::bullet_list(vec![AdfNode::list_item(vec![paragraph()])]),
-                AdfNode::table(vec![AdfNode::table_row(vec![AdfNode::table_header(vec![
-                    paragraph(),
-                ])])]),
-            ] {
-                let mut doc = AdfDocument::new();
-                doc.content = vec![block];
-                let written = adf_to_markdown(&doc).unwrap();
-                let read = markdown_to_adf(&written).unwrap();
-                assert_eq!(in_one_order(&read), in_one_order(&doc), "{written}");
-            }
+            ])])]),
+        ] {
+            let mut doc = AdfDocument::new();
+            doc.content = vec![block];
+            let written = adf_to_markdown(&doc).unwrap();
+            let read =
+                markdown_to_adf(&written).unwrap_or_else(|error| panic!("{error}: {written}"));
+            assert_eq!(in_one_order(&read), in_one_order(&doc), "{written}");
+        }
+    }
+
+    /// A `:date` naming no day is refused rather than read as text, so its
+    /// colon is escaped as that of a directive which reads is, and so is one
+    /// the writer's own delimiters or a link's brackets complete.
+    #[test]
+    fn a_date_naming_no_day_stays_text() {
+        let contents: &[&[(&str, &str)]] = &[
+            &[(":date", ""), ("docs", "l")],
+            &[("Format :date", "s"), ("docs", "ls")],
+            &[(":date", "e"), ("x", "le")],
+            &[(":date", "s"), ("docs", "l")],
+            &[("[:date", ""), ("docs", "l")],
+            &[("[:date", "s"), ("docs", "ls")],
+            &[(":date[soon]", "")],
+            &[("see :date[2026-02-30] then", "s")],
+            &[(":date[", ""), ("x", "s"), ("]", "")],
+            &[("a :date", ""), ("docs", "l"), (" b", "")],
+        ];
+        for content in contents {
+            assert_reads_back_in_each_block(content);
+        }
+    }
+
+    /// Block syntax the reader refuses is escaped where it would be a block.
+    #[test]
+    fn a_block_the_reader_refuses_stays_text() {
+        for text in [
+            "::card[]{datasource='{broken'}",
+            ":::tr",
+            ":::decisions",
+            ":::extension{params='{broken'}",
+            ":::layout",
+            ":::table",
+        ] {
+            assert_reads_back_in_each_block(&[(text, "")]);
+            assert_reads_back_in_each_block(&[(text, "s")]);
+        }
+    }
+
+    /// The paragraphs of [`a_date_naming_no_day_stays_text`]'s first cases.
+    #[test]
+    fn only_the_colon_of_a_date_is_escaped() {
+        for (content, md) in [
+            (
+                [(":date", ""), ("docs", "l")],
+                r"\:date[docs](https://example.com)",
+            ),
+            (
+                [("Format :date", "s"), ("docs", "ls")],
+                r"**Format \:date[docs](https://example.com)**",
+            ),
+            (
+                [(":date", "e"), ("x", "le")],
+                r"*\:date[x](https://example.com)*",
+            ),
+            (
+                [("[:date", ""), ("docs", "l")],
+                r"[\:date[docs](https://example.com)",
+            ),
+        ] {
+            let written = adf_to_markdown(&paragraph(&content)).unwrap();
+            assert_eq!(written.trim_end_matches('\n'), md);
         }
     }
 
