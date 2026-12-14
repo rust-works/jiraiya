@@ -497,7 +497,8 @@ pub struct JiraTransitionParams {
     /// `jira_edit`'s `fields` are (select/option → option string, arrays a
     /// string array, number/date the bare scalar, a user-valued custom field
     /// an account ID (on Jira Server/Data Center a user name, or `{name}`; a
-    /// list of them for a multi-user field), a version picker a version's
+    /// list of them for a multi-user field, where a user name holding a comma
+    /// goes in a list, quoted), a version picker a version's
     /// name or ID, a components
     /// or versions field a list of them, time tracking `{originalEstimate,
     /// remainingEstimate}`, a cascading select a parent value or `{value,
