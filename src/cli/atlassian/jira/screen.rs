@@ -1,11 +1,15 @@
 //! CLI commands for JIRA Cloud screens: listing/searching screens and
-//! inspecting one screen's tabs and fields.
+//! inspecting one screen's tabs and fields. The commands that change them are
+//! in [`super::screen_admin`].
 
 use std::io::{self, Write};
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
+use super::screen_admin::{
+    CreateCommand, DeleteCommand, ScreenFieldCommand, TabCommand, UpdateCommand,
+};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_workflow_screen::{
     JiraScreenDetails, JiraScreenList, ScreenListOptions, ScreenScopeFilter,
@@ -18,7 +22,7 @@ use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
 use crate::utils::terminal;
 
-/// Lists, searches and inspects JIRA Cloud screens, their tabs and fields.
+/// Lists, inspects and changes JIRA Cloud screens, their tabs and fields.
 #[derive(Parser)]
 pub struct ScreenCommand {
     /// The screen subcommand to execute.
@@ -62,6 +66,18 @@ pub enum ScreenSubcommands {
     /// with Administer projects permission, and `--tab` (numeric ID or name)
     /// to show only one tab. Jira Cloud only.
     Show(ScreenShowCommand),
+    /// Creates a screen, with one empty tab (mirrors the `jira_screen_create` MCP tool).
+    Create(CreateCommand),
+    /// Changes a screen's name or description (mirrors the `jira_screen_update` MCP tool).
+    ///
+    /// The projects the screen reaches are named before it is asked about.
+    Update(UpdateCommand),
+    /// Deletes a screen that no screen scheme or workflow uses (mirrors the `jira_screen_delete` MCP tool).
+    Delete(DeleteCommand),
+    /// Adds, renames, moves and deletes the tabs of a screen.
+    Tab(TabCommand),
+    /// Adds, removes and moves the fields on a screen, and lists those that can be added.
+    Field(ScreenFieldCommand),
 }
 
 impl ScreenCommand {
@@ -70,6 +86,11 @@ impl ScreenCommand {
         match self.command {
             ScreenSubcommands::List(cmd) => cmd.execute().await,
             ScreenSubcommands::Show(cmd) => cmd.execute().await,
+            ScreenSubcommands::Create(cmd) => cmd.execute().await,
+            ScreenSubcommands::Update(cmd) => cmd.execute().await,
+            ScreenSubcommands::Delete(cmd) => cmd.execute().await,
+            ScreenSubcommands::Tab(cmd) => cmd.execute().await,
+            ScreenSubcommands::Field(cmd) => cmd.execute().await,
         }
     }
 }

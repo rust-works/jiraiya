@@ -331,8 +331,8 @@ Every tool is in at least one toolset.
 | `jira-attachments`        | 5     | Issue attachments                                                                                                      |
 | `jira-worklogs`           | 5     | Work logged on issues                                                                                                  |
 | `jira-watchers`           | 6     | Issue watchers and votes                                                                                               |
-| `jira-projects`           | 21    | Projects, roles, schemes, workflows, screens, issue types, statuses, fields, priorities and resolutions                |
-| `jira-admin`              | 26    | Creating, updating, deleting and restoring projects; project versions and components; writing workflows                |
+| `jira-projects`           | 25    | Projects, roles, schemes, workflows, screens, issue types, statuses, fields, priorities and resolutions                |
+| `jira-admin`              | 46    | Creating, updating, deleting and restoring projects; versions and components; writing workflows; screens and screen schemes|
 | `jira-filters`            | 10    | Saved filters and their sharing                                                                                        |
 | `jira-dashboards`         | 3     | Dashboards and their gadgets                                                                                           |
 | `jira-bulk`               | 10    | Create, move, transition, edit, watch and delete many issues at once                                                   |
@@ -402,7 +402,7 @@ the query with Jira's JQL parser first, so a query that names an unknown field,
 project or value is an error with Jira's message (`Jira rejected the JQL query:
 ...`), not an empty result. See [Searching](user-guide.md#searching).
 
-### Jira: everything else (141 tools)
+### Jira: everything else (165 tools)
 
 | Family      | Tools                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 |-------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -416,7 +416,8 @@ project or value is an error with Jira's message (`Jira rejected the JQL query:
 |             | `jira_workflow_export` and `jira_workflow_export_to_file` (the same selector; the workflow as Jira returns it, as JSON), `jira_workflow_capabilities` (the same selector; the rules the workflow may use); all Cloud only                                                                                                                                                                                                                                                           |
 |             | `jira_workflow_copy` (`name`, `dry_run`), `jira_workflow_create` (`definition` or `definition_path`, `name`, `dry_run`), `jira_workflow_update` (the same definition; `confirm`, `dry_run`, `wait`, `timeout_seconds`), `jira_workflow_validate` (`for`), `jira_workflow_delete` (`confirm`, `dry_run`); all Cloud only. See [Writing workflows](user-guide.md#writing-workflows)                                                                                                   |
 | Schemes     | `jira_project_schemes` (`project`; schemes by ID and each issue type's workflow and screens), `jira_workflow_scheme_list` (`limit`), `jira_workflow_scheme_get` (`scheme_id`). Company-managed projects; Administer Jira; Cloud only                                                                                                                                                                                                                                                |
-| Screens     | `jira_screen_list` (`query`, `scope`, `limit`; Administer Jira; Cloud only), `jira_screen_get` (`screen_id`, optional `project` and `tab`; tabs and ordered fields; Cloud only)                                                                                                                                                                                                                                                                                                     |
+| Screens     | `jira_screen_list` (`query`, `scope`, `limit`; Administer Jira; Cloud only), `jira_screen_get` (`screen_id`, optional `project` and `tab`; tabs and ordered fields; Cloud only), `jira_screen_available_fields`, `jira_screen_create`, `jira_screen_update`, `jira_screen_delete`, `jira_screen_tab_add`, `jira_screen_tab_rename`, `jira_screen_tab_move`, `jira_screen_tab_delete`, `jira_screen_field_add`, `jira_screen_field_remove`, `jira_screen_field_move` (`to`, or `after_field_id`). Writes take `dry_run`; Administer Jira; Cloud only. See [Changing screens](user-guide.md#changing-screens-and-screen-schemes) |
+| Screen schemes | `jira_screen_scheme_list`, `jira_screen_scheme_create`, `jira_screen_scheme_update` (`use_default_for`), `jira_screen_scheme_delete`, `jira_issue_type_screen_scheme_list`, `jira_issue_type_screen_scheme_get`, `jira_issue_type_screen_scheme_create`, `_update`, `_set_default`, `_map`, `_unmap`, `_delete` and `_assign` (`project`). Writes take `dry_run`; company-managed projects; Administer Jira; Cloud only                                                             |
 | JQL         | `jira_jql_check` (`valid`, `errors`, `warnings`), `jira_jql_fields` (`search`; `total`, `has_more`), `jira_jql_functions`, `jira_jql_suggest`. See [Writing JQL](user-guide.md#writing-jql)                                                                                                                                                                                                                                                                                         |
 | Properties  | `jira_property_list`, `jira_property_get`, `jira_property_set` (`dry_run`), `jira_property_delete` (`confirm`, `dry_run`) on `issue`, `project`, `comment` and `user` (`me` on Cloud). See [Entity properties](user-guide.md#entity-properties)                                                                                                                                                                                                                                     |
 | Forms       | `jira_form_list`, `jira_form_get`, `jira_form_answer` (`allow_field_overwrite`, `dry_run`), `jira_form_submit` and `jira_form_reopen` (`confirm`, `dry_run`). See [Forms](user-guide.md#forms)                                                                                                                                                                                                                                                                                      |
@@ -1857,6 +1858,18 @@ the caller's own watch. The same holds of the
 `confluence_bulk_watch` and `confluence_bulk_unwatch` require it, and all seven
 require `expected_count`, as `confluence_delete` with `recursive: true` requires
 `expected_count` (the dry run's `count`).
+
+The screen, screen scheme and issue type screen scheme writes require it, except
+for a dry run, wherever they replace or remove configuration
+(`jira_screen_update`, `jira_screen_delete`, `jira_screen_tab_rename`,
+`jira_screen_tab_move`, `jira_screen_tab_delete`, `jira_screen_field_remove`,
+`jira_screen_field_move`, `jira_screen_scheme_update`,
+`jira_screen_scheme_delete` and the `jira_issue_type_screen_scheme_` `update`,
+`set_default`, `map`, `unmap`, `delete` and `assign` tools).
+The create tools take none. `jira_screen_tab_add` and `jira_screen_field_add`
+take `allow_broad_reach: true` instead, needed only where the screen reaches more
+than one project, is the Default Screen, or what it reaches is not known; the
+refusal names what it reaches.
 
 `confirm` is optional and defaults to `false`, so leaving it out is the same as
 passing `confirm: false`. Without it they return an error such as ``Refusing to
