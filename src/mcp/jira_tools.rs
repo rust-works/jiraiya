@@ -1828,8 +1828,9 @@ pub struct NotifyParams {
     /// `watchers` and `voters`.
     #[serde(default)]
     pub to: Vec<NotifyRole>,
-    /// Users to notify, by Atlassian account ID (not a display name or
-    /// email; resolve one with `jira_user_search`).
+    /// Users to notify, by Atlassian account ID, or on Jira Server/Data
+    /// Center by user name (not a display name or email; resolve one with
+    /// `jira_user_search`).
     #[serde(default)]
     pub users: Vec<String>,
     /// Groups to notify, by name.
@@ -1849,7 +1850,7 @@ pub(crate) async fn notify_yaml(client: &AtlassianClient, params: &NotifyParams)
         return dry_run_request_yaml(
             "POST",
             client.notify_issue_path(&params.key, &notification)?,
-            Some(notification.body()),
+            Some(notification.body_for(client.jira_user_id())),
         );
     }
     client.notify_issue(&params.key, &notification).await?;
@@ -4703,13 +4704,13 @@ impl JiraiyaServer {
                        \"share\" notification). `subject` is required; `body` is JFM markdown, \
                        sent as plain text and as HTML, both rendered from it. Name at least \
                        one recipient: `to` (any of \
-                       `reporter`, `assignee`, `watchers`, `voters`), `users` (account IDs; \
-                       resolve one with `jira_user_search`) or `groups` (names). Jira queues \
+                       `reporter`, `assignee`, `watchers`, `voters`), `users` (account IDs, \
+                       or user names on Server/Data Center; resolve one with \
+                       `jira_user_search`) or `groups` (names). Jira queues \
                        the email and reports no delivery result, and it skips recipients who \
                        may not see the issue. Each call sends another email. Returns YAML \
                        `{status: ok, key, to, note}`; `dry_run: true` returns the request \
-                       instead. On Server/Data Center, `users` is refused. Mirrors `jiraiya \
-                       jira notify`.",
+                       instead. Mirrors `jiraiya jira notify`.",
         annotations(
             title = "Send Jira notification",
             read_only_hint = false,
@@ -5714,7 +5715,8 @@ impl JiraiyaServer {
         description = "Get the change history for a JIRA issue. Returns YAML with one entry \
                        per change (author, author_account_id, timestamp, items): the author's \
                        display name and account ID (null on Jira Server and Data Center, \
-                       which have no account IDs). \
+                       which have no account IDs and give the author's user name as \
+                       `author_name`). \
                        Reads one issue; `jira_changelog_many` reads several in one call. \
                        Mirrors `jiraiya jira changelog`.",
         annotations(
@@ -5744,7 +5746,7 @@ impl JiraiyaServer {
                        YAML list in the order asked: `{key, entries}` per key (two keys for \
                        one issue, such as its old and current one, each get it), each entry \
                        a change as `jira_changelog` gives it (author, author_account_id, \
-                       timestamp, items), oldest first and at most `limit` per issue \
+                       `author_name` on Server and Data Center, timestamp, items), oldest first and at most `limit` per issue \
                        (default 50, `0` for all), and `{key, error}` for a key that does not \
                        exist or that you cannot see, which does not fail the others. On Jira \
                        Cloud the issues are read together with Jira's bulk changelog \
@@ -8802,6 +8804,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn notify_yaml_names_users_by_user_name_with_a_pat() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/2/issue/PROJ-1/notify"))
+            .and(body_json(serde_json::json!({
+                "subject": "Heads up",
+                "textBody": "See this.",
+                "htmlBody": "<p>See <strong>this</strong>.</p>",
+                "to": {
+                    "reporter": true,
+                    "voters": true,
+                    "users": [{"name": "jdoe"}],
+                    "groups": [{"name": "devs"}],
+                },
+            })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = crate::test_support::pat_client(&server.uri());
+        let mut params = notify_params(true);
+        params.users = vec!["jdoe".into()];
+        let yaml = notify_yaml(&client, &params).await.unwrap();
+        assert!(yaml.contains("name: jdoe"), "{yaml}");
+        assert!(!yaml.contains("accountId"), "{yaml}");
+        assert!(server.received_requests().await.unwrap().is_empty());
+
+        params.dry_run = false;
+        let yaml = notify_yaml(&client, &params).await.unwrap();
+        assert!(yaml.starts_with("status: ok\n"), "{yaml}");
+    }
+
+    #[tokio::test]
     async fn notify_yaml_without_a_body_or_recipients() {
         let server = MockServer::start().await;
         let mut params = notify_params(true);
@@ -11570,9 +11605,9 @@ mod tests {
             .await;
         let client = crate::test_support::pat_client(&server.uri());
         let yaml = changelog_yaml(&client, "PROJ-1", 50).await.unwrap();
-        // Server/Data Center users have no account ID.
+        // Server/Data Center users have no account ID, but a user name.
         assert!(
-            yaml.contains("author: Fred\n  author_account_id: null\n"),
+            yaml.contains("author: Fred\n  author_account_id: null\n  author_name: fred\n"),
             "{yaml}"
         );
         assert!(yaml.contains("In Progress"), "{yaml}");

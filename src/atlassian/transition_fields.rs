@@ -3,15 +3,16 @@
 //! a comment goes in the transition request.
 //!
 //! Transition-screen fields come back in the same [`EditMeta`] shape as the
-//! editmeta used by `jira write`, so scalar resolution reuses
-//! [`resolve_custom_fields`]
-//! verbatim.
+//! editmeta used by `jira write`, so scalar resolution reuses that of
+//! [`resolve_custom_fields`](crate::atlassian::custom_fields::resolve_custom_fields),
+//! but for how a user is named, which follows the site.
 
 use std::collections::BTreeMap;
 
 use anyhow::{bail, Result};
 
-use crate::atlassian::custom_fields::{resolve_custom_fields, UnknownFieldError};
+use crate::atlassian::custom_fields::{resolve_custom_fields_for, UnknownFieldError};
+use crate::atlassian::jira_deployment::JiraUserId;
 use crate::atlassian::jira_types::{EditMeta, JiraTransition};
 
 /// The outcome of resolving transition-screen inputs.
@@ -49,12 +50,34 @@ pub struct ResolvedTransitionFields {
 /// one of them (matched ignoring case and sent in the screen's spelling). It
 /// is sent as the standard system shape `{"name": <value>}`, and collides
 /// (hard error) with a `--set-field resolution=…` targeting the same field id.
+///
+/// A user-valued field takes account IDs, as on Jira Cloud.
 pub fn resolve_transition_fields(
     scalars: &BTreeMap<String, serde_norway::Value>,
     resolution: Option<&str>,
     transition: &JiraTransition,
     editmeta: Option<&EditMeta>,
     edit_hint: &str,
+) -> Result<ResolvedTransitionFields> {
+    resolve_transition_fields_for(
+        scalars,
+        resolution,
+        transition,
+        editmeta,
+        edit_hint,
+        JiraUserId::AccountId,
+    )
+}
+
+/// [`resolve_transition_fields`] for a site that names users as `users` says:
+/// by account ID on Jira Cloud, by user name on Server and Data Center.
+pub(crate) fn resolve_transition_fields_for(
+    scalars: &BTreeMap<String, serde_norway::Value>,
+    resolution: Option<&str>,
+    transition: &JiraTransition,
+    editmeta: Option<&EditMeta>,
+    edit_hint: &str,
+    users: JiraUserId,
 ) -> Result<ResolvedTransitionFields> {
     let name = &transition.name;
     let has_screen = transition.has_screen == Some(true);
@@ -76,7 +99,7 @@ pub fn resolve_transition_fields(
         });
     };
 
-    let mut fields = resolve_custom_fields(scalars, &[], editmeta).map_err(|err| {
+    let mut fields = resolve_custom_fields_for(scalars, &[], editmeta, users).map_err(|err| {
         UnknownFieldError::on_screen(err, &format!("the screen of transition \"{name}\""))
     })?;
 

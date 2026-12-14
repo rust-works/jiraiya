@@ -36,8 +36,7 @@ use crate::atlassian::create::{
 };
 use crate::atlassian::custom_fields::{
     apply_user_field_overrides, check_user_overrides, convert_textarea_string_values,
-    ids_to_key_by, names_user_field, on_edit_screen, resolve_custom_fields,
-    resolve_rich_text_read_field,
+    ids_to_key_by, on_edit_screen, resolve_custom_fields, resolve_rich_text_read_field,
 };
 use crate::atlassian::document::{issue_to_jfm_document_keyed, opens_frontmatter, strip_bom};
 use crate::atlassian::jira_api::{jira_content_item, JiraApi};
@@ -45,7 +44,7 @@ use crate::atlassian::jira_bulk::{check_bulk_descriptions, run_bulk_create};
 pub use crate::atlassian::jira_bulk::{BulkIssueSpec, BulkLinkSpec};
 use crate::atlassian::jira_bulk_read::{BulkEntry, BulkOutcome};
 use crate::atlassian::jira_create_check::{check_create, NewIssue};
-use crate::atlassian::jira_deployment::{ServerDcGap, TRANSITION_USER_FIELD};
+use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_hierarchy::{
     check_changed_parent, check_explicit_parent, check_explicit_type, removes_parent,
 };
@@ -64,7 +63,9 @@ use crate::atlassian::media_embed::{
     embed_body_over, has_embeddable_images, JiraAttachmentStore, LeftAsIs,
 };
 use crate::atlassian::section_view::{section_document, section_document_for, JiraSectionTarget};
-use crate::atlassian::transition_fields::{resolve_transition_fields, ResolvedTransitionFields};
+use crate::atlassian::transition_fields::{
+    resolve_transition_fields_for, ResolvedTransitionFields,
+};
 use crate::cli::atlassian::helpers::{create_client, issue_fields_json};
 use crate::cli::atlassian::jira::comment::{check_comment_editable, check_comment_edited};
 use crate::cli::atlassian::jira::comment_audience::NewComment;
@@ -495,7 +496,9 @@ pub struct JiraTransitionParams {
     /// id) → value. Values are coerced to the API shape the same way
     /// `jira_edit`'s `fields` are (select/option → option string, arrays a
     /// string array, number/date the bare scalar, a user-valued custom field
-    /// an account ID, a version picker a version's name or ID, a components
+    /// an account ID (on Jira Server/Data Center a user name, or `{name}`; a
+    /// list of them for a multi-user field), a version picker a version's
+    /// name or ID, a components
     /// or versions field a list of them, time tracking `{originalEstimate,
     /// remainingEstimate}`, a cascading select a parent value or `{value,
     /// child}`, a sprint a positive numeric sprint ID, and a team its ID or
@@ -1824,20 +1827,17 @@ async fn resolve_mcp_transition(
     let scalars = custom_fields
         .map(json_fields_to_yaml_scalars)
         .unwrap_or_default();
-    // Server and Data Center name users by user name, not account ID.
-    if names_user_field(&scalars, metas.get(&matched.id)) {
-        client.require_jira_cloud(TRANSITION_USER_FIELD, ServerDcGap::AccountIds)?;
-    }
     let screen = match metas.get(&matched.id) {
         Some(screen) => Some(offer_teams(client, &scalars, screen).await?),
         None => None,
     };
-    let resolved = resolve_transition_fields(
+    let resolved = resolve_transition_fields_for(
         &scalars,
         resolution,
         &matched,
         screen.as_deref(),
         "the `jira_edit` tool",
+        client.jira_user_id(),
     )?;
     if let Some(screen) = metas.get(&matched.id) {
         let target = WriteTarget::Transition(key);
@@ -12001,8 +12001,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_jira_transition_refuses_a_user_field_with_a_pat_before_resolving_it() {
-        use crate::atlassian::jira_deployment::{ServerDcUnsupported, TRANSITION_USER_FIELD};
+    async fn run_jira_transition_sets_user_fields_by_user_name_with_a_pat() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/rest/api/2/issue/PROJ-1/transitions"))
@@ -12012,15 +12011,25 @@ mod tests {
             })))
             .mount(&server)
             .await;
-        let client = AtlassianClient::with_auth(
-            &server.uri(),
-            &crate::atlassian::auth::AtlassianAuth::Bearer {
-                token: "pat".into(),
-            },
-        )
-        .unwrap();
-        let fields = edit_fields(&[("Reviewer", serde_json::json!("jsmith"))]);
-        let err = run_jira_transition(
+        Mock::given(method("POST"))
+            .and(path("/rest/api/2/issue/PROJ-1/transitions"))
+            .and(body_json(serde_json::json!({
+                "transition": {"id": "21"},
+                "fields": {
+                    "customfield_20": {"name": "jsmith"},
+                    "customfield_21": [{"name": "ann"}, {"name": "12345"}]
+                }
+            })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = crate::test_support::pat_client(&server.uri());
+        let fields = edit_fields(&[
+            ("Reviewer", serde_json::json!({"name": "jsmith"})),
+            ("Approvers", serde_json::json!(["ann", 12345])),
+        ]);
+        let preview = run_jira_transition_dry_run(
             &client,
             "PROJ-1",
             Some("Resolve"),
@@ -12031,17 +12040,22 @@ mod tests {
             false,
         )
         .await
-        .unwrap_err();
-        assert_eq!(
-            err.downcast_ref::<ServerDcUnsupported>(),
-            Some(&ServerDcUnsupported {
-                what: TRANSITION_USER_FIELD,
-                gap: ServerDcGap::AccountIds
-            }),
-            "{err:#}"
-        );
-        let requests = server.received_requests().await.unwrap();
-        assert!(requests.iter().all(|r| r.method.as_str() == "GET"));
+        .unwrap();
+        assert!(preview.contains("name: jsmith"), "{preview}");
+        assert!(!preview.contains("accountId"), "{preview}");
+
+        run_jira_transition(
+            &client,
+            "PROJ-1",
+            Some("Resolve"),
+            None,
+            None,
+            None,
+            Some(&fields),
+            false,
+        )
+        .await
+        .unwrap();
     }
 
     // ── an unchanged description (issue #486) ─────────────────────────

@@ -1856,6 +1856,10 @@ pub struct JiraChangelogEntry {
     /// Author account ID, when Jira gives one (not for a change made by an
     /// anonymous or deleted user, or by Jira itself).
     pub author_account_id: Option<String>,
+    /// Author user name, on Server and Data Center, which have no account
+    /// IDs. Absent on Jira Cloud.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author_name: Option<String>,
     /// ISO 8601 timestamp.
     pub created: String,
     /// Changed items.
@@ -2889,6 +2893,9 @@ pub(crate) struct JiraCommentAuthor {
     pub(crate) display_name: Option<String>,
     #[serde(rename = "accountId", default)]
     pub(crate) account_id: Option<String>,
+    /// The user name (Server and Data Center).
+    #[serde(default)]
+    pub(crate) name: Option<String>,
 }
 
 #[derive(Deserialize)]

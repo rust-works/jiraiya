@@ -525,8 +525,10 @@ authors have no account ID there. So do `jira_user_search`, `jira_user_get`,
 `jira_filter_share_list/add/remove` and `jira_priority_list` with `project`
 (Data Center 9 and later): users are named by user name there, so give a user
 name wherever a tool takes an `account_id`, and read `name` and `key` instead
-of `account_id` in their output. `jira_notify` calls v2 too, but refuses
-`users`, which it names by account ID. The user guide lists
+of `account_id` in their output. `jira_notify` and `jira_transition` take user
+names the same way, for `users` and for user-valued `custom_fields`, and
+`jira_changelog` and `jira_changelog_many` give each author's user name as
+`author_name`. The user guide lists
 [what works on Jira Server and Data Center](user-guide.md#jira-server-and-data-center).
 
 ### Confluence (109 tools)
