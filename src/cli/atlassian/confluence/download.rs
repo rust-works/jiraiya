@@ -5,7 +5,7 @@ mod old_copies;
 
 pub use old_copies::OldCopy;
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -26,6 +26,7 @@ use crate::atlassian::confluence_types::{
     ChildPage, ConfluenceAttachment, ConfluenceContentType, PAGE_CONTENT_TYPE,
 };
 use crate::atlassian::document::content_item_to_document;
+use crate::atlassian::warnings;
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
@@ -322,6 +323,9 @@ pub struct Downloaded {
     pub pages: BTreeMap<String, ManifestEntry>,
     /// The old copies of pages this run put in another directory.
     pub old_copies: Vec<OldCopy>,
+    /// The IDs of the pages `resume` skipped: they are among `pages`, and were
+    /// not read again.
+    pub resumed: BTreeSet<String>,
 }
 
 /// Recursively downloads a Confluence page tree.
@@ -437,6 +441,7 @@ pub async fn run_download_until(
 
     // Dropping the set, as when the call is dropped, aborts the tasks.
     let mut handles: JoinSet<()> = JoinSet::new();
+    let mut resumed: BTreeSet<String> = BTreeSet::new();
     // Why parts of the tree are missing, for the error that ends the run.
     let mut unlisted: Vec<String> = Vec::new();
 
@@ -504,6 +509,7 @@ pub async fn run_download_until(
             && params.output_dir.join(&relative_path).is_file()
             && task.dir.join(META_FILE).is_file();
         if in_place {
+            resumed.insert(task.id.clone());
             stats.skipped.fetch_add(1, Ordering::Relaxed);
             safe_eprintln!(
                 "  Skipped (resume): {} - {}",
@@ -610,9 +616,15 @@ pub async fn run_download_until(
 
     // Write manifest
     let manifest = manifest_entries.lock().await.clone();
-    let manifest_error = save_manifest(&config, &params.output_dir, &old_manifest, &manifest)
-        .await
-        .err();
+    let manifest_error = save_manifest(
+        &config,
+        &params.output_dir,
+        &old_manifest,
+        &manifest,
+        params.resume,
+    )
+    .await
+    .err();
 
     // Only a manifest that records the new paths lets the old files go.
     let old_copies = if manifest_error.is_none() {
@@ -695,6 +707,7 @@ pub async fn run_download_until(
     Ok(Downloaded {
         pages: manifest,
         old_copies,
+        resumed,
     })
 }
 
@@ -1485,13 +1498,15 @@ fn load_manifest(output_dir: &Path) -> Result<BTreeMap<String, ManifestEntry>> {
 /// Writes the manifest of a finished run: this run's `entries`, and those of
 /// `previous` runs for other pages whose files are still there.
 ///
-/// A `manifest.json` that is not one of these is someone else's file, so it is
-/// backed up first.
+/// A `manifest.json` that is not one of these is someone else's file, or a
+/// damaged one, so it is backed up first, with a warning that says, for a
+/// `resume`, that nothing was resumed from it.
 async fn save_manifest(
     config: &DownloadConfig,
     output_dir: &Path,
     previous: &BTreeMap<String, ManifestEntry>,
     entries: &BTreeMap<String, ManifestEntry>,
+    resume: bool,
 ) -> Result<()> {
     // Nothing may have been written, as when a filter matches no page.
     std::fs::create_dir_all(output_dir)
@@ -1500,11 +1515,16 @@ async fn save_manifest(
     // Read first: a link put there during the run is not copied either.
     if read_manifest(output_dir)?.is_none() && holds_a_file(&path) {
         backup_file(&path, &config.backup_dir, MANIFEST_FILE).await?;
-        safe_eprintln!(
-            "  WARNING: {} was not a download manifest; it is backed up under {}",
+        let not_resumed = if resume {
+            ", so no page was skipped by resume"
+        } else {
+            ""
+        };
+        warnings::report(format!(
+            "{} was not a download manifest{not_resumed}; it is backed up under {}",
             path.display(),
             config.backup_dir.display()
-        );
+        ));
     }
     let mut manifest: BTreeMap<String, ManifestEntry> = previous
         .iter()
