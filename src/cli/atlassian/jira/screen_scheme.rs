@@ -247,7 +247,7 @@ pub enum IssueTypeScreenSchemeSubcommands {
     SetDefault(SetDefaultCommand),
     /// Gives issue types screen schemes of their own (mirrors the `jira_issue_type_screen_scheme_map` MCP tool).
     ///
-    /// An issue type that already has one is unmapped first.
+    /// An issue type that already has one is refused: unmap it first.
     Map(MapCommand),
     /// Returns issue types to the default screen scheme (mirrors the `jira_issue_type_screen_scheme_unmap` MCP tool).
     Unmap(UnmapCommand),
