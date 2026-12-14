@@ -1,11 +1,14 @@
 //! `mediaSingle` ↔ an image on a line of its own, `![alt](url){…}`, with an
 //! optional `:::caption` under it, and `mediaInline` ↔ `:media-inline`. A file
-//! image among other text is read as a `mediaInline` too ([`InlineImage`]).
+//! image among other text is read as a `mediaInline` too ([`InlineImage`]),
+//! except in a caption, which holds none ([`caption_text`]).
 //!
 //! The `{…}` block holds what the image syntax cannot: the attributes of the
 //! `mediaSingle` and of its `media`, and their marks.  An image that carries
 //! something the block has no key for is preserved as JSON, so that nothing of
 //! it is lost.
+
+use std::borrow::Cow;
 
 use serde_json::{json, Map, Value};
 
@@ -15,12 +18,13 @@ use super::escape::{
 use super::{
     excerpt, find_link_end, fmt_numeric_attr, image_alt_end, link_mark, maybe_push_local_id,
     parse_image_syntax, parse_numeric_attr, read_image, render_caption_content,
-    report_ignored_attrs, try_parse_link, unescape_destination, unless_number, AttrsRead,
-    RenderOptions,
+    report_ignored_attrs, try_parse_inline_code, try_parse_link, unescape_destination,
+    unless_number, AttrsRead, ReadImage, RenderOptions,
 };
 use crate::atlassian::adf::{is_editor_attr, AdfMark, AdfNode};
 use crate::atlassian::attrs::{format_kv, format_quoted, parse_attrs, Attrs};
-use crate::atlassian::media_embed::attachment_spec;
+use crate::atlassian::directive::find_closing_bracket;
+use crate::atlassian::media_embed::{attachment_spec, classify_target, ImageTarget};
 use crate::atlassian::warnings;
 
 /// The key of a link on the `media`.
@@ -192,7 +196,7 @@ impl ImageWarnings {
 }
 
 /// Whether an image with the attributes `attrs` shows a stored file.
-fn is_file_image(attrs: &Attrs) -> bool {
+pub(crate) fn is_file_image(attrs: &Attrs) -> bool {
     attrs.get("type") == Some("file") || attrs.get("id").is_some()
 }
 
@@ -365,69 +369,69 @@ fn media_marks(attrs: &Attrs) -> Vec<AdfMark> {
     marks
 }
 
-// ── An image among other text → mediaInline ─────────────────────────
+// ── An image among other text ───────────────────────────────────────
 
-/// An image among other text that is inline media rather than a link to its
-/// address: a file image, or an `attachment:` one that nothing embedded
+/// An `![alt](url){…}` among other text.
+struct AmongText<'a> {
+    image: ReadImage<'a>,
+    /// How many bytes of the text it and its attributes take.
+    len: usize,
+    attrs: Attrs,
+}
+
+impl<'a> AmongText<'a> {
+    /// The image that `text` starts with. Its brackets have to pair: where the
+    /// alt text of a block image may hold a lone `[`, a stray `![` among text
+    /// would take a later link or image for its own.
+    fn read(text: &'a str) -> Option<Self> {
+        let image = read_image(text)?;
+        if find_closing_bracket(&text[1..]) != Some(image.alt.len() + 1) {
+            return None;
+        }
+        let (len, attrs) = text[image.len..]
+            .starts_with('{')
+            .then(|| parse_attrs(text, image.len))
+            .flatten()
+            .unwrap_or_else(|| (image.len, Attrs::default()));
+        Some(Self { image, len, attrs })
+    }
+}
+
+/// A file image among other text, which is inline media
 /// (rust-works/jiraiya#947).
 pub(super) struct InlineImage {
     /// How many bytes of the text the image and its attributes take.
     pub(super) len: usize,
-    /// The address of an `attachment:` image that nothing embedded.
-    attachment: Option<String>,
 }
 
 impl InlineImage {
     /// The image that `text` starts with, if it is one of these. It reports
     /// nothing, so it also answers whether text would read as one.
     pub(super) fn read(text: &str) -> Option<Self> {
-        let image = read_image(text)?;
-        let (len, attrs) = text[image.len..]
-            .starts_with('{')
-            .then(|| parse_attrs(text, image.len))
-            .flatten()
-            .unwrap_or_else(|| (image.len, Attrs::default()));
-        if is_file_image(&attrs) {
-            return Some(Self {
-                len,
-                attachment: None,
-            });
-        }
-        let url = image.url.trim();
-        attachment_spec(url).is_some().then(|| Self {
-            len,
-            attachment: Some(url.to_string()),
-        })
+        let found = AmongText::read(text)?;
+        is_file_image(&found.attrs).then_some(Self { len: found.len })
     }
 
     /// The `mediaInline` for the image, `text` being what [`Self::read`] was
     /// given. Reports what it cannot hold.
     pub(super) fn into_node(self, text: &str) -> Option<AdfNode> {
         let written = &text[..self.len];
-        if let Some(url) = self.attachment {
-            // It is kept as media with that address, so that a write refuses
-            // it as it does a block one (see `attachment_refs`).
-            let mut attrs = Map::new();
-            attrs.insert("type".to_string(), json!("external"));
-            attrs.insert("url".to_string(), json!(url));
-            let alt = unescape_directive_text(read_image(written)?.alt);
-            if !alt.is_empty() {
-                attrs.insert("alt".to_string(), json!(alt));
-            }
-            return Some(AdfNode::media_inline(Value::Object(attrs)));
-        }
-
         // Read as the block image it would be on a line of its own.
         let (single, warnings) = parse_media_single_from_line(written)?;
         let named = match single.content.as_ref()?.first()?.attrs.as_ref()?["alt"].as_str() {
             Some(alt) => format!("The image {:?}", excerpt(alt)),
             None => "An image with no alt text".to_string(),
         };
-        let dropped: Vec<&str> = ["layout", "mediaWidth", "widthType", "mode"]
+        let link = warnings.attrs.get(LINK);
+        let dropped: Vec<&str> = ["layout", "mediaWidth", "widthType", "mode", OUTER_LINK]
             .into_iter()
             .filter(|&key| {
-                let value = warnings.attrs.get(key);
-                value.is_some_and(|value| key != "layout" || value != "center")
+                warnings.attrs.get(key).is_some_and(|value| match key {
+                    "layout" => value != "center",
+                    // One node has one link, and `link` is it.
+                    OUTER_LINK => link.is_some_and(|link| link != value),
+                    _ => true,
+                })
             })
             .collect();
         warnings.report();
@@ -457,6 +461,105 @@ impl InlineImage {
         node.marks = (!marks.is_empty()).then_some(marks);
         Some(node)
     }
+}
+
+/// Warns that the `attachment:` image among other text, its address and title
+/// `written`, is the link it is read as, not a picture.
+pub(super) fn report_unembedded_attachment(written: &str) {
+    let url = unescape_destination(split_destination(written).0);
+    if attachment_spec(url.trim()).is_some() {
+        warnings::report(format!(
+            "`{url}` is not embedded here, so the image among other text is written as a link to \
+             that address, which shows no picture"
+        ));
+    }
+}
+
+/// A caption's text with each image a caption cannot hold replaced by its alt
+/// text, with a warning.
+///
+/// A caption holds no `mediaInline`, so that is a file image, and one of an
+/// `attachment:` or a local path, which show a file as well. An image with any
+/// other address stays, to be read as the link it is among text.
+pub(super) fn caption_text(text: &str) -> Cow<'_, str> {
+    if !text.contains("![") {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::new();
+    let mut copied = 0;
+    let mut i = 0;
+    while let Some(ch) = text[i..].chars().next() {
+        match ch {
+            '\\' => {
+                i += 1;
+                i += text[i..].chars().next().map_or(0, char::len_utf8);
+                continue;
+            }
+            '`' => {
+                if let Some((end, _)) = try_parse_inline_code(text, i) {
+                    i = end;
+                    continue;
+                }
+            }
+            // The attributes of a directive or a span are not text.
+            '{' if text[..i].ends_with(']') => {
+                if let Some((end, _)) = parse_attrs(text, i) {
+                    i = end;
+                    continue;
+                }
+            }
+            '!' => {
+                if let Some((len, alt)) = replace_in_caption(&text[i..]) {
+                    out.push_str(&text[copied..i]);
+                    // Escaped, so that it is read as the text it is.
+                    for ch in alt.chars() {
+                        if ch.is_ascii_punctuation() {
+                            out.push('\\');
+                        }
+                        out.push(ch);
+                    }
+                    i += len;
+                    copied = i;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        i += ch.len_utf8();
+    }
+    out.push_str(&text[copied..]);
+    Cow::Owned(out)
+}
+
+/// The length and alt text of the image `text` starts with, if a caption
+/// cannot hold it ([`caption_text`]), with the warning for that.
+fn replace_in_caption(text: &str) -> Option<(usize, String)> {
+    let found = AmongText::read(text)?;
+    let url = found.image.url.trim();
+    let file = is_file_image(&found.attrs);
+    let path = matches!(classify_target(url), ImageTarget::LocalPath(_));
+    if !(file || path || attachment_spec(url).is_some()) {
+        return None;
+    }
+    let alt = unescape_directive_text(found.image.alt);
+    let (named, instead) = if alt.is_empty() {
+        ("An image with no alt text".to_string(), "it is left out")
+    } else {
+        (
+            format!("The image {:?}", excerpt(&alt)),
+            "it is replaced by its alt text",
+        )
+    };
+    let shown = if file {
+        "it".to_string()
+    } else {
+        format!("`{url}`")
+    };
+    warnings::report(format!(
+        "{named} is in a caption, and a caption cannot hold an image, so {instead}; to show \
+         {shown}, put the image outside the caption"
+    ));
+    Some((found.len, alt.into_owned()))
 }
 
 // ── ADF → JFM ───────────────────────────────────────────────────────
@@ -993,7 +1096,6 @@ mod tests {
                 "see [![a](){type=file id=abc collection=c}]{annotation-id=n1}",
                 "annotation",
             ),
-            ("see [![a](attachment:a.png)](https://example.com)", "link"),
         ] {
             let media = inline_media(md);
             let [node] = media.as_slice() else {
@@ -1009,20 +1111,128 @@ mod tests {
         }
     }
 
-    /// One that nothing embedded is refused as a block one is, not sent as a
-    /// link to `attachment:…`.
+    /// One that nothing embedded stays a link to its address, with everything
+    /// written after it kept as text, and a warning: an external
+    /// `mediaInline` would lose some of it, and neither product stores one.
     #[test]
-    fn an_attachment_image_among_text_is_refused_if_nothing_embeds_it() {
+    fn an_attachment_image_among_text_that_nothing_embeds_stays_a_link() {
+        let md = "see ![a](attachment:x \"T\"){width=3 link=page annotation-id=c} here";
+        let (nodes, warnings) = warnings::collect_sync(|| inline_nodes(md));
+        assert!(
+            nodes.iter().all(|node| node.node_type == "text"),
+            "{nodes:?}"
+        );
+        let text: String = nodes
+            .iter()
+            .filter_map(|node| node.text.as_deref())
+            .collect();
+        assert_eq!(text, "see a{width=3 link=page annotation-id=c} here");
+        let link = serde_json::to_value(&nodes[1].marks).unwrap();
+        assert_eq!(
+            link,
+            json!([{"type": "link", "attrs": {"href": "attachment:x", "title": "T"}}])
+        );
+        assert!(
+            matches!(warnings.as_slice(), [one] if one.starts_with("`attachment:x` is not embedded here")),
+            "{warnings:?}"
+        );
+    }
+
+    /// A stray `![` in running text is text: it does not take the link or the
+    /// image after it for its own.
+    #[test]
+    fn a_stray_image_opener_takes_nothing_after_it() {
+        let nodes = inline_nodes("Wow![ see [docs](attachment:x) ok");
+        assert!(
+            nodes.iter().all(|node| node.node_type == "text"),
+            "{nodes:?}"
+        );
+        assert!(
+            nodes
+                .iter()
+                .any(|node| node.text.as_deref() == Some("docs")),
+            "{nodes:?}"
+        );
+
+        let nodes = inline_nodes("Note![1 then ![a](){type=file id=x collection=}");
+        assert_eq!(nodes.len(), 2, "{nodes:?}");
+        assert_eq!(nodes[0].text.as_deref(), Some("Note![1 then "));
+        assert_eq!(nodes[1].attrs.as_ref().unwrap()["alt"], "a");
+    }
+
+    #[test]
+    fn a_media_link_that_gives_way_to_a_link_is_named() {
+        let (_, warnings) = warnings::collect_sync(|| {
+            inline_media("a ![](){id=1 collection= link=https://a mediaLink=https://b}")
+        });
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.ends_with("they are dropped: `mediaLink`")),
+            "{warnings:?}"
+        );
+        // The same address twice loses nothing.
+        let (_, warnings) = warnings::collect_sync(|| {
+            inline_media("a ![](){id=1 collection= link=https://a mediaLink=https://a}")
+        });
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+    }
+
+    /// A caption holds no image, so one there is its alt text, with a warning,
+    /// rather than inline media that makes the whole document invalid.
+    #[test]
+    fn an_image_in_a_caption_is_its_alt_text() {
         use crate::atlassian::adf_validated::ValidatedAdfDocument;
-        for md in [
-            "see ![a](attachment:a.png){width=20} here",
-            "| ![](Attachment:a.png) |\n| --- |",
-            "# ![a](<attachment:my file.png>)",
-            "see [![a](attachment:a.png)](https://example.com)",
+        use crate::atlassian::convert::{adf_to_markdown, markdown_to_adf};
+        const BLOCK: &str = "![b](){type=file id=y collection=}";
+        for (caption, text) in [
+            ("see ![a_1](){type=file id=y collection=}", "see a_1"),
+            ("![a](){type=file id=y collection=}", "a"),
+            ("![a](attachment:x.png){width=3}", "a"),
+            ("see ![a](img/x.png) there", "see a there"),
+            ("**![a](attachment:x.png)**", "a"),
+            ("[![a](){type=file id=y collection=}](https://e.com)", "a"),
+            ("x ![](attachment:x.png)", "x "),
         ] {
-            let doc = crate::atlassian::convert::markdown_to_adf(md).unwrap();
-            let err = ValidatedAdfDocument::try_new(doc).unwrap_err().to_string();
-            assert!(err.to_lowercase().contains("`attachment:"), "{md}: {err}");
+            let md = format!("{BLOCK}\n:::caption\n{caption}\n:::\n");
+            let (doc, warnings) = warnings::collect_sync(|| markdown_to_adf(&md).unwrap());
+            ValidatedAdfDocument::try_new(doc.clone()).unwrap();
+            let single = &doc.content[0].content.as_ref().unwrap()[1];
+            let held: String = single
+                .content
+                .iter()
+                .flatten()
+                .filter_map(|node| node.text.as_deref())
+                .collect();
+            assert_eq!(held, text, "{md}");
+            assert!(
+                warnings
+                    .iter()
+                    .any(|w| w.contains("a caption cannot hold an image")),
+                "{md}: {warnings:?}"
+            );
+            assert!(
+                !warnings.iter().any(|w| w.contains("on a line of its own")),
+                "{md}: {warnings:?}"
+            );
+            let read = adf_to_markdown(&doc).unwrap();
+            assert_eq!(markdown_to_adf(&read).unwrap(), doc, "{read}");
+        }
+    }
+
+    /// Text in a caption that only looks like an image is left alone.
+    #[test]
+    fn a_caption_keeps_what_is_not_an_image() {
+        for caption in [
+            "`![a](x.png)`",
+            "\\![a](x.png)",
+            "![a](https://example.com/a.png) c",
+            "Wow![ see",
+        ] {
+            let md = format!("![b](){{type=file id=y collection=}}\n:::caption\n{caption}\n:::\n");
+            let (_, warnings) =
+                warnings::collect_sync(|| crate::atlassian::convert::markdown_to_adf(&md).unwrap());
+            assert!(warnings.is_empty(), "{md}: {warnings:?}");
         }
     }
 

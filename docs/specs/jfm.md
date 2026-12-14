@@ -2146,8 +2146,8 @@ is the text `[a `, `b` linked to `https://example.com/in`, and
 
 A link cannot hold an image shown from an address, so one in a link's text is
 replaced by its alt text, or without any by its URL (a
-[file or `attachment:` image](#an-image-among-other-text) is inline media, which
-takes the link): `see [![logo](https://example.com/a.png)](https://example.com) now`
+[file image](#an-image-among-other-text) is inline media, which takes the
+link): `see [![logo](https://example.com/a.png)](https://example.com) now`
 is the text `logo` linked to `https://example.com`, and the image's address is
 dropped, with a warning. Put a linked image on a line of its own to keep both
 (see [Images](#links-and-comments-on-media)).
@@ -3406,7 +3406,8 @@ is sent as
 ```
 
 - An image that shares its line with other text is embedded as
-  [inline media](#an-image-among-other-text).
+  [inline media](#an-image-among-other-text), and one in a caption is not
+  embedded at all.
 - An ID is matched first, then an exact filename. Several Jira attachments of
   one name resolve to the newest (the highest ID), with a warning. Confluence
   holds one attachment per name on a page.
@@ -3414,7 +3415,7 @@ is sent as
   attachments there, and nothing is sent.
 - Attributes written after the image (`width`, `layout`, …) are kept;
   `type`, `id` and `collection` are replaced.
-- Images in fenced code blocks and inline code are left alone.
+- Images in fenced code blocks, inline code and captions are left alone.
 - Every other write (`create`, `confluence push`, an ADF body, a field value,
   a template body) embeds no `attachment:` reference and refuses one before writing anything, naming it: sent as it is,
   it would be a broken external image. So is a `jira clone` of an issue whose
@@ -3422,6 +3423,8 @@ is sent as
   regard to case. In a template body in storage format, only the `<ri:url>` of
   an `<ac:image>` is checked: other markup that names such a URL, such as an
   HTML `<img>`, is sent as it is.
+  One among other text in a JFM body is a link rather than an image, and is
+  [only warned of](#an-image-among-other-text).
 - One such image that the content holds already, left there by an earlier
   write, may be written back, as many times as it is held and no more, by: a
   section edit (`patch`), an interactive `edit`, a `confluence push` of a page
@@ -3621,14 +3624,15 @@ heading, in a pipe table cell or in a task item:
 Before ![shot](){type=file id=UUID collection=NAME width=40} after.
 ```
 
-An [`attachment:`](#embedding-attachments-by-name) image and an uploaded local
-one are written the same way. It reads back as
+An [`attachment:`](#embedding-attachments-by-name) image that is embedded, and
+an uploaded local one, are written the same way. It reads back as
 `:media-inline[]{type=image …}`, which writes the same node. Its `id`,
 `collection`, `occurrenceKey`, `alt`, `width`, `height`, `localId`, `link` (or
-`mediaLink`), `border-*` and `annotation-*` are kept; a `layout` other than
+`mediaLink`), `border-*` and `annotation-*` are kept. A `layout` other than
 `center`, `mediaWidth`, `widthType` and `mode` belong to a `mediaSingle`, and
-are dropped with a warning. A linked one reads back as `:adf-unsupported[]`,
-as any [`mediaInline`](#mediainline) with a link does.
+are dropped with a warning, as is a `mediaLink` that differs from the `link`
+beside it. A linked one reads back as `:adf-unsupported[]`, as any
+[`mediaInline`](#mediainline) with a link does.
 
 Jira and Confluence both store the node. Confluence shows the image in the line
 and adds its `width` and `height`; Jira's `renderedFields` shows a link to the
@@ -3638,9 +3642,20 @@ Confluence keeps another kind of file on a page as a file card without the
 comment. Write `:media-inline[]{type=file …}` for such a file, which a comment
 write warns of.
 
+Among other text the brackets of an image's alt text must pair: a lone `![` is
+text, and takes no later link or image for its own.
+
 An image with any other address among text is not inline media: it is written
-as a link to the address, with the `!` dropped. `confluence push` uploads only
-the local images that are on lines of their own, and warns of the others.
+as a link to the address, with the `!` dropped and anything after the `)`,
+such as a `{…}` block, kept as text. That includes an `attachment:` image that
+nothing embeds, which is warned of: a write that embeds none does not refuse it
+as it refuses one on a line of its own. `confluence push` uploads only the
+local images that are on lines of their own, and warns of the others.
+
+A [caption](#mediasingle-with-caption) holds no image. One there that shows a
+file, an `attachment:` or a local path is replaced by its alt text, or left out
+if it has none, with a warning, and nothing is embedded or uploaded for it. Put
+such an image outside the caption.
 
 ### `mediaSingle` with Caption
 
