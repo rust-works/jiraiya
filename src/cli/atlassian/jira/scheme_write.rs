@@ -235,11 +235,7 @@ impl SchemeUpdateCommand {
         safe_writeln!(out, "Waiting for the task...")?;
         out.flush()?;
         let task = client
-            .wait_for_workflow_scheme_task(
-                &task_id,
-                TASK_INTERVAL,
-                Duration::from_secs(self.timeout),
-            )
+            .wait_for_workflow_task(&task_id, TASK_INTERVAL, Duration::from_secs(self.timeout))
             .await
             .map_err(|error| {
                 error.context(format!(
@@ -247,7 +243,7 @@ impl SchemeUpdateCommand {
                      task {task_id_shown} failed"
                 ))
             })?;
-        if let Some(failure) = task.failure() {
+        if let Some(failure) = task.failure("workflow scheme") {
             bail!(failure);
         }
         safe_writeln!(
@@ -317,8 +313,10 @@ impl SchemeDeleteCommand {
     ) -> Result<()> {
         let plan = client.plan_workflow_scheme_delete(self.id).await?;
         let named = plan.named();
-        let prompt =
-            format!("Delete the {named}, which no project uses? It cannot be restored. [y/N] ");
+        let prompt = format!(
+            "Delete the {named}? Jira lists no project using it; one in the trash is not \
+                 listed. It cannot be restored. [y/N] "
+        );
         let dry_run_message = format!("Would delete the {named}.\n\nDELETE {}", plan.path);
         let outcome = guard_destructive_with_io(
             &GuardOptions {

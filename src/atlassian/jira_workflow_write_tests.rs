@@ -1024,7 +1024,7 @@ async fn a_task_is_waited_for_until_it_ends() {
         .await
         .unwrap();
     assert_eq!(task.status, "COMPLETE");
-    assert_eq!(task.failure(), None);
+    assert_eq!(task.failure("workflow"), None);
 }
 
 #[tokio::test]
@@ -1034,7 +1034,10 @@ async fn a_task_that_fails_or_does_not_end_is_reported() {
         .wait_for_workflow_task("77", Duration::from_millis(1), Duration::from_secs(5))
         .await
         .unwrap();
-    assert!(task.failure().unwrap().contains("ended FAILED: moving"));
+    assert!(task
+        .failure("workflow")
+        .unwrap()
+        .contains("ended FAILED: moving"));
 
     let server = site_with_task("RUNNING").await;
     let error = client(&server)

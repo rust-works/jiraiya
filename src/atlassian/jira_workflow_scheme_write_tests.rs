@@ -5,6 +5,7 @@ use wiremock::matchers::{body_json, method, path, query_param};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 use super::*;
+use crate::atlassian::jira_workflow_write::WorkflowTask;
 
 pub(crate) fn client(server: &MockServer) -> AtlassianClient {
     AtlassianClient::new(&server.uri(), "u@example.com", "tok").unwrap()
@@ -501,7 +502,10 @@ async fn an_unused_scheme_sends_no_status_moves() {
             .plan_workflow_scheme_update(500, &unmap_bug(given))
             .await
             .unwrap();
-        assert_eq!(plan.reach(), "No project uses it.");
+        assert_eq!(
+            plan.reach(),
+            "Jira lists no project using it; one in the trash is not listed."
+        );
         assert_eq!(plan.problems.len(), 1);
         assert!(
             plan.problems[0].contains("Bug (\"In Progress\")"),
@@ -511,6 +515,69 @@ async fn an_unused_scheme_sends_no_status_moves() {
         assert!(plan.body.get("statusMappingsByIssueTypeOverride").is_none());
         assert!(plan.body.get("statusMappingsByWorkflows").is_none());
     }
+}
+
+/// The answer of a read of scheme 500 with `field` set to `value`, or left out.
+fn scheme_read(field: &str, value: Option<Value>) -> ResponseTemplate {
+    let mut scheme = json!({
+        "id": "500", "name": "Flows", "description": "Both",
+        "scope": {"type": "GLOBAL"},
+        "version": {"id": "v-1", "versionNumber": 2},
+        "defaultWorkflow": {"id": "wf-d", "name": "Default flow"},
+        "workflowsForIssueTypes": [
+            {"workflow": {"id": "wf-b", "name": "Bug flow"}, "issueTypeIds": ["1"]}
+        ]
+    });
+    let fields = scheme.as_object_mut().unwrap();
+    match value {
+        Some(value) => fields.insert(field.to_string(), value),
+        None => fields.remove(field),
+    };
+    ok(&json!([scheme]))
+}
+
+#[tokio::test]
+async fn an_update_never_removes_what_the_read_left_out() {
+    let rename = WorkflowSchemeChange {
+        name: Some("Renamed".to_string()),
+        ..Default::default()
+    };
+    let plan = |field: &'static str, value: Option<Value>| {
+        let rename = rename.clone();
+        async move {
+            let server = MockServer::start().await;
+            // Mounted first, so it answers instead of `mount_update`'s read.
+            mount(
+                &server,
+                "POST",
+                "/rest/api/3/workflowscheme/read",
+                scheme_read(field, value),
+            )
+            .await;
+            mount_update(&server).await;
+            client(&server)
+                .plan_workflow_scheme_update(500, &rename)
+                .await
+        }
+    };
+
+    for (field, value) in [
+        ("workflowsForIssueTypes", None),
+        (
+            "workflowsForIssueTypes",
+            Some(json!([{"workflow": {"id": "wf-b", "name": "Bug flow"}}])),
+        ),
+    ] {
+        let error = plan(field, value).await.unwrap_err().to_string();
+        assert!(error.contains("which an update would remove"), "{error}");
+    }
+    let error = plan("defaultWorkflow", None).await.unwrap_err().to_string();
+    assert!(error.contains("without a default workflow"), "{error}");
+
+    // Jira leaves the description out of a scheme that has none.
+    let body = plan("description", None).await.unwrap().body;
+    assert_eq!(body["description"], "");
+    assert_eq!(body["workflowsForIssueTypes"][0]["workflowId"], "wf-b");
 }
 
 #[tokio::test]
@@ -632,17 +699,18 @@ fn a_location_names_its_task() {
 
 #[tokio::test]
 async fn a_task_that_did_not_move_every_issue_is_a_failure() {
-    let read = |status: &str, result: Value| SchemeTask {
-        task: serde_json::from_value(json!({"id": "77", "status": status, "message": "why"}))
-            .unwrap(),
-        result: Some(result),
+    let read = |status: &str, result: Value| -> WorkflowTask {
+        serde_json::from_value(
+            json!({"id": "77", "status": status, "message": "why", "result": result}),
+        )
+        .unwrap()
     };
     for done in [
         read("COMPLETE", json!({"numberOfFailedIssues": 0})),
         read("COMPLETE", json!(3)),
         read("RUNNING", json!({"numberOfFailedIssues": 2})),
     ] {
-        assert_eq!(done.failure(), None, "{done:?}");
+        assert_eq!(done.failure("workflow scheme"), None, "{done:?}");
     }
     for (task, wanted) in [
         (read("FAILED", Value::Null), "ended FAILED: why"),
@@ -662,7 +730,11 @@ async fn a_task_that_did_not_move_every_issue_is_a_failure() {
             "finished with errors: broke",
         ),
     ] {
-        let failure = task.failure().unwrap();
+        let failure = task.failure("workflow scheme").unwrap();
+        assert!(
+            failure.contains("the change to the workflow scheme,"),
+            "{failure}"
+        );
         assert!(failure.contains(wanted), "{failure}");
         assert!(failure.contains("may not have been moved"), "{failure}");
     }
@@ -670,10 +742,10 @@ async fn a_task_that_did_not_move_every_issue_is_a_failure() {
     let server = MockServer::start().await;
     mount(&server, "GET", "/rest/api/3/task/77", task("COMPLETE", 1)).await;
     let task = client(&server)
-        .wait_for_workflow_scheme_task("77", Duration::from_millis(1), Duration::from_secs(5))
+        .wait_for_workflow_task("77", Duration::from_millis(1), Duration::from_secs(5))
         .await
         .unwrap();
-    assert!(task.failure().is_some());
+    assert!(task.failure("workflow scheme").is_some());
 }
 
 #[tokio::test]

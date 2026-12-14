@@ -131,6 +131,28 @@ async fn update_reports_what_it_did_and_its_task() {
 }
 
 #[tokio::test]
+async fn a_completed_task_that_left_issues_behind_is_a_failure() {
+    let server = site(&[]).await;
+    mount_update(&server, Some("77")).await;
+    mount(
+        &server,
+        "GET",
+        "/rest/api/3/task/77",
+        200,
+        json!({"id": "77", "status": "COMPLETE", "result": {"numberOfFailedIssues": 2}}),
+    )
+    .await;
+    let report = update(&server, json!({"definition": ungated(), "confirm": true}))
+        .await
+        .unwrap();
+    assert!(report["failure"]
+        .as_str()
+        .unwrap()
+        .contains("could not move 2 issue(s)"));
+    assert_eq!(report["task"]["result"]["numberOfFailedIssues"], 2);
+}
+
+#[tokio::test]
 async fn a_task_that_cannot_be_read_keeps_its_id_in_the_answer() {
     let server = site(&[]).await;
     mount_update(&server, Some("77")).await;
