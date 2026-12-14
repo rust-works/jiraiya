@@ -3297,10 +3297,38 @@ What the conversion keeps:
   addresses are left out. A chart is an image followed by its data table.
 - A mention is the person's name alone.
 
-What Confluence fills in only in a browser is named instead of shown: a single
-Jira issue's summary and status (`(issue details not rendered by Confluence)`
-after its link), a page tree, and a macro the site cannot render
+A macro the site cannot render is named instead of shown
 (`(unrendered macro: name)`). An error a macro reports is shown as its text.
+
+Confluence fills in a single Jira issue and a page tree only in a browser, so
+jiraiya looks them up and adds them, saying that it did:
+
+```text
+[PROJ-12](https://myorg.atlassian.net/browse/PROJ-12) (jiraiya added from Jira: Fix the login; status In Progress)
+
+(page tree: the pages below page 123456, listed by jiraiya)
+
+- [Install](https://myorg.atlassian.net/wiki/pages/viewpage.action?pageId=123457)
+```
+
+The summary and status are what Jira has now, even with `--version`. So is the
+tree. A Smart Link to an issue of the site is filled in like a macro. What is
+added is bounded, and a read never fails for want of it:
+
+- **Issues:** the first 100 distinct keys of a page, read with Jira's bulk
+  issue read. Only a macro that links to the key on the site you are signed in
+  to is looked up: nothing is asked of another Jira site.
+- **Page trees:** the pages below the root, to 10 levels, at most 200 entries
+  over all the trees of a page, and 5 roots. A tree that is cut says so. A tree
+  in title order (`sort=natural`) is sorted that way, and any other order is
+  the pages' own, reversed if the macro says so. A tree of every page in the
+  space (root `@none`) is not listed: use `confluence children --space KEY
+  --recursive`.
+- **Time:** 20 seconds for all of it.
+
+What is not filled in stays named as before, with the reason: for example
+`(issue details not rendered by Confluence; jiraiya did not fill them in: Jira
+refused the request (HTTP 403))`.
 
 The page is untrusted content: nothing in it is run or fetched, scripts, styles
 and control characters are removed, and its text is escaped so that it cannot

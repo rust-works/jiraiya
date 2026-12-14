@@ -6,11 +6,14 @@
 //! include's output instead of the include. Written back, it would replace the
 //! macros with their output. So it is marked twice, in its frontmatter
 //! (`type: confluence-rendered`) and by a comment line at the top of its body,
-//! and either has it refused wherever a body is read.
+//! and either has it refused wherever a body is read. What Confluence leaves to
+//! the browser is added by [`ConfluenceApi::fill_rendered_macros`].
 
 use anyhow::{Context, Result};
 use serde::Serialize;
 
+#[cfg(doc)]
+use crate::atlassian::confluence_api::ConfluenceApi;
 use crate::atlassian::confluence_types::ConfluenceContentType;
 use crate::atlassian::document::{frontmatter_declares_type, strip_bom};
 use crate::atlassian::error::AtlassianError;

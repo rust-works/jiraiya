@@ -430,7 +430,8 @@ impl JiraiyaServer {
                        and `confluence_blog_write` refuses. \
                        Pass `rendered: true` to see what the blog post shows, with macros \
                        expanded by Confluence into readable markdown: a read-only document that \
-                       no write accepts, cut off at the response size limit. \
+                       no write accepts, cut off at the response size limit. The server looks up \
+                       and adds the details of single Jira issues and the pages of page trees. \
                        The whole document is otherwise returned inline; for a blog post too large for \
                        that, `confluence_blog_read_to_file` writes it to a file instead. Use \
                        `confluence_read` for a page. Mirrors \

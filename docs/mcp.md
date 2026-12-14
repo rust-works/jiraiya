@@ -1129,8 +1129,12 @@ writes it all.
 `confluence_read` and `confluence_blog_read` take `rendered: true` to return a
 page or blog post as it shows rather than its source: Confluence expands its
 macros (include, excerpt-include, the table of contents, Jira issues and
-others), and the server converts the result to readable markdown, running and
-fetching nothing in it. The answer is read-only. Its frontmatter says
+others), and the server converts the result to readable markdown, running
+nothing in it and fetching nothing it addresses. Single Jira issues and page
+trees, which Confluence leaves to the browser, are looked up on the same site
+and added, marked as added by jiraiya (or why it could not add them), within
+[these limits](user-guide.md#reading-a-page-as-it-shows). The answer is
+read-only. Its frontmatter says
 `type: confluence-rendered`, and every tool that takes a body refuses it, whole
 or without its frontmatter, so read without `rendered` to edit. `rendered`
 cannot be combined with `format`; `version` works with it. An answer over the

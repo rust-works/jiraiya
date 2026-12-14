@@ -300,7 +300,9 @@ pub struct ReadCommand {
 
     /// Output the blog post as it shows, with its macros (includes, excerpts,
     /// the table of contents, Jira issues and so on) expanded by Confluence,
-    /// as readable markdown. The output is read-only: no command writes it
+    /// as readable markdown. The summary and status of single Jira issues and
+    /// the pages of page trees, which Confluence leaves to the browser, are
+    /// looked up and added. The output is read-only: no command writes it
     /// back.
     #[arg(long, conflicts_with_all = ["format", "section", "web", "print"])]
     pub rendered: bool,

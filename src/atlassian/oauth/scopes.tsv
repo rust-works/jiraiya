@@ -321,6 +321,7 @@ confluence-v2	PUT	/wiki/api/v2/pages/{id}	write:page:confluence	spec
 confluence-v2	DELETE	/wiki/api/v2/pages/{id}	delete:page:confluence	spec
 confluence-v2	GET	/wiki/api/v2/pages/{id}/ancestors	read:content.metadata:confluence	spec
 confluence-v2	GET	/wiki/api/v2/pages/{id}/attachments	read:attachment:confluence	spec
+confluence-v2	GET	/wiki/api/v2/pages/{id}/descendants	read:hierarchical-content:confluence	spec
 confluence-v2	GET	/wiki/api/v2/pages/{id}/direct-children	read:hierarchical-content:confluence	spec
 confluence-v2	GET	/wiki/api/v2/pages/{id}/footer-comments	read:comment:confluence	spec
 confluence-v2	GET	/wiki/api/v2/pages/{id}/inline-comments	read:comment:confluence	spec

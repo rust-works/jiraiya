@@ -76,7 +76,9 @@ pub struct ReadCommand {
 
     /// Output the page as it shows, with its macros (includes, excerpts, the
     /// table of contents, Jira issues and so on) expanded by Confluence, as
-    /// readable markdown. The output is read-only: no command writes it back.
+    /// readable markdown. The summary and status of single Jira issues and the
+    /// pages of page trees, which Confluence leaves to the browser, are looked
+    /// up and added. The output is read-only: no command writes it back.
     #[arg(long, conflicts_with_all = ["format", "section", "web", "print"])]
     pub rendered: bool,
 }
@@ -202,9 +204,10 @@ pub(super) async fn run_read_rendered_content(
     instance_url: &str,
 ) -> Result<()> {
     let content = api.get_rendered_content(content_type, id, version).await;
-    let content = api
+    let mut content = api
         .hint_content_type(content, content_type, id, READ_CLI)
         .await?;
+    api.fill_rendered_macros(&mut content).await;
     output_text(
         &content.to_document(instance_url)?,
         Document::Text,
@@ -522,6 +525,33 @@ mod tests {
             assert!(result.is_ok(), "{result:?}");
 
             assert_rendered_macros(&std::fs::read_to_string(&out_path).unwrap());
+        }
+    }
+
+    /// What Confluence leaves to the browser is filled in, for a page and a
+    /// blog post alike (issue rust-works/jiraiya#569).
+    #[tokio::test]
+    async fn a_rendered_read_fills_in_jira_issues_and_page_trees() {
+        for content_type in [ConfluenceContentType::Page, ConfluenceContentType::BlogPost] {
+            let server = wiremock::MockServer::start().await;
+            crate::test_support::mount_browser_macros(&server, content_type).await;
+            let api = ConfluenceApi::new(
+                crate::atlassian::client::AtlassianClient::new(&server.uri(), "a@b.example", "t")
+                    .unwrap(),
+            );
+            let temp_dir = tempfile::tempdir().unwrap();
+            let out_path = temp_dir.path().join("rendered.md");
+            run_read_rendered_content(
+                &api,
+                content_type,
+                "12345",
+                None,
+                out_path.to_str(),
+                &server.uri(),
+            )
+            .await
+            .unwrap();
+            crate::test_support::assert_filled_macros(&std::fs::read_to_string(&out_path).unwrap());
         }
     }
 

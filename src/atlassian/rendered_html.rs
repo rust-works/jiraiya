@@ -789,7 +789,11 @@ impl Renderer<'_> {
             self.unrendered_jira(element);
             return;
         }
-        if element.has_class("plugin_pagetree") && element.find(&|e| e.name == "a").is_none() {
+        if element.has_class("plugin_pagetree")
+            && element
+                .find(&|e| shows_a_tree(&e.name, e.attribute("href"), e.attribute("class")))
+                .is_none()
+        {
             self.writer.block();
             self.writer
                 .word("(page tree macro: not rendered by Confluence)");
@@ -1304,6 +1308,20 @@ impl Renderer<'_> {
     }
 }
 
+/// Whether an element inside a page tree says that Confluence showed the tree,
+/// or why it could not: an entry, a link somewhere, or an error. The controls
+/// that expand a tree and search it, which it renders around an empty one, are
+/// none of these.
+pub(crate) fn shows_a_tree(name: &str, href: Option<&str>, class: Option<&str>) -> bool {
+    name == "li"
+        || (name == "a" && href.is_some_and(|href| !href.starts_with('#')))
+        || class.is_some_and(|classes| {
+            classes
+                .split_ascii_whitespace()
+                .any(|class| class == "errorMessage")
+        })
+}
+
 /// Whether there is a block anywhere inside `element`.
 fn holds_blocks(element: &Element) -> bool {
     element
@@ -1804,6 +1822,17 @@ mod tests {
         assert_markdown(
             "<div class=\"plugin_pagetree\"><ul><li><a href=\"/wiki/p\">Child</a></li></ul></div>",
             "- [Child](https://example.atlassian.net/wiki/p)",
+        );
+        // The controls Confluence renders around an empty tree are not a tree.
+        assert_markdown(
+            "<div class=\"plugin_pagetree\"><form><input></form><a href=\"#\">Expand all</a>\
+             <ul></ul></div>",
+            "(page tree macro: not rendered by Confluence)",
+        );
+        // An error Confluence reports for the macro is shown.
+        assert_markdown(
+            "<div class=\"plugin_pagetree\"><span class=\"errorMessage\">No such root.</span></div>",
+            "No such root.",
         );
     }
 
