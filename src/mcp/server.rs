@@ -6,9 +6,10 @@ use std::sync::Arc;
 use rmcp::{
     handler::server::router::tool::ToolRouter,
     model::{
-        CallToolResponse, CallToolResult, ContentBlock as Content, Implementation,
-        ListResourceTemplatesResult, ListResourcesResult, PaginatedRequestParams, ProtocolVersion,
-        ReadResourceRequestParams, ReadResourceResponse, ServerCapabilities, ServerConfig,
+        CallToolResponse, CallToolResult, ContentBlock as Content, GetPromptRequestParams,
+        GetPromptResponse, Implementation, ListPromptsResult, ListResourceTemplatesResult,
+        ListResourcesResult, PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams,
+        ReadResourceResponse, ServerCapabilities, ServerConfig,
     },
     service::RequestContext,
     tool_handler, ErrorData as McpError, RoleServer, ServerHandler,
@@ -19,6 +20,7 @@ use super::cancel;
 use super::catalogue_cache::CatalogueCache;
 use super::params_check;
 use super::pasted_url;
+use super::prompts;
 use super::resources;
 use super::toolsets::{ToolAccess, ToolSelection};
 use super::warnings_yaml::{notes_block, warnings_block};
@@ -341,6 +343,7 @@ impl ServerHandler for JiraiyaServer {
             ServerCapabilities::builder()
                 .enable_tools()
                 .enable_resources()
+                .enable_prompts()
                 .build(),
         )
         .with_server_info(Implementation::new(
@@ -353,6 +356,25 @@ impl ServerHandler for JiraiyaServer {
         // the newest supported version that has one, rather than the oldest.
         .with_protocol_version(ProtocolVersion::LATEST)
         .with_instructions(instructions)
+    }
+
+    /// The prompts whose tools the server's tool selection exposes
+    /// (rust-works/jiraiya#455).
+    async fn list_prompts(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _: RequestContext<RoleServer>,
+    ) -> Result<ListPromptsResult, McpError> {
+        Ok(prompts::list_prompts_result(&self.tool_access))
+    }
+
+    async fn get_prompt(
+        &self,
+        request: GetPromptRequestParams,
+        _: RequestContext<RoleServer>,
+    ) -> Result<GetPromptResponse, McpError> {
+        prompts::get_prompt_result(&self.tool_access, &request.name, request.arguments.as_ref())
+            .map(Into::into)
     }
 
     async fn list_resources(
@@ -739,6 +761,7 @@ mod tests {
         let info = server.get_info();
         assert!(info.capabilities.tools.is_some());
         assert!(info.capabilities.resources.is_some());
+        assert!(info.capabilities.prompts.is_some());
         assert_eq!(info.server_info.name, "jiraiya-mcp");
         assert_eq!(info.server_info.version, env!("CARGO_PKG_VERSION"));
         // Issue #88: the instructions still described omni-dev's git tools.

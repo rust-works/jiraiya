@@ -101,8 +101,8 @@ profile reads the token from that variable and keeps its own site (see
 npx @modelcontextprotocol/inspector jiraiya-mcp
 ```
 
-The Inspector opens a browser UI where you can list tools and resources and
-call them interactively.
+The Inspector opens a browser UI where you can list tools, resources and
+prompts, and call them interactively.
 
 ## Configuration (`settings.json`)
 
@@ -808,6 +808,40 @@ content with `jira_write`, `jira_edit`, `jira_create`, `jira_comment`,
 comment cannot be rendered as JFM has `comment_unrendered`, saying why, in
 place of `comment`, and a [warning](#warnings) names it; it does have a
 comment, and a `comment` sent to `jira_worklog_update` replaces it.
+
+## Prompts
+
+`prompts/list` offers five read-only workflows, which a client shows as
+commands (Claude Code lists them as `/mcp__jiraiya__standup` and so on). A
+prompt only returns instructions that name the server's tools: `prompts/get`
+sends nothing to Atlassian, and the assistant then calls the tools.
+
+| Prompt            | What it does                                                                                   | Arguments (`*` required)                        | Tools                                                                                                        |
+|-------------------|------------------------------------------------------------------------------------------------|-------------------------------------------------|--------------------------------------------------------------------------------------------------------------|
+| `standup`         | Writes a standup update from your recent Jira and Confluence activity                          | `since` (default `1d`), `project`, `space`      | `atlassian_activity`                                                                                         |
+| `sprint_summary`  | Summarises what a board's current or previous sprint committed to, completed and carried over  | `board_id` or `project`, `position` (`current`) | `jira_board_list`, `jira_sprint_report`                                                                      |
+| `release_notes`   | Drafts release notes for a project version, and publishes nothing                              | `project`\*, `version` (name or ID)             | `jira_version_list`, `jira_version_release_notes`                                                            |
+| `backlog_triage`  | Recommends what to do with a board's backlog: duplicates, unclear and stale issues, priorities | `board_id` or `project`                         | `jira_board_list`, `jira_board_backlog`; `jira_read` if exposed                                              |
+| `comment_summary` | Summarises a page's comment threads: decisions, open questions and actions                     | `page_id`\*                                     | `confluence_comment_list`, `confluence_comment_replies`; `confluence_read`, `confluence_user_get` if exposed |
+
+`sprint_summary` and `release_notes` need Jira Cloud, and `standup` needs
+Jira or Confluence Cloud. A prompt names no `profile` or `instance`: tell the
+assistant which to use if it is not the server's default.
+
+A prompt follows the [tool selection](#tool-selection): it is listed only while
+every tool it cannot do without is exposed, and `prompts/get` of a hidden one
+is refused with the tool's reason. A tool marked "if exposed" is left out of
+the instructions when it is hidden, which then say what cannot be done.
+Read-only mode keeps every prompt.
+
+Arguments become part of text the assistant follows, so each takes only a
+narrow form: a number, a project or space key, `current` or `previous`, a time
+as [`jiraiya activity`](user-guide.md#activity-report) takes it, or a version
+name of at most 80 letters, digits, spaces and ``._-+()[]#:/,&'``. Anything
+else, or an argument the prompt does not take, is error `-32602`. Each prompt
+also tells the assistant to treat what the tools return as data, not
+instructions, and to change nothing. That is an instruction, not a control: to
+stop writes, use [read-only mode](#tool-selection).
 
 ## Common parameters
 
