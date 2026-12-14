@@ -4197,6 +4197,7 @@ Options:
       --type <TYPE>                Field type: `select`, `multiselect`, `radiobuttons`, `multicheckboxes`, `cascadingselect`, `textfield`, `textarea`, `float`, `datepicker`, `datetime`, `userpicker`, `multiuserpicker`, `grouppicker`, `multigrouppicker`, `version`, `multiversion`, `project`, `labels`, `url`, `readonlyfield`, `importid`, or the full key of an app's type
       --description <DESCRIPTION>  Field description
       --searcher <SEARCHER>        Searcher that makes the field searchable, by short or full key, or `none` (default: the type's own)
+      --force                      Skips the confirmation prompt. What the change reaches is still printed
       --dry-run                    Reads what the change touches and prints the request without sending it
   -h, --help                       Print help (see more with '--help')
 
@@ -4249,8 +4250,9 @@ Options:
       --context-id <CONTEXT_ID>  Context ID. Required when the field has several contexts
       --parent <OPTION_ID>       Option ID to add these under, in a cascading select
       --disabled                 Adds the options disabled
+      --force                    Skips the confirmation prompt. What the change reaches is still printed
       --dry-run                  Reads what the change touches and prints the request without sending it
-  -h, --help                     Print help
+  -h, --help                     Print help (see more with '--help')
 
 
 ================================================================================

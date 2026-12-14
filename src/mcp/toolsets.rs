@@ -304,6 +304,11 @@ pub const TOOLSETS: &[Toolset] = &[
             "jira_workflow_scheme_update",
             "jira_workflow_scheme_delete",
             "jira_workflow_scheme_assign",
+            "jira_field_list",
+            "jira_field_options",
+            "jira_field_context_list",
+            "jira_field_scheme_list",
+            "jira_field_scheme_get",
             "jira_field_create",
             "jira_field_update",
             "jira_field_trash",
@@ -602,7 +607,8 @@ pub const UMBRELLAS: &[(&str, &str)] = &[
 ];
 
 /// The tools of the toolset `name`, an umbrella or one of [`TOOLSETS`];
-/// `None` for a name that is neither.
+/// `None` for a name that is neither. A tool may be in several toolsets; an
+/// umbrella lists it once.
 #[must_use]
 pub fn toolset_tools(name: &str) -> Option<Vec<&'static str>> {
     if let Some(toolset) = TOOLSETS.iter().find(|toolset| toolset.name == name) {
@@ -610,11 +616,13 @@ pub fn toolset_tools(name: &str) -> Option<Vec<&'static str>> {
     }
     if UMBRELLAS.iter().any(|(umbrella, _)| *umbrella == name) {
         let prefix = format!("{name}-");
+        let mut seen = BTreeSet::new();
         return Some(
             TOOLSETS
                 .iter()
                 .filter(|toolset| toolset.name.starts_with(&prefix))
                 .flat_map(|toolset| toolset.tools.iter().copied())
+                .filter(|tool| seen.insert(*tool))
                 .collect(),
         );
     }
