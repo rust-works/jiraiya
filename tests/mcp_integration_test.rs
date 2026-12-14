@@ -2201,7 +2201,7 @@ async fn read_resource_missing_issue_is_resource_not_found_with_cause() -> Resul
 async fn list_resource_templates_returns_descriptions() -> Result<()> {
     let (client, server_handle) = spawn_server().await;
     let listing = client.list_resource_templates(Option::default()).await?;
-    assert_eq!(listing.resource_templates.len(), 5);
+    assert_eq!(listing.resource_templates.len(), 7);
     for tpl in &listing.resource_templates {
         assert!(
             tpl.description.is_some(),

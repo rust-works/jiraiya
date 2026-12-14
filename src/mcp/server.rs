@@ -383,9 +383,9 @@ impl ServerHandler for JiraiyaServer {
 
     /// Reads a `jira://`, `confluence://` or `jiraiya://` resource. A
     /// `jira://` or `confluence://` resource is refused when the server's tool
-    /// selection hides `jira_read` or `confluence_read`, the tool it stands in
-    /// for (rust-works/jiraiya#441). A cancelled read sends no further
-    /// request (rust-works/jiraiya#506).
+    /// selection hides the read tool it stands in for
+    /// (rust-works/jiraiya#441). A cancelled read sends no further request
+    /// (rust-works/jiraiya#506).
     async fn read_resource(
         &self,
         request: ReadResourceRequestParams,
