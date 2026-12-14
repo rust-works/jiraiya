@@ -1293,6 +1293,7 @@ mod tests {
             "jira_board_issues",
             "jira_board_backlog",
             "jira_board_config",
+            "jira_board_compare",
             "jira_board_epics",
             "jira_board_add",
             "jira_board_create",

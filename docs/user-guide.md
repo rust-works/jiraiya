@@ -118,6 +118,7 @@ show.
 | `jira changelog`                                                     | `KEY`, `DATE`, `AUTHOR`, `FIELD`, `FROM`, `TO`: a row for each changed field                                                                        |
 | `jira time-in-status`                                                | `KEY`, `CURRENT_STATUS`, `LEAD_TIME_SECONDS`, `CYCLE_TIME_SECONDS`, `STATUS`, `CATEGORY`, `DURATION`, `SECONDS`, `VISITS`, `CURRENT`: one row per issue and status |
 | `jira board config`                                                  | The board's columns: `COLUMN`, `MIN`, `MAX`, `STATUSES`. The other settings are in `json` and `yaml`             |
+| `jira board compare`                                                 | `RESULT`, `SETTING`, `BOARD`, `WITH`, `NOTE`: a row for each difference and each setting not compared            |
 | `jira dev`                                                           | One table of every kind, named in `TYPE`: `pullrequest`, `branch`, `repository` and `commit`                     |
 | `jira bulk transitions`                                              | `ISSUES`, `ID`, `NAME`, `TO STATUS`: a row for each transition of each workflow                                  |
 | `confluence children --recursive`                                    | `ID`, `STATUS`, `TITLE`, `PARENT`: a row for each page, parents first                                            |
@@ -2565,6 +2566,7 @@ jiraiya jira board list --name "web shop"       # boards whose name contains it
 jiraiya jira board issues --board-id 1 --jql 'status = "To Do"'
 jiraiya jira board issues --board-id 1 --fields "Story Points,Sprint"
 jiraiya jira board config --board-id 1          # columns, filter, estimation, rank field
+jiraiya jira board compare --board-id 1 --with 2    # where two boards' settings differ
 jiraiya jira board epics --board-id 1 --done false  # epics not yet done
 jiraiya jira board quick-filters --board-id 1
 jiraiya jira board versions --board-id 1 --released false
@@ -2624,6 +2626,60 @@ project's ID) or `--user` says where the board is located; without either it has
 no location. Jira allows two boards of one name, so running a create again makes
 a second one: the dry run warns of a board that already has the name, and a
 create whose response was lost says that the board may exist.
+
+Only the name, type, filter and location are set: Jira's public API takes no
+more. Every other setting is left at Jira's default, which need not be what
+another board has, even one whose settings were never changed. That covers the
+columns and the statuses mapped to them, column limits, the kanban sub-query,
+estimation, quick filters, swimlanes and card layout. As seen on Jira Cloud, a
+board created this way has a column for each status category (To Do, In
+Progress, Done), all the statuses of a category in it, and two quick filters;
+a kanban board also has a backlog column and a sub-query, and a scrum board
+estimates in Story Points. A board made with a project from its template can
+have other columns, and a team-managed project's board has a column per status.
+Change the settings in the board's settings on the site.
+
+#### Comparing boards
+
+```bash
+jiraiya jira board compare --board-id 1 --with 2
+```
+
+`board compare` reads two boards, writes nothing, and reports where these
+differ: the board type, the column names and their order, the statuses mapped to
+each column, what column limits count and each column's minimum and maximum, the
+kanban sub-query, estimation, the rank field, and the quick filters (names,
+order, JQL and descriptions).
+
+It never says that two boards match. The `result` is `different`,
+`no_differences_in_compared_settings`, or `incomplete`, when no difference was
+found but something could not be read, and the output always says what was left
+out:
+
+- swimlanes, card layout and card colours, the issue detail view, working days
+  and days in column, the time tracking statistic, board administrators, timeline
+  settings and anything else Jira's public API does not expose;
+- the saved filters' queries and shares, when the boards use two filters;
+- board properties, and a team-managed board's feature toggles;
+- which statuses of each board's projects are in no column;
+- the boards' names and locations.
+
+Status, quick filter and filter IDs differ between projects, so "the same" means:
+
+- statuses have one ID on both boards, or the same name (case included) and
+  status category; the output lists those taken to be the same under different
+  IDs. A column's statuses are compared in order. When Jira's status list names
+  neither of two different IDs, the column is reported as not compared;
+- columns and quick filters are matched by name, the second of a repeated name
+  with the second;
+- the estimation and rank fields are the same when their field IDs are;
+- sub-queries and quick filter JQL are compared as text, so `project = AAA` and
+  `project = BBB` differ.
+
+In `csv` and `plain` output there is a row for each difference, each setting
+that could not be compared and each thing not compared, with the columns
+`RESULT`, `SETTING`, `BOARD`, `WITH` and `NOTE`. The command exits with status 0
+whatever it finds, unless a board's configuration cannot be read.
 
 `board delete` cannot be undone. The board's columns, quick filters and other
 settings go with it. Its filter and issues are kept, **and so are the sprints

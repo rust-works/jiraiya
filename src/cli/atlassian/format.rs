@@ -55,6 +55,7 @@ use crate::atlassian::confluence_types::{
 use crate::atlassian::jira_board::{
     AgileBoardSummary, AgileBoardVersionList, AgileQuickFilterList,
 };
+use crate::atlassian::jira_board_compare::BoardComparison;
 use crate::atlassian::jira_form::JiraForm;
 use crate::atlassian::jira_label::JiraLabelList;
 use crate::atlassian::jira_permissions::JiraPermissionsCheck;
@@ -673,6 +674,13 @@ impl JsonlSerialize for AgileEpicList {
 }
 
 impl JsonlSerialize for AgileBoardConfig {
+    fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
+        write_scalar_jsonl(self, out)
+    }
+}
+
+// One line: split up, a difference could be read without what was left out.
+impl JsonlSerialize for BoardComparison {
     fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
         write_scalar_jsonl(self, out)
     }

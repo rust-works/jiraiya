@@ -102,7 +102,7 @@ pub fn kind_of(tool: &str, param: &str) -> Option<RefKind> {
             "key" | "keys" | "issue" | "issue_keys" | "current_issue_key" | "parent" | "child"
             | "inward" | "outward" | "before" | "after" => Some(RefKind::Issue),
             "board_id" if tool == "jira_board_delete" => Some(RefKind::OwnBoard),
-            "board_id" => Some(RefKind::Board),
+            "board_id" | "with_board_id" => Some(RefKind::Board),
             // `move_to` also takes `next` and `backlog`, which are no URLs
             // and so are left as they are.
             "sprint_id" | "with_sprint_id" | "move_to" => Some(RefKind::Sprint),
@@ -326,6 +326,7 @@ mod tests {
             ("jira_board_issues", "board_id", Some(RefKind::Board)),
             ("jira_board_delete", "board_id", Some(RefKind::OwnBoard)),
             ("jira_board_versions", "board_id", Some(RefKind::Board)),
+            ("jira_board_compare", "with_board_id", Some(RefKind::Board)),
             ("jira_epic_progress", "keys", Some(RefKind::Issue)),
             ("jira_epic_progress", "project", Some(RefKind::Project)),
             ("jira_epic_progress", "board_id", Some(RefKind::Board)),

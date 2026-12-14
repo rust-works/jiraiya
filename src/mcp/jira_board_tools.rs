@@ -68,6 +68,15 @@ pub struct BoardDeleteParams {
     pub dry_run: bool,
 }
 
+/// Parameters for the `jira_board_compare` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct BoardCompareParams {
+    /// Board ID.
+    pub board_id: u64,
+    /// The ID of the board to compare it with.
+    pub with_board_id: u64,
+}
+
 /// Parameters for the `jira_board_quick_filters` and `jira_board_projects`
 /// tools.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -129,6 +138,16 @@ pub(crate) async fn board_create_yaml(
     serde_norway::to_string(&board).context("Failed to serialize board as YAML")
 }
 
+pub(crate) async fn board_compare_yaml(
+    client: &AtlassianClient,
+    params: &BoardCompareParams,
+) -> Result<String> {
+    let comparison = client
+        .compare_boards(params.board_id, params.with_board_id)
+        .await?;
+    serde_norway::to_string(&comparison).context("Failed to serialize the comparison as YAML")
+}
+
 /// Refuses an unconfirmed delete, before anything is read.
 fn ensure_delete_confirmed(board_id: u64, confirm: bool) -> Result<()> {
     if confirm {
@@ -171,8 +190,11 @@ impl JiraiyaServer {
     #[tool(
         description = "Create a JIRA agile board (`scrum` or `kanban`) over a saved filter \
                        (`filter_id`), in a `project`, among your own boards (`user: true`) or \
-                       with no location. Jira allows two boards of one name, so calling again \
-                       makes a second. Returns YAML for the created board (`id`, `name`, \
+                       with no location. Only those are set: columns, status mapping, limits, \
+                       sub-query, estimation, quick filters, swimlanes, card layout and every \
+                       other setting are left at Jira's defaults (`jira_board_compare` shows \
+                       how a board differs from another). Jira allows two boards of one name, \
+                       so calling again makes a second. Returns YAML for the created board (`id`, `name`, \
                        `board_type`). Set `dry_run: true` to check the name, filter and project \
                        by reading only and preview the request; it warns of a board that \
                        already has the name. Mirrors `jiraiya jira board create`.",
@@ -242,6 +264,41 @@ impl JiraiyaServer {
         .await
         .map_err(tool_error)?;
         Ok(write_result(params.dry_run, yaml))
+    }
+
+    /// Tool: compare two boards' settings.
+    #[tool(
+        description = "Compare the settings of two JIRA agile boards (`board_id`, \
+                       `with_board_id`), reading both and writing nothing: board type, column \
+                       names and order, the statuses mapped to each, column limits, kanban \
+                       sub-query, estimation, rank field and quick filters. Returns YAML \
+                       `{result, board, with, not_read, not_compared, compared, matching, \
+                       matched_by_name, differences}`. `result` is `different`, \
+                       `no_differences_in_compared_settings` or `incomplete` (no difference \
+                       found, but something could not be read), never that the boards match: \
+                       swimlanes, card layout and whatever else Jira's public API does not \
+                       expose are not compared, and `not_compared` names them. Statuses are the \
+                       same by ID, or by name and status category; `matching` states the rules. \
+                       Mirrors `jiraiya jira board compare`.",
+        annotations(
+            title = "Compare Jira board settings",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    pub async fn jira_board_compare(
+        &self,
+        Parameters(params): Parameters<BoardCompareParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let yaml = (async {
+            let (client, _) = create_client()?;
+            board_compare_yaml(&client, &params).await
+        })
+        .await
+        .map_err(tool_error)?;
+        Ok(build_truncated_result(yaml))
     }
 
     /// Tool: list a board's quick filters.
@@ -535,5 +592,50 @@ mod tests {
         assert!(yaml.contains("sprint 1 (S1, active)"), "{yaml}");
         assert!(yaml.contains("method: DELETE"), "{yaml}");
         assert!(yaml.contains("path: /rest/agile/1.0/board/7"), "{yaml}");
+    }
+
+    #[tokio::test]
+    async fn compare_returns_the_comparison_with_what_was_left_out() {
+        use crate::test_support::board_compare::{config, mount_board, mount_statuses};
+
+        let server = MockServer::start().await;
+        mount_statuses(&server).await;
+        mount_board(&server, 1, config(1), serde_json::json!([])).await;
+        mount_board(&server, 2, config(2), serde_json::json!([])).await;
+        let params = BoardCompareParams {
+            board_id: 1,
+            with_board_id: 2,
+        };
+        let yaml = board_compare_yaml(&client(&server), &params).await.unwrap();
+        assert!(
+            yaml.starts_with("result: no_differences_in_compared_settings\n"),
+            "{yaml}"
+        );
+        // What was left out comes before the differences, which a long answer
+        // is cut in.
+        let at = |key: &str| yaml.find(key).unwrap_or_else(|| panic!("{key}: {yaml}"));
+        assert!(at("not_compared:") < at("differences:"), "{yaml}");
+        assert!(yaml.contains("swimlanes"), "{yaml}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_compare_handler_answers_from_the_configured_site() {
+        use crate::test_support::board_compare::{config, mount_board, mount_statuses};
+
+        let server = MockServer::start().await;
+        mount_statuses(&server).await;
+        mount_board(&server, 1, config(1), serde_json::json!([])).await;
+        mount_board(&server, 2, config(2), serde_json::json!([])).await;
+        let guard = crate::atlassian::auth::test_util::EnvGuard::take();
+        let _home = guard.set_credentials(&server.uri());
+        let result = JiraiyaServer::new()
+            .jira_board_compare(Parameters(BoardCompareParams {
+                board_id: 1,
+                with_board_id: 2,
+            }))
+            .await
+            .unwrap();
+        let text = &result.content[0].as_text().unwrap().text;
+        assert!(text.contains("not_compared:"), "{text}");
     }
 }
