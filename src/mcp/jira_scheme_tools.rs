@@ -76,8 +76,8 @@ impl JiraiyaServer {
     /// Tool: show the schemes a company-managed project uses.
     #[tool(
         description = "Show the schemes a company-managed JIRA Cloud project uses, by ID and \
-                       name: workflow, issue type, issue type screen, field, permission and \
-                       notification schemes, and each issue type's workflow and create, edit \
+                       name: workflow, issue type, issue type screen, field, permission, \
+                       notification and issue security schemes, and each issue type's workflow and create, edit \
                        and view screens (`project: \"PROJ\"`). A team-managed project has none \
                        of these and is refused; use `jira_project_read` and `jira_workflow_get` \
                        for one. `notes` says why a scheme is absent. Requires Administer Jira \

@@ -20,7 +20,8 @@ use super::truncate::write_result;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::delete_target::capitalised;
 use crate::atlassian::jira_project::{
-    JiraNewProject, JiraProjectAssigneeType, JiraProjectEdit, JiraProjectType,
+    JiraCreatedProject, JiraNewProject, JiraNewProjectSchemes, JiraProjectAssigneeType,
+    JiraProjectEdit, JiraProjectType, SHARING_IS_NOT_COPYING,
 };
 use crate::cli::atlassian::helpers::create_client;
 
@@ -76,7 +77,8 @@ pub struct ProjectCreateParams {
     pub key: String,
     /// Name of the new project.
     pub name: String,
-    /// Project type. May be left out when `template` is given.
+    /// Project type. May be left out when `template` or `shared_with` is
+    /// given.
     #[serde(default)]
     pub project_type: Option<ProjectType>,
     /// Template key, such as
@@ -96,6 +98,32 @@ pub struct ProjectCreateParams {
     /// Whom new issues are assigned by default.
     #[serde(default)]
     pub assignee_type: Option<ProjectAssigneeType>,
+    /// Use the schemes of this company-managed project (key or ID), so that
+    /// the two share its workflows, screens and permissions: nothing is
+    /// copied. A scheme given beside it wins.
+    #[serde(default)]
+    pub shared_with: Option<String>,
+    /// Existing workflow scheme to use, by ID. Not with `template`.
+    #[serde(default)]
+    pub workflow_scheme: Option<u64>,
+    /// Existing issue type scheme to use, by ID. Not with `template`.
+    #[serde(default)]
+    pub issue_type_scheme: Option<u64>,
+    /// Existing issue type screen scheme to use, by ID. Not with `template`.
+    #[serde(default)]
+    pub issue_type_screen_scheme: Option<u64>,
+    /// Existing field scheme to use, by ID. Not with `template`.
+    #[serde(default)]
+    pub field_scheme: Option<u64>,
+    /// Existing permission scheme to use, by ID.
+    #[serde(default)]
+    pub permission_scheme: Option<u64>,
+    /// Existing notification scheme to use, by ID.
+    #[serde(default)]
+    pub notification_scheme: Option<u64>,
+    /// Existing issue security scheme to use, by ID.
+    #[serde(default)]
+    pub issue_security_scheme: Option<u64>,
     /// Check the key and name, and return the request that would be sent
     /// without creating the project. Defaults to `false`.
     #[serde(default)]
@@ -199,6 +227,19 @@ impl<'a> ProjectWritten<'a> {
     }
 }
 
+/// What a create of a project that was given existing schemes answers.
+#[derive(Serialize)]
+struct ProjectCreatedSharing<'a> {
+    #[serde(flatten)]
+    created: &'a JiraCreatedProject,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shared_with: Option<&'a str>,
+    schemes: Vec<String>,
+    sharing: &'static str,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    notes: Vec<String>,
+}
+
 pub(crate) async fn project_create_yaml(
     client: &AtlassianClient,
     params: &ProjectCreateParams,
@@ -208,6 +249,16 @@ pub(crate) async fn project_create_yaml(
         name: &params.name,
         project_type: params.project_type.map(Into::into),
         template: params.template.as_deref(),
+        shared_with: params.shared_with.as_deref(),
+        schemes: JiraNewProjectSchemes {
+            workflow: params.workflow_scheme,
+            issue_type: params.issue_type_scheme,
+            issue_type_screen: params.issue_type_screen_scheme,
+            field: params.field_scheme,
+            permission: params.permission_scheme,
+            notification: params.notification_scheme,
+            issue_security: params.issue_security_scheme,
+        },
         lead: params.lead.as_deref(),
         description: params.description.as_deref(),
         url: params.url.as_deref(),
@@ -216,20 +267,35 @@ pub(crate) async fn project_create_yaml(
     let plan = client.plan_project_create(&new).await?;
     if params.dry_run {
         client.check_project_create(&plan).await?;
+        let mut outcome = format!("Would create project {} ({})", plan.key, plan.name);
+        let mut warnings = Vec::new();
+        let not_checked = plan.not_checked().to_string();
+        if let Some(sharing) = &plan.sharing {
+            outcome = format!("{outcome}, {}", sharing.heading());
+            warnings.push(SHARING_IS_NOT_COPYING.to_string());
+            warnings.extend(sharing.unsent_lines());
+        }
         return dry_run_checked_yaml(
-            format!("Would create project {} ({}).", plan.key, plan.name),
+            format!("{outcome}."),
             "POST",
             plan.path,
             Some(plan.body),
-            Vec::new(),
-            vec![
-                "that you may create projects, and that the site has this type and template"
-                    .to_string(),
-            ],
+            warnings,
+            vec![not_checked],
         );
     }
     let created = client.send_project_create(&plan).await?;
-    Ok(serde_norway::to_string(&created)?)
+    let Some(sharing) = &plan.sharing else {
+        return Ok(serde_norway::to_string(&created)?);
+    };
+    let notes = client.confirm_project_schemes(&plan, &created).await?;
+    Ok(serde_norway::to_string(&ProjectCreatedSharing {
+        created: &created,
+        shared_with: sharing.source.as_ref().map(|(key, _)| key.as_str()),
+        schemes: sharing.lines(),
+        sharing: SHARING_IS_NOT_COPYING,
+        notes,
+    })?)
 }
 
 pub(crate) async fn project_update_yaml(
@@ -335,7 +401,13 @@ impl JiraiyaServer {
                        or both; optional `lead` — an account ID or `me`, the default — \
                        `description`, `url` and `assignee_type`). Without a template Jira \
                        picks the type's default, which for `software` is company-managed. \
-                       Requires the Administer Jira permission. Returns YAML `{id, key}`. Set \
+                       `shared_with` makes the project use a company-managed project's \
+                       schemes, and the `*_scheme` parameters name them by ID; no `template` \
+                       goes with `shared_with` or the workflow, issue type, issue type screen \
+                       or field scheme. Sharing is not copying: a later change to a shared \
+                       workflow or screen changes every project that uses it, so tell the user. \
+                       Requires the Administer Jira permission. Returns YAML `{id, key}`, with \
+                       the schemes and any `notes` when it was given schemes. Set \
                        `dry_run: true` to check that the key and name are free and return the \
                        request without creating the project. Jira Cloud only. Mirrors \
                        `jiraiya jira project create` (and `--dry-run`).",
@@ -467,6 +539,7 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
+    use crate::atlassian::jira_project::tests::server_for_sharing;
     use crate::test_support::atlassian_env::AtlassianEnvGuard;
     use crate::test_support::writes_sent;
 
@@ -553,6 +626,52 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(created, "id: '10005'\nkey: NEW\n");
+    }
+
+    #[tokio::test]
+    async fn a_shared_create_says_what_is_shared() {
+        let server = server_for_sharing(Some(901), Some(902)).await;
+        mount(
+            &server,
+            "GET",
+            "/rest/api/3/projectvalidate/key",
+            200,
+            json!({}),
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/projectvalidate/validProjectName"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("New thing"))
+            .mount(&server)
+            .await;
+        let client = client(&server);
+        let params = |dry_run: bool| -> ProjectCreateParams {
+            serde_json::from_value(json!({
+                "key": "NEW", "name": "New thing", "shared_with": "PROJ",
+                "permission_scheme": 900, "dry_run": dry_run,
+            }))
+            .unwrap()
+        };
+        let preview = project_create_yaml(&client, &params(true)).await.unwrap();
+        for said in [
+            "outcome: Would create project NEW (New thing), sharing schemes with PROJ (Project).",
+            "Sharing is not copying",
+            "workflowScheme: 500",
+            "projectTypeKey: software",
+            "takes these schemes for it",
+        ] {
+            assert!(preview.contains(said), "{said}: {preview}");
+        }
+        let created = project_create_yaml(&client, &params(false)).await.unwrap();
+        for said in [
+            "id: '10005'\nkey: NEW\nshared_with: PROJ\nschemes:\n",
+            "- 'workflow scheme: 500 (PROJ workflows)'",
+            "- 'permission scheme: 900, as given'",
+            "sharing: ",
+        ] {
+            assert!(created.contains(said), "{said}: {created}");
+        }
+        assert!(!created.contains("notes:"), "{created}");
     }
 
     #[tokio::test]

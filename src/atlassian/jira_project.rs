@@ -16,6 +16,10 @@
 //! saves the rest of it and keeps the old lead. So a lead is looked up before
 //! it is sent, and the answer of an update is checked for it.
 //!
+//! A create may name existing schemes for the project to use, by ID or taken
+//! from another project (rust-works/jiraiya#954). That shares them and copies
+//! nothing. The new project's schemes are read back afterwards.
+//!
 //! Archived projects are not handled: Jira does not delete one, and restoring
 //! one needs a plan that has archiving.
 //!
@@ -31,6 +35,7 @@ use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::delete_target::UNREAD_AFTER_ANSWER;
 use crate::atlassian::error::AtlassianError;
 use crate::atlassian::jira_deployment::ServerDcGap;
+use crate::atlassian::jira_scheme::JiraProjectSchemeRefs;
 use crate::atlassian::request_url::{path_segment, query_value};
 use crate::atlassian::unconfirmed_create::Create;
 use crate::utils::terminal;
@@ -85,6 +90,224 @@ impl JiraProjectAssigneeType {
     }
 }
 
+/// Existing schemes a new project is to use, by ID. `None` leaves the choice
+/// to the project its schemes are shared with, or else to Jira.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct JiraNewProjectSchemes {
+    /// The workflow scheme (`workflowScheme`).
+    pub workflow: Option<u64>,
+    /// The issue type scheme (`issueTypeScheme`).
+    pub issue_type: Option<u64>,
+    /// The issue type screen scheme (`issueTypeScreenScheme`).
+    pub issue_type_screen: Option<u64>,
+    /// The field scheme (`fieldScheme`).
+    pub field: Option<u64>,
+    /// The permission scheme (`permissionScheme`).
+    pub permission: Option<u64>,
+    /// The notification scheme (`notificationScheme`).
+    pub notification: Option<u64>,
+    /// The issue security scheme (`issueSecurityScheme`).
+    pub issue_security: Option<u64>,
+}
+
+/// What is said wherever a new project is given existing schemes.
+pub(crate) const SHARING_IS_NOT_COPYING: &str =
+    "Sharing is not copying: the new project uses the same schemes, so a later change to one of \
+     them, or to a workflow or screen it uses, changes every project that shares it.";
+
+/// One of the schemes a project create takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SchemeKind {
+    Workflow,
+    IssueType,
+    IssueTypeScreen,
+    Field,
+    Permission,
+    Notification,
+    IssueSecurity,
+}
+
+impl SchemeKind {
+    const ALL: [Self; 7] = [
+        Self::Workflow,
+        Self::IssueType,
+        Self::IssueTypeScreen,
+        Self::Field,
+        Self::Permission,
+        Self::Notification,
+        Self::IssueSecurity,
+    ];
+
+    /// Its field in the body of `POST /rest/api/3/project`.
+    const fn body_key(self) -> &'static str {
+        match self {
+            Self::Workflow => "workflowScheme",
+            Self::IssueType => "issueTypeScheme",
+            Self::IssueTypeScreen => "issueTypeScreenScheme",
+            Self::Field => "fieldScheme",
+            Self::Permission => "permissionScheme",
+            Self::Notification => "notificationScheme",
+            Self::IssueSecurity => "issueSecurityScheme",
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Workflow => "workflow scheme",
+            Self::IssueType => "issue type scheme",
+            Self::IssueTypeScreen => "issue type screen scheme",
+            Self::Field => "field scheme",
+            Self::Permission => "permission scheme",
+            Self::Notification => "notification scheme",
+            Self::IssueSecurity => "issue security scheme",
+        }
+    }
+
+    /// Whether Jira refuses a project template beside it.
+    const fn excludes_template(self) -> bool {
+        matches!(
+            self,
+            Self::Workflow | Self::IssueType | Self::IssueTypeScreen | Self::Field
+        )
+    }
+
+    /// Whether a project may have no scheme of this kind.
+    const fn is_optional(self) -> bool {
+        matches!(self, Self::Notification | Self::IssueSecurity)
+    }
+
+    const fn given(self, schemes: &JiraNewProjectSchemes) -> Option<u64> {
+        match self {
+            Self::Workflow => schemes.workflow,
+            Self::IssueType => schemes.issue_type,
+            Self::IssueTypeScreen => schemes.issue_type_screen,
+            Self::Field => schemes.field,
+            Self::Permission => schemes.permission,
+            Self::Notification => schemes.notification,
+            Self::IssueSecurity => schemes.issue_security,
+        }
+    }
+
+    /// The scheme of this kind that `refs` names, if any. Only Jira's default
+    /// workflow scheme has no ID.
+    fn of(self, refs: &JiraProjectSchemeRefs) -> Option<FoundScheme> {
+        let scheme = match self {
+            Self::Workflow => {
+                return refs.workflow_scheme.as_ref().map(|s| FoundScheme {
+                    id: s.id,
+                    name: Some(s.name.clone()),
+                })
+            }
+            Self::IssueType => &refs.issue_type_scheme,
+            Self::IssueTypeScreen => &refs.issue_type_screen_scheme,
+            Self::Field => &refs.field_scheme,
+            Self::Permission => &refs.permission_scheme,
+            Self::Notification => &refs.notification_scheme,
+            Self::IssueSecurity => &refs.issue_security_scheme,
+        };
+        scheme.as_ref().map(|s| FoundScheme {
+            id: Some(s.id),
+            name: s.name.clone(),
+        })
+    }
+}
+
+/// A scheme as a project was read to use it.
+struct FoundScheme {
+    id: Option<u64>,
+    name: Option<String>,
+}
+
+/// `ID (name)`, the ID alone, or for no ID Jira's default.
+fn scheme_text(id: Option<u64>, name: Option<&str>) -> String {
+    match (id, name) {
+        (Some(id), Some(name)) => format!("{id} ({})", terminal::line(name)),
+        (Some(id), None) => id.to_string(),
+        (None, _) => "Jira's default".to_string(),
+    }
+}
+
+/// What a create does about one kind of scheme.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PlannedScheme {
+    /// Sent by the ID the caller gave.
+    Given(u64),
+    /// Sent: the one the source project uses.
+    Source { id: u64, name: Option<String> },
+    /// The source uses Jira's default workflow scheme, which has no ID, so
+    /// none is sent.
+    DefaultWorkflow,
+    /// The source has none, so none is sent.
+    SourceHasNone,
+}
+
+/// The existing schemes a project create is to give the new project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProjectSchemesPlan {
+    /// The key and name of the project they are shared with, if any.
+    pub source: Option<(String, String)>,
+    /// What is done about each.
+    pub schemes: Vec<(SchemeKind, PlannedScheme)>,
+}
+
+impl ProjectSchemesPlan {
+    /// Ends the sentence that says a project is created.
+    pub fn heading(&self) -> String {
+        match &self.source {
+            Some((key, name)) => format!(
+                "sharing schemes with {} ({})",
+                terminal::line(key),
+                terminal::line(name)
+            ),
+            None => "using existing schemes".to_string(),
+        }
+    }
+
+    fn source_key(&self) -> &str {
+        self.source.as_ref().map_or("the source", |(key, _)| key)
+    }
+
+    fn line(&self, kind: SchemeKind, planned: &PlannedScheme) -> String {
+        let label = kind.label();
+        match planned {
+            PlannedScheme::Given(id) => format!("{label}: {id}, as given"),
+            PlannedScheme::Source { id, name } => {
+                format!("{label}: {}", scheme_text(Some(*id), name.as_deref()))
+            }
+            PlannedScheme::DefaultWorkflow => {
+                format!("{label}: Jira's default, which has no ID, so none is sent")
+            }
+            PlannedScheme::SourceHasNone => format!(
+                "{label}: none is sent, as {} has none",
+                terminal::line(self.source_key())
+            ),
+        }
+    }
+
+    /// One line for each scheme.
+    pub fn lines(&self) -> Vec<String> {
+        self.schemes
+            .iter()
+            .map(|(kind, planned)| self.line(*kind, planned))
+            .collect()
+    }
+
+    /// The lines for the schemes that the request does not name.
+    #[cfg_attr(not(feature = "mcp"), allow(dead_code))]
+    pub fn unsent_lines(&self) -> Vec<String> {
+        self.schemes
+            .iter()
+            .filter(|(_, planned)| {
+                matches!(
+                    planned,
+                    PlannedScheme::DefaultWorkflow | PlannedScheme::SourceHasNone
+                )
+            })
+            .map(|(kind, planned)| self.line(*kind, planned))
+            .collect()
+    }
+}
+
 /// A project to create.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct JiraNewProject<'a> {
@@ -96,6 +319,11 @@ pub struct JiraNewProject<'a> {
     pub project_type: Option<JiraProjectType>,
     /// The key of the template to make it from (`projectTemplateKey`).
     pub template: Option<&'a str>,
+    /// A company-managed project whose schemes the new one is to use; the
+    /// type is then that project's, unless one is given.
+    pub shared_with: Option<&'a str>,
+    /// Existing schemes for it to use, which win over those of `shared_with`.
+    pub schemes: JiraNewProjectSchemes,
     /// Its lead: an account ID or `me`, which is also the default.
     pub lead: Option<&'a str>,
     /// Its description.
@@ -141,6 +369,27 @@ pub(crate) struct ProjectCreatePlan {
     pub path: String,
     /// The request's body.
     pub body: serde_json::Value,
+    /// The existing schemes the body and the source give it, if any.
+    pub sharing: Option<ProjectSchemesPlan>,
+}
+
+impl ProjectCreatePlan {
+    /// What a dry run of it has not checked.
+    pub fn not_checked(&self) -> &'static str {
+        match (&self.sharing, self.body.get("projectTemplateKey")) {
+            (None, _) => {
+                "that you may create projects, and that the site has this type and template"
+            }
+            (Some(_), Some(_)) => {
+                "that you may create projects, that the site has this type and template, and that \
+                 Jira takes these schemes for it"
+            }
+            (Some(_), None) => {
+                "that you may create projects, that the site has this type, and that Jira takes \
+                 these schemes for it"
+            }
+        }
+    }
 }
 
 /// The `PUT` that would update a project, which was read to name it.
@@ -473,8 +722,19 @@ impl AtlassianClient {
         if new.key.trim().is_empty() {
             bail!("The project key is blank, so nothing was changed");
         }
-        if new.project_type.is_none() && new.template.is_none() {
+        if new.project_type.is_none() && new.template.is_none() && new.shared_with.is_none() {
             bail!("Give the project a type, a template, or both, so Jira knows what to create");
+        }
+        let excludes_template = new.shared_with.is_some()
+            || SchemeKind::ALL
+                .iter()
+                .any(|kind| kind.excludes_template() && kind.given(&new.schemes).is_some());
+        if new.template.is_some() && excludes_template {
+            bail!(
+                "Jira takes no project template beside a workflow, issue type, issue type screen \
+                 or field scheme, so `--template` (MCP: `template`) cannot go with those or with \
+                 `--shared-with` (MCP: `shared_with`). Nothing was changed"
+            );
         }
         // Jira answers a template that is no module key with a 500, which
         // would read as a project that may have been created.
@@ -488,6 +748,7 @@ impl AtlassianClient {
             }
         }
         let lead = self.resolve_project_lead(new.lead.unwrap_or("me")).await?;
+        let (source_type, sharing) = self.plan_project_schemes(new).await?;
         let mut body = serde_json::json!({
             "key": new.key,
             "name": new.name,
@@ -495,6 +756,13 @@ impl AtlassianClient {
         });
         if let Some(project_type) = new.project_type {
             body["projectTypeKey"] = project_type.as_str().into();
+        } else if let Some(source_type) = source_type {
+            body["projectTypeKey"] = source_type.into();
+        }
+        for (kind, planned) in sharing.iter().flat_map(|plan| &plan.schemes) {
+            if let PlannedScheme::Given(id) | PlannedScheme::Source { id, .. } = planned {
+                body[kind.body_key()] = (*id).into();
+            }
         }
         if let Some(template) = new.template {
             body["projectTemplateKey"] = template.into();
@@ -513,7 +781,160 @@ impl AtlassianClient {
             name: new.name.to_string(),
             path: self.jira_api_path("project"),
             body,
+            sharing,
         })
+    }
+
+    /// The schemes `new` is to be created with, reading those of the project
+    /// it shares them with, and that project's type where `new` needs it.
+    ///
+    /// # Errors
+    ///
+    /// When the source's schemes cannot all be read: a create without one
+    /// would give the new project a scheme of its own.
+    async fn plan_project_schemes(
+        &self,
+        new: &JiraNewProject<'_>,
+    ) -> Result<(Option<String>, Option<ProjectSchemesPlan>)> {
+        let Some(source) = new.shared_with else {
+            let schemes: Vec<_> = SchemeKind::ALL
+                .iter()
+                .filter_map(|&kind| Some((kind, PlannedScheme::Given(kind.given(&new.schemes)?))))
+                .collect();
+            let plan = (!schemes.is_empty()).then_some(ProjectSchemesPlan {
+                source: None,
+                schemes,
+            });
+            return Ok((None, plan));
+        };
+        if source.trim().is_empty() {
+            bail!("The project to share the schemes of is blank, so nothing was changed");
+        }
+        let (source_type, refs) =
+            self.get_jira_sharing_source(source)
+                .await
+                .with_context(|| {
+                    format!("Cannot share the schemes of {source}, so nothing was changed")
+                })?;
+        let key = &refs.project_key;
+        let mut schemes = Vec::new();
+        let mut missing = Vec::new();
+        for kind in SchemeKind::ALL {
+            let planned = if let Some(id) = kind.given(&new.schemes) {
+                PlannedScheme::Given(id)
+            } else {
+                match kind.of(&refs) {
+                    Some(FoundScheme { id: Some(id), name }) => PlannedScheme::Source { id, name },
+                    Some(FoundScheme { id: None, .. }) => PlannedScheme::DefaultWorkflow,
+                    None if kind.is_optional() => PlannedScheme::SourceHasNone,
+                    None => {
+                        missing.push(kind.label());
+                        continue;
+                    }
+                }
+            };
+            schemes.push((kind, planned));
+        }
+        if !missing.is_empty() {
+            bail!(
+                "Could not read the {} of {key}, so nothing was changed: a project created \
+                 without {} would not share it. {}\nGive each by ID beside `--shared-with` (MCP: \
+                 `shared_with`), or leave that out and give the schemes by ID.",
+                missing.join(" or the "),
+                if missing.len() == 1 { "it" } else { "them" },
+                refs.notes.join(" ")
+            );
+        }
+        let source_type = match (new.project_type, source_type) {
+            (Some(_), _) => None,
+            (None, Some(source_type)) => Some(source_type),
+            (None, None) => bail!(
+                "Jira did not say what type of project {key} is, so nothing was changed: give \
+                 the type"
+            ),
+        };
+        Ok((
+            source_type,
+            Some(ProjectSchemesPlan {
+                source: Some((refs.project_key, refs.project_name)),
+                schemes,
+            }),
+        ))
+    }
+
+    /// Reads the schemes of the project `created` from `plan`, to see that it
+    /// uses those asked for. Returns what else there is to say; nothing for a
+    /// plan that asked for none.
+    ///
+    /// # Errors
+    ///
+    /// When the new project uses another scheme than one asked for. The
+    /// project exists all the same, which the error says.
+    pub(crate) async fn confirm_project_schemes(
+        &self,
+        plan: &ProjectCreatePlan,
+        created: &JiraCreatedProject,
+    ) -> Result<Vec<String>> {
+        let Some(sharing) = &plan.sharing else {
+            return Ok(Vec::new());
+        };
+        let key = &created.key;
+        let check =
+            format!("Check with `jira project schemes {key}` (MCP: `jira_project_schemes`).");
+        let refs = match self.get_jira_project_scheme_refs(key).await {
+            Ok(refs) => refs,
+            Err(error) => {
+                return Ok(vec![format!(
+                    "The schemes of {key} could not be read back to confirm them: {error:#}. \
+                     {check}"
+                )])
+            }
+        };
+        let mut wrong = Vec::new();
+        let mut notes = Vec::new();
+        for (kind, planned) in &sharing.schemes {
+            let label = kind.label();
+            let found = kind.of(&refs);
+            let reported = found.as_ref().map_or_else(
+                || "none".to_string(),
+                |found| scheme_text(found.id, found.name.as_deref()),
+            );
+            let wanted = match planned {
+                PlannedScheme::Given(id) | PlannedScheme::Source { id, .. } => Some(*id),
+                PlannedScheme::DefaultWorkflow => None,
+                PlannedScheme::SourceHasNone => {
+                    if found.is_some() {
+                        notes.push(format!(
+                            "{} has no {label}, but Jira gave {key} {reported}.",
+                            sharing.source_key()
+                        ));
+                    }
+                    continue;
+                }
+            };
+            match found {
+                Some(found) if found.id == wanted => {}
+                // Jira saying nothing of a scheme every project has does not
+                // show that another one is in use.
+                None if !kind.is_optional() => notes.push(format!(
+                    "Jira did not report the {label} of {key}, so it is not confirmed. {check}"
+                )),
+                _ => wrong.push(format!(
+                    "the {label} asked for is {}, and Jira reports {reported}",
+                    scheme_text(wanted, None)
+                )),
+            }
+        }
+        if wrong.is_empty() {
+            return Ok(notes);
+        }
+        bail!(
+            "Project {key} (id: {}) was created, but does not use every scheme asked for: {}. \
+             {check} `jira project delete {key}` (MCP: `jira_project_delete`) moves it to the \
+             trash.",
+            created.id,
+            wrong.join("; ")
+        )
     }
 
     /// Fails when Jira says that `plan`'s key or name cannot be used, by
@@ -862,12 +1283,14 @@ impl AtlassianClient {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
-mod tests {
+pub(crate) mod tests {
     use serde_json::{json, Value};
     use wiremock::matchers::{body_json, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
+    use crate::atlassian::jira_scheme::tests::{mount_get, mount_schemes};
+    use crate::test_support::writes_sent;
 
     const ME: &str = "123456:00000000-0000-0000-0000-00000000000a";
 
@@ -914,6 +1337,465 @@ mod tests {
             project_type: Some(JiraProjectType::Software),
             ..JiraNewProject::default()
         }
+    }
+
+    // ── create with existing schemes ─────────────────────────────────
+
+    /// A source `PROJ` with every scheme, a create that answers with `NEW`
+    /// (10005), and what `NEW` reads back as, with these optional schemes.
+    pub(crate) async fn server_for_sharing(
+        notification: Option<u64>,
+        security: Option<u64>,
+    ) -> MockServer {
+        let server = MockServer::start().await;
+        mount_myself(&server).await;
+        // Mounted first, to win over the source's answer at the same path.
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/config/fieldschemes/projects"))
+            .and(query_param("projectId", "10005"))
+            .respond_with(ok(&json!({
+                "isLast": true, "values": [{"projectId": 10005, "schemeId": 800}]
+            })))
+            .mount(&server)
+            .await;
+        mount_schemes(&server).await;
+        mount_get(
+            &server,
+            "/rest/api/3/project/NEW",
+            ok(&json!({"id": "10005", "key": "NEW", "name": "New thing", "style": "classic"})),
+        )
+        .await;
+        for (resource, id) in [
+            ("permissionscheme", Some(900)),
+            ("notificationscheme", notification),
+            ("issuesecuritylevelscheme", security),
+        ] {
+            if let Some(id) = id {
+                mount_get(
+                    &server,
+                    &format!("/rest/api/3/project/NEW/{resource}"),
+                    ok(&json!({"id": id, "name": "Read back"})),
+                )
+                .await;
+            }
+        }
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/project"))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(json!({"id": 10005, "key": "NEW"})),
+            )
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn sharing_project() -> JiraNewProject<'static> {
+        JiraNewProject {
+            key: "NEW",
+            name: "New thing",
+            shared_with: Some("PROJ"),
+            ..JiraNewProject::default()
+        }
+    }
+
+    fn created() -> JiraCreatedProject {
+        JiraCreatedProject {
+            id: "10005".to_string(),
+            key: "NEW".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_shared_create_names_every_scheme_of_the_source_and_takes_its_type() {
+        let server = server_for_sharing(Some(901), Some(902)).await;
+        let client = client(&server);
+        let plan = client
+            .plan_project_create(&sharing_project())
+            .await
+            .unwrap();
+        assert_eq!(
+            plan.body,
+            json!({
+                "key": "NEW", "name": "New thing", "leadAccountId": ME,
+                "projectTypeKey": "software",
+                "workflowScheme": 500, "issueTypeScheme": 600,
+                "issueTypeScreenScheme": 700, "fieldScheme": 800,
+                "permissionScheme": 900, "notificationScheme": 901,
+                "issueSecurityScheme": 902,
+            })
+        );
+        let sharing = plan.sharing.as_ref().unwrap();
+        assert_eq!(sharing.heading(), "sharing schemes with PROJ (Project)");
+        assert_eq!(sharing.lines()[0], "workflow scheme: 500 (PROJ workflows)");
+        assert!(sharing.unsent_lines().is_empty());
+        assert!(plan.not_checked().contains("takes these schemes"));
+        assert!(!plan.not_checked().contains("template"));
+        assert!(writes_sent(&server)
+            .await
+            .iter()
+            .all(|sent| sent.ends_with("/workflowscheme/read")));
+
+        let created = client.send_project_create(&plan).await.unwrap();
+        let notes = client
+            .confirm_project_schemes(&plan, &created)
+            .await
+            .unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+    }
+
+    #[tokio::test]
+    async fn a_given_scheme_and_type_win_over_the_sources() {
+        let server = server_for_sharing(Some(901), Some(902)).await;
+        let new = JiraNewProject {
+            project_type: Some(JiraProjectType::Business),
+            schemes: JiraNewProjectSchemes {
+                workflow: Some(501),
+                notification: Some(11),
+                ..JiraNewProjectSchemes::default()
+            },
+            ..sharing_project()
+        };
+        let plan = client(&server).plan_project_create(&new).await.unwrap();
+        assert_eq!(plan.body["projectTypeKey"], "business");
+        assert_eq!(plan.body["workflowScheme"], 501);
+        assert_eq!(plan.body["notificationScheme"], 11);
+        assert_eq!(plan.body["issueTypeScheme"], 600);
+        let lines = plan.sharing.unwrap().lines();
+        assert_eq!(lines[0], "workflow scheme: 501, as given");
+    }
+
+    #[tokio::test]
+    async fn given_schemes_alone_read_no_project_and_may_keep_a_template() {
+        let server = MockServer::start().await;
+        mount_myself(&server).await;
+        let new = JiraNewProject {
+            template: Some("a:b"),
+            schemes: JiraNewProjectSchemes {
+                permission: Some(900),
+                notification: Some(901),
+                issue_security: Some(902),
+                ..JiraNewProjectSchemes::default()
+            },
+            ..new_project()
+        };
+        let plan = client(&server).plan_project_create(&new).await.unwrap();
+        assert_eq!(plan.body["permissionScheme"], 900);
+        assert_eq!(plan.body["projectTemplateKey"], "a:b");
+        assert_eq!(
+            plan.sharing.as_ref().unwrap().heading(),
+            "using existing schemes"
+        );
+        assert!(plan.not_checked().contains("type and template, and that"));
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_template_or_blank_source_is_refused_before_any_request() {
+        let server = MockServer::start().await;
+        let client = client(&server);
+        let shared = JiraNewProject {
+            template: Some("a:b"),
+            ..sharing_project()
+        };
+        let given = [
+            JiraNewProjectSchemes {
+                workflow: Some(1),
+                ..JiraNewProjectSchemes::default()
+            },
+            JiraNewProjectSchemes {
+                issue_type: Some(1),
+                ..JiraNewProjectSchemes::default()
+            },
+            JiraNewProjectSchemes {
+                issue_type_screen: Some(1),
+                ..JiraNewProjectSchemes::default()
+            },
+            JiraNewProjectSchemes {
+                field: Some(1),
+                ..JiraNewProjectSchemes::default()
+            },
+        ]
+        .map(|schemes| JiraNewProject {
+            template: Some("a:b"),
+            schemes,
+            ..new_project()
+        });
+        for new in given.iter().chain([&shared]) {
+            let err = client.plan_project_create(new).await.unwrap_err();
+            assert!(err.to_string().contains("no project template"), "{err}");
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+
+        mount_myself(&server).await;
+        let blank = JiraNewProject {
+            shared_with: Some("  "),
+            ..sharing_project()
+        };
+        let err = client.plan_project_create(&blank).await.unwrap_err();
+        assert!(err.to_string().contains("is blank"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn what_the_source_does_not_have_is_left_out_and_said() {
+        let server = MockServer::start().await;
+        mount_myself(&server).await;
+        // Jira's default workflow scheme, and no notification or security
+        // scheme (an unmounted path answers 404).
+        mount_get(
+            &server,
+            "/rest/api/3/workflowscheme/project",
+            ok(&json!({"values": [{"workflowScheme": {"defaultWorkflow": "jira"}}]})),
+        )
+        .await;
+        for resource in ["notificationscheme", "issuesecuritylevelscheme"] {
+            mount_get(
+                &server,
+                &format!("/rest/api/3/project/PROJ/{resource}"),
+                ResponseTemplate::new(404),
+            )
+            .await;
+        }
+        mount_schemes(&server).await;
+
+        let plan = client(&server)
+            .plan_project_create(&sharing_project())
+            .await
+            .unwrap();
+        for absent in [
+            "workflowScheme",
+            "notificationScheme",
+            "issueSecurityScheme",
+        ] {
+            assert!(plan.body.get(absent).is_none(), "{absent}");
+        }
+        assert_eq!(
+            plan.sharing.unwrap().unsent_lines(),
+            [
+                "workflow scheme: Jira's default, which has no ID, so none is sent",
+                "notification scheme: none is sent, as PROJ has none",
+                "issue security scheme: none is sent, as PROJ has none",
+            ]
+        );
+    }
+
+    /// Creating without a scheme that could not be read would give the new
+    /// project one of its own.
+    #[tokio::test]
+    async fn a_scheme_that_cannot_be_read_stops_the_create() {
+        let server = MockServer::start().await;
+        mount_myself(&server).await;
+        mount_get(
+            &server,
+            "/rest/api/3/config/fieldschemes/projects",
+            ResponseTemplate::new(404),
+        )
+        .await;
+        mount_schemes(&server).await;
+        let client = client(&server);
+        let err = client
+            .plan_project_create(&sharing_project())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with("Could not read the field scheme of PROJ, so nothing was changed"),
+            "{err}"
+        );
+        assert!(err.contains("does not serve field schemes"), "{err}");
+
+        // Given by ID, it is not needed from the source.
+        let new = JiraNewProject {
+            schemes: JiraNewProjectSchemes {
+                field: Some(1),
+                ..JiraNewProjectSchemes::default()
+            },
+            ..sharing_project()
+        };
+        let plan = client.plan_project_create(&new).await.unwrap();
+        assert_eq!(plan.body["fieldScheme"], 1);
+
+        // A refused read is no absence.
+        let server = MockServer::start().await;
+        mount_myself(&server).await;
+        mount_get(
+            &server,
+            "/rest/api/3/project/PROJ/issuesecuritylevelscheme",
+            ResponseTemplate::new(403),
+        )
+        .await;
+        mount_schemes(&server).await;
+        let err = AtlassianClient::new(&server.uri(), "u@t.com", "tok")
+            .unwrap()
+            .plan_project_create(&sharing_project())
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").starts_with("Cannot share the schemes of PROJ"),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_project_with_another_scheme_than_asked_for_is_an_error() {
+        // Jira took another notification scheme, and dropped the security one.
+        let server = server_for_sharing(Some(11), None).await;
+        let client = client(&server);
+        let plan = client
+            .plan_project_create(&sharing_project())
+            .await
+            .unwrap();
+        let err = client
+            .confirm_project_schemes(&plan, &created())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with("Project NEW (id: 10005) was created, but"),
+            "{err}"
+        );
+        for said in [
+            "the notification scheme asked for is 901, and Jira reports 11 (Read back)",
+            "the issue security scheme asked for is 902, and Jira reports none",
+            "`jira project delete NEW`",
+        ] {
+            assert!(err.contains(said), "{said}: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_read_back_reports_what_it_cannot_confirm() {
+        let server = server_for_sharing(Some(901), Some(902)).await;
+        let client = client(&server);
+        let plan = client
+            .plan_project_create(&sharing_project())
+            .await
+            .unwrap();
+        // Another project, which Jira cannot be read for.
+        let unread = JiraCreatedProject {
+            id: "10006".to_string(),
+            key: "GONE".to_string(),
+        };
+        let notes = client
+            .confirm_project_schemes(&plan, &unread)
+            .await
+            .unwrap();
+        assert!(
+            notes[0].starts_with("The schemes of GONE could not be read back"),
+            "{notes:?}"
+        );
+
+        // Jira names no field scheme for it, which is no other scheme.
+        server.reset().await;
+        mount_myself(&server).await;
+        mount_get(
+            &server,
+            "/rest/api/3/config/fieldschemes/projects",
+            ResponseTemplate::new(404),
+        )
+        .await;
+        mount_schemes(&server).await;
+        mount_get(
+            &server,
+            "/rest/api/3/project/NEW",
+            ok(&json!({"id": "10005", "key": "NEW", "name": "New thing"})),
+        )
+        .await;
+        mount_get(
+            &server,
+            "/rest/api/3/project/NEW/permissionscheme",
+            ok(&json!({"id": 900, "name": "Permissions"})),
+        )
+        .await;
+        for (resource, id) in [
+            ("notificationscheme", 901),
+            ("issuesecuritylevelscheme", 902),
+        ] {
+            mount_get(
+                &server,
+                &format!("/rest/api/3/project/NEW/{resource}"),
+                ok(&json!({"id": id})),
+            )
+            .await;
+        }
+        let notes = client
+            .confirm_project_schemes(&plan, &created())
+            .await
+            .unwrap();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].starts_with("Jira did not report the field scheme of NEW"),
+            "{notes:?}"
+        );
+    }
+
+    /// A source with Jira's default workflow scheme and no optional scheme:
+    /// the new project must have the default too, and what Jira assigned of
+    /// its own accord is said.
+    #[tokio::test]
+    async fn the_read_back_checks_what_was_not_sent() {
+        let source = ProjectSchemesPlan {
+            source: Some(("SRC".to_string(), "Source".to_string())),
+            schemes: vec![
+                (SchemeKind::Workflow, PlannedScheme::DefaultWorkflow),
+                (SchemeKind::Notification, PlannedScheme::SourceHasNone),
+                (SchemeKind::IssueSecurity, PlannedScheme::SourceHasNone),
+            ],
+        };
+        let plan = ProjectCreatePlan {
+            key: "NEW".to_string(),
+            name: "New thing".to_string(),
+            path: String::new(),
+            body: json!({}),
+            sharing: Some(source),
+        };
+        let server = server_for_sharing(Some(901), None).await;
+        let err = client(&server)
+            .confirm_project_schemes(&plan, &created())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(
+                "the workflow scheme asked for is Jira's default, and Jira reports 500 (PROJ \
+                 workflows)"
+            ),
+            "{err}"
+        );
+
+        let server = MockServer::start().await;
+        mount_get(
+            &server,
+            "/rest/api/3/workflowscheme/project",
+            ok(&json!({"values": [{"workflowScheme": {"defaultWorkflow": "jira"}}]})),
+        )
+        .await;
+        mount_schemes(&server).await;
+        mount_get(
+            &server,
+            "/rest/api/3/project/NEW",
+            ok(&json!({"id": "10005", "key": "NEW", "name": "New thing"})),
+        )
+        .await;
+        mount_get(
+            &server,
+            "/rest/api/3/project/NEW/permissionscheme",
+            ok(&json!({"id": 900})),
+        )
+        .await;
+        mount_get(
+            &server,
+            "/rest/api/3/project/NEW/notificationscheme",
+            ok(&json!({"id": 11, "name": "Site default"})),
+        )
+        .await;
+        let notes = client(&server)
+            .confirm_project_schemes(&plan, &created())
+            .await
+            .unwrap();
+        assert_eq!(
+            notes,
+            ["SRC has no notification scheme, but Jira gave NEW 11 (Site default)."]
+        );
     }
 
     // ── create ──────────────────────────────────────────────────────

@@ -590,8 +590,9 @@ mod tests {
     /// Argument names that hold a key or ID in this CLI. An argument with one
     /// of these names must take a URL through a parser here
     /// (rust-works/jiraiya#440), unless [`NOT_URL`] lists it.
-    const NAMES: [&str; 23] = [
+    const NAMES: [&str; 24] = [
         "project",
+        "shared_with",
         "filter",
         "filter_id",
         "key",

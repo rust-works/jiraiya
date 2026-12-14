@@ -53,9 +53,9 @@ pub enum ProjectSubcommands {
     CreateMeta(CreateMetaCommand),
     /// Shows the schemes a company-managed project uses (mirrors the `jira_project_schemes` MCP tool).
     ///
-    /// Names the workflow, issue type, issue type screen, field, permission
-    /// and notification schemes by ID, and the workflow and the create, edit
-    /// and view screens of each issue type. A team-managed project has no such
+    /// Names the workflow, issue type, issue type screen, field, permission,
+    /// notification and issue security schemes by ID, and the workflow and
+    /// the create, edit and view screens of each issue type. A team-managed project has no such
     /// schemes and is refused. Requires the Administer Jira global permission.
     /// Jira Cloud only.
     Schemes(SchemesCommand),
@@ -76,6 +76,14 @@ pub enum ProjectSubcommands {
     /// The type, or a template, says what kind of project it is; without a
     /// template Jira picks the type's default, which for `software` is
     /// company-managed. The lead is you unless `--lead` says otherwise.
+    ///
+    /// `--shared-with` gives the new project the schemes of a company-managed
+    /// one, and the `--*-scheme` flags name existing schemes by ID. Sharing is
+    /// not copying: a later change to a shared workflow or screen changes
+    /// every project that uses it. Jira takes no `--template` with
+    /// `--shared-with` or a workflow, issue type, issue type screen or field
+    /// scheme.
+    ///
     /// Requires the Administer Jira global permission. Jira Cloud only.
     Create(CreateCommand),
     /// Updates a project's name, description, URL, lead or default assignee (mirrors the `jira_project_update` MCP tool).

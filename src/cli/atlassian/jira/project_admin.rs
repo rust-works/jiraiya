@@ -9,7 +9,8 @@ use clap::{Parser, ValueEnum};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::delete_target::capitalised;
 use crate::atlassian::jira_project::{
-    JiraNewProject, JiraProjectAssigneeType, JiraProjectEdit, JiraProjectType,
+    JiraNewProject, JiraNewProjectSchemes, JiraProjectAssigneeType, JiraProjectEdit,
+    JiraProjectType, ProjectSchemesPlan, SHARING_IS_NOT_COPYING,
 };
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::pasted_url;
@@ -74,12 +75,13 @@ pub struct CreateCommand {
     #[arg(long)]
     pub name: String,
 
-    /// Project type. May be left out when --template is given.
+    /// Project type. May be left out when --template or --shared-with is
+    /// given.
     #[arg(
         long = "type",
         value_enum,
         ignore_case = true,
-        required_unless_present = "template"
+        required_unless_present_any = ["template", "shared_with"]
     )]
     pub project_type: Option<CliProjectType>,
 
@@ -105,6 +107,40 @@ pub struct CreateCommand {
     #[arg(long, value_enum, ignore_case = true)]
     pub assignee_type: Option<CliProjectAssigneeType>,
 
+    /// Uses the schemes of this company-managed project, so that the two share
+    /// its workflows, screens and permissions: nothing is copied. A scheme
+    /// flag given beside it wins. Also takes the project's URL.
+    #[arg(long, value_name = "PROJECT", value_parser = pasted_url::project_key)]
+    pub shared_with: Option<String>,
+
+    /// Existing workflow scheme to use, by ID. Not with --template.
+    #[arg(long, value_name = "ID")]
+    pub workflow_scheme: Option<u64>,
+
+    /// Existing issue type scheme to use, by ID. Not with --template.
+    #[arg(long, value_name = "ID")]
+    pub issue_type_scheme: Option<u64>,
+
+    /// Existing issue type screen scheme to use, by ID. Not with --template.
+    #[arg(long, value_name = "ID")]
+    pub issue_type_screen_scheme: Option<u64>,
+
+    /// Existing field scheme to use, by ID. Not with --template.
+    #[arg(long, value_name = "ID")]
+    pub field_scheme: Option<u64>,
+
+    /// Existing permission scheme to use, by ID.
+    #[arg(long, value_name = "ID")]
+    pub permission_scheme: Option<u64>,
+
+    /// Existing notification scheme to use, by ID.
+    #[arg(long, value_name = "ID")]
+    pub notification_scheme: Option<u64>,
+
+    /// Existing issue security scheme to use, by ID.
+    #[arg(long, value_name = "ID")]
+    pub issue_security_scheme: Option<u64>,
+
     /// Checks the key and name, and prints the request without sending it.
     #[arg(long)]
     pub dry_run: bool,
@@ -124,6 +160,16 @@ impl CreateCommand {
             name: &self.name,
             project_type: self.project_type.map(Into::into),
             template: self.template.as_deref(),
+            shared_with: self.shared_with.as_deref(),
+            schemes: JiraNewProjectSchemes {
+                workflow: self.workflow_scheme,
+                issue_type: self.issue_type_scheme,
+                issue_type_screen: self.issue_type_screen_scheme,
+                field: self.field_scheme,
+                permission: self.permission_scheme,
+                notification: self.notification_scheme,
+                issue_security: self.issue_security_scheme,
+            },
             lead: self.lead.as_deref(),
             description: self.description.as_deref(),
             url: self.url.as_deref(),
@@ -132,14 +178,23 @@ impl CreateCommand {
         let plan = client.plan_project_create(&new).await?;
         if self.dry_run {
             client.check_project_create(&plan).await?;
+            let mut heading = format!(
+                "Would create project {} ({})",
+                terminal::line(&plan.key),
+                terminal::line(&plan.name)
+            );
+            let schemes = if let Some(sharing) = &plan.sharing {
+                heading = format!("{heading}, {}", sharing.heading());
+                format!("{}\n\n", schemes_text(sharing))
+            } else {
+                String::new()
+            };
             safe_writeln!(
                 out,
-                "Would create project {} ({}).\n\nPOST {}\n{}\n\nNot checked: that you may \
-                 create projects, and that the site has this type and template.",
-                terminal::line(&plan.key),
-                terminal::line(&plan.name),
+                "{heading}.\n\n{schemes}POST {}\n{}\n\nNot checked: {}.",
                 plan.path,
                 terminal::json(&serde_json::to_string_pretty(&plan.body)?),
+                plan.not_checked(),
             )?;
             return Ok(());
         }
@@ -150,8 +205,29 @@ impl CreateCommand {
             terminal::line(&created.key),
             terminal::line(&created.id)
         )?;
+        if let Some(sharing) = &plan.sharing {
+            // Reading them back can fail, after the project is there.
+            let notes = client.confirm_project_schemes(&plan, &created).await?;
+            safe_writeln!(
+                out,
+                "\nIt was created {}.\n{}",
+                sharing.heading(),
+                schemes_text(sharing)
+            )?;
+            for note in notes {
+                safe_writeln!(out, "{}", terminal::line(&note))?;
+            }
+        }
         Ok(())
     }
+}
+
+/// The schemes a new project is given, one a line, and that they are shared.
+fn schemes_text(sharing: &ProjectSchemesPlan) -> String {
+    format!(
+        "  {}\n\n{SHARING_IS_NOT_COPYING}",
+        sharing.lines().join("\n  ")
+    )
 }
 
 /// Updates a JIRA project.
@@ -361,6 +437,7 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
+    use crate::atlassian::jira_project::tests::server_for_sharing;
     use crate::test_support::atlassian_env::AtlassianEnvGuard;
     use crate::test_support::writes_sent;
 
@@ -472,6 +549,141 @@ mod tests {
         );
         assert!(out.contains("\"projectTypeKey\": \"business\""), "{out}");
         assert!(writes_sent(&server).await.is_empty());
+    }
+
+    const SHARED: [&str; 6] = [
+        "--key",
+        "NEW",
+        "--name",
+        "New thing",
+        "--shared-with",
+        "PROJ",
+    ];
+
+    /// The checks a dry run makes, on top of [`server_for_sharing`].
+    async fn mount_create_checks(server: &MockServer) {
+        mount(
+            server,
+            "GET",
+            "/rest/api/3/projectvalidate/key",
+            200,
+            json!({}),
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/projectvalidate/validProjectName"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("New thing"))
+            .mount(server)
+            .await;
+    }
+
+    #[test]
+    fn create_takes_the_scheme_flags_and_needs_no_type_beside_shared_with() {
+        let command = parse::<CreateCommand>(&[
+            "--key",
+            "NEW",
+            "--name",
+            "n",
+            "--shared-with",
+            "https://example.atlassian.net/browse/PROJ",
+            "--workflow-scheme",
+            "1",
+            "--issue-type-scheme",
+            "2",
+            "--issue-type-screen-scheme",
+            "3",
+            "--field-scheme",
+            "4",
+            "--permission-scheme",
+            "5",
+            "--notification-scheme",
+            "6",
+            "--issue-security-scheme",
+            "7",
+        ]);
+        assert_eq!(command.shared_with.as_deref(), Some("PROJ"));
+        assert_eq!(command.issue_security_scheme, Some(7));
+        pasted_url::take_parsed_urls();
+    }
+
+    #[tokio::test]
+    async fn a_shared_dry_run_says_what_is_shared_and_sends_nothing() {
+        let server = server_for_sharing(Some(901), Some(902)).await;
+        mount_create_checks(&server).await;
+        let mut command = parse::<CreateCommand>(&SHARED);
+        command.dry_run = true;
+        let mut out = Vec::<u8>::new();
+        command.run(&client(&server), &mut out).await.unwrap();
+        let out = String::from_utf8(out).unwrap();
+        for said in [
+            "Would create project NEW (New thing), sharing schemes with PROJ (Project).\n",
+            "\n  workflow scheme: 500 (PROJ workflows)\n",
+            "\n  issue security scheme: 902 (Security)\n",
+            "\nSharing is not copying: ",
+            "\"fieldScheme\": 800",
+            "and that Jira takes these schemes for it.\n",
+        ] {
+            assert!(out.contains(said), "{said}: {out}");
+        }
+        assert!(!writes_sent(&server)
+            .await
+            .contains(&"POST /rest/api/3/project".to_string()));
+    }
+
+    #[tokio::test]
+    async fn a_shared_create_says_that_it_shares() {
+        let server = server_for_sharing(Some(901), Some(902)).await;
+        let mut out = Vec::<u8>::new();
+        parse::<CreateCommand>(&SHARED)
+            .run(&client(&server), &mut out)
+            .await
+            .unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(
+            out.starts_with(
+                "Created project NEW (id: 10005).\n\nIt was created sharing schemes with PROJ \
+                 (Project).\n  workflow scheme: 500"
+            ),
+            "{out}"
+        );
+        assert!(out.contains("Sharing is not copying: "), "{out}");
+    }
+
+    /// The project exists by the time its schemes are read back, so that is
+    /// said even when they are not the ones asked for.
+    #[tokio::test]
+    async fn a_shared_create_that_shares_less_fails_after_saying_it_created() {
+        let server = server_for_sharing(Some(901), None).await;
+        let mut out = Vec::<u8>::new();
+        let err = parse::<CreateCommand>(&SHARED)
+            .run(&client(&server), &mut out)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("was created, but"), "{err}");
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "Created project NEW (id: 10005).\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_read_back_note_is_printed() {
+        // The source has a notification scheme no read back can confirm
+        // without the new project.
+        let server = server_for_sharing(Some(901), Some(902)).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/NEW"))
+            .respond_with(ResponseTemplate::new(500))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        let mut out = Vec::<u8>::new();
+        parse::<CreateCommand>(&SHARED)
+            .run(&client(&server), &mut out)
+            .await
+            .unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("could not be read back"), "{out}");
     }
 
     #[tokio::test]

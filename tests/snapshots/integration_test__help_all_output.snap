@@ -5009,12 +5009,20 @@ Usage: create [OPTIONS] --key <KEY> --name <NAME>
 Options:
       --key <KEY>                      Key of the new project, 2 to 10 characters: an uppercase letter, then uppercase letters or digits
       --name <NAME>                    Name of the new project
-      --type <PROJECT_TYPE>            Project type. May be left out when --template is given [possible values: business, software, service-desk, customer-service]
+      --type <PROJECT_TYPE>            Project type. May be left out when --template or --shared-with is given [possible values: business, software, service-desk, customer-service]
       --template <TEMPLATE_KEY>        Template key, such as `com.pyxis.greenhopper.jira:gh-simplified-agility-scrum`. Without one, Jira picks the default of the type
       --lead <USER>                    Project lead: an account ID or `me` (default: me)
       --description <DESCRIPTION>      Project description
       --url <URL>                      Link to information about the project
       --assignee-type <ASSIGNEE_TYPE>  Whom new issues are assigned by default [possible values: project-lead, unassigned]
+      --shared-with <PROJECT>          Uses the schemes of this company-managed project, so that the two share its workflows, screens and permissions: nothing is copied. A scheme flag given beside it wins. Also takes the project's URL
+      --workflow-scheme <ID>           Existing workflow scheme to use, by ID. Not with --template
+      --issue-type-scheme <ID>         Existing issue type scheme to use, by ID. Not with --template
+      --issue-type-screen-scheme <ID>  Existing issue type screen scheme to use, by ID. Not with --template
+      --field-scheme <ID>              Existing field scheme to use, by ID. Not with --template
+      --permission-scheme <ID>         Existing permission scheme to use, by ID
+      --notification-scheme <ID>       Existing notification scheme to use, by ID
+      --issue-security-scheme <ID>     Existing issue security scheme to use, by ID
       --dry-run                        Checks the key and name, and prints the request without sending it
   -h, --help                           Print help (see more with '--help')
 
