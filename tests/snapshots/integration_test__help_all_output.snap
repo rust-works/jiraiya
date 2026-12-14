@@ -2846,7 +2846,7 @@ Commands:
   priority        Lists JIRA issue priorities
   resolution      Lists JIRA issue resolutions
   field           Manages JIRA fields, their contexts and options, field schemes and associations
-  workflow        Lists, searches and inspects JIRA Cloud workflows (statuses and transitions)
+  workflow        Lists, searches, inspects and exports JIRA Cloud workflows, and lists the rules they may use
   screen          Lists, searches and inspects JIRA Cloud screens (tabs and fields)
   board           Manages JIRA agile boards
   epic            Shows JIRA Cloud epic progress, hierarchy and cross-project dependencies
@@ -6621,19 +6621,57 @@ Options:
 
 ================================================================================
 
-jiraiya jira workflow - Lists, searches and inspects JIRA Cloud workflows (statuses and transitions)
+jiraiya jira workflow - Lists, searches, inspects and exports JIRA Cloud workflows, and lists the rules they may use
 
-Lists, searches and inspects JIRA Cloud workflows (statuses and transitions)
+Lists, searches, inspects and exports JIRA Cloud workflows, and lists the rules they may use
 
 Usage: workflow <COMMAND>
 
 Commands:
-  list  Lists or searches JIRA Cloud workflows (mirrors the `jira_workflow_list` MCP tool)
-  show  Shows one JIRA Cloud workflow with its statuses and transitions (mirrors the `jira_workflow_get` MCP tool)
-  help  Print this message or the help of the given subcommand(s)
+  list          Lists or searches JIRA Cloud workflows (mirrors the `jira_workflow_list` MCP tool)
+  show          Shows one JIRA Cloud workflow with its statuses and transitions (mirrors the `jira_workflow_get` MCP tool)
+  export        Exports one JIRA Cloud workflow as JSON (mirrors the `jira_workflow_export` MCP tool)
+  capabilities  Lists the rules a JIRA Cloud workflow may use (mirrors the `jira_workflow_capabilities` MCP tool)
+  help          Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help  Print help
+
+
+================================================================================
+
+jiraiya jira workflow capabilities - Lists the rules a JIRA Cloud workflow may use (mirrors the `jira_workflow_capabilities` MCP tool)
+
+Lists the rules a JIRA Cloud workflow may use (mirrors the `jira_workflow_capabilities` MCP tool)
+
+Usage: capabilities [OPTIONS] <WORKFLOW|--project <PROJECT>>
+
+Arguments:
+  [WORKFLOW]  Workflow name or UUID (from `jira workflow list`). Mutually exclusive with `--project`
+
+Options:
+      --project <PROJECT>  Project key, numeric ID, or URL. Must be paired with `--issue-type`
+      --issue-type <TYPE>  Issue type ID or name in `--project` (e.g. `Task`). Must be paired with `--project`
+  -o, --output <OUTPUT>    Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help               Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira workflow export - Exports one JIRA Cloud workflow as JSON (mirrors the `jira_workflow_export` MCP tool)
+
+Exports one JIRA Cloud workflow as JSON (mirrors the `jira_workflow_export` MCP tool)
+
+Usage: export [OPTIONS] <WORKFLOW|--project <PROJECT>>
+
+Arguments:
+  [WORKFLOW]  Workflow name or UUID (from `jira workflow list`). Mutually exclusive with `--project`
+
+Options:
+      --project <PROJECT>  Project key, numeric ID, or URL. Must be paired with `--issue-type`
+      --issue-type <TYPE>  Issue type ID or name in `--project` (e.g. `Task`). Must be paired with `--project`
+      --out-file <PATH>    Output file (writes to stdout if omitted)
+  -h, --help               Print help (see more with '--help')
 
 
 ================================================================================
