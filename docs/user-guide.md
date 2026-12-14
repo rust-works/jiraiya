@@ -2271,6 +2271,57 @@ field configuration schemes are not read).
 
 All of these need the *Administer Jira* global permission and only read.
 
+### Writing workflows
+
+```bash
+jiraiya jira workflow copy "Gate Workflow" --name "Gate Workflow 2"   # same statuses and rules
+jiraiya jira workflow export "Gate Workflow 2" --out-file gate.json
+$EDITOR gate.json                                                     # change transitions and rules
+jiraiya jira workflow update gate.json --dry-run                      # changes, projects, Jira's errors
+jiraiya jira workflow update gate.json                                # asks first
+jiraiya jira workflow create gate.json --name "Another Gate"          # a new workflow from the file
+jiraiya jira workflow validate gate.json --for create --name "Another Gate"
+jiraiya jira workflow delete "Another Gate"                           # inactive workflows only
+```
+
+`create` and `update` take the document `export` writes: `statuses` and one
+workflow. Every write has `--dry-run`, and those of `create` and `update` call
+Jira's validation endpoint. These commands are Jira Cloud only; company-managed
+workflows need *Administer Jira*.
+
+`update` **replaces** the workflow's statuses and transitions with the file's. A
+transition or rule left out is removed, and a description left out is cleared.
+It applies at once to every project using the workflow, so it lists what
+changes and names those projects before it asks (`--force` skips the question).
+The file must still carry the `version` it was exported at: if the workflow has
+changed since, the update is refused, and you export it again. An update does
+not rename a workflow.
+
+A new transition needs an `id` no other transition has. To add a
+status, add it to `statuses` without an `id`, with a `statusReference` that is a
+new UUID, and name that reference in the workflow's `statuses` and transitions.
+
+A status is shared by every workflow that uses it, and Jira would give it
+whatever name, category and description a create or update sends, clearing a
+description left out. So a status with an `id` must be given exactly as the site
+has it, or the write is refused. For the same reason an export from another site
+needs its IDs replaced: a status without an `id` is created, and field, screen
+and group IDs in rules must be ones this site has. Jira ignores some fields it
+does not know without saying so (a misspelled `validators` would remove them
+all), so jiraiya refuses a field it does not know.
+
+To remove a status that issues are in, say where they go: add Jira's
+`defaultStatusMappings` (`oldStatusReference`, `newStatusReference`), or
+`statusMappings` per project and issue type, to the workflow in the file.
+`changeSummary` adds a note to the workflow's history. When Jira moves issues
+as a result, `update` waits for its task and reports how it ended (`--timeout`,
+`--no-wait`).
+
+`copy` takes the source's description unless `--description` is given. `delete`
+refuses a workflow that a project or workflow scheme uses, and names them; a
+deleted workflow cannot be restored, so export it first. Statuses that a create
+or update made stay on the site.
+
 ### Boards and sprints
 
 ```bash

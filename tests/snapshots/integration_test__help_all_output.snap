@@ -2846,7 +2846,7 @@ Commands:
   priority         Lists JIRA issue priorities
   resolution       Lists JIRA issue resolutions
   field            Manages JIRA field definitions and options
-  workflow         Lists, searches, inspects and exports JIRA Cloud workflows, and lists the rules they may use
+  workflow         Lists, inspects, exports and writes JIRA Cloud workflows, and lists the rules they may use
   workflow-scheme  Lists and shows the workflow schemes of company-managed JIRA Cloud projects
   screen           Lists, searches and inspects JIRA Cloud screens (tabs and fields)
   board            Manages JIRA agile boards
@@ -6200,9 +6200,9 @@ Options:
 
 ================================================================================
 
-jiraiya jira workflow - Lists, searches, inspects and exports JIRA Cloud workflows, and lists the rules they may use
+jiraiya jira workflow - Lists, inspects, exports and writes JIRA Cloud workflows, and lists the rules they may use
 
-Lists, searches, inspects and exports JIRA Cloud workflows, and lists the rules they may use
+Lists, inspects, exports and writes JIRA Cloud workflows, and lists the rules they may use
 
 Usage: workflow <COMMAND>
 
@@ -6211,6 +6211,11 @@ Commands:
   show          Shows one JIRA Cloud workflow with its statuses and transitions (mirrors the `jira_workflow_get` MCP tool)
   export        Exports one JIRA Cloud workflow as JSON (mirrors the `jira_workflow_export` MCP tool)
   capabilities  Lists the rules a JIRA Cloud workflow may use (mirrors the `jira_workflow_capabilities` MCP tool)
+  copy          Copies a JIRA Cloud workflow (mirrors the `jira_workflow_copy` MCP tool)
+  create        Creates a JIRA Cloud workflow from a definition (mirrors the `jira_workflow_create` MCP tool)
+  update        Replaces a JIRA Cloud workflow with an edited export of it (mirrors the `jira_workflow_update` MCP tool)
+  validate      Validates a JIRA Cloud workflow definition without writing it (mirrors the `jira_workflow_validate` MCP tool)
+  delete        Deletes an inactive JIRA Cloud workflow (mirrors the `jira_workflow_delete` MCP tool)
   help          Print this message or the help of the given subcommand(s)
 
 Options:
@@ -6233,6 +6238,60 @@ Options:
       --issue-type <TYPE>  Issue type ID or name in `--project` (e.g. `Task`). Must be paired with `--project`
   -o, --output <OUTPUT>    Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help               Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira workflow copy - Copies a JIRA Cloud workflow (mirrors the `jira_workflow_copy` MCP tool)
+
+Copies a JIRA Cloud workflow (mirrors the `jira_workflow_copy` MCP tool)
+
+Usage: copy [OPTIONS] --name <NAME> <WORKFLOW|--project <PROJECT>>
+
+Arguments:
+  [WORKFLOW]  Workflow name or UUID (from `jira workflow list`). Mutually exclusive with `--project`
+
+Options:
+      --project <PROJECT>   Project key, numeric ID, or URL. Must be paired with `--issue-type`
+      --issue-type <TYPE>   Issue type ID or name in `--project` (e.g. `Task`). Must be paired with `--project`
+      --name <NAME>         Name of the new workflow
+      --description <TEXT>  Description of the new workflow (default: the source's)
+      --dry-run             Reads the source and prints the request without sending it
+  -h, --help                Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira workflow create - Creates a JIRA Cloud workflow from a definition (mirrors the `jira_workflow_create` MCP tool)
+
+Creates a JIRA Cloud workflow from a definition (mirrors the `jira_workflow_create` MCP tool)
+
+Usage: create [OPTIONS] <FILE>
+
+Arguments:
+  <FILE>  File holding the definition, as `jira workflow export` writes it (`-` for standard input)
+
+Options:
+      --name <NAME>  Name of the new workflow (default: the name in the file)
+      --dry-run      Has Jira validate the definition, and prints the request without sending it
+  -h, --help         Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira workflow delete - Deletes an inactive JIRA Cloud workflow (mirrors the `jira_workflow_delete` MCP tool)
+
+Deletes an inactive JIRA Cloud workflow (mirrors the `jira_workflow_delete` MCP tool)
+
+Usage: delete [OPTIONS] <WORKFLOW>
+
+Arguments:
+  <WORKFLOW>  Workflow name or UUID
+
+Options:
+      --dry-run  Reads the workflow and its uses, and prints what would be deleted without deleting it
+      --force    Skips the confirmation prompt
+  -h, --help     Print help (see more with '--help')
 
 
 ================================================================================
@@ -6289,6 +6348,42 @@ Options:
       --issue-type <TYPE>  Issue type ID or name in `--project` (e.g. `Task`). Must be paired with `--project`
   -o, --output <OUTPUT>    Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help               Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira workflow update - Replaces a JIRA Cloud workflow with an edited export of it (mirrors the `jira_workflow_update` MCP tool)
+
+Replaces a JIRA Cloud workflow with an edited export of it (mirrors the `jira_workflow_update` MCP tool)
+
+Usage: update [OPTIONS] <FILE>
+
+Arguments:
+  <FILE>  File holding the edited export of the workflow (`-` for standard input, with `--force`)
+
+Options:
+      --dry-run            Prints what would change, whom it reaches and what Jira's validation says, without updating
+      --force              Skips the confirmation prompt
+      --no-wait            Returns without waiting for Jira to move issues between statuses
+      --timeout <SECONDS>  Seconds to wait for Jira to move issues between statuses [default: 600]
+  -h, --help               Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira workflow validate - Validates a JIRA Cloud workflow definition without writing it (mirrors the `jira_workflow_validate` MCP tool)
+
+Validates a JIRA Cloud workflow definition without writing it (mirrors the `jira_workflow_validate` MCP tool)
+
+Usage: validate [OPTIONS] --for <WRITE> <FILE>
+
+Arguments:
+  <FILE>  File holding the definition (`-` for standard input)
+
+Options:
+      --for <WRITE>  The write to validate the definition for [possible values: create, update]
+      --name <NAME>  With `--for create`, the name of the new workflow
+  -h, --help         Print help (see more with '--help')
 
 
 ================================================================================

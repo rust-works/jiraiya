@@ -88,6 +88,7 @@ pub mod jira_time_in_status;
 pub mod jira_timesheet;
 pub mod jira_types;
 pub mod jira_workflow_screen;
+pub mod jira_workflow_write;
 pub mod jira_write;
 pub mod jql_check;
 pub mod jql_reference;
