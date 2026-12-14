@@ -812,21 +812,37 @@ comment, and a `comment` sent to `jira_worklog_update` replaces it.
 ## Prompts
 
 `prompts/list` offers five read-only workflows, which a client shows as
-commands (Claude Code lists them as `/mcp__jiraiya__standup` and so on). A
-prompt only returns instructions that name the server's tools: `prompts/get`
-sends nothing to Atlassian, and the assistant then calls the tools.
+commands. A prompt only returns instructions that name the server's tools:
+`prompts/get` sends nothing to Atlassian, and the assistant then calls the
+tools.
 
-| Prompt            | What it does                                                                                   | Arguments (`*` required)                        | Tools                                                                                                        |
-|-------------------|------------------------------------------------------------------------------------------------|-------------------------------------------------|--------------------------------------------------------------------------------------------------------------|
-| `standup`         | Writes a standup update from your recent Jira and Confluence activity                          | `since` (default `1d`), `project`, `space`      | `atlassian_activity`                                                                                         |
-| `sprint_summary`  | Summarises what a board's current or previous sprint committed to, completed and carried over  | `board_id` or `project`, `position` (`current`) | `jira_board_list`, `jira_sprint_report`                                                                      |
-| `release_notes`   | Drafts release notes for a project version, and publishes nothing                              | `project`\*, `version` (name or ID)             | `jira_version_list`, `jira_version_release_notes`                                                            |
-| `backlog_triage`  | Recommends what to do with a board's backlog: duplicates, unclear and stale issues, priorities | `board_id` or `project`                         | `jira_board_list`, `jira_board_backlog`; `jira_read` if exposed                                              |
-| `comment_summary` | Summarises a page's comment threads: decisions, open questions and actions                     | `page_id`\*                                     | `confluence_comment_list`, `confluence_comment_replies`; `confluence_read`, `confluence_user_get` if exposed |
+Claude Code [lists them](https://code.claude.com/docs/en/mcp#use-mcp-prompts-as-commands)
+as `/jiraiya:standup (MCP)` and so on, for a server named `jiraiya`, and also
+runs `/mcp__jiraiya__standup`. It takes the arguments space-separated, in the
+order below:
 
-`sprint_summary` and `release_notes` need Jira Cloud, and `standup` needs
-Jira or Confluence Cloud. A prompt names no `profile` or `instance`: tell the
-assistant which to use if it is not the server's default.
+```text
+/jiraiya:sprint_summary PROJ previous
+/jiraiya:release_notes PROJ 1.2.0
+```
+
+So a value with a space, such as a version name of several words, cannot be
+given that way: give the version's ID, or leave it out and choose from the list
+the assistant shows. For the same reason `standup` takes a `project` only after
+a `since`, as in `/jiraiya:standup 1d PROJ`.
+
+| Prompt            | What it does                                                                                   | Arguments (`*` required)                   | Tools                                                                                                        |
+|-------------------|------------------------------------------------------------------------------------------------|--------------------------------------------|--------------------------------------------------------------------------------------------------------------|
+| `standup`         | Writes a standup update from your recent Jira and Confluence activity                          | `since` (default `1d`), `project`, `space` | `atlassian_activity`                                                                                         |
+| `sprint_summary`  | Summarises what a board's current or previous sprint committed to, completed and carried over  | `board`\*, `position` (`current`)          | `jira_board_list`, `jira_sprint_report`                                                                      |
+| `release_notes`   | Drafts release notes for a project version, and publishes nothing                              | `project`\*, `version` (name or ID)        | `jira_version_list`, `jira_version_release_notes`                                                            |
+| `backlog_triage`  | Recommends what to do with a board's backlog: duplicates, unclear and stale issues, priorities | `board`\*                                  | `jira_board_list`, `jira_board_backlog`; `jira_read` if exposed                                              |
+| `comment_summary` | Summarises a page's comment threads: decisions, open questions and actions                     | `page_id`\*                                | `confluence_comment_list`, `confluence_comment_replies`; `confluence_read`, `confluence_user_get` if exposed |
+
+`board` is a board ID, or a project key to find the board from. `standup`
+needs Atlassian Cloud, `sprint_summary` and `release_notes` need Jira Cloud,
+and `comment_summary` needs Confluence Cloud. A prompt names no `profile` or
+`instance`: tell the assistant which to use if it is not the server's default.
 
 A prompt follows the [tool selection](#tool-selection): it is listed only while
 every tool it cannot do without is exposed, and `prompts/get` of a hidden one
