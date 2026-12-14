@@ -226,7 +226,7 @@ pub enum JiraSubcommands {
     Resolution(resolution::ResolutionCommand),
     /// Manages JIRA field definitions and options.
     Field(field::FieldCommand),
-    /// Lists, searches and inspects JIRA Cloud workflows (statuses and transitions).
+    /// Lists, searches, inspects and exports JIRA Cloud workflows, and lists the rules they may use.
     Workflow(workflow::WorkflowCommand),
     /// Lists, searches and inspects JIRA Cloud screens (tabs and fields).
     Screen(screen::ScreenCommand),

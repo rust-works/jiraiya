@@ -22,7 +22,7 @@ use crate::cli::atlassian::helpers::{create_client, output_text};
 use crate::cli::atlassian::pasted_url;
 use crate::utils::terminal::{self, safe_eprintln, Document};
 
-/// Lists, searches, inspects and exports JIRA Cloud workflows.
+/// Lists, searches, inspects and exports JIRA Cloud workflows, and lists the rules they may use.
 #[derive(Parser)]
 pub struct WorkflowCommand {
     /// The workflow subcommand to execute.
@@ -342,7 +342,14 @@ async fn run_workflow_capabilities(
     out: &mut (dyn Write + Send),
 ) -> Result<()> {
     let capabilities = client.get_jira_workflow_capabilities(selector).await?;
-    let rules = capabilities.rules()?;
+    // Only the rows need the rules read; the serialized formats print what Jira
+    // sent, whatever its shape.
+    let rules = match output {
+        OutputFormat::Table | OutputFormat::Csv | OutputFormat::Plain => capabilities.rules()?,
+        OutputFormat::Json | OutputFormat::Yaml | OutputFormat::Yamls | OutputFormat::Jsonl => {
+            Vec::new()
+        }
+    };
     write_listing(&capabilities, output, out, || capabilities_listing(&rules))
 }
 
@@ -1090,6 +1097,40 @@ mod tests {
             output: OutputFormat::Json,
         };
         command.execute_with(&client).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn run_workflow_capabilities_serializes_what_the_table_cannot_read() {
+        let server = gate_workflow_server().await;
+        let body = serde_json::json!({ "systemRules": "not a list" });
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/workflows/capabilities"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body.clone()))
+            .mount(&server)
+            .await;
+        let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
+        let selector = WorkflowSelector::NameOrId("Gate Workflow".to_string());
+
+        for format in [
+            OutputFormat::Json,
+            OutputFormat::Yaml,
+            OutputFormat::Yamls,
+            OutputFormat::Jsonl,
+        ] {
+            let mut out = Vec::new();
+            run_workflow_capabilities(&client, &selector, &format, &mut out)
+                .await
+                .unwrap();
+            let value: serde_json::Value =
+                serde_norway::from_str(String::from_utf8(out).unwrap().trim_start_matches("---"))
+                    .unwrap();
+            assert_eq!(value, body, "{format:?}");
+        }
+        for format in [OutputFormat::Table, OutputFormat::Csv, OutputFormat::Plain] {
+            let mut out = Vec::new();
+            let result = run_workflow_capabilities(&client, &selector, &format, &mut out).await;
+            assert!(result.is_err(), "{format:?}");
+        }
     }
 
     #[tokio::test]
