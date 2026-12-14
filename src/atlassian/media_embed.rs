@@ -27,6 +27,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::future::Future;
+use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -37,6 +38,7 @@ use crate::atlassian::attrs::{format_kv, parse_attrs, Attrs};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_api::{storable_attachment_name, ConfluenceApi};
 use crate::atlassian::confluence_types::{ConfluenceAttachment, ConfluenceContentType};
+use crate::atlassian::convert::read_image;
 use crate::atlassian::fence::{classify_lines, FenceLine};
 use crate::atlassian::jira_types::JiraAttachment;
 use crate::atlassian::warnings;
@@ -174,8 +176,12 @@ pub(crate) struct ImageRef<'a> {
     pub end: usize,
     /// The alt text between the brackets.
     pub alt: &'a str,
-    /// The target between the parentheses, angle brackets removed.
-    pub target: &'a str,
+    /// The target between the parentheses, angle brackets removed. That of an
+    /// `attachment:` reference is the address the conversion to ADF reads,
+    /// its escapes resolved and its title left out.
+    pub target: Cow<'a, str>,
+    /// The title of an `attachment:` reference.
+    pub title: Option<String>,
     /// The attribute block right after the image, if any.
     pub attrs: Option<Attrs>,
 }
@@ -290,6 +296,21 @@ fn skip_code_span(line: &str, start: usize) -> usize {
 /// Reads `![alt](target){attrs}` at `start` (the `!`). The offsets of the
 /// result are relative to `line`.
 fn parse_image_at(line: &str, start: usize) -> Option<ImageRef<'_>> {
+    // A filename is matched against the attachments as the content holds it,
+    // which is not how JFM writes `a (1).png`.
+    if let Some(image) =
+        read_image(&line[start..]).filter(|image| attachment_spec(image.url.trim()).is_some())
+    {
+        let (end, attrs) = attrs_after(line, start + image.len);
+        return Some(ImageRef {
+            start,
+            end,
+            alt: image.alt,
+            target: image.url,
+            title: image.title.map(Cow::into_owned),
+            attrs,
+        });
+    }
     let alt_start = start + 2;
     let alt_len = line[alt_start..].find("](")?;
     let alt = &line[alt_start..alt_start + alt_len];
@@ -300,21 +321,27 @@ fn parse_image_at(line: &str, start: usize) -> Option<ImageRef<'_>> {
         .strip_prefix('<')
         .and_then(|t| t.strip_suffix('>'))
         .unwrap_or(raw_target);
-    let mut end = paren_close + 1;
-    let mut attrs = None;
-    if line[end..].starts_with('{') {
-        if let Some((attrs_end, parsed)) = parse_attrs(line, end) {
-            end = attrs_end;
-            attrs = Some(parsed);
-        }
-    }
+    let (end, attrs) = attrs_after(line, paren_close + 1);
     Some(ImageRef {
         start,
         end,
         alt,
-        target,
+        target: Cow::Borrowed(target),
+        title: None,
         attrs,
     })
+}
+
+/// The attribute block at `end` of `line`, if any, and where the image ends.
+fn attrs_after(line: &str, end: usize) -> (usize, Option<Attrs>) {
+    let parsed = line[end..]
+        .starts_with('{')
+        .then(|| parse_attrs(line, end))
+        .flatten();
+    match parsed {
+        Some((end, attrs)) => (end, Some(attrs)),
+        None => (end, None),
+    }
 }
 
 /// The `)` that closes the `(` at `open`, nested parentheses counted.
@@ -343,13 +370,34 @@ fn find_closing_paren(line: &str, open: usize) -> Option<usize> {
 /// with nothing to embed.
 #[must_use]
 pub fn has_embeddable_images(markdown: &str, upload_images: bool) -> bool {
+    has_embeddable_images_outside(markdown, upload_images, &[])
+}
+
+/// [`has_embeddable_images`], not counting those in the parts `unwritten` of
+/// `markdown` ([`LeftAsIs::unwritten`]).
+pub(crate) fn has_embeddable_images_outside(
+    markdown: &str,
+    upload_images: bool,
+    unwritten: &[Range<usize>],
+) -> bool {
     find_image_refs(markdown)
         .iter()
-        .any(|image| match classify_target(image.target) {
-            ImageTarget::Attachment(_) => true,
-            ImageTarget::LocalPath(_) => upload_images,
-            ImageTarget::Other => false,
-        })
+        .filter(|image| !is_unwritten(image, unwritten))
+        .any(|image| is_embeddable(image, upload_images))
+}
+
+/// Whether `image` is in one of the parts `unwritten`.
+fn is_unwritten(image: &ImageRef<'_>, unwritten: &[Range<usize>]) -> bool {
+    unwritten.iter().any(|part| part.contains(&image.start))
+}
+
+/// Whether [`embed_images`] would rewrite `image`.
+fn is_embeddable(image: &ImageRef<'_>, upload_images: bool) -> bool {
+    match classify_target(&image.target) {
+        ImageTarget::Attachment(_) => true,
+        ImageTarget::LocalPath(_) => upload_images,
+        ImageTarget::Other => false,
+    }
 }
 
 // ── Attachment stores ───────────────────────────────────────────────
@@ -848,8 +896,20 @@ pub async fn embed_images<S: AttachmentStore>(
     options: EmbedOptions<'_>,
 ) -> Result<EmbedOutcome> {
     let root = resolve_base_dir(options.base_dir);
-    let held = AttachmentRefs::default();
-    embed_images_as(store, markdown, options, root.as_deref(), false, &held).await
+    let left = LeftAsIs::default();
+    embed_images_as(store, markdown, options, root.as_deref(), false, &left).await
+}
+
+/// What [`embed_body_over`] leaves as it is.
+#[derive(Debug, Clone, Default)]
+pub struct LeftAsIs {
+    /// The `attachment:` references the content written over holds: one of
+    /// these that matches no attachment is left, with a warning, as often as
+    /// the content holds it.
+    pub held: AttachmentRefs,
+    /// The parts of the body, as byte ranges, that will not be written:
+    /// nothing is embedded in them, or uploaded for them.
+    pub unwritten: Vec<Range<usize>>,
 }
 
 /// The directory the local images of a body must stay inside, resolved once
@@ -864,24 +924,21 @@ fn resolve_base_dir(base_dir: Option<&Path>) -> Option<PathBuf> {
 /// an upload: each file that would be uploaded is embedded as a stand-in, so
 /// the body has the shape it will be written in, and is listed in `pending`.
 ///
-/// An `attachment:` reference that matches nothing is left as it is, with a
-/// warning, as often as `held` has it: what the content written over holds
-/// already may be written back.
+/// What `left` names is left as it is ([`LeftAsIs`]).
 async fn embed_images_as<S: AttachmentStore>(
     store: &S,
     markdown: &str,
     options: EmbedOptions<'_>,
     root: Option<&Path>,
     preflight: bool,
-    held: &AttachmentRefs,
+    left: &LeftAsIs,
 ) -> Result<EmbedOutcome> {
-    let images = find_image_refs(markdown);
-    let wanted = |image: &ImageRef<'_>| match classify_target(image.target) {
-        ImageTarget::Attachment(_) => true,
-        ImageTarget::LocalPath(_) => options.upload_images,
-        ImageTarget::Other => false,
-    };
-    if !images.iter().any(wanted) {
+    let mut images = find_image_refs(markdown);
+    images.retain(|image| !is_unwritten(image, &left.unwritten));
+    if !images
+        .iter()
+        .any(|image| is_embeddable(image, options.upload_images))
+    {
         return Ok(EmbedOutcome {
             markdown: markdown.to_string(),
             ..EmbedOutcome::default()
@@ -896,17 +953,24 @@ async fn embed_images_as<S: AttachmentStore>(
     let mut resolved: HashMap<usize, EmbedAttachment> = HashMap::new();
     let mut kept: HashMap<&str, usize> = HashMap::new();
     for (index, image) in images.iter().enumerate() {
-        if let ImageTarget::Attachment(spec) = classify_target(image.target) {
+        if let ImageTarget::Attachment(spec) = classify_target(&image.target) {
             match resolve_attachment(&attachments, &container, spec) {
                 Ok((attachment, warning)) => {
                     resolved.insert(index, attachment.clone());
                     warnings.extend(warning);
+                    if let Some(title) = image.title.as_deref().filter(|title| !title.is_empty()) {
+                        warnings.push(format!(
+                            "An image has no title in ADF, so {title:?} is dropped from the \
+                             image {}",
+                            image.target
+                        ));
+                    }
                 }
                 Err(err) => {
                     let url = image.target.trim();
                     let count = kept.entry(url).or_default();
                     *count += 1;
-                    if *count > held.count(url) {
+                    if *count > left.held.count(url) {
                         return Err(err);
                     }
                     if *count == 1 {
@@ -1023,7 +1087,7 @@ where
     F: FnOnce(String) -> Fut,
     Fut: Future<Output = Result<()>>,
 {
-    let held = AttachmentRefs::default();
+    let left = LeftAsIs::default();
     embed_body_over(
         store,
         body,
@@ -1031,17 +1095,17 @@ where
         upload_images,
         dry_run,
         approve_uploads,
-        &held,
+        &left,
         check,
     )
     .await
 }
 
-/// [`embed_body`] of a body written over content that holds `held`.
+/// [`embed_body`], leaving what `left` names as it is.
 ///
-/// As an edit of that content is: one of the `attachment:` references in `held`
-/// that matches no attachment is left as it is, with a warning, and does not
-/// fail the call. One that does match is embedded like any other.
+/// As an edit of content does: one of the `attachment:` references it holds
+/// that matches no attachment does not fail the call, and nothing is embedded
+/// in the parts of the body that will not be written.
 ///
 /// # Errors
 ///
@@ -1054,7 +1118,7 @@ pub async fn embed_body_over<S, F, Fut>(
     upload_images: bool,
     dry_run: bool,
     approve_uploads: Option<ApproveUploads<'_>>,
-    held: &AttachmentRefs,
+    left: &LeftAsIs,
     check: F,
 ) -> Result<EmbeddedBody>
 where
@@ -1062,7 +1126,7 @@ where
     F: FnOnce(String) -> Fut,
     Fut: Future<Output = Result<()>>,
 {
-    if !has_embeddable_images(&body, upload_images) {
+    if !has_embeddable_images_outside(&body, upload_images, &left.unwritten) {
         return Ok(EmbeddedBody {
             markdown: body,
             uploaded: 0,
@@ -1079,7 +1143,7 @@ where
     };
     let mut outcome = None;
     if upload_images && !dry_run {
-        let preflight = embed_images_as(store, &body, options, root, true, held).await?;
+        let preflight = embed_images_as(store, &body, options, root, true, left).await?;
         if preflight.pending.is_empty() {
             // Nothing to upload, so this is the body to write.
             outcome = Some(preflight);
@@ -1089,7 +1153,7 @@ where
     }
     let outcome = match outcome {
         Some(outcome) => outcome,
-        None => embed_images_as(store, &body, options, root, false, held).await?,
+        None => embed_images_as(store, &body, options, root, false, left).await?,
     };
     for warning in outcome.warnings {
         warnings::report(warning);
@@ -1132,7 +1196,7 @@ async fn upload_local_images<S: AttachmentStore>(
     let mut contents: HashMap<PathBuf, CheckedFile> = HashMap::new();
 
     for (index, image) in images.iter().enumerate() {
-        let ImageTarget::LocalPath(raw) = classify_target(image.target) else {
+        let ImageTarget::LocalPath(raw) = classify_target(&image.target) else {
             continue;
         };
         let mut local = local_image(raw, options.base_dir, root)?;
@@ -1173,7 +1237,7 @@ async fn upload_local_images<S: AttachmentStore>(
     for (index, local) in &pending {
         if !files.contains(&local.path) {
             files.push(local.path.clone());
-            names.push((images[*index].target, &local.filename));
+            names.push((&images[*index].target, &local.filename));
         }
     }
     if files.is_empty() {
@@ -1818,7 +1882,7 @@ mod tests {
         let md = "```\n![a](attachment:in-fence.png)\n```\n\
                   `![b](attachment:in-span.png)` and ![c](attachment:real.png)\n\
                   ~~~~md\n![d](attachment:tilde.png)\n~~~~\n";
-        let targets: Vec<&str> = find_image_refs(md).iter().map(|r| r.target).collect();
+        let targets: Vec<_> = find_image_refs(md).into_iter().map(|r| r.target).collect();
         assert_eq!(targets, vec!["attachment:real.png"]);
     }
 
@@ -1833,7 +1897,7 @@ mod tests {
     #[test]
     fn find_image_refs_handles_angle_brackets_nested_parens_and_several_per_line() {
         let md = "![a](<my shot.png>) ![b](img/x (1).png) ![c]()\n";
-        let targets: Vec<&str> = find_image_refs(md).iter().map(|r| r.target).collect();
+        let targets: Vec<_> = find_image_refs(md).into_iter().map(|r| r.target).collect();
         assert_eq!(targets, vec!["my shot.png", "img/x (1).png", ""]);
     }
 
@@ -2057,6 +2121,68 @@ mod tests {
         assert_eq!(first.node_type, "media");
         assert_eq!(first.attrs.as_ref().unwrap()["id"], MEDIA_ID);
         assert_eq!(first.attrs.as_ref().unwrap()["collection"], "");
+    }
+
+    /// The image the conversion writes for media of the external `url`.
+    fn written_image(url: &str) -> String {
+        let adf = serde_json::json!({"version": 1, "type": "doc", "content": [
+            {"type": "mediaSingle", "attrs": {"layout": "center"}, "content": [
+                {"type": "media", "attrs": {"type": "external", "url": url}}
+            ]}
+        ]});
+        let adf = serde_json::from_value(adf).unwrap();
+        crate::atlassian::convert::adf_to_markdown(&adf).unwrap()
+    }
+
+    #[test]
+    fn find_image_refs_gives_the_attachment_url_the_content_holds() {
+        for url in [
+            "attachment:screenshot (1).png",
+            "attachment:a)b.png",
+            "attachment:a(b.png",
+            "attachment:say \"x\".png",
+            "attachment:a \"x\"",
+            "attachment:back\\slash.png",
+        ] {
+            let markdown = written_image(url);
+            let images = find_image_refs(&markdown);
+            assert_eq!(images.len(), 1, "{markdown}");
+            assert_eq!(images[0].target, url, "{markdown}");
+            assert_eq!(images[0].end, markdown.trim_end().len(), "{markdown}");
+        }
+    }
+
+    #[tokio::test]
+    async fn embed_images_resolves_a_filename_jfm_writes_with_escapes() {
+        let server = MockServer::start().await;
+        mount_attachments(
+            &server,
+            serde_json::json!([
+                {"id": "1", "filename": "screenshot (1).png", "mimeType": "image/png", "size": 10, "content": "https://x/1"}
+            ]),
+        )
+        .await;
+        mount_media_redirect(&server, "1", MEDIA_ID).await;
+        let client = client(&server);
+        let store = JiraAttachmentStore::new(&client, "PROJ-1");
+        let written = written_image("attachment:screenshot (1).png");
+        assert!(written.contains(r"\("), "{written}");
+        let titled = written.replace(".png", ".png \"A title\"");
+        for (markdown, warned) in [(&written, false), (&titled, true)] {
+            let outcome = embed_images(&store, markdown, EmbedOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(
+                outcome.markdown,
+                format!("![](){{type=file id={MEDIA_ID} collection=}}\n")
+            );
+            assert_eq!(
+                !outcome.warnings.is_empty(),
+                warned,
+                "{:?}",
+                outcome.warnings
+            );
+        }
     }
 
     #[tokio::test]

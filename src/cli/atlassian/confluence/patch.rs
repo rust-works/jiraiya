@@ -855,6 +855,20 @@ mod tests {
         }
     }
 
+    /// A name JFM writes with its parentheses escaped is the same reference.
+    #[tokio::test]
+    async fn a_replace_writes_back_a_held_reference_written_with_escapes() {
+        let held = r"![a](attachment:screenshot \(1\).png)";
+        let markdown = format!("{held}\n\nUse it.\n");
+        let done = embed(held, &markdown, true, |_| {}).await;
+        done.result.unwrap();
+        assert!(
+            done.sent.contains("attachment:screenshot (1).png"),
+            "{}",
+            done.sent
+        );
+    }
+
     #[tokio::test]
     async fn an_image_added_to_a_section_read_is_embedded() {
         let server = image_upload::confluence().await;

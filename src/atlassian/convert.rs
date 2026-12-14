@@ -2582,6 +2582,36 @@ fn image_alt_end(line: &str) -> Option<usize> {
         .or_else(|| line.find("]("))
 }
 
+/// An image as [`read_image`] reads it.
+pub(crate) struct ReadImage<'a> {
+    /// The alt text, as written.
+    pub alt: &'a str,
+    /// The address, its escapes resolved.
+    pub url: Cow<'a, str>,
+    /// The title, its escapes resolved.
+    pub title: Option<Cow<'a, str>>,
+    /// The bytes up to and including the `)`.
+    pub len: usize,
+}
+
+/// Reads the `![alt](url "title")` that `text` starts with as the conversion
+/// to ADF reads an image, so that `url` is the address the content holds.
+pub(crate) fn read_image(text: &str) -> Option<ReadImage<'_>> {
+    if !text.starts_with("![") {
+        return None;
+    }
+    let alt_end = image_alt_end(text)?;
+    let paren = alt_end + 1;
+    let close = find_link_end(text, paren)?;
+    let (destination, title) = split_destination(&text[paren + 1..close]);
+    Some(ReadImage {
+        alt: &text[2..alt_end],
+        url: unescape_destination(destination),
+        title: title.map(unescape_destination),
+        len: close + 1,
+    })
+}
+
 /// Parses `![alt](url)` image syntax, returning both parts as written.
 fn parse_image_syntax(line: &str) -> Option<(&str, &str)> {
     let line = line.trim();

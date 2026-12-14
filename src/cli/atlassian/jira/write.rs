@@ -1,5 +1,7 @@
 //! CLI command for writing content to JIRA issues.
 
+use std::path::Path;
+
 use anyhow::Result;
 use clap::Parser;
 
@@ -19,18 +21,19 @@ use crate::atlassian::jira_marks::check_marks;
 use crate::atlassian::jira_named_ids::{check_unlisted_ids, resolve_naming_held, WriteTarget};
 use crate::atlassian::jira_types::{EditMeta, FieldSelection, JiraIssue};
 use crate::atlassian::jira_write::{
-    check_field_values, compare_description_field, plan_document_fields, DescriptionEffect,
-    FieldPlan, JiraDocument,
+    check_field_values, compare_description_field, plan_document_fields, unwritten_parts,
+    DescriptionEffect, FieldPlan, JiraDocument,
 };
-use crate::atlassian::media_embed::{has_embeddable_images, ApproveUploads, JiraAttachmentStore};
+use crate::atlassian::media_embed::{
+    embed_body_over, has_embeddable_images, ApproveUploads, JiraAttachmentStore, LeftAsIs,
+};
 use crate::atlassian::pasted_url::{check_unread_pasted_urls, offline_reason};
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::{
-    apply_prompt, ask_on_terminal, confirm_uploads, create_client, embed_input_images,
-    prepare_write, print_jira_document_dry_run, print_jira_fields_dry_run,
-    print_jira_offline_dry_run, read_input, run_write_jira_document_asking,
-    run_write_jira_with_resolved_fields, FieldPreview, NO_NOTIFY_LINE, NO_NOTIFY_UPLOAD_HELP,
-    UPLOAD_IMAGES_HELP,
+    apply_prompt, ask_on_terminal, confirm_uploads, create_client, prepare_write,
+    print_jira_document_dry_run, print_jira_fields_dry_run, print_jira_offline_dry_run, read_input,
+    run_write_jira_document_asking, run_write_jira_with_resolved_fields, FieldPreview,
+    NO_NOTIFY_LINE, NO_NOTIFY_UPLOAD_HELP, UPLOAD_IMAGES_HELP,
 };
 use crate::cli::atlassian::pasted_url;
 use crate::utils::terminal::{safe_eprintln, safe_println};
@@ -195,16 +198,38 @@ impl WriteCommand {
             let input = read_input(self.file.as_deref())?;
             if has_embeddable_images(&input, self.upload_images) {
                 let client = make_client()?;
+                // A section of a field the write does not send has nothing
+                // uploaded for it.
+                let unwritten = unwritten_parts(
+                    &client,
+                    &self.key,
+                    &input,
+                    || async {
+                        // Only `--set-field` values can replace a section.
+                        if scalars.is_empty() {
+                            Ok(std::collections::BTreeMap::new())
+                        } else {
+                            self.explicit_fields(&client, &scalars, &mut None).await
+                        }
+                    },
+                    self.upload_images,
+                )
+                .await?;
+                let left = LeftAsIs {
+                    unwritten,
+                    ..LeftAsIs::default()
+                };
                 let embedded = {
                     let store = JiraAttachmentStore::new(&client, &self.key);
                     let (command, client, scalars) = (&self, &client, &scalars);
-                    embed_input_images(
+                    embed_body_over(
                         &store,
                         input,
-                        self.file.as_deref(),
+                        self.file.as_deref().map(Path::new),
                         self.upload_images,
                         self.dry_run,
                         (!self.force).then_some(approve),
+                        &left,
                         |preview| async move {
                             command.check_document(&preview, scalars, client).await
                         },
@@ -2927,6 +2952,23 @@ mod tests {
             assert!(!written.asked_to_upload);
             assert!(written.notes.is_empty(), "{:?}", written.notes);
         }
+    }
+
+    /// The section of a field the edit screen lacks is not written, so none of
+    /// its images are uploaded.
+    #[tokio::test]
+    async fn nothing_is_uploaded_for_a_section_the_write_declines() {
+        let server = image_upload::jira().await;
+        image_upload::add_unscreened_field(&server).await;
+        let content = format!("{FRONTMATTER}Text.\n\n{}", image_upload::UNSCREENED_SECTION);
+        let (_dir, file) = body_file(&content);
+        let mut c = cmd("PROJ-1");
+        c.file = Some(file);
+        c.upload_images = true;
+        c.force = true;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        c.dispatch(|| Ok(client)).await.unwrap();
+        assert_eq!(writes(&server).await, ["PUT /rest/api/3/issue/PROJ-1"]);
     }
 
     #[tokio::test]
