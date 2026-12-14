@@ -17,7 +17,8 @@ use super::{
     escape_list_marker, is_directive_block, is_horizontal_rule, is_leaf_block, is_list_start,
     is_table_separator, names_emoji, shortcode_reads_as_emoji, split_leading_item_ids,
     starts_nested_list, trailing_attrs, try_dispatch_inline_directive, try_parse_bracketed_span,
-    try_parse_emoji_shortcode, try_parse_inline_image, try_parse_link, MAX_NESTING_DEPTH,
+    try_parse_emoji_shortcode, try_parse_inline_image, try_parse_link, INLINE_ERROR,
+    MAX_NESTING_DEPTH,
 };
 use crate::atlassian::attrs::parse_attrs;
 use crate::atlassian::confluence_rendered::MARKER_START as RENDERED_MARKER;
@@ -179,9 +180,7 @@ impl InlineBuf {
                     b':' => {
                         run.is_some_and(|(run_end, named)| {
                             shortcode_reads_as_emoji(text, i, run_end, named)
-                        }) || warnings::discard(|| {
-                            try_dispatch_inline_directive(text, i, MAX_NESTING_DEPTH).is_some()
-                        })
+                        }) || reads_as_directive(text, i)
                     }
                     b']' => in_brackets,
                     b'[' => in_brackets || (closer_follows && opens_link_or_span(text, i)),
@@ -226,6 +225,17 @@ impl InlineBuf {
         // the escapes beside it.
         rendered.settle()
     }
+}
+
+/// Whether the reader takes the `:` at byte `i` of rendered text for an
+/// inline directive, or refuses the document over it: a `:date` naming no day
+/// is an error rather than text.
+pub(super) fn reads_as_directive(text: &str, i: usize) -> bool {
+    let earlier = INLINE_ERROR.with(|slot| slot.borrow_mut().take());
+    let read =
+        warnings::discard(|| try_dispatch_inline_directive(text, i, MAX_NESTING_DEPTH).is_some());
+    let refused = INLINE_ERROR.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), earlier));
+    read || refused.is_some()
 }
 
 /// Whether the `[` at byte `i` of rendered text starts a link or a bracketed
