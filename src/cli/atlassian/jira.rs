@@ -37,6 +37,7 @@ pub(crate) mod property;
 pub(crate) mod rank;
 pub(crate) mod read;
 pub(crate) mod resolution;
+pub(crate) mod scheme;
 pub(crate) mod screen;
 pub(crate) mod search;
 pub(crate) mod sprint;
@@ -211,7 +212,7 @@ pub enum JiraSubcommands {
     Bulk(bulk::BulkCommand),
     /// Shows development status (linked PRs, branches, repositories) for a JIRA issue (mirrors the `jira_dev` MCP tool).
     Dev(dev::DevCommand),
-    /// Lists and manages JIRA projects, and shows one project's details, issue types, statuses and create screen.
+    /// Lists and manages JIRA projects, and shows one project's details, issue types, statuses, create screen and schemes.
     Project(project::ProjectCommand),
     /// Manages JIRA entity properties on issues, projects, comments and users.
     Property(property::PropertyCommand),
@@ -228,6 +229,8 @@ pub enum JiraSubcommands {
     Field(field::FieldCommand),
     /// Lists, searches, inspects and exports JIRA Cloud workflows, and lists the rules they may use.
     Workflow(workflow::WorkflowCommand),
+    /// Lists and shows the workflow schemes of company-managed JIRA Cloud projects.
+    WorkflowScheme(scheme::WorkflowSchemeCommand),
     /// Lists, searches and inspects JIRA Cloud screens (tabs and fields).
     Screen(screen::ScreenCommand),
     /// Manages JIRA agile boards.
@@ -340,6 +343,7 @@ impl JiraCommand {
             JiraSubcommands::Resolution(cmd) => cmd.execute().await,
             JiraSubcommands::Field(cmd) => cmd.execute().await,
             JiraSubcommands::Workflow(cmd) => cmd.execute().await,
+            JiraSubcommands::WorkflowScheme(cmd) => cmd.execute().await,
             JiraSubcommands::Screen(cmd) => cmd.execute().await,
             JiraSubcommands::Board(cmd) => cmd.execute().await,
             JiraSubcommands::Epic(cmd) => cmd.execute().await,
