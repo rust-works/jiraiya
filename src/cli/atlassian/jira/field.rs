@@ -31,7 +31,8 @@ pub enum FieldSubcommands {
     /// Creates a custom field (mirrors the `jira_field_create` MCP tool).
     ///
     /// Jira gives it a context for all projects, and no project has it until
-    /// it is associated (`jira field associate`).
+    /// it is associated (`jira field associate`). Asks first when a custom field
+    /// of this name exists.
     Create(CreateCommand),
     /// Changes a custom field's name, description or searcher (mirrors the `jira_field_update` MCP tool).
     Update(UpdateCommand),

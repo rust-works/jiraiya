@@ -388,6 +388,12 @@ default set includes these:
   reading, changing and assigning issue type screen schemes (`jira
   issue-type-screen-scheme`), and finding what a screen or screen scheme change
   reaches;
+  and writing custom fields and field schemes: creating, changing, trashing
+  and restoring fields, their contexts and options, associating them with
+  projects (`jira field create|update|trash|restore|context|option|associate`),
+  and reading, cloning, assigning and changing field schemes (`jira field
+  scheme`). A token with it can change the fields of every project on the site,
+  including which are required or shown;
 - `manage:jira-project`: `GET /rest/api/3/screens`,
   `GET /rest/api/3/screens/{screenId}/tabs` and
   `GET /rest/api/3/screens/{screenId}/tabs/{tabId}/fields` (`jira screen list`

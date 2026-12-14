@@ -156,7 +156,7 @@ pub struct CreateCommand {
     pub searcher: Option<String>,
 
     #[command(flatten)]
-    pub guard: DryRunArg,
+    pub guard: GuardArgs,
 }
 
 impl CreateCommand {
@@ -172,7 +172,7 @@ impl CreateCommand {
 
     /// Creates the field.
     pub async fn execute(self) -> Result<()> {
-        let guard = self.guard.into();
+        let guard = self.guard;
         apply(self.change(), guard).await
     }
 }
@@ -522,6 +522,8 @@ pub struct OptionCommand {
 #[derive(Subcommand)]
 pub enum OptionSubcommands {
     /// Adds options to a context (mirrors the `jira_field_option_add` MCP tool).
+    ///
+    /// Asks first when a project picks from the context, naming them.
     Add(OptionAddCommand),
     /// Renames, disables or enables an option (mirrors the `jira_field_option_update` MCP tool).
     Update(OptionUpdateCommand),
@@ -537,7 +539,7 @@ impl OptionCommand {
     pub async fn execute(self) -> Result<()> {
         match self.command {
             OptionSubcommands::Add(cmd) => {
-                let guard = cmd.guard.into();
+                let guard = cmd.guard;
                 let change = FieldChange::AddOptions {
                     field: cmd.field,
                     context: cmd.context_id,
@@ -587,7 +589,7 @@ pub struct OptionAddCommand {
     pub disabled: bool,
 
     #[command(flatten)]
-    pub guard: DryRunArg,
+    pub guard: GuardArgs,
 }
 
 /// Renames, disables or enables an option.
@@ -1065,7 +1067,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_addition_is_sent_without_a_question_and_lists_its_options() {
+    async fn an_addition_names_its_projects_asks_and_lists_its_options() {
         let server = site().await;
         Mock::given(method("POST"))
             .and(path("/rest/api/3/field/customfield_1/context/100/option"))
@@ -1081,11 +1083,16 @@ mod tests {
             parent: None,
             disabled: false,
         };
-        let (out, error) = run(&server, &change, guard(false, false), "").await;
+        let (out, error) = run(&server, &change, guard(false, false), "y\n").await;
         assert_eq!(error, None);
-        assert_eq!(
-            out,
-            "Added the option(s) \"Maybe\" to context 100 of customfield_1.\n  9  Maybe\n"
+        assert!(out.starts_with("  This reaches every project"), "{out}");
+        assert!(out.contains("OWN, OTHER."), "{out}");
+        assert!(
+            out.ends_with(
+                "? [y/N] Added the option(s) \"Maybe\" to context 100 of customfield_1.\n  \
+                 9  Maybe\n"
+            ),
+            "{out}"
         );
         assert_eq!(
             last_body(&server).await,

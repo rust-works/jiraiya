@@ -532,20 +532,29 @@ impl AtlassianClient {
                     user_keys(others.iter().copied())
                 )
             });
-            let present: Vec<String> = self
+            let (limited, whole): (Vec<JiraSchemeField>, Vec<JiraSchemeField>) = self
                 .scheme_fields(id, &catalogue)
                 .await?
                 .into_iter()
                 .filter(|f| chosen.iter().any(|c| c.id == f.field_id))
-                .map(|f| field_named(&f))
-                .collect();
-            if !present.is_empty() {
+                .partition(|f| !f.issue_types.is_empty());
+            if !whole.is_empty() {
                 notes.push(format!(
                     "{} already has {}.",
                     capitalised(&scheme.named()),
-                    present.join(", ")
+                    whole.iter().map(field_named).collect::<Vec<_>>().join(", ")
                 ));
             }
+            // An association is for every issue type, so it lifts a limit.
+            notes.extend(limited.iter().map(|f| {
+                format!(
+                    "{} has {} limited to issue type(s) {}: this makes it all issue types, for \
+                     every project of the scheme.",
+                    capitalised(&scheme.named()),
+                    field_named(f),
+                    f.issue_types.join(", ")
+                )
+            }));
         }
         for field in chosen.iter().filter(|f| f.custom) {
             let contexts = self.read_contexts(&field.id).await?;
@@ -1312,5 +1321,31 @@ mod tests {
             .await
             .starts_with("Name at most"));
         assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_association_says_it_lifts_a_limit_to_issue_types() {
+        let server = site().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/config/fieldschemes/7/fields"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "isLast": true,
+                "values": [{"fieldId": "summary", "restrictedToWorkTypes": ["3", 5]}],
+            })))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        let write = plan(&server, associate(&["summary"], &["OWN"]))
+            .await
+            .unwrap();
+        assert!(write.confirm);
+        assert!(
+            write.notes.iter().any(|n| n
+                == "Field scheme 7 \"Ours\" has \"Summary\" (summary) limited to issue type(s) \
+                    3, 5: this makes it all issue types, for every project of the scheme."),
+            "{:?}",
+            write.notes
+        );
+        assert!(!write.notes.iter().any(|n| n.contains("already has")));
     }
 }

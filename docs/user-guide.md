@@ -383,9 +383,11 @@ These commands ask for confirmation:
 | `jira unarchive`           |                                 |
 | `jira export-archived`     |                                 |
 | `jira project archive`     |                                 |
+| `jira field create`        |                                 |
 | `jira field update`        |                                 |
 | `jira field trash`         |                                 |
 | `jira field context`       |                                 |
+| `jira field option add`    |                                 |
 | `jira field option update` |                                 |
 | `jira field option delete` |                                 |
 | `jira field associate`     |                                 |
@@ -397,9 +399,12 @@ field](#forms-and-jira-fields). `jira project restore` asks only for an
 
 Under `jira field context`, `update`, `delete`
 and `remove-project` ask, and `create` and `add-project` ask only when the
-projects would stop using the field's global context. Under `jira field
-scheme`, `assign`, `set` and `remove-field` ask. See [Creating and changing
-custom fields](#creating-and-changing-custom-fields).
+projects would stop using the field's global context (`create --all-projects`
+included). Under `jira field scheme`, `assign`, `set` and `remove-field` ask.
+`jira field create` asks only when a custom field of that name exists, and
+`jira field option add` only when a project picks from the context. See
+[Creating and changing custom
+fields](#creating-and-changing-custom-fields).
 
 ```text
 Delete PROJ-123 (Fix login)? [y/N]
@@ -2336,13 +2341,18 @@ built-in type gets its default searcher unless `--searcher` names another or
 A new field has a context for all projects, but **no project has it** until it
 is [associated](#field-schemes-and-associations). Until then `jira field list`
 does not show it either, as Jira's field list omits it, so keep the ID that
-`create` prints. Jira allows two fields of one name: `create` says so when
+`create` prints. Jira allows two fields of one name: `create` asks first when
 there is one already.
 
 A **context** holds the options for some projects (and, optionally, issue
 types); the global context serves every project without one of its own.
 Contexts and options take company-managed projects only. When a field has
 several contexts, the `option` commands need `--context-id`.
+
+`option add`, `update` and `delete` name the projects they reach: those of the
+context, or for the global context every project that has the field and no
+context of its own. A change to the options of a context is a change for all
+of them.
 
 What these changes do to issues:
 
@@ -2377,8 +2387,10 @@ jiraiya jira field scheme remove-field 10001 --field customfield_10042
 
 `associate` adds each field to the scheme of each project, so **every other
 project on that scheme gets it too**. It names them and asks first, as `set`
-and `remove-field` name every project of the scheme. To change one project
-only, give it a scheme of its own first:
+and `remove-field` name every project of the scheme. It adds the field for
+every issue type: where a scheme has it for some issue types only, the limit
+goes, which `associate` says. To change one project only, give it a scheme of
+its own first:
 
 ```bash
 jiraiya jira field scheme clone 10001 --name "Payments fields"   # prints the copy's ID

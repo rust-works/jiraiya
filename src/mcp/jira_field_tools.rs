@@ -43,6 +43,10 @@ pub struct FieldCreateParams {
     /// `none`. Omit for the type's own.
     #[serde(default)]
     pub searcher: Option<String>,
+    /// Must be `true` to create a field when a custom field of this name
+    /// exists, which Jira allows. Defaults to `false`.
+    #[serde(default)]
+    pub allow_duplicate_name: bool,
     /// Return the request that would be sent without creating the field.
     /// Defaults to `false`.
     #[serde(default)]
@@ -208,8 +212,12 @@ pub struct FieldOptionAddParams {
     /// Add the options disabled.
     #[serde(default)]
     pub disabled: bool,
-    /// Return the request that would be sent without sending it. Defaults to
-    /// `false`.
+    /// Must be `true` to authorise the change: every project that picks from
+    /// the context is offered the new options. Not needed with `dry_run`.
+    #[serde(default)]
+    pub confirm: bool,
+    /// Return the request that would be sent, and the projects it reaches,
+    /// without sending it. Defaults to `false`.
     #[serde(default)]
     pub dry_run: bool,
 }
@@ -395,7 +403,9 @@ fn summary(change: &FieldChange) -> &'static str {
             "move projects into a field context, which can replace the options they pick from"
         }
         FieldChange::RemoveContextProjects { .. } => "move projects out of a field context",
-        FieldChange::AddOptions { .. } => "add field options",
+        FieldChange::AddOptions { .. } => {
+            "add field options, which every project that picks from the context is offered"
+        }
         FieldChange::UpdateOption { .. } => "change a field option",
         FieldChange::DeleteOption { .. } => {
             "delete a field option, clearing it from the issues that have it"
@@ -413,8 +423,8 @@ fn summary(change: &FieldChange) -> &'static str {
 }
 
 /// Plans `change` and answers with the request (`dry_run`) or sends it.
-/// `confirm` is `None` for a tool that takes none; `Some(false)` is refused
-/// before anything is read.
+/// `confirm` is `None` for a tool that takes none, and `Some(false)` is
+/// refused before anything is read.
 pub(crate) async fn field_change_yaml(
     client: &AtlassianClient,
     change: &FieldChange,
@@ -438,6 +448,15 @@ pub(crate) async fn field_change_yaml(
             plan.body,
             plan.notes,
             vec!["that Jira accepts the request, and that you may make it".to_string()],
+        );
+    }
+    // Only a create of a taken name is to be confirmed by a tool that takes no
+    // `confirm`.
+    if plan.confirm && confirm.is_none() {
+        bail!(
+            "Refusing without `allow_duplicate_name: true` to {}:\n{}",
+            plan.action,
+            plan.notes.join("\n")
         );
     }
     let written = client.send_field_write(&plan).await?;
@@ -506,9 +525,9 @@ impl JiraiyaServer {
                        `multiselect`, `textfield` or `float`; optional `description` and \
                        `searcher`). Jira gives it a context for all projects, but no project has \
                        it until `jira_field_associate` puts it in a field scheme; add options \
-                       with `jira_field_option_add`. Jira allows two fields of one name, so a \
-                       `dry_run` or the answer notes an existing one: reuse it instead where you \
-                       can. Requires the Administer Jira permission. Returns YAML `{status, \
+                       with `jira_field_option_add`. Jira allows two fields of one name; when \
+                       one exists this is refused without `allow_duplicate_name: true`, so \
+                       reuse it instead where you can. Requires the Administer Jira permission. Returns YAML `{status, \
                        done, id, notes}`. Set `dry_run: true` to return the request without \
                        creating. Jira Cloud only. Mirrors `jiraiya jira field create`.",
         annotations(
@@ -529,7 +548,8 @@ impl JiraiyaServer {
             description: params.description,
             searcher: params.searcher,
         };
-        field_change_result(self, change, None, params.dry_run).await
+        let allowed = params.allow_duplicate_name.then_some(true);
+        field_change_result(self, change, allowed, params.dry_run).await
     }
 
     /// Tool: update a custom field.
@@ -780,14 +800,15 @@ impl JiraiyaServer {
     #[tool(
         description = "Add options (`values`, in order) to a JIRA custom field context \
                        (`context_id` when the field has several); `parent_option_id` adds \
-                       cascading children. Returns YAML `{status, done, options: [{id, \
-                       value}]}`. Requires the Administer Jira permission. `dry_run: true` \
-                       returns the request. Jira Cloud only. Mirrors `jiraiya jira field option \
-                       add`.",
+                       cascading children. Every project that picks from the context is offered \
+                       them: call with `dry_run: true` first, which names those projects, and \
+                       pass `confirm: true` once the user agrees. Returns YAML `{status, done, \
+                       options: [{id, value}]}`. Requires the Administer Jira permission. Jira \
+                       Cloud only. Mirrors `jiraiya jira field option add`.",
         annotations(
             title = "Add Jira field options",
             read_only_hint = false,
-            destructive_hint = false,
+            destructive_hint = true,
             idempotent_hint = false,
             open_world_hint = true
         )
@@ -803,14 +824,15 @@ impl JiraiyaServer {
             parent: params.parent_option_id,
             disabled: params.disabled,
         };
-        field_change_result(self, change, None, params.dry_run).await
+        field_change_result(self, change, Some(params.confirm), params.dry_run).await
     }
 
     /// Tool: update an option.
     #[tool(
         description = "Rename (`value`), disable or enable (`disabled`) a JIRA custom field \
-                       option. A rename shows on the issues that have it. Requires `confirm: \
-                       true`; `dry_run: true` counts those issues. Requires the Administer Jira \
+                       option in every project that picks from its context. A rename shows on \
+                       the issues that have it. Requires `confirm: true`; `dry_run: true` first \
+                       names those projects and counts those issues. Requires the Administer Jira \
                        permission. Jira Cloud only. Mirrors `jiraiya jira field option update`.",
         annotations(
             title = "Update Jira field option",
@@ -839,9 +861,9 @@ impl JiraiyaServer {
         description = "Delete a JIRA custom field option. Jira clears it from every issue that \
                        has it, which cannot be undone; disabling it \
                        (`jira_field_option_update` with `disabled: true`) keeps the values. Ask \
-                       the user first. Requires `confirm: true`; `dry_run: true` first counts \
-                       the issues. Requires the Administer Jira permission. Jira Cloud only. \
-                       Mirrors `jiraiya jira field option delete`.",
+                       the user first. Requires `confirm: true`; `dry_run: true` first names \
+                       the projects and counts the issues. Requires the Administer Jira \
+                       permission. Jira Cloud only. Mirrors `jiraiya jira field option delete`.",
         annotations(
             title = "Delete Jira field option",
             read_only_hint = false,
@@ -1203,6 +1225,33 @@ mod tests {
         ];
         let summaries: std::collections::BTreeSet<_> = changes.iter().map(summary).collect();
         assert_eq!(summaries.len(), changes.len());
+    }
+
+    #[tokio::test]
+    async fn a_second_field_of_a_name_needs_to_be_allowed() {
+        let server = site().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/field"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({"id": "customfield_7"})))
+            .mount(&server)
+            .await;
+        let change = FieldChange::CreateField {
+            name: "gate".to_string(),
+            field_type: "select".to_string(),
+            description: None,
+            searcher: None,
+        };
+        let error = field_change_yaml(&client(&server), &change, None, false)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("`allow_duplicate_name: true`"), "{error}");
+        assert!(error.contains("(customfield_1)"), "{error}");
+        assert!(writes(&server).await.is_empty());
+        let yaml = field_change_yaml(&client(&server), &change, Some(true), false)
+            .await
+            .unwrap();
+        assert!(yaml.contains("id: customfield_7"), "{yaml}");
     }
 
     #[tokio::test]

@@ -1888,12 +1888,15 @@ it, and `jira_workflow_scheme_assign`, which replaces a project's scheme.
 `jira_field_update`, `jira_field_trash`, `jira_field_context_create`,
 `jira_field_context_update`, `jira_field_context_delete`,
 `jira_field_context_add_project`, `jira_field_context_remove_project`,
-`jira_field_option_update`, `jira_field_option_delete`, `jira_field_associate`,
+`jira_field_option_add`, `jira_field_option_update`,
+`jira_field_option_delete`, `jira_field_associate`,
 `jira_field_scheme_assign`, `jira_field_scheme_set` and
 `jira_field_scheme_remove_field` require it too, except for a dry run. A refused
 call reads nothing, so call with `dry_run: true` first: it names the projects
 and counts the issues the change reaches. `jira_field_associate` reaches every
-project on the same field schemes.
+project on the same field schemes, and the `jira_field_option_*` tools every
+project that picks from the context. `jira_field_create` takes no `confirm`;
+it needs `allow_duplicate_name: true` when a custom field of that name exists.
 
 `confluence_set_owner` requires it too: once a page is another account's, only
 that account or an administrator can change its owner back.

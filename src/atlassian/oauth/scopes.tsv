@@ -56,6 +56,7 @@ jira-platform	PUT	/rest/api/3/field/association	manage:jira-configuration	spec
 jira-platform	GET	/rest/api/3/field/search	read:jira-work	spec
 jira-platform	GET	/rest/api/3/field/search/trashed	read:jira-work	spec
 jira-platform	PUT	/rest/api/3/field/{fieldId}	manage:jira-configuration	spec
+jira-platform	GET	/rest/api/3/field/{fieldId}/association/project	read:jira-work	spec
 jira-platform	GET	/rest/api/3/field/{fieldId}/context	manage:jira-configuration	spec
 jira-platform	POST	/rest/api/3/field/{fieldId}/context	manage:jira-configuration	spec
 jira-platform	GET	/rest/api/3/field/{fieldId}/context/issuetypemapping	manage:jira-configuration	spec

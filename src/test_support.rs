@@ -4040,6 +4040,13 @@ pub(crate) mod field_site {
         )
         .await;
 
+        mount(
+            &server,
+            "GET",
+            "/rest/api/3/field/customfield_1/association/project",
+            page(json!([{"projectId": "10001"}, {"projectId": "10002"}])),
+        )
+        .await;
         let context = "/rest/api/3/field/customfield_1/context";
         mount(
             &server,
@@ -4110,7 +4117,11 @@ pub(crate) mod field_site {
             &server,
             "GET",
             "/rest/api/3/project/search",
-            page(json!([{"id": "10001", "key": "OWN"}])),
+            page(json!([
+                {"id": "10001", "key": "OWN"},
+                {"id": "10002", "key": "OTHER"},
+                {"id": "10003", "key": "NEW"},
+            ])),
         )
         .await;
         mount(

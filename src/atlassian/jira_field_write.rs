@@ -199,8 +199,8 @@ pub(crate) struct FieldWrite {
     pub(crate) done: String,
     /// What it reaches, replaces or removes: shown before it is confirmed.
     pub(crate) notes: Vec<String>,
-    /// Whether it replaces or removes configuration, or reaches beyond what
-    /// was named, and so is to be confirmed.
+    /// Whether it replaces or removes configuration, reaches beyond what was
+    /// named, or makes a second field of a name, and so is to be confirmed.
     pub(crate) confirm: bool,
     /// For a `POST` that makes something: what may have happened if its
     /// answer is lost, and how to check.
@@ -297,6 +297,19 @@ pub(crate) struct FieldContext {
     pub(crate) any_issue_type: bool,
     pub(crate) project_ids: Vec<String>,
     pub(crate) issue_types: Vec<String>,
+}
+
+/// The projects that pick from a context, in a sentence.
+struct ContextReach {
+    note: String,
+    /// Whether any project does, or may.
+    any: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FieldProject {
+    project_id: Value,
 }
 
 /// A custom field as `GET /rest/api/3/field/search` gives it.
@@ -862,6 +875,118 @@ impl AtlassianClient {
         Ok(found)
     }
 
+    /// The IDs of the projects that have `field`.
+    async fn field_projects(&self, field: &str) -> Result<Vec<String>> {
+        let url = self.field_url(field, "/association/project")?;
+        let entries: Vec<FieldProject> = self.offset_pages(&url, "field projects").await?;
+        Ok(unique(
+            entries.iter().filter_map(|p| id_text(&p.project_id)),
+        ))
+    }
+
+    /// The keys of the projects of `ids` for a message, the ID standing for
+    /// one whose key cannot be read.
+    async fn key_list(&self, ids: &[String]) -> Result<String> {
+        let keys = self.project_keys(ids).await?;
+        Ok(ids
+            .iter()
+            .map(|id| keys.get(id).unwrap_or(id).as_str())
+            .collect::<Vec<_>>()
+            .join(", "))
+    }
+
+    /// The projects that pick from `context`, which `named` names: what a
+    /// change to its options reaches. The global context serves every project
+    /// that has the field, save those with a context of their own, which use
+    /// it only for the issue types theirs leaves out.
+    async fn context_reach(
+        &self,
+        field: &str,
+        named: &str,
+        context: &FieldContext,
+        contexts: &[FieldContext],
+    ) -> Result<ContextReach> {
+        let types = if context.any_issue_type {
+            String::new()
+        } else {
+            format!(" for issue type(s) {}", context.issue_types.join(", "))
+        };
+        if !context.global {
+            if context.project_ids.is_empty() {
+                return Ok(ContextReach {
+                    note: format!("No project is in {named}, so none picks from it."),
+                    any: false,
+                });
+            }
+            let keys = self.key_list(&context.project_ids).await?;
+            return Ok(ContextReach {
+                note: format!("This reaches the project(s) of {named}{types}: {keys}."),
+                any: true,
+            });
+        }
+        let of_contexts = |any_issue_type: bool| {
+            unique(
+                contexts
+                    .iter()
+                    .filter(|c| !c.global && c.any_issue_type == any_issue_type)
+                    .flat_map(|c| c.project_ids.iter().cloned()),
+            )
+        };
+        let own = of_contexts(true);
+        let projects = match self.field_projects(field).await {
+            Ok(projects) => projects,
+            Err(error) => {
+                let except = if own.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " except those with a context of their own ({})",
+                        self.key_list(&own).await?
+                    )
+                };
+                return Ok(ContextReach {
+                    note: format!(
+                        "This reaches every project that has the field{except}, through \
+                         {named}{types}. Which projects have it could not be read: {error:#}"
+                    ),
+                    any: true,
+                });
+            }
+        };
+        let reached: Vec<String> = projects
+            .iter()
+            .filter(|id| !own.contains(id))
+            .cloned()
+            .collect();
+        if reached.is_empty() {
+            let why = if projects.is_empty() {
+                "no project has the field"
+            } else {
+                "every project that has the field has a context of its own"
+            };
+            return Ok(ContextReach {
+                note: format!("No project picks from {named} now: {why}."),
+                any: false,
+            });
+        }
+        let mut note = format!(
+            "This reaches every project that has the field and no context of its own, through \
+             {named}{types}: {}.",
+            self.key_list(&reached).await?
+        );
+        let partly: Vec<String> = of_contexts(false)
+            .into_iter()
+            .filter(|id| reached.contains(id))
+            .collect();
+        if !partly.is_empty() {
+            note.push_str(&format!(
+                " {} use(s) it only for the issue types their own context leaves out.",
+                self.key_list(&partly).await?
+            ));
+        }
+        Ok(ContextReach { note, any: true })
+    }
+
     /// A line saying how many issues match `jql`, or that they could not be
     /// counted; `which` describes them, such as `that have it`.
     async fn counted_issues(&self, jql: &str, which: &str) -> String {
@@ -913,7 +1038,7 @@ impl AtlassianClient {
                 .to_string(),
         );
         if !same.is_empty() {
-            write = write.note(format!(
+            write = write.confirmed().note(format!(
                 "There is already a custom field of this name ({}), and Jira allows a second: \
                  reuse it unless you mean to have both.",
                 same.join(", ")
@@ -979,9 +1104,12 @@ impl AtlassianClient {
                 ));
             }
         }
+        let counted = current.projects_count.map_or_else(
+            || "Jira does not say how many".to_string(),
+            |count| format!("Jira counts {count}"),
+        );
         notes.push(format!(
-            "This changes the field in every project that has it (Jira counts {}).",
-            current.projects_count.unwrap_or_default()
+            "This changes the field in every project that has it ({counted})."
         ));
         let named = format!("custom field {} ({field})", quoted(&current.name));
         let mut write = FieldWrite::new(
@@ -998,7 +1126,9 @@ impl AtlassianClient {
 
     async fn plan_field_trash(&self, field: &str) -> Result<FieldWrite> {
         let current = self.classic_field(field).await?;
-        let count = |n: Option<u64>| n.map_or_else(|| "?".to_string(), |n| n.to_string());
+        let count = |n: Option<u64>| {
+            n.map_or_else(|| "an unknown number of".to_string(), |n| n.to_string())
+        };
         let named = format!("custom field {} ({field})", quoted(&current.name));
         let mut write = FieldWrite::new(
             "POST",
@@ -1135,17 +1265,42 @@ impl AtlassianClient {
             format!("The context {} may have been created", quoted(name)),
             format!("with `jira field context list {field}` (MCP: `jira_field_context_list`)"),
         );
-        if !projects.is_empty() {
-            let contexts = self.read_contexts(field).await?;
-            if let Some(global) = contexts.iter().find(|c| c.global) {
-                write = write.confirmed();
-                write.notes.extend(
-                    self.moved_off_global(field, &projects, global, None)
-                        .await?,
+        let contexts = self.read_contexts(field).await?;
+        let global = contexts.iter().find(|c| c.global);
+        if all_projects {
+            let new = FieldContext {
+                id: String::new(),
+                name: name.to_string(),
+                description: None,
+                global: true,
+                any_issue_type: issue_types.is_empty(),
+                project_ids: Vec::new(),
+                issue_types: issue_types.to_vec(),
+            };
+            let reach = self
+                .context_reach(
+                    field,
+                    &format!("the new context {}", quoted(name)),
+                    &new,
+                    &contexts,
+                )
+                .await?;
+            write = write.note(reach.note);
+            if reach.any && global.is_some() {
+                write = write.confirmed().note(
+                    "Those projects pick from it instead of the global context they use now, \
+                     for the issue types it covers; it has no options and no default value \
+                     until they are added.",
                 );
-                if !issue_types.is_empty() {
-                    write = write.note("This applies to the named issue types only.");
-                }
+            }
+        } else if let Some(global) = global {
+            write = write.confirmed();
+            write.notes.extend(
+                self.moved_off_global(field, &projects, global, None)
+                    .await?,
+            );
+            if !issue_types.is_empty() {
+                write = write.note("This applies to the named issue types only.");
             }
         }
         Ok(write)
@@ -1230,7 +1385,11 @@ impl AtlassianClient {
             .iter()
             .map(|id| keys.get(id).unwrap_or(id).as_str())
             .collect();
-        let options = self.get_field_options(field, Some(context)).await?;
+        let options = if self.field_has_options(field).await? {
+            Some(self.get_field_options(field, Some(context)).await?)
+        } else {
+            None
+        };
         let named = format!("context {} ({context}) of {field}", quoted(&current.name));
         let fallback = contexts.iter().find(|c| c.global).map_or_else(
             || "are left without a context".to_string(),
@@ -1258,23 +1417,38 @@ impl AtlassianClient {
                 projects.join(", ")
             }
         ));
-        if options.is_empty() {
-            write = write.note("It has no options.");
-        } else {
-            write = write.note(format!(
-                "Its {} option(s) and default value are deleted with it, and cannot be brought \
-                 back.",
-                options.len()
-            ));
-            if options.len() <= MAX_COUNTED_OPTIONS {
-                let ids: Vec<&str> = options.iter().map(|o| o.id.as_str()).collect();
-                let count = self
-                    .counted_issues(
+        match options {
+            None => {
+                write = write.note(
+                    "Anything set in it, such as a default value, is deleted with it and cannot \
+                     be brought back.",
+                );
+            }
+            Some(options) if options.is_empty() => {
+                write = write.note(
+                    "It has no options. Its default value, if it has one, is deleted with it and \
+                     cannot be brought back.",
+                );
+            }
+            Some(options) => {
+                write = write.note(format!(
+                    "Its {} option(s) and default value are deleted with it, and cannot be \
+                     brought back.",
+                    options.len()
+                ));
+                write = write.note(if options.len() <= MAX_COUNTED_OPTIONS {
+                    let ids: Vec<&str> = options.iter().map(|o| o.id.as_str()).collect();
+                    self.counted_issues(
                         &format!("cf[{number}] in ({})", ids.join(", ")),
                         "that have one of those options",
                     )
-                    .await;
-                write = write.note(count);
+                    .await
+                } else {
+                    format!(
+                        "The issues that have one of those options were not counted: there are \
+                         more than {MAX_COUNTED_OPTIONS} options."
+                    )
+                });
             }
         }
         Ok(write)
@@ -1323,10 +1497,9 @@ impl AtlassianClient {
         Ok(write)
     }
 
-    /// The number of options of a context, `None` for a field whose type has
-    /// none.
-    async fn get_field_options_if_any(&self, field: &str, context: &str) -> Result<Option<usize>> {
-        let has_options = self
+    /// Whether `field` is of a built-in type that has options.
+    async fn field_has_options(&self, field: &str) -> Result<bool> {
+        Ok(self
             .classic_field(field)
             .await?
             .schema
@@ -1334,8 +1507,13 @@ impl AtlassianClient {
             .is_some_and(|key| {
                 key.strip_prefix(PLUGIN_PREFIX)
                     .is_some_and(|short| OPTION_TYPES.contains(&short))
-            });
-        if !has_options {
+            }))
+    }
+
+    /// The number of options of a context, `None` for a field whose type has
+    /// none.
+    async fn get_field_options_if_any(&self, field: &str, context: &str) -> Result<Option<usize>> {
+        if !self.field_has_options(field).await? {
             return Ok(None);
         }
         Ok(Some(
@@ -1405,20 +1583,27 @@ impl AtlassianClient {
         .note(then))
     }
 
-    /// The context an option change is made in, and its options.
+    /// The context an option change is made in, its options, and the projects
+    /// that pick from it.
     async fn options_of(
         &self,
         field: &str,
         context: Option<&str>,
-    ) -> Result<(String, Vec<JiraFieldOption>)> {
+    ) -> Result<(String, Vec<JiraFieldOption>, ContextReach)> {
         custom_field_number(field)?;
         let context = match context {
             Some(context) => context.to_string(),
             None => self.sole_field_context(field).await?,
         };
-        require_number("context ID", &context)?;
+        let (found, contexts) = self.context_of(field, &context).await?;
         let options = self.get_field_options(field, Some(&context)).await?;
-        Ok((context, options))
+        let named = if found.global {
+            format!("the global context {} ({context})", quoted(&found.name))
+        } else {
+            format!("context {} ({context})", quoted(&found.name))
+        };
+        let reach = self.context_reach(field, &named, &found, &contexts).await?;
+        Ok((context, options, reach))
     }
 
     async fn plan_options_add(
@@ -1438,7 +1623,7 @@ impl AtlassianClient {
         for value in values {
             require_text("option value", value)?;
         }
-        let (context, options) = self.options_of(field, context).await?;
+        let (context, options, reach) = self.options_of(field, context).await?;
         if let Some(parent) = parent {
             let found = options.iter().find(|o| o.id == parent).ok_or_else(|| {
                 anyhow!("Context {context} of {field} has no option {parent} to add under")
@@ -1466,7 +1651,7 @@ impl AtlassianClient {
             "option(s) {} to context {context} of {field}",
             list.join(", ")
         );
-        Ok(FieldWrite::new(
+        let mut write = FieldWrite::new(
             "POST",
             self.context_path(field, &context, "/option")?,
             Some(json!({ "options": new })),
@@ -1479,7 +1664,11 @@ impl AtlassianClient {
                 "with `jira field options --field-id {field} --context-id {context}` (MCP: \
                  `jira_field_options`)"
             ),
-        ))
+        )
+        .note(reach.note);
+        // New choices show in every project that picks from the context.
+        write.confirm = reach.any;
+        Ok(write)
     }
 
     /// The option `option` among `options` of `context`.
@@ -1510,7 +1699,7 @@ impl AtlassianClient {
             require_text("option value", value)?;
         }
         let number = custom_field_number(field)?;
-        let (context, options) = self.options_of(field, context).await?;
+        let (context, options, reach) = self.options_of(field, context).await?;
         let current = Self::option_in(&options, option, field, &context)?;
         let mut new = Map::new();
         new.insert("id".into(), option.into());
@@ -1518,7 +1707,7 @@ impl AtlassianClient {
             "option {} ({option}) in context {context} of {field}",
             quoted(&current.value)
         );
-        let mut notes = Vec::new();
+        let mut notes = vec![reach.note];
         if let Some(value) = value {
             new.insert("value".into(), value.into());
             notes.push(format!(
@@ -1561,7 +1750,7 @@ impl AtlassianClient {
         option: &str,
     ) -> Result<FieldWrite> {
         let number = custom_field_number(field)?;
-        let (context, options) = self.options_of(field, context).await?;
+        let (context, options, reach) = self.options_of(field, context).await?;
         let current = Self::option_in(&options, option, field, &context)?;
         let children: Vec<&str> = options
             .iter()
@@ -1590,6 +1779,7 @@ impl AtlassianClient {
             format!("Deleted {named}"),
         )
         .confirmed()
+        .note(reach.note)
         .note("Jira clears it from every issue that has it, and this cannot be undone.")
         .note(count)
         .note("Disabling it (`jira field option update --disable`) keeps those values."))
@@ -1777,7 +1967,12 @@ mod tests {
         let write = plan(&server, create("gate", "select", None)).await.unwrap();
         assert_eq!(write.method, "POST");
         assert_eq!(write.path, "/rest/api/3/field");
-        assert!(!write.confirm);
+        // A second field of a name is asked about before it is made.
+        assert!(write.confirm);
+        let unique = plan(&server, create("Unique", "select", None))
+            .await
+            .unwrap();
+        assert!(!unique.confirm);
         assert_eq!(
             write.body.unwrap(),
             json!({
@@ -1950,9 +2145,18 @@ mod tests {
         assert_eq!(write.body.unwrap()["issueTypeIds"], json!(["3"]));
         assert!(write.notes[2].contains("named issue types only"));
 
+        // For all projects, those of the field with no context of their own
+        // leave the global one for it.
         let write = plan(&server, context_create(&[], true)).await.unwrap();
-        assert!(!write.confirm);
+        assert!(write.confirm);
         assert!(write.body.unwrap().get("projectIds").is_none());
+        assert_eq!(
+            write.notes[0],
+            "This reaches every project that has the field and no context of its own, through \
+             the new context \"New context\": OWN, OTHER. OWN use(s) it only for the issue types \
+             their own context leaves out."
+        );
+        assert!(write.notes[1].starts_with("Those projects pick from it instead"));
     }
 
     #[tokio::test]
@@ -2102,7 +2306,11 @@ mod tests {
         let write = plan(&server, add_options(&["Pear", "Fig"], Some("3")))
             .await
             .unwrap();
-        assert!(!write.confirm);
+        assert!(write.confirm);
+        assert_eq!(
+            write.notes,
+            ["This reaches the project(s) of context \"Ours\" (200) for issue type(s) 3: OWN."]
+        );
         assert_eq!(
             write.body,
             Some(json!({"options": [
@@ -2182,13 +2390,15 @@ mod tests {
             write.body,
             Some(json!({"options": [{"id": "1", "value": "Yea", "disabled": true}]}))
         );
-        assert!(write.notes[0].starts_with(r#"value: "Yes" becomes "Yea""#));
-        assert!(write.notes[1].contains("Jira counts 5"));
-        assert!(write.notes[2].contains("disabled"));
+        assert!(write.notes[0].contains("OWN, OTHER."), "{:?}", write.notes);
+        assert!(write.notes[1].starts_with(r#"value: "Yes" becomes "Yea""#));
+        assert!(write.notes[2].contains("Jira counts 5"));
+        assert!(write.notes[3].contains("disabled"));
         let enable = plan(&server, update_option(None, Some(false)))
             .await
             .unwrap();
-        assert_eq!(enable.notes, ["It is enabled: it is offered again."]);
+        assert!(enable.notes[0].contains("OWN, OTHER."));
+        assert_eq!(enable.notes[1..], ["It is enabled: it is offered again."]);
         assert!(refusal(&server, update_option(None, None))
             .await
             .contains("Nothing to update"));
@@ -2203,7 +2413,8 @@ mod tests {
             write.path,
             "/rest/api/3/field/customfield_1/context/100/option/2"
         );
-        assert!(write.notes[1].contains("Jira counts 5 issue(s)"));
+        assert!(write.notes[0].contains("OWN, OTHER."), "{:?}", write.notes);
+        assert!(write.notes[2].contains("Jira counts 5 issue(s)"));
         assert!(refusal(&server, delete_option("200", "3"))
             .await
             .contains("child options (4)"));
@@ -2223,7 +2434,7 @@ mod tests {
             .await;
         let write = plan(&server, delete_option("100", "2")).await.unwrap();
         assert!(
-            write.notes[1].starts_with("The issues that have it could not be counted"),
+            write.notes[2].starts_with("The issues that have it could not be counted"),
             "{:?}",
             write.notes
         );
@@ -2333,7 +2544,8 @@ mod tests {
             write.notes,
             [
                 "Its projects (none) are left without a context.",
-                "It has no options."
+                "It has no options. Its default value, if it has one, is deleted with it and \
+                 cannot be brought back."
             ]
         );
     }
@@ -2383,5 +2595,180 @@ mod tests {
             "{:?}",
             write.notes
         );
+    }
+
+    /// An option added to the global context.
+    fn add_to_global() -> FieldChange {
+        FieldChange::AddOptions {
+            field: text(FIELD),
+            context: Some(text("100")),
+            values: texts(&["Maybe"]),
+            parent: None,
+            disabled: false,
+        }
+    }
+
+    const ASSOCIATED: &str = "/rest/api/3/field/customfield_1/association/project";
+
+    #[tokio::test]
+    async fn the_global_context_reaches_the_projects_without_one_of_their_own() {
+        let context = "/rest/api/3/field/customfield_1/context";
+        let ours = json!([
+            {"id": "100", "name": "Everyone", "isGlobalContext": true, "isAnyIssueType": true},
+            {"id": "200", "name": "Ours", "isAnyIssueType": true},
+        ]);
+        for (projects, expected, confirm) in [
+            (
+                json!([{"projectId": "10001"}, {"projectId": "10002"}]),
+                "This reaches every project that has the field and no context of its own, through \
+                 the global context \"Everyone\" (100): OTHER.",
+                true,
+            ),
+            (
+                json!([{"projectId": "10001"}]),
+                "No project picks from the global context \"Everyone\" (100) now: every project \
+                 that has the field has a context of its own.",
+                false,
+            ),
+            (
+                json!([]),
+                "No project picks from the global context \"Everyone\" (100) now: no project has \
+                 the field.",
+                false,
+            ),
+        ] {
+            let server = site().await;
+            answer_instead(&server, context, ours.clone()).await;
+            answer_instead(&server, ASSOCIATED, projects).await;
+            let write = plan(&server, add_to_global()).await.unwrap();
+            assert_eq!(write.notes, [expected]);
+            assert_eq!(write.confirm, confirm, "{expected}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reach_that_cannot_be_read_is_confirmed_and_said() {
+        for any_issue_type in [true, false] {
+            let server = site().await;
+            answer_instead(
+                &server,
+                "/rest/api/3/field/customfield_1/context",
+                json!([
+                    {"id": "100", "name": "Everyone", "isGlobalContext": true,
+                     "isAnyIssueType": true},
+                    {"id": "200", "name": "Ours", "isAnyIssueType": any_issue_type},
+                ]),
+            )
+            .await;
+            Mock::given(method("GET"))
+                .and(path(ASSOCIATED))
+                .respond_with(ResponseTemplate::new(403))
+                .with_priority(1)
+                .mount(&server)
+                .await;
+            let write = plan(&server, add_to_global()).await.unwrap();
+            assert!(write.confirm);
+            let note = &write.notes[0];
+            assert!(note.contains("could not be read"), "{note}");
+            assert_eq!(
+                note.contains("except those with a context of their own (OWN)"),
+                any_issue_type,
+                "{note}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_context_with_no_project_reaches_none() {
+        let server = site().await;
+        answer_instead(
+            &server,
+            "/rest/api/3/field/customfield_1/context/projectmapping",
+            json!([]),
+        )
+        .await;
+        let write = plan(&server, add_options(&["Pear"], None)).await;
+        // Two contexts, so one has to be named.
+        assert!(write.is_ok());
+        let write = write.unwrap();
+        assert!(!write.confirm);
+        assert_eq!(
+            write.notes,
+            ["No project is in context \"Ours\" (200), so none picks from it."]
+        );
+    }
+
+    #[tokio::test]
+    async fn counts_jira_does_not_give_are_said_unknown() {
+        let server = site().await;
+        answer_instead(
+            &server,
+            "/rest/api/3/field/search",
+            json!([{"id": "customfield_1", "name": "Gate"}]),
+        )
+        .await;
+        let update = FieldChange::UpdateField {
+            field: text(FIELD),
+            name: Some(text("n")),
+            description: None,
+            searcher: None,
+        };
+        let write = plan(&server, update).await.unwrap();
+        assert!(
+            write.notes[1].contains("(Jira does not say how many)"),
+            "{:?}",
+            write.notes
+        );
+        let write = plan(&server, FieldChange::TrashField { field: text(FIELD) })
+            .await
+            .unwrap();
+        assert!(
+            write.notes[0].contains("an unknown number of project(s)"),
+            "{:?}",
+            write.notes
+        );
+    }
+
+    #[tokio::test]
+    async fn a_context_delete_reads_options_only_of_a_field_that_has_them() {
+        let server = site().await;
+        answer_instead(
+            &server,
+            "/rest/api/3/field/search",
+            json!([{"id": "customfield_1", "name": "Gate", "schema":
+                {"custom": "com.atlassian.jira.plugin.system.customfieldtypes:textfield"}}]),
+        )
+        .await;
+        let change = FieldChange::DeleteContext {
+            field: text(FIELD),
+            context: text("200"),
+        };
+        let write = plan(&server, change.clone()).await.unwrap();
+        assert!(
+            write.notes[1].starts_with("Anything set in it, such as a default value"),
+            "{:?}",
+            write.notes
+        );
+        let reads = server.received_requests().await.unwrap();
+        assert!(reads.iter().all(|r| !r.url.path().ends_with("/option")));
+
+        // Too many options to name in one search are said not to be counted.
+        let server = site().await;
+        let many: Vec<Value> = (0..=MAX_COUNTED_OPTIONS)
+            .map(|n| json!({"id": n.to_string(), "value": n.to_string()}))
+            .collect();
+        answer_instead(
+            &server,
+            "/rest/api/3/field/customfield_1/context/200/option",
+            json!(many),
+        )
+        .await;
+        let write = plan(&server, change).await.unwrap();
+        assert!(
+            write.notes[2].contains("were not counted"),
+            "{:?}",
+            write.notes
+        );
+        assert!(writes(&server).await.is_empty());
     }
 }
