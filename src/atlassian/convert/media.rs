@@ -483,6 +483,8 @@ pub(super) struct CaptionImage {
     alt: String,
     /// What the warning says to show outside the caption.
     shown: String,
+    /// The address the image links to, which the text takes.
+    link: Option<String>,
 }
 
 impl CaptionImage {
@@ -493,6 +495,10 @@ impl CaptionImage {
         let url = found.image.url.trim();
         let file = is_file_image(&found.attrs);
         let path = matches!(classify_target(url), ImageTarget::LocalPath(_));
+        let link = found
+            .attrs
+            .get(LINK)
+            .or_else(|| found.attrs.get(OUTER_LINK));
         (file || path || attachment_spec(url).is_some()).then(|| Self {
             len: found.len,
             alt: unescape_directive_text(found.image.alt).into_owned(),
@@ -501,25 +507,38 @@ impl CaptionImage {
             } else {
                 format!("`{url}`")
             },
+            link: link.filter(|href| !href.is_empty()).map(str::to_string),
         })
     }
 
-    /// The text for the image, or `None` without any. Warns of the image.
+    /// The text for the image, linked where the image is, or `None` without
+    /// either. Warns of the image.
     pub(super) fn into_node(self) -> Option<AdfNode> {
-        let Self { alt, shown, .. } = self;
-        let (named, instead) = if alt.is_empty() {
-            ("An image with no alt text".to_string(), "it is left out")
+        let Self {
+            alt, shown, link, ..
+        } = self;
+        let named = if alt.is_empty() {
+            "An image with no alt text".to_string()
         } else {
-            (
-                format!("The image {:?}", excerpt(&alt)),
-                "it is replaced by its alt text",
-            )
+            format!("The image {:?}", excerpt(&alt))
+        };
+        let instead = match (alt.is_empty(), link.is_some()) {
+            (true, false) => "it is left out",
+            (true, true) => "only the address of its link is kept",
+            (false, false) => "it is replaced by its alt text",
+            (false, true) => "it is replaced by its alt text, which keeps its link",
         };
         warnings::report(format!(
             "{named} is in a caption, and a caption cannot hold an image, so {instead}; to show \
              {shown}, put the image outside the caption"
         ));
-        (!alt.is_empty()).then(|| AdfNode::text(&alt))
+        match link {
+            Some(href) => {
+                let text = if alt.is_empty() { &href } else { &alt };
+                Some(AdfNode::text_with_marks(text, vec![AdfMark::link(&href)]))
+            }
+            None => (!alt.is_empty()).then(|| AdfNode::text(&alt)),
+        }
     }
 }
 
@@ -1155,6 +1174,21 @@ mod tests {
             ("[![a](){type=file id=y collection=}](https://e.com)", "a"),
             ("x ![](attachment:x.png)", "x "),
             ("[see ![a](img/x.png)](https://e.com)", "see a"),
+            // A link is kept where the image was all it showed.
+            (
+                "[![](x.png)](https://e.com/important)",
+                "https://e.com/important",
+            ),
+            ("[![](){type=file id=y}](https://e.com)", "https://e.com"),
+            (
+                "see [![](attachment:x.png)](https://e.com) now",
+                "see https://e.com now",
+            ),
+            ("[![](x.png)![](y.png)](https://e.com)", "https://e.com"),
+            ("[[![](x.png)]{underline}](https://e.com)", "https://e.com"),
+            // So is the link of the image itself.
+            ("![](){type=file id=y link=https://e.com}", "https://e.com"),
+            ("![a](x.png){mediaLink=https://e.com}", "a"),
         ] {
             let md = format!("{BLOCK}\n:::caption\n{caption}\n:::\n");
             let (doc, warnings) = warnings::collect_sync(|| markdown_to_adf(&md).unwrap());
@@ -1167,6 +1201,14 @@ mod tests {
                 .filter_map(|node| node.text.as_deref())
                 .collect();
             assert_eq!(held, text, "{md}");
+            if caption.contains("https://") {
+                let linked = single.content.iter().flatten().any(|node| {
+                    serde_json::to_value(&node.marks).unwrap()[0]["attrs"]["href"]
+                        .as_str()
+                        .is_some_and(|href| href.starts_with("https://e.com"))
+                });
+                assert!(linked, "{md}: {single:?}");
+            }
             assert!(
                 warnings
                     .iter()
