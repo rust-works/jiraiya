@@ -16696,7 +16696,7 @@ impl AtlassianClient {
 
     /// `url`, an issue or comment to be edited, with the query that edit
     /// takes. `url` must have none of its own.
-    fn edit_url(&self, url: String) -> String {
+    pub(crate) fn edit_url(&self, url: String) -> String {
         if self.suppress_edit_notifications {
             format!("{url}?notifyUsers=false")
         } else {
@@ -17203,7 +17203,7 @@ impl AtlassianClient {
 
     /// `{instance}/rest/api/{3,2}/issue/{key}` (see [`Self::jira_api_url`]),
     /// with the key encoded as one path segment.
-    fn issue_url(&self, key: &str) -> Result<String> {
+    pub(crate) fn issue_url(&self, key: &str) -> Result<String> {
         Ok(self.jira_api_url(&format!("issue/{}", path_segment("issue key", key)?)))
     }
 
@@ -18057,6 +18057,18 @@ impl AtlassianClient {
     /// `limit` caps the total number of comments returned. Pass `0` for unlimited.
     pub async fn get_comments(&self, key: &str, limit: u32) -> Result<Vec<JiraComment>> {
         self.require_jira_cloud("Reading Jira comments", ServerDcGap::RichText)?;
+        let entries = self.comment_entries(key, limit).await?;
+        Ok(entries.into_iter().map(comment_from_entry).collect())
+    }
+
+    /// The comments of `key` as Jira answers them, oldest first, their bodies
+    /// ADF on Cloud and wiki markup on Server and Data Center. `limit` 0 is
+    /// all of them.
+    pub(crate) async fn comment_entries(
+        &self,
+        key: &str,
+        limit: u32,
+    ) -> Result<Vec<JiraCommentEntry>> {
         let effective_limit = if limit == 0 { u32::MAX } else { limit };
         let mut all_comments = Vec::new();
         let mut start_at: u32 = 0;
@@ -18082,9 +18094,7 @@ impl AtlassianClient {
             .await?;
 
             let page_count = resp.comments.len() as u32;
-            for c in resp.comments {
-                all_comments.push(comment_from_entry(c));
-            }
+            all_comments.extend(resp.comments);
 
             if page_count == 0 {
                 break;
@@ -18188,14 +18198,24 @@ impl AtlassianClient {
     /// `GET /rest/api/3/issue/{key}/comment/{id}`.
     pub async fn get_comment(&self, key: &str, comment_id: &str) -> Result<JiraComment> {
         self.require_jira_cloud("Reading a Jira comment", ServerDcGap::RichText)?;
+        Ok(comment_from_entry(
+            self.comment_entry(key, comment_id).await?,
+        ))
+    }
+
+    /// One comment as Jira answers it (see [`Self::comment_entries`]).
+    pub(crate) async fn comment_entry(
+        &self,
+        key: &str,
+        comment_id: &str,
+    ) -> Result<JiraCommentEntry> {
         let url = self.issue_comment_url(key, comment_id)?;
         let response = self.get_json(&url).await?;
-        let entry: JiraCommentEntry = Self::parse_json(
+        Self::parse_json(
             Self::ensure_success(response).await?,
             "Failed to parse comment response",
         )
-        .await?;
-        Ok(comment_from_entry(entry))
+        .await
     }
 
     /// Updates an existing comment on a JIRA issue.

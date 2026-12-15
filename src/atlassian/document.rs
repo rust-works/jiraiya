@@ -1468,7 +1468,7 @@ pub(crate) fn frontmatter_declares_type(input: &str, wanted: &str) -> bool {
 /// The `key: value` lines of the frontmatter `input` opens with, as they are
 /// written, each value without its quotes and any comment. Empty when `input`
 /// opens with no frontmatter.
-fn frontmatter_lines(input: &str) -> impl Iterator<Item = (&str, &str)> {
+pub(crate) fn frontmatter_lines(input: &str) -> impl Iterator<Item = (&str, &str)> {
     after_opening_delimiter(input)
         .unwrap_or_default()
         .lines()

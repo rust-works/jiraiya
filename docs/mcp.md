@@ -516,6 +516,10 @@ rich text (ADF), a Cloud-only endpoint or account IDs fails with `... is not
 supported on Jira Server/Data Center yet` before sending anything;
 `jira_read_many` and `jira_time_in_status` are among them. A
 `dry_run` preview shows the v2 path, and refuses as the call would.
+`jira_read`, `jira_read_to_file`, `jira_write`, `jira_create`, `jira_comment`,
+`jira_comment_read` and `jira_comment_edit` take `format: "wiki"`, which
+[passes wiki markup through](user-guide.md#wiki-markup-on-server-and-data-center)
+as it is.
 `jira_search` (and its `count`), `jira_project_list`, `jira_resolution_list`,
 `jira_priority_list` without `project`, `jira_jql_fields`, `jira_jql_functions`
 and `jira_jql_suggest` use their v2 forms there; the count is exact, and

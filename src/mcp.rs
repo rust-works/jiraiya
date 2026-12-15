@@ -44,6 +44,7 @@ pub mod jira_sprint_report_tools;
 pub mod jira_time_in_status_tools;
 pub mod jira_timesheet_tools;
 pub mod jira_tools;
+pub(crate) mod jira_wiki;
 pub mod jira_workflow_scheme_write_tools;
 pub mod jira_workflow_screen_tools;
 pub mod jira_workflow_write_tools;

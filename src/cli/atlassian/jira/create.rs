@@ -18,10 +18,11 @@ use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_marks::check_marks;
 use crate::atlassian::pasted_url::offline_reason;
 use crate::atlassian::section_view::refuse_view;
-use crate::cli::atlassian::format::ContentFormat;
+use crate::cli::atlassian::format::{ContentFormat, JiraContentFormat};
 use crate::cli::atlassian::helpers::{
     create_client, print_create_dry_run, read_input, FieldPreview,
 };
+use crate::cli::atlassian::jira::wiki;
 use crate::cli::atlassian::pasted_url;
 use crate::utils::terminal::{safe_eprintln, safe_println};
 
@@ -60,9 +61,11 @@ pub struct CreateCommand {
     /// Input file containing JFM markdown or ADF JSON (reads from stdin if omitted or "-").
     pub file: Option<String>,
 
-    /// Input format.
-    #[arg(long, value_enum, default_value_t = ContentFormat::Jfm)]
-    pub format: ContentFormat,
+    /// Input format. `wiki` sends the input as it is, as the description of
+    /// an issue of Jira Server or Data Center; --project and --summary are
+    /// then required.
+    #[arg(long, value_enum, default_value_t = JiraContentFormat::Jfm)]
+    pub format: JiraContentFormat,
 
     /// Project key (e.g., "PROJ"). Overrides frontmatter.
     /// Also takes the project's URL.
@@ -139,10 +142,13 @@ impl CreateCommand {
 
     /// Runs the command, building a client with `make_client` only when the
     /// chosen branch needs to talk to the API.
-    async fn dispatch<F>(self, make_client: F) -> Result<()>
+    pub(super) async fn dispatch<F>(self, make_client: F) -> Result<()>
     where
         F: FnOnce() -> Result<AtlassianClient>,
     {
+        if self.format == JiraContentFormat::Wiki {
+            return self.dispatch_wiki(make_client).await;
+        }
         let params = self.resolve_params()?;
 
         if self.dry_run {
@@ -154,10 +160,40 @@ impl CreateCommand {
         run_create(&client, &params).await
     }
 
+    /// `--format wiki`: the input is the description, as it is, and the rest
+    /// comes from flags.
+    async fn dispatch_wiki<F>(&self, make_client: F) -> Result<()>
+    where
+        F: FnOnce() -> Result<AtlassianClient>,
+    {
+        if !self.set_fields.is_empty() {
+            anyhow::bail!("--set-field is only supported with --format jfm");
+        }
+        let project = self
+            .project
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("--project is required with --format wiki"))?;
+        let summary = self
+            .summary
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("--summary is required with --format wiki"))?;
+        let description = read_input(self.file.as_deref())?;
+        let issue = wiki::NewWikiIssue {
+            project,
+            issue_type: self.r#type.as_deref().unwrap_or("Task"),
+            summary,
+            description: &description,
+        };
+        wiki::run_create(&issue, self.dry_run, make_client).await
+    }
+
     /// Resolves creation parameters from input file and CLI flags.
     fn resolve_params(&self) -> Result<ResolvedJiraCreate> {
+        let format = self.format.converted().ok_or_else(|| {
+            anyhow::anyhow!("--format wiki is sent as it is, not resolved as a document")
+        })?;
         let overrides: Vec<_> = parse_set_fields(&self.set_fields)?.into_iter().collect();
-        match self.format {
+        match format {
             ContentFormat::Jfm => self.resolve_from_jfm(overrides),
             ContentFormat::Adf => {
                 if !overrides.is_empty() {
@@ -362,7 +398,7 @@ mod tests {
     fn create_command_struct_defaults() {
         let cmd = CreateCommand {
             file: None,
-            format: ContentFormat::default(),
+            format: JiraContentFormat::default(),
             project: None,
             r#type: None,
             summary: None,
@@ -386,7 +422,7 @@ mod tests {
 
         let cmd = CreateCommand {
             file: Some(file_path.to_str().unwrap().to_string()),
-            format: ContentFormat::Jfm,
+            format: JiraContentFormat::Jfm,
             project: None,
             r#type: None,
             summary: None,
@@ -408,7 +444,7 @@ mod tests {
 
         let cmd = CreateCommand {
             file: Some(file_path.to_str().unwrap().to_string()),
-            format: ContentFormat::Jfm,
+            format: JiraContentFormat::Jfm,
             project: None,
             r#type: None,
             summary: None,
@@ -432,7 +468,7 @@ mod tests {
 
         let cmd = CreateCommand {
             file: Some(file_path.to_str().unwrap().to_string()),
-            format: ContentFormat::Jfm,
+            format: JiraContentFormat::Jfm,
             project: None,
             r#type: None,
             summary: None,
@@ -453,7 +489,7 @@ mod tests {
 
         let cmd = CreateCommand {
             file: Some(file_path.to_str().unwrap().to_string()),
-            format: ContentFormat::Jfm,
+            format: JiraContentFormat::Jfm,
             project: Some("NEW".to_string()),
             r#type: Some("Story".to_string()),
             summary: Some("New Title".to_string()),
@@ -478,7 +514,7 @@ mod tests {
 
         let cmd = CreateCommand {
             file: Some(file_path.to_str().unwrap().to_string()),
-            format: ContentFormat::Jfm,
+            format: JiraContentFormat::Jfm,
             project: None,
             r#type: None,
             summary: None,
@@ -504,7 +540,7 @@ mod tests {
 
         let cmd = CreateCommand {
             file: Some(file_path.to_str().unwrap().to_string()),
-            format: ContentFormat::Jfm,
+            format: JiraContentFormat::Jfm,
             project: None,
             r#type: None,
             summary: None,
@@ -536,7 +572,7 @@ mod tests {
 
         let cmd = CreateCommand {
             file: Some(file_path.to_str().unwrap().to_string()),
-            format: ContentFormat::Jfm,
+            format: JiraContentFormat::Jfm,
             project: None,
             r#type: None,
             summary: None,
@@ -557,7 +593,7 @@ mod tests {
 
         let cmd = CreateCommand {
             file: Some(file_path.to_str().unwrap().to_string()),
-            format: ContentFormat::Adf,
+            format: JiraContentFormat::Adf,
             project: Some("PROJ".to_string()),
             r#type: Some("Bug".to_string()),
             summary: Some("Fix it".to_string()),
@@ -580,7 +616,7 @@ mod tests {
 
         let cmd = CreateCommand {
             file: Some(file_path.to_str().unwrap().to_string()),
-            format: ContentFormat::Adf,
+            format: JiraContentFormat::Adf,
             project: Some("PROJ".to_string()),
             r#type: None,
             summary: Some("S".to_string()),
@@ -601,7 +637,7 @@ mod tests {
 
         let cmd = CreateCommand {
             file: Some(file_path.to_str().unwrap().to_string()),
-            format: ContentFormat::Adf,
+            format: JiraContentFormat::Adf,
             project: None,
             r#type: None,
             summary: Some("Title".to_string()),
@@ -636,7 +672,7 @@ mod tests {
         fs::write(&file_path, "Body\n").unwrap();
         let cmd = CreateCommand {
             file: Some(file_path.to_str().unwrap().to_string()),
-            format: ContentFormat::Jfm,
+            format: JiraContentFormat::Jfm,
             project: Some("PROJ".to_string()),
             r#type: None,
             summary: Some("S".to_string()),
@@ -698,7 +734,7 @@ mod tests {
         fs::write(&file_path, "Body\n").unwrap();
         let cmd = CreateCommand {
             file: Some(file_path.to_str().unwrap().to_string()),
-            format: ContentFormat::Jfm,
+            format: JiraContentFormat::Jfm,
             project: Some("PROJ".to_string()),
             r#type: Some(r#type.to_string()),
             summary: Some("S".to_string()),
@@ -745,7 +781,7 @@ mod tests {
         fs::write(&file_path, "Body\n").unwrap();
         let cmd = CreateCommand {
             file: Some(file_path.to_str().unwrap().to_string()),
-            format: ContentFormat::Jfm,
+            format: JiraContentFormat::Jfm,
             project: Some("PROJ".to_string()),
             r#type: Some("sub-task".to_string()),
             summary: Some("S".to_string()),
@@ -825,7 +861,7 @@ mod tests {
         fs::write(&file_path, "Body\n").unwrap();
         let cmd = CreateCommand {
             file: Some(file_path.to_str().unwrap().to_string()),
-            format: ContentFormat::Jfm,
+            format: JiraContentFormat::Jfm,
             project: Some("PROJ".to_string()),
             r#type: Some("Sub-task".to_string()),
             summary: Some("S".to_string()),
@@ -844,7 +880,7 @@ mod tests {
         fs::write(&file_path, "Body\n").unwrap();
         let cmd = CreateCommand {
             file: Some(file_path.to_str().unwrap().to_string()),
-            format: ContentFormat::Jfm,
+            format: JiraContentFormat::Jfm,
             project: Some("PROJ".to_string()),
             r#type: None,
             summary: Some("S".to_string()),
@@ -865,7 +901,7 @@ mod tests {
 
         let cmd = CreateCommand {
             file: Some(file_path.to_str().unwrap().to_string()),
-            format: ContentFormat::Adf,
+            format: JiraContentFormat::Adf,
             project: Some("PROJ".to_string()),
             r#type: None,
             summary: None,
@@ -886,7 +922,7 @@ mod tests {
 
         let cmd = CreateCommand {
             file: Some(file_path.to_str().unwrap().to_string()),
-            format: ContentFormat::Jfm,
+            format: JiraContentFormat::Jfm,
             project: None,
             r#type: None,
             summary: None,
@@ -908,7 +944,7 @@ mod tests {
 
         let cmd = CreateCommand {
             file: Some(file_path.to_str().unwrap().to_string()),
-            format: ContentFormat::Jfm,
+            format: JiraContentFormat::Jfm,
             project: Some("PROJ".to_string()),
             r#type: Some("Story".to_string()),
             summary: Some("Flag-driven".to_string()),
@@ -930,7 +966,7 @@ mod tests {
 
         let cmd = CreateCommand {
             file: Some(file_path.to_str().unwrap().to_string()),
-            format: ContentFormat::Jfm,
+            format: JiraContentFormat::Jfm,
             project: Some("PROJ".to_string()),
             r#type: None,
             summary: Some("S".to_string()),
@@ -950,7 +986,7 @@ mod tests {
 
         let cmd = CreateCommand {
             file: Some(file_path.to_str().unwrap().to_string()),
-            format: ContentFormat::Jfm,
+            format: JiraContentFormat::Jfm,
             project: None,
             r#type: None,
             summary: Some("Has summary".to_string()),
@@ -970,7 +1006,7 @@ mod tests {
 
         let cmd = CreateCommand {
             file: Some(file_path.to_str().unwrap().to_string()),
-            format: ContentFormat::Jfm,
+            format: JiraContentFormat::Jfm,
             project: Some("PROJ".to_string()),
             r#type: None,
             summary: None,
@@ -995,7 +1031,7 @@ mod tests {
 
         let cmd = CreateCommand {
             file: Some(file_path.to_str().unwrap().to_string()),
-            format: ContentFormat::Jfm,
+            format: JiraContentFormat::Jfm,
             project: None,
             r#type: None,
             summary: Some("From flag".to_string()),
@@ -1018,7 +1054,7 @@ mod tests {
 
         let cmd = CreateCommand {
             file: Some(file_path.to_str().unwrap().to_string()),
-            format: ContentFormat::Jfm,
+            format: JiraContentFormat::Jfm,
             project: None,
             r#type: None,
             summary: None,
@@ -1042,7 +1078,7 @@ mod tests {
 
         let cmd = CreateCommand {
             file: Some(file_path.to_str().unwrap().to_string()),
-            format: ContentFormat::Adf,
+            format: JiraContentFormat::Adf,
             project: Some("PROJ".to_string()),
             r#type: None,
             summary: Some("Test".to_string()),
@@ -1066,7 +1102,7 @@ mod tests {
 
         let cmd = CreateCommand {
             file: Some(file_path.to_str().unwrap().to_string()),
-            format: ContentFormat::Jfm,
+            format: JiraContentFormat::Jfm,
             project: None,
             r#type: None,
             summary: None,
@@ -1162,7 +1198,7 @@ mod tests {
 
         let cmd = CreateCommand {
             file: Some(file_path.to_str().unwrap().to_string()),
-            format: ContentFormat::Jfm,
+            format: JiraContentFormat::Jfm,
             project: Some("PROJ".to_string()),
             r#type: None,
             summary: Some("From flag".to_string()),
@@ -1365,7 +1401,7 @@ mod tests {
         fs::write(&file_path, read).unwrap();
         let cmd = CreateCommand {
             file: Some(file_path.to_str().unwrap().to_string()),
-            format: ContentFormat::Jfm,
+            format: JiraContentFormat::Jfm,
             project: None,
             r#type: None,
             summary: None,
@@ -1423,7 +1459,7 @@ mod tests {
         fs::write(&file_path, read).unwrap();
         let cmd = CreateCommand {
             file: Some(file_path.to_str().unwrap().to_string()),
-            format: ContentFormat::Jfm,
+            format: JiraContentFormat::Jfm,
             project: None,
             r#type: None,
             summary: None,
@@ -1465,7 +1501,7 @@ mod tests {
             .unwrap();
             CreateCommand {
                 file: Some(file_path.to_str().unwrap().to_string()),
-                format: ContentFormat::Jfm,
+                format: JiraContentFormat::Jfm,
                 project: None,
                 r#type: None,
                 summary: None,
@@ -1553,7 +1589,7 @@ mod tests {
             .unwrap();
             let command = CreateCommand {
                 file: Some(file_path.to_str().unwrap().to_string()),
-                format: ContentFormat::Jfm,
+                format: JiraContentFormat::Jfm,
                 project: None,
                 r#type: None,
                 summary: None,
@@ -1618,7 +1654,7 @@ mod tests {
             for dry_run in [false, true] {
                 let command = CreateCommand {
                     file: Some(file_path.to_str().unwrap().to_string()),
-                    format: ContentFormat::Jfm,
+                    format: JiraContentFormat::Jfm,
                     project: None,
                     r#type: None,
                     summary: None,
@@ -1671,7 +1707,7 @@ mod tests {
 
         let cmd = CreateCommand {
             file: Some(file_path.to_str().unwrap().to_string()),
-            format: ContentFormat::Jfm,
+            format: JiraContentFormat::Jfm,
             project: None,
             r#type: None,
             summary: None,
@@ -1711,7 +1747,7 @@ mod tests {
 
         let cmd = CreateCommand {
             file: Some(file_path.to_str().unwrap().to_string()),
-            format: ContentFormat::Jfm,
+            format: JiraContentFormat::Jfm,
             project: None,
             r#type: None,
             summary: None,
@@ -1732,7 +1768,7 @@ mod tests {
 
         let cmd = CreateCommand {
             file: Some(file_path.to_str().unwrap().to_string()),
-            format: ContentFormat::Adf,
+            format: JiraContentFormat::Adf,
             project: Some("PROJ".to_string()),
             r#type: None,
             summary: Some("T".to_string()),
@@ -1920,7 +1956,7 @@ mod tests {
     fn create_cmd(file: &std::path::Path, set_fields: &[&str], dry_run: bool) -> CreateCommand {
         CreateCommand {
             file: Some(file.to_str().unwrap().to_string()),
-            format: ContentFormat::Jfm,
+            format: JiraContentFormat::Jfm,
             project: None,
             r#type: None,
             summary: None,
@@ -2534,8 +2570,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         for dry_run in [false, true] {
             for (format, input) in [
-                (ContentFormat::Jfm, "![a](attachment:a.png)\n"),
-                (ContentFormat::Adf, adf.as_str()),
+                (JiraContentFormat::Jfm, "![a](attachment:a.png)\n"),
+                (JiraContentFormat::Adf, adf.as_str()),
             ] {
                 let file = dir.path().join("issue");
                 fs::write(&file, input).unwrap();
