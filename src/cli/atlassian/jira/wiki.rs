@@ -646,12 +646,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_missing_description_is_saved_as_an_empty_file() {
+        let server = MockServer::start().await;
+        mount_description(&server, "PROJ-2", None).await;
+        let (_dir, out) = file("left over");
+        run_read_description(&pat(&server), "PROJ-2", Some(&out))
+            .await
+            .unwrap();
+        assert_eq!(fs::read(&out).unwrap(), b"");
+    }
+
+    #[tokio::test]
     async fn comments_are_listed_and_read_as_wiki_markup() {
         let server = MockServer::start().await;
+        let mut restricted = comment_json("8", "internal");
+        restricted["visibility"] = serde_json::json!({"type": "role", "value": "Developers"});
+        restricted["jsdPublic"] = serde_json::json!(false);
         Mock::given(method("GET"))
             .and(path("/rest/api/2/issue/PROJ-1/comment"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "startAt": 0, "total": 1, "comments": [comment_json("7", BODY)]
+                "startAt": 0, "total": 2, "comments": [comment_json("7", BODY), restricted]
             })))
             .mount(&server)
             .await;
@@ -812,6 +826,27 @@ mod tests {
         edit.execute_wiki(|| Ok((pat(&server), server.uri())))
             .await
             .unwrap();
+
+        // A restriction is checked before it is sent: Server/DC takes no group ID.
+        let CommentSubcommands::Edit(restrict) = comment(&[
+            "edit",
+            "PROJ-1",
+            "7",
+            &path,
+            "--format",
+            "wiki",
+            "--visibility-type",
+            "group",
+            "--visibility-id",
+            "abc",
+        ]) else {
+            panic!("not an edit")
+        };
+        let err = restrict
+            .execute_wiki(|| Ok((pat(&server), server.uri())))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("group"), "{err}");
 
         let CommentSubcommands::Edit(edit) = comment(&[
             "edit",
