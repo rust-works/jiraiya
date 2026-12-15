@@ -316,9 +316,10 @@ pub enum ConfluenceSubcommands {
     ///
     /// Local images (`![alt](path.png)`) inside `DIR`, on a line of their own
     /// or among text, are uploaded (or updated when their SHA-256 changes) as
-    /// attachments on their page, and relative `.md` links between pages in `DIR` are rewritten to their
-    /// Confluence page URLs. `--dry-run` shows planned creates, attachment
-    /// actions and unified JFM diffs without writing.
+    /// attachments on their page, and relative `.md` links between pages in
+    /// `DIR` are rewritten to their Confluence page URLs. `--dry-run` shows
+    /// planned creates, attachment actions and unified JFM diffs without
+    /// writing.
     ///
     /// An image is uploaded under the rules of `--upload-images`: a relative
     /// path, an image extension, a regular file (not a symbolic link) that is

@@ -906,7 +906,8 @@ fn plain_text_of_nodes(nodes: &[AdfNode]) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn extract_leading_h1(adf: &mut AdfDocument) -> Option<String> {
+/// The text of the first node of `adf`, if it is a level 1 heading with some.
+fn leading_h1_text(adf: &AdfDocument) -> Option<String> {
     let first = adf.content.first()?;
     if first.node_type != "heading" {
         return None;
@@ -920,9 +921,27 @@ fn extract_leading_h1(adf: &mut AdfDocument) -> Option<String> {
         return None;
     }
     let text = plain_text_of_nodes(first.content.as_deref().unwrap_or_default());
-    if text.is_empty() {
+    (!text.is_empty()).then_some(text)
+}
+
+/// `body` converted as it was before its images among text became inline media,
+/// if it holds any.
+fn titled_adf(body: &str, inline_urls: &BTreeMap<usize, String>) -> Option<AdfDocument> {
+    if inline_urls.is_empty() {
         return None;
     }
+    warnings::probe(|| markdown_to_adf(body)).0.ok()
+}
+
+/// Takes the leading level 1 heading off `adf` and returns its text, as the
+/// title. `titled` is the same body converted as it was before an image among
+/// text became inline media: where the heading holds one, its title is still
+/// made of the image's alt text, as the link it was.
+fn extract_leading_h1(adf: &mut AdfDocument, titled: Option<&AdfDocument>) -> Option<String> {
+    let text = leading_h1_text(titled.unwrap_or(adf))?;
+    adf.content
+        .first()
+        .filter(|first| first.node_type == "heading")?;
     adf.content.remove(0);
     Some(text)
 }
@@ -1072,11 +1091,12 @@ fn collect_local_image_urls(nodes: &[AdfNode], out: &mut Vec<String>) {
     }
 }
 
-/// Warns of the local images of `body` that are among other text, which push
-/// does not upload: each is converted to a link to its path. `blocks` holds
-/// the paths of the images on lines of their own, once for each, and `hrefs`
-/// the addresses of the links of the converted body.
-fn report_inline_local_images(rel_path: &str, body: &str, blocks: &[String], hrefs: &[String]) {
+/// Warns of the local images of `body` that push does not upload, which are
+/// the ones inside a link: such an image keeps only its alt text, or with none
+/// its address. `blocks` holds the paths of the images on lines of their own,
+/// once for each. An image among text is written as inline media before this,
+/// and a file image is of no local path.
+fn report_unuploaded_local_images(rel_path: &str, body: &str, blocks: &[String]) {
     let mut unmatched: Vec<&str> = blocks.iter().map(String::as_str).collect();
     for image in find_image_refs(body) {
         let Some(read) = read_image(&body[image.start..]) else {
@@ -1092,15 +1112,11 @@ fn report_inline_local_images(rel_path: &str, body: &str, blocks: &[String], hre
             unmatched.swap_remove(block);
             continue;
         }
-        // One inside a link keeps only its alt text, which the conversion
-        // reports.
-        if hrefs.iter().any(|href| href == url) {
-            warnings::report(format!(
-                "{rel_path}: the image {url:?} is not on a line of its own, so it is not \
-                 uploaded, and is written as a link to that path; put it on a line of its own to \
-                 publish it"
-            ));
-        }
+        warnings::report(format!(
+            "{rel_path}: the image {url:?} is inside a link, which keeps only its alt text (or \
+             with none, the image's address), so it is not uploaded; put it on a line of its own \
+             to publish it"
+        ));
     }
 }
 
@@ -1517,15 +1533,16 @@ struct UnsizedMediaFlags {
     inner_height: bool,
 }
 
-/// Where [`UnsizedMediaFlags`] keep the `mediaInline` of file `id`, apart from
-/// a `media` of the same file, which may be sized otherwise.
-fn inline_media_key(id: &str) -> String {
-    format!("inline:{id}")
-}
+/// For each file `id`, in document order, whether each `mediaInline` of it
+/// that was written omitted `width` and `height`. A file can be shown at one
+/// size in one place and at its own in another, so each is told apart, by its
+/// place among those of the file.
+type InlineSizes = BTreeMap<String, Vec<(bool, bool)>>;
 
 fn collect_written_media_and_links(
     nodes: &[AdfNode],
     unsized_media: &mut BTreeMap<String, UnsizedMediaFlags>,
+    inline_sizes: &mut InlineSizes,
     written_hrefs: &mut BTreeSet<String>,
 ) {
     for node in nodes {
@@ -1546,17 +1563,10 @@ fn collect_written_media_and_links(
                 if let Some(id) = attrs.get("id").and_then(Value::as_str) {
                     let no_w = !attrs.contains_key("width");
                     let no_h = !attrs.contains_key("height");
-                    unsized_media
-                        .entry(inline_media_key(id))
-                        .and_modify(|e| {
-                            e.inner_width &= no_w;
-                            e.inner_height &= no_h;
-                        })
-                        .or_insert(UnsizedMediaFlags {
-                            outer_width: true,
-                            inner_width: no_w,
-                            inner_height: no_h,
-                        });
+                    inline_sizes
+                        .entry(id.to_string())
+                        .or_default()
+                        .push((no_w, no_h));
                 }
             }
         }
@@ -1590,7 +1600,7 @@ fn collect_written_media_and_links(
             }
         }
         if let Some(children) = &node.content {
-            collect_written_media_and_links(children, unsized_media, written_hrefs);
+            collect_written_media_and_links(children, unsized_media, inline_sizes, written_hrefs);
         }
     }
 }
@@ -1624,16 +1634,36 @@ fn canonicalize_confluence_page_href(
     written_hrefs.contains(&short).then_some(short)
 }
 
+/// Pairs each `mediaInline` of a stored body with the one written in its
+/// place.
+struct InlineNormalizer<'a> {
+    written: &'a InlineSizes,
+    /// How many of each file's have been paired.
+    seen: BTreeMap<String, usize>,
+}
+
+impl InlineNormalizer<'_> {
+    /// Whether the written `mediaInline` of file `id` that the next stored one
+    /// stands for omitted its `width` and `height`.
+    fn next(&mut self, id: &str) -> Option<(bool, bool)> {
+        let seen = self.seen.entry(id.to_string()).or_default();
+        let sizes = self.written.get(id)?.get(*seen).copied();
+        *seen += 1;
+        sizes
+    }
+}
+
 fn normalize_stored_value(
     value: &mut Value,
     base: &str,
     unsized_media: &BTreeMap<String, UnsizedMediaFlags>,
+    inline: &mut InlineNormalizer<'_>,
     written_hrefs: &BTreeSet<String>,
 ) {
     match value {
         Value::Array(items) => {
             for item in items {
-                normalize_stored_value(item, base, unsized_media, written_hrefs);
+                normalize_stored_value(item, base, unsized_media, inline, written_hrefs);
             }
         }
         Value::Object(map) => {
@@ -1655,16 +1685,15 @@ fn normalize_stored_value(
             // Confluence adds the dimensions of an image shown in a line.
             if map.get("type").and_then(Value::as_str) == Some("mediaInline") {
                 if let Some(Value::Object(attrs)) = map.get_mut("attrs") {
-                    let flags = attrs
+                    let sizes = attrs
                         .get("id")
                         .and_then(Value::as_str)
-                        .and_then(|id| unsized_media.get(&inline_media_key(id)))
-                        .copied();
-                    if let Some(flags) = flags {
-                        if flags.inner_width {
+                        .and_then(|id| inline.next(id));
+                    if let Some((no_width, no_height)) = sizes {
+                        if no_width {
                             attrs.remove("width");
                         }
-                        if flags.inner_height {
+                        if no_height {
                             attrs.remove("height");
                         }
                     }
@@ -1705,7 +1734,7 @@ fn normalize_stored_value(
             }
             if let Some(Value::Array(children)) = map.get_mut("content") {
                 for child in children {
-                    normalize_stored_value(child, base, unsized_media, written_hrefs);
+                    normalize_stored_value(child, base, unsized_media, inline, written_hrefs);
                 }
             }
         }
@@ -1720,13 +1749,23 @@ fn normalize_stored_value(
 /// `/pages/{id}#frag` when `written` carries that exact target link.
 fn normalize_stored_for_push(stored: &Value, written: &AdfDocument, instance_url: &str) -> Value {
     let mut unsized_media = BTreeMap::new();
+    let mut inline_sizes = InlineSizes::new();
     let mut written_hrefs = BTreeSet::new();
-    collect_written_media_and_links(&written.content, &mut unsized_media, &mut written_hrefs);
+    collect_written_media_and_links(
+        &written.content,
+        &mut unsized_media,
+        &mut inline_sizes,
+        &mut written_hrefs,
+    );
     let mut out = stored.clone();
     normalize_stored_value(
         &mut out,
         instance_url.trim_end_matches('/'),
         &unsized_media,
+        &mut InlineNormalizer {
+            written: &inline_sizes,
+            seen: BTreeMap::new(),
+        },
         &written_hrefs,
     );
     out
@@ -1911,13 +1950,14 @@ fn parse_all_pages(
         let mut raw_adf =
             markdown_to_adf(&converted_body).with_context(|| format!("in {}", item.rel_path))?;
         check_attributes(&raw_adf).with_context(|| format!("in {}", item.rel_path))?;
-        // Before the leading heading is taken for the title.
-        let mut body_hrefs = Vec::new();
-        collect_link_hrefs(&raw_adf.content, &mut body_hrefs);
 
         let base_title = if !fm.title.trim().is_empty() {
             fm.title.clone()
-        } else if let Some(h1_title) = extract_leading_h1(&mut raw_adf) {
+        } else if let Some(h1_title) = extract_leading_h1(
+            &mut raw_adf,
+            // The title is not made of an image that is inline media now.
+            titled_adf(&body, &inline_urls).as_ref(),
+        ) {
             h1_title
         } else {
             fallback_title(&item, canonical_root)
@@ -1988,12 +2028,7 @@ fn parse_all_pages(
             .filter_map(|(id, url)| Some((id, image_url_to_key.get(&url)?.clone())))
             .collect();
 
-        report_inline_local_images(
-            &item.rel_path,
-            &converted_body,
-            &raw_urls_block,
-            &body_hrefs,
-        );
+        report_unuploaded_local_images(&item.rel_path, &converted_body, &raw_urls_block);
 
         let md_links = resolve_internal_links(&item.rel_path, &raw_adf, &by_rel_path)?;
 
@@ -5370,13 +5405,16 @@ mod tests {
         }
     }
 
-    /// Adds the dimensions Confluence gives an image it stores, as it does
-    /// for one shown in a line and for one in a block.
+    /// Adds the dimensions Confluence gives an image it stores that has none,
+    /// as it does for one shown in a line and for one in a block.
     fn size_stored_images(node: &mut Value) {
         let kind = node["type"].as_str().unwrap_or_default().to_string();
         if kind == "mediaInline" {
-            node["attrs"]["width"] = json!(16);
-            node["attrs"]["height"] = json!(16);
+            for (key, size) in [("width", 16), ("height", 16)] {
+                if node["attrs"][key].is_null() {
+                    node["attrs"][key] = json!(size);
+                }
+            }
         }
         if kind == "mediaSingle" {
             node["attrs"]["width"] = json!(1);
@@ -5393,9 +5431,20 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn push_uploads_an_image_among_text_once_and_a_second_push_changes_nothing() {
-        // Issue rust-works/jiraiya#980.
+    /// A mock Confluence that holds one page, `chart.png` uploaded to it, and
+    /// the folder pushed to it.
+    struct PushedPage {
+        server: MockServer,
+        api: ConfluenceApi,
+        dir: TempDir,
+        stored: Arc<std::sync::Mutex<Value>>,
+        uploaded: Arc<AtomicUsize>,
+        created: Arc<std::sync::Mutex<Vec<Value>>>,
+    }
+
+    /// Pushes a folder of the one page `markdown`, with `assets/chart.png`, to
+    /// a new mock Confluence.
+    async fn push_page_with_chart(markdown: &str) -> PushedPage {
         let server = MockServer::start().await;
         mount_space(&server, "ENG", "100").await;
         mount_free_titles(&server, "100").await;
@@ -5488,14 +5537,7 @@ mod tests {
 
         let dir = TempDir::new().unwrap();
         write_file_in(dir.path(), "assets/chart.png", TINY_PNG);
-        write_file_in(
-            dir.path(),
-            "index.md",
-            "# Overview\n\nThe ![Chart](assets/chart.png) icon sits among text, and so does \
-             ![Chart](assets/chart.png?v=2).\n\n- a list item ![Chart](assets/chart.png)\n\n\
-             ![Chart](assets/chart.png)\n",
-        );
-
+        write_file_in(dir.path(), "index.md", markdown);
         let api = test_api(&server);
         let plan = plan_push(Some(&api), default_options(dir.path()))
             .await
@@ -5504,14 +5546,53 @@ mod tests {
         let report = apply_push(&api, plan, |_| {}).await.unwrap();
         assert_eq!(report.counts.attachments_uploaded, 1);
         assert_eq!(uploaded.load(Ordering::SeqCst), 1);
+        PushedPage {
+            server,
+            api,
+            dir,
+            stored,
+            uploaded,
+            created,
+        }
+    }
+
+    impl PushedPage {
+        /// Pushes the folder again, and checks that it uploaded and wrote
+        /// nothing.
+        async fn assert_push_again_changes_nothing(&self) {
+            let before = self.server.received_requests().await.unwrap().len();
+            let replan = plan_push(Some(&self.api), default_options(self.dir.path()))
+                .await
+                .unwrap();
+            assert!(!replan.has_changes(), "{:?}", replan.pages);
+            assert_eq!(replan.counts.attachments_uploaded, 0);
+            assert_eq!(replan.counts.attachments_updated, 0);
+            apply_push(&self.api, replan, |_| {}).await.unwrap();
+            let after = self.server.received_requests().await.unwrap();
+            for req in &after[before..] {
+                assert_eq!(req.method.as_str(), "GET", "{} {}", req.method, req.url);
+            }
+            assert_eq!(self.uploaded.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn push_uploads_an_image_among_text_once_and_a_second_push_changes_nothing() {
+        // Issue rust-works/jiraiya#980.
+        let page = push_page_with_chart(
+            "# Overview\n\nThe ![Chart](assets/chart.png) icon sits among text, and so does \
+             ![Chart](assets/chart.png?v=2).\n\n- a list item ![Chart](assets/chart.png)\n\n\
+             ![Chart](assets/chart.png)\n",
+        )
+        .await;
 
         // The page is created without the images, which have no file yet.
-        let creates = created.lock().unwrap().clone();
+        let creates = page.created.lock().unwrap().clone();
         let first = creates[0]["body"]["value"].as_str().unwrap();
         assert!(!first.contains("jiraiya-push-inline"), "{first}");
         assert!(!first.contains("mediaInline"), "{first}");
         // Then written with each, as media of the page's attachment.
-        let written = serde_json::to_string(&*stored.lock().unwrap()).unwrap();
+        let written = serde_json::to_string(&*page.stored.lock().unwrap()).unwrap();
         assert!(!written.contains("jiraiya-push-inline"), "{written}");
         assert_eq!(
             written.matches(r#""type":"mediaInline""#).count(),
@@ -5520,29 +5601,44 @@ mod tests {
         );
         assert_eq!(
             written
-                .matches(&format!(
-                    r#""attrs":{{"alt":"Chart","collection":"contentId-1001","height":16,"id":"{file_uuid}","type":"image","width":16}}"#
-                ))
+                .matches(
+                    r#""attrs":{"alt":"Chart","collection":"contentId-1001","height":16,"id":"22222222-3333-4444-5555-666666666666","type":"image","width":16}"#
+                )
                 .count(),
             3,
             "{written}"
         );
         assert!(!written.contains("chart.png"), "{written}");
 
-        // A second push of the folder uploads nothing and writes nothing.
-        let before = server.received_requests().await.unwrap().len();
-        let replan = plan_push(Some(&api), default_options(dir.path()))
-            .await
-            .unwrap();
-        assert!(!replan.has_changes(), "{:?}", replan.pages);
-        assert_eq!(replan.counts.attachments_uploaded, 0);
-        assert_eq!(replan.counts.attachments_updated, 0);
-        apply_push(&api, replan, |_| {}).await.unwrap();
-        let after = server.received_requests().await.unwrap();
-        for req in &after[before..] {
-            assert_eq!(req.method.as_str(), "GET", "{} {}", req.method, req.url);
-        }
-        assert_eq!(uploaded.load(Ordering::SeqCst), 1);
+        page.assert_push_again_changes_nothing().await;
+    }
+
+    #[tokio::test]
+    async fn a_file_shown_at_one_size_and_at_its_own_is_not_rewritten_by_each_push() {
+        let page = push_page_with_chart(
+            "# Overview\n\nSized ![a](assets/chart.png){width=20} and not ![a](assets/chart.png), \
+             and ![a](assets/chart.png){height=30}.\n",
+        )
+        .await;
+        let written = serde_json::to_string(&*page.stored.lock().unwrap()).unwrap();
+        assert!(written.contains(r#""width":20"#), "{written}");
+        assert!(written.contains(r#""height":30"#), "{written}");
+        page.assert_push_again_changes_nothing().await;
+    }
+
+    /// A size Confluence added cannot be told from one that was written, so
+    /// taking `{width=50}` off an image is not seen as a change. A block image
+    /// is the same.
+    #[tokio::test]
+    async fn dropping_the_width_of_an_inline_image_is_a_known_limit() {
+        let page =
+            push_page_with_chart("# Overview\n\nSee ![a](assets/chart.png){width=50}.\n").await;
+        write_file_in(
+            page.dir.path(),
+            "index.md",
+            "# Overview\n\nSee ![a](assets/chart.png).\n",
+        );
+        page.assert_push_again_changes_nothing().await;
     }
 
     #[test]
@@ -5564,6 +5660,35 @@ mod tests {
         .unwrap();
         let normalized = normalize_stored_for_push(&sized, &written_sized, "https://site.test");
         assert!(!same_body(&written_sized, &normalized));
+        // Each of a file's images is told apart by its place.
+        let twice = |first: Value, second: Value| {
+            json!({"type": "doc", "version": 1, "content": [{"type": "paragraph", "content": [
+                {"type": "mediaInline", "attrs": first},
+                {"type": "text", "text": " "},
+                {"type": "mediaInline", "attrs": second}]}]})
+        };
+        let attrs = |extra: Value| {
+            let mut base = json!({"id": "f", "collection": "c", "type": "image"});
+            base.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            base
+        };
+        let written: AdfDocument =
+            serde_json::from_value(twice(attrs(json!({"width": 20})), attrs(json!({})))).unwrap();
+        let stored = twice(
+            attrs(json!({"width": 20, "height": 12})),
+            attrs(json!({"width": 16, "height": 16})),
+        );
+        let normalized = normalize_stored_for_push(&stored, &written, "https://site.test");
+        assert!(same_body(&written, &normalized));
+        // A change to the one that was sized is one.
+        let stored = twice(
+            attrs(json!({"width": 30, "height": 12})),
+            attrs(json!({"width": 16, "height": 16})),
+        );
+        let normalized = normalize_stored_for_push(&stored, &written, "https://site.test");
+        assert!(!same_body(&written, &normalized));
         // Another file's size is not set aside.
         let other: AdfDocument = serde_json::from_value(inline(
             json!({"id": "g", "collection": "c", "type": "image"}),
@@ -7742,13 +7867,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn push_still_warns_of_an_image_it_leaves_as_a_link() {
+    async fn push_warns_of_an_image_in_a_link_that_it_does_not_upload() {
         let dir = TempDir::new().unwrap();
-        // The link has the address of the image, which the warning looks for.
         write_file_in(
             dir.path(),
             "index.md",
-            "# T\n\nsee [![g](g.png)](g.png) more\n",
+            "# T\n\nsee [![g](g.png)](https://example.com) and [![](h.png)](https://example.com)\n",
         );
         let (plan, warnings) = Box::pin(crate::atlassian::warnings::collect(plan_push(
             None,
@@ -7757,12 +7881,66 @@ mod tests {
         .await;
         let plan = plan.unwrap();
         assert_eq!(plan.counts.attachments_uploaded, 0, "{plan:?}");
+        for name in ["g.png", "h.png"] {
+            assert!(
+                warnings.iter().any(|w| w.starts_with(&format!(
+                    "index.md: the image \"{name}\" is inside a link, which keeps only its alt text"
+                ))),
+                "{name}: {warnings:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn push_does_not_warn_of_the_images_it_uploads() {
+        let dir = TempDir::new().unwrap();
+        write_file_in(dir.path(), "shot.png", TINY_PNG);
+        write_file_in(dir.path(), "my shot.png", TINY_PNG);
+        write_file_in(
+            dir.path(),
+            "index.md",
+            "# T\n\n![a](shot.png?v=1)\n\n![b](<my shot.png>)\n\n![c](shot.png \"title\")\n\n\
+             > ![d](shot.png)\n\n- ![e](my%20shot.png)\n\nsee ![f](shot.png) and ![g](<my shot.png>)\n\n\
+             [![h](shot.png)](https://example.com)\n",
+        );
+        let (plan, warnings) = Box::pin(crate::atlassian::warnings::collect(plan_push(
+            None,
+            default_options(dir.path()),
+        )))
+        .await;
+        plan.unwrap();
         assert!(
-            warnings
-                .iter()
-                .any(|w| w.starts_with("index.md: the image \"g.png\" is not on a line of its own")),
+            !warnings.iter().any(|w| w.contains("is inside a link")),
             "{warnings:?}"
         );
+    }
+
+    /// The title of the page whose only content is `markdown`, pushed with no
+    /// title of its own into a folder named for the fallback.
+    async fn title_of(markdown: &str) -> (String, usize) {
+        let dir = TempDir::new().unwrap();
+        write_file_in(dir.path(), "logo.png", TINY_PNG);
+        write_file_in(dir.path(), "index.md", markdown);
+        let plan = plan_push(None, default_options(dir.path())).await.unwrap();
+        let blocks = plan.internal[0].parsed.raw_adf.content.len();
+        (plan.pages[0].title.clone(), blocks)
+    }
+
+    #[tokio::test]
+    async fn an_image_in_a_leading_heading_is_still_named_by_its_alt_text() {
+        // The title was made of the alt text of the image, as the link it was.
+        let (title, blocks) = title_of("# ![logo](logo.png) My Project\n\nBody.\n").await;
+        assert_eq!(title, "logo My Project");
+        assert_eq!(blocks, 1);
+        let (title, _) = title_of("# ![logo](logo.png)\n\nBody.\n").await;
+        assert_eq!(title, "logo");
+        // With no alt text, the address.
+        let (title, _) = title_of("# ![](logo.png) My Project\n\nBody.\n").await;
+        assert_eq!(title, "logo.png My Project");
+        // A heading that is not the leading one is kept, with its image.
+        let (title, blocks) = title_of("# Name\n\n## ![logo](logo.png) Part\n").await;
+        assert_eq!(title, "Name");
+        assert_eq!(blocks, 1);
     }
 
     #[tokio::test]

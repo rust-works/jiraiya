@@ -5851,11 +5851,22 @@ Both hand-authored folders and `confluence download` directories work:
   `image`), as it does with `--upload-images`, and the plan warns that it shows
   in the line. The inline one has no layout, caption or `link`, and a mark
   around it (such as bold) is not kept on it. An image inside a link,
-  `[![alt](x.png)](url)` among text, is not uploaded: it keeps only its alt text,
-  linked to `url`, as the conversion says. The second push of a folder that is
-  unchanged uploads nothing and writes nothing, for an inline image as for a
-  block one; the width and height Confluence adds to the stored image are not
-  taken for a change.
+  `[![alt](x.png)](url)` among text, is not uploaded: it keeps only its alt text
+  (its address, with none), linked to `url`, and `push` warns that it is not
+  uploaded. The same rules apply to an image among text as to one on a line of
+  its own, so one whose path is not an image, is absolute, leads outside `DIR`,
+  or names a file that is not there now fails the whole push, where it used to
+  be written as a link. The error names the page and the path:
+  `index.md: Refusing to upload ...: must have one of the extensions ...`,
+  `index.md: Refusing the absolute image path ...`,
+  `index.md: ...resolves outside the pushed directory`, or
+  `index.md: Failed to read image file ...: it does not exist`. A heading's
+  title is made of its image's alt text, as before. The second push of a folder
+  that is unchanged uploads nothing and writes nothing, for an inline image as
+  for a block one. The width and height Confluence adds to a stored image are
+  not taken for a change, and so a size added to or taken off an image in the
+  Markdown (`{width=50}`) is not seen as one either, inline or block: edit
+  something else on the page to push it.
   Relative `.md` links between pages in `DIR` (preserving `#fragment` anchors)
   are rewritten to their Confluence page URLs, including forward links to pages
   created later in the same push.
