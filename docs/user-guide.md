@@ -5843,9 +5843,19 @@ Both hand-authored folders and `confluence download` directories work:
 - Titles come from frontmatter `title`, else a leading `# Heading` (which is
   stripped from the body so the title is not shown twice), else the file or
   directory name, with `--title-prefix` prepended when given.
-- Local block-level images (`![alt](relative/path.png)`) inside `DIR` are
-  uploaded as attachments on their page (or given a new attachment version when
-  their SHA-256 changes) and rewritten to Confluence `file` media nodes.
+- Local images (`![alt](relative/path.png)`) inside `DIR` are uploaded as
+  attachments on their page (or given a new attachment version when their
+  SHA-256 changes). One on a line of its own becomes a Confluence `file` media
+  node (a `mediaSingle`); one among other text, in a heading, a table cell or a
+  list item beside text, becomes an inline image (a `mediaInline` of `type`
+  `image`), as it does with `--upload-images`, and the plan warns that it shows
+  in the line. The inline one has no layout, caption or `link`, and a mark
+  around it (such as bold) is not kept on it. An image inside a link,
+  `[![alt](x.png)](url)` among text, is not uploaded: it keeps only its alt text,
+  linked to `url`, as the conversion says. The second push of a folder that is
+  unchanged uploads nothing and writes nothing, for an inline image as for a
+  block one; the width and height Confluence adds to the stored image are not
+  taken for a change.
   Relative `.md` links between pages in `DIR` (preserving `#fragment` anchors)
   are rewritten to their Confluence page URLs, including forward links to pages
   created later in the same push.

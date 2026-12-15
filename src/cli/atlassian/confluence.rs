@@ -314,9 +314,9 @@ pub enum ConfluenceSubcommands {
     /// directories. Hidden entries and `attachments/` directories are skipped
     /// during page discovery.
     ///
-    /// Local block-level images (`![alt](path.png)`) inside `DIR` are uploaded
-    /// (or updated when their SHA-256 changes) as attachments on their page,
-    /// and relative `.md` links between pages in `DIR` are rewritten to their
+    /// Local images (`![alt](path.png)`) inside `DIR`, on a line of their own
+    /// or among text, are uploaded (or updated when their SHA-256 changes) as
+    /// attachments on their page, and relative `.md` links between pages in `DIR` are rewritten to their
     /// Confluence page URLs. `--dry-run` shows planned creates, attachment
     /// actions and unified JFM diffs without writing.
     ///
