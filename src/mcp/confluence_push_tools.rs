@@ -193,8 +193,8 @@ impl JiraiyaServer {
                        directory stem, with optional `title_prefix`. \
                        Local images (`![alt](relative/path.png)`) inside `input_dir`, on a line of \
                        their own or among text, are uploaded (or updated when their SHA-256 \
-                       changes) as attachments on their page and rewritten to Confluence `file` \
-                       media nodes (inline media among text); relative `.md` \
+                       changes) as attachments on their page, and an image among text is \
+                       written as inline media; relative `.md` \
                        links between pages in `input_dir` are rewritten to their Confluence page \
                        URLs. An image is uploaded only if given by a relative path with an \
                        image extension, naming a regular file (not a symbolic link) inside \
