@@ -384,7 +384,7 @@ corresponding CLI subcommand's `--help` names its tool, following
 | `jira_edit`            | Set fields by display name or id (labels, selects, cascading selects, numbers, rich text, time tracking, parent, sprint ID, user pickers by account ID, components, versions and teams by name or ID), coercing values; `null` or `""` clears it. Mirrors `jiraiya jira write --set-field`. Takes `notify_users`. |
 | `jira_edit_meta`       | List the fields an issue's edit screen accepts, required-first: `field_id`, `name`, `required`, `schema_type`, `operations`, `allowed_values` (with IDs and cascading `children`) and `default_value`; optional `search` filters by field name or ID.                                                         |
 | `jira_permissions`     | Check the authenticated user's Jira permissions globally, on a `project`, or on an `issue` (keys, IDs, or URLs). Optional `permissions` tests specific keys (omitting it checks a curated standard set for the scope); returns `all_allowed` and per-permission `have_permission`. Jira Cloud only.           |
-| `jira_assign`          | Assign an issue (`user`: a display name or email, looked up among the users who can be assigned it; an account ID; `me`; `none` to unassign; `default`). An ambiguous name is refused with the candidates listed. `dry_run`.                                                                                  |
+| `jira_assign`          | Assign an issue (`user`: a display name or email, looked up among the users who can be assigned it; an account ID, or a user name on Server and Data Center; `me`; `none` to unassign; `default`). An ambiguous name is refused with the candidates listed. `dry_run`.                                        |
 | `jira_transition`      | Transition, with optional `resolution`, `custom_fields`, `comment` ([public on a service project](#comments-on-a-service-management-project)) and its `visibility`, checked against the screen. `dry_run` previews it. `list: true` lists transitions instead.                                                |
 | `jira_transition_list` | List the transitions available from the issue's current status. Pass `include_fields: true` to include each transition's screen fields (`field_id`, `name`, `required`, `schema_type`, `operations`, `allowed_values`, `default_value`), sorted required-first.                                                 |
 | `jira_comment`         | List (`action: list`, with `author_account_id` and `jsd_public`; `body` in JFM, or `body_adf` with `format: "adf"`) or add (`add`) comments. `add` takes `visibility` (`{type, value}` or `identifier`), `internal` ([service projects](#comments-on-a-service-management-project)) and `dry_run`.            |
@@ -530,10 +530,14 @@ priorities and resolutions have no `is_default`. `jira_jql_check` is refused.
 `jira_filter_favourite` also use their Server/Data Center forms; changelog
 authors have no account ID there. So do `jira_user_search`, `jira_user_get`,
 `jira_user_assignable`, `jira_watcher_list/add/remove`,
-`jira_filter_share_list/add/remove` and `jira_priority_list` with `project`
+`jira_filter_share_list/add/remove`, `jira_assign` and `jira_priority_list` with `project`
 (Data Center 9 and later): users are named by user name there, so give a user
 name wherever a tool takes an `account_id`, and read `name` and `key` instead
-of `account_id` in their output. `jira_notify` and `jira_transition` take user
+of `account_id` in their output. `jira_assign` sends `PUT /rest/api/2/issue/{key}/assignee`
+with `{"name": …}` (`null` for `none`, `"-1"` for `default`), looks up a display
+name or email among the assignable users, and reports `user_name` in place of
+`account_id`; these request shapes follow Atlassian's REST reference and are not
+verified against a real instance. `jira_notify` and `jira_transition` take user
 names the same way, for `users` and for user-valued `custom_fields`, and
 `jira_changelog` and `jira_changelog_many` give each author's user name as
 `author_name`. The user guide lists

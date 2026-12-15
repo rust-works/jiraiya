@@ -20,8 +20,9 @@ pub struct AssignCommand {
     pub key: String,
 
     /// The assignee: a display name or email (looked up among the users who
-    /// can be assigned the issue), an account ID, `me`, `none` (unassign) or
-    /// `default` (the project's default assignee).
+    /// can be assigned the issue), an account ID (a user name on Server and
+    /// Data Center), `me`, `none` (unassign) or `default` (the project's
+    /// default assignee).
     #[arg(value_name = "USER")]
     pub user: String,
 
@@ -165,6 +166,59 @@ mod tests {
             run(&server, "none", true).await,
             "Would unassign PROJ-1.\n\nPUT /rest/api/3/issue/PROJ-1/assignee\n\
              {\n  \"accountId\": null\n}\n"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    fn pat(server: &MockServer) -> AtlassianClient {
+        AtlassianClient::with_auth(
+            &server.uri(),
+            &crate::atlassian::auth::AtlassianAuth::Bearer {
+                token: "pat".into(),
+            },
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn on_server_a_user_is_assigned_by_user_name() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/user/assignable/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"name": "alice", "key": "JIRAUSER-1", "displayName": "Alice Example",
+                 "active": true}
+            ])))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/2/issue/PROJ-1/assignee"))
+            .and(body_json(serde_json::json!({"name": "alice"})))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut out = Vec::new();
+        run_assign(&pat(&server), "PROJ-1", "Alice Example", false, &mut out)
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "Assigned PROJ-1 to Alice Example (user name alice).\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn on_server_a_dry_run_shows_the_v2_request() {
+        let server = MockServer::start().await;
+        let mut out = Vec::new();
+        run_assign(&pat(&server), "PROJ-1", "none", true, &mut out)
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "Would unassign PROJ-1.\n\nPUT /rest/api/2/issue/PROJ-1/assignee\n\
+             {\n  \"name\": null\n}\n"
         );
         assert!(server.received_requests().await.unwrap().is_empty());
     }
