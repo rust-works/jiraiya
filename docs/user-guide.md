@@ -1425,8 +1425,8 @@ jiraiya jira assign PROJ-123 "Alice Example" --dry-run
 ```
 
 `jira assign` sets an issue's assignee with Jira's assign call
-(`PUT /rest/api/3/issue/{key}/assignee`), which needs the Assign Issues
-permission. A display name or email is
+(`PUT /rest/api/3/issue/{key}/assignee`, with `{"accountId": …}`), which needs
+the Assign Issues permission. A display name or email is
 looked up among the users who can be assigned the issue, matched in full and
 ignoring case, as a document's `assignee:` is (an app account that can be
 assigned is found too). A name that matches nobody is refused, and one that
@@ -1440,10 +1440,22 @@ the project's default assignee (the project lead, or nobody).
 
 `--dry-run` prints the request (`PUT` path and JSON body) without sending it.
 It still looks up a name, email or `me`, but with an account ID, `none` or
-`default` it makes no request, so it does not check that the issue exists. Every
-form is sent as an account ID, so the command is Jira Cloud only. Like a
+`default` it makes no request, so it does not check that the issue exists. Like a
 transition, it does not ask first. The MCP `jira_assign` tool takes `key`,
 `user` and `dry_run`.
+
+On Jira Server and Data Center (a personal access token) the call is
+`PUT /rest/api/2/issue/{key}/assignee` with the user name, `{"name": …}`
+(`{"name": null}` for `none`, `{"name": "-1"}` for `default`), and the output
+gives `user_name` where Cloud gives `account_id`. A display name, email or user
+name is looked up among the users who can be assigned the issue
+(`/rest/api/2/user/assignable/search`, with `issueKey`), matched in full and
+ignoring case, and the match's user name is sent; an ambiguous name is refused
+with the candidates' user names listed. There is no shape to tell a user name
+from a display name, so a value is always looked up and none is sent as written.
+`me` is the current user's user name. These request shapes follow Atlassian's
+Jira Server/Data Center REST reference and have not been checked against a
+real instance ([#388](https://github.com/rust-works/jiraiya/issues/388)).
 
 ### Transitions
 
@@ -3607,7 +3619,7 @@ These commands, and their MCP tools, work with a personal access token:
 | Comments and worklogs   | `comment delete`, `worklog add` and `worklog edit` without a comment (the reply shows none), `worklog delete`                                                                                  |
 | Notifications           | `notify` (`--user` takes user names)                                                                                                                                                           |
 | Votes                   | `vote list/add/remove` (voters are named by user name there)                                                                                                                                   |
-| Users and watchers      | `user search/get/assignable`, `watcher list/add/remove` (by user name: see below)                                                                                                              |
+| Users and watchers      | `user search/get/assignable`, `watcher list/add/remove`, `assign` (by user name: see below)                                                                                                    |
 | Attachments             | `attachment list/upload/download/delete`                                                                                                                                                       |
 | Projects and fields     | `project list`, `project read`, `project issue-types`, `project statuses`, `project create-meta`, `field list`, `priority list` (`--project` needs Data Center 9 or later), `resolution list`  |
 | JQL                     | `jql fields`, `jql functions`, `jql suggest`                                                                                                                                                   |
@@ -3651,8 +3663,7 @@ These are refused until each gets its Server/Data Center form:
   `project archive` (Server and Data Center archive through other requests).
 - **Managing fields**: `field create/update/trash/restore/associate` and every
   `field context`, `field option` and `field scheme` command.
-- **Account and group IDs**: `assign`, and `filter share add --group-id`
-  (groups have only names there).
+- **Group IDs**: `filter share add --group-id` (groups have only names there).
 - **Whole share lists**: shares or editors on `filter create/update`, which
   Server and Data Center set one share at a time (`filter share add/remove`).
 

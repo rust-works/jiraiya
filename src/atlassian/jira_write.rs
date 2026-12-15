@@ -43,7 +43,7 @@ use crate::atlassian::document::{
     split_frontmatter, user_account, CustomFieldSection, JfmDocument, JfmFrontmatter,
     JiraFrontmatter, NamedItem,
 };
-use crate::atlassian::jira_deployment::ServerDcGap;
+use crate::atlassian::jira_deployment::{JiraUserId, ServerDcGap};
 use crate::atlassian::jira_hierarchy::{check_parent_text, TypeChange};
 use crate::atlassian::jira_label::check_labels;
 use crate::atlassian::jira_named_ids::{
@@ -1105,13 +1105,16 @@ pub(crate) async fn resolve_assignee(
     scope: &AssignableScope,
     otherwise: &str,
 ) -> Result<String> {
+    // This works in account IDs, which Server and Data Center do not have.
+    client.require_jira_cloud("Looking up an assignee by name", ServerDcGap::AccountIds)?;
     Ok(resolve_assignee_user(client, assignee, scope, otherwise)
         .await?
         .account_id)
 }
 
-/// Finds the one active user `assignee` (a display name, email or account ID)
-/// names among the users who can be assigned `scope`. `otherwise` tells the
+/// Finds the one active user `assignee` (a display name, email, or account ID
+/// or, on Server and Data Center, user name) names among the users who can be
+/// assigned `scope`. `otherwise` tells the
 /// user what to do when there is no such single user, and the error ends with
 /// it and [`MATCH_RULE`]. A value that matches several of them is refused with
 /// each one listed.
@@ -1126,14 +1129,13 @@ pub(crate) async fn resolve_assignee_user(
     scope: &AssignableScope,
     otherwise: &str,
 ) -> Result<JiraUserSearchResult> {
-    // This works in account IDs, which Server and Data Center do not have.
-    client.require_jira_cloud("Looking up an assignee by name", ServerDcGap::AccountIds)?;
+    let kind = client.jira_user_id();
     let lookup = || format!("Failed to look up assignee `{assignee}`");
     let found = client
         .search_assignable_jira_users(scope, Some(assignee), None, 0)
         .await
         .with_context(lookup)?;
-    let matches = exact_matches(&found.users, assignee);
+    let matches = exact_matches(kind, &found.users, assignee);
     let (assignable, refused) = match matches.as_slice() {
         [user] => return Ok((*user).clone()),
         [] => {
@@ -1166,7 +1168,7 @@ pub(crate) async fn resolve_assignee_user(
             scope.cli_flag()
         )
     } else {
-        format!(". The matches: {}.", candidates(&assignable))
+        format!(". The matches: {}.", candidates(kind, &assignable))
     };
     bail!(
         "assignee `{assignee}` matches {} active users who can be assigned {}, so it cannot be \
@@ -1177,8 +1179,9 @@ pub(crate) async fn resolve_assignee_user(
 }
 
 /// The users an ambiguous `assignee` matched, for its error: each one's
-/// display name, email when Jira shows it, and account ID, joined by `; `.
-fn candidates(users: &[JiraUserSearchResult]) -> String {
+/// display name, email when Jira shows it, and account ID (or user name), joined
+/// by `; `.
+fn candidates(kind: JiraUserId, users: &[JiraUserSearchResult]) -> String {
     let listed: Vec<String> = users
         .iter()
         .map(|user| {
@@ -1187,20 +1190,21 @@ fn candidates(users: &[JiraUserSearchResult]) -> String {
                 Some(email) if !email.is_empty() => format!(" <{email}>"),
                 _ => String::new(),
             };
-            format!("{name}{email} (account ID {})", user.account_id)
+            format!("{name}{email} ({} {})", kind.noun(), user.id())
         })
         .collect();
     listed.join("; ")
 }
 
 /// The active users whose display name or email is `assignee`, ignoring case,
-/// or whose account ID is `assignee`.
+/// or whose account ID (user name, on Server and Data Center) is `assignee`.
 ///
 /// A search hit that shows no email is not taken for an email `assignee`, even
 /// when it is the only one. Jira's `query` matches the start of an address or
 /// display name, not only the whole of it, so nothing tells that such a hit has
 /// the address asked for: it may have a longer one, or a name that starts so.
 fn exact_matches<'a>(
+    kind: JiraUserId,
     users: &'a [JiraUserSearchResult],
     assignee: &str,
 ) -> Vec<&'a JiraUserSearchResult> {
@@ -1212,7 +1216,7 @@ fn exact_matches<'a>(
         .filter(|u| {
             same(u.display_name.as_deref())
                 || same(u.email_address.as_deref())
-                || u.account_id == assignee
+                || kind.matches(u.id(), assignee)
         })
         .collect()
 }
@@ -1236,15 +1240,16 @@ async fn assignable_site_matches(
     let found = client
         .search_jira_users(assignee, SITE_SEARCH_LIMIT)
         .await?;
-    let candidates = exact_matches(&found.users, assignee);
+    let kind = client.jira_user_id();
+    let candidates = exact_matches(kind, &found.users, assignee);
     let checks = candidates.iter().map(|user| async move {
         let checked = client
-            .search_assignable_jira_users(scope, None, Some(&user.account_id), 0)
+            .search_assignable_jira_users(scope, None, Some(user.id()), 0)
             .await?;
         let assignable = checked
             .users
             .iter()
-            .any(|u| u.active && u.account_id == user.account_id);
+            .any(|u| u.active && kind.matches(u.id(), user.id()));
         Ok::<_, anyhow::Error>(assignable.then(|| (*user).clone()))
     });
     let assignable: Vec<JiraUserSearchResult> = futures::future::try_join_all(checks)

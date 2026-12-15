@@ -1868,8 +1868,9 @@ pub struct AssignParams {
     /// JIRA issue key (e.g., `PROJ-123`).
     pub key: String,
     /// The assignee: a display name or email (looked up among the users who
-    /// can be assigned the issue), an Atlassian account ID, `me`, `none`
-    /// (unassign) or `default` (the project's default assignee).
+    /// can be assigned the issue), an Atlassian account ID (a user name on
+    /// Server and Data Center), `me`, `none` (unassign) or `default` (the
+    /// project's default assignee).
     pub user: String,
     /// When true, return the request (method, path, body) without sending
     /// it. A name, email or `me` is still looked up; nothing else is checked,
@@ -4667,14 +4668,15 @@ impl JiraiyaServer {
         description = "Assign a JIRA issue, unassign it, or give it the project's default \
                        assignee. `user` is a display name or email (looked up among the users \
                        who can be assigned the issue, app accounts included), an account ID \
-                       (sent as written), `me`, `none` (unassign) or `default`. A name or \
+                       (sent as written; a user name on Server and Data Center, where a value \
+                       is always looked up), `me`, `none` (unassign) or `default`. A name or \
                        email several users match is refused with each of them listed; \
                        `jira_user_assignable` lists who can be assigned. Returns YAML \
-                       `{status: ok, key, assignee: user|none|default, account_id, \
-                       display_name}`; `dry_run: true` returns the request instead. Use \
+                       `{status: ok, key, assignee: user|none|default, account_id \
+                       (user_name on Server and Data Center), display_name}`; `dry_run: true` returns the request instead. Use \
                        this to change only the assignee (it takes names, `me` and \
                        `default`); use `jira_write` to change it together with other \
-                       fields. Jira Cloud only. Mirrors `jiraiya jira assign`.",
+                       fields. Mirrors `jiraiya jira assign`.",
         annotations(
             title = "Assign Jira issue",
             read_only_hint = false,

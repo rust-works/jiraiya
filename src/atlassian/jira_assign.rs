@@ -1,23 +1,29 @@
-//! Assigning a Jira issue: `PUT /rest/api/3/issue/{key}/assignee`.
+//! Assigning a Jira issue: `PUT /rest/api/3/issue/{key}/assignee` on Jira
+//! Cloud, `PUT /rest/api/2/issue/{key}/assignee` on Server and Data Center.
 //!
 //! The assignee is named the way a person would: a display name or email,
-//! an account ID, `me`, `none` (unassign) or `default` (the project's default
-//! assignee). A name or email is looked up among the users who can be
-//! assigned the issue, with the app-account fallback, by the same resolver as
-//! frontmatter `assignee:` (`resolve_assignee_user`); a name that several
-//! users share is refused with each of them listed. A value with the shape of
-//! an account ID (`is_account_id`) is sent as written.
+//! an account ID (a user name on Server and Data Center), `me`, `none`
+//! (unassign) or `default` (the project's default assignee). A name or email
+//! is looked up among the users who can be assigned the issue, with the
+//! app-account fallback, by the same resolver as frontmatter `assignee:`
+//! (`resolve_assignee_user`); a name that several users share is refused with
+//! each of them listed. On Cloud a value with the shape of an account ID
+//! (`is_account_id`) is sent as written.
 //!
-//! Every form becomes an account ID in the request (`null` to unassign, `-1`
-//! for the default), which Server and Data Center do not have, so the call is
-//! refused there before anything is sent.
+//! On Cloud every form becomes an account ID in the request
+//! (`{"accountId": …}`, `null` to unassign, `-1` for the default). Server and
+//! Data Center have no account IDs and take the user name instead
+//! (`{"name": …}`, `null` to unassign, `-1` for the default assignee); the
+//! user name is the `name` of the user the lookup finds, or of the current
+//! user for `me`. The Server/Data Center shapes follow Atlassian's REST
+//! reference for 9.12 and have not been checked against an instance (#388).
 
 use anyhow::{bail, Result};
 use serde::Serialize;
 
 use crate::atlassian::account_id::is_account_id;
 use crate::atlassian::client::AtlassianClient;
-use crate::atlassian::jira_deployment::ServerDcGap;
+use crate::atlassian::jira_deployment::JiraUserId;
 use crate::atlassian::jira_types::AssignableScope;
 use crate::atlassian::jira_write::resolve_assignee_user;
 use crate::atlassian::request_url::path_segment;
@@ -26,7 +32,7 @@ use crate::atlassian::request_url::path_segment;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AssigneeKind {
-    /// A user, by account ID.
+    /// A user, by account ID (user name on Server and Data Center).
     User,
     /// Nobody: the issue is unassigned.
     #[serde(rename = "none")]
@@ -42,75 +48,111 @@ pub struct JiraAssignment {
     pub key: String,
     /// Who the issue is given to.
     pub assignee: AssigneeKind,
-    /// The user's account ID, for [`AssigneeKind::User`].
+    /// The user's account ID, for [`AssigneeKind::User`] on Jira Cloud.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account_id: Option<String>,
+    /// The user's user name, for [`AssigneeKind::User`] on Server and Data
+    /// Center, which have no account IDs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_name: Option<String>,
     /// The user's display name, when it was looked up.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
+    /// How the deployment names users, which picks the request body.
+    #[serde(skip)]
+    id_kind: JiraUserId,
 }
 
 impl JiraAssignment {
-    /// The request body: the account ID, `null` to unassign, or `-1` for the
-    /// project's default assignee.
+    /// The request body: the account ID (`{"accountId": …}`) on Jira Cloud,
+    /// the user name (`{"name": …}`) on Server and Data Center; `null` to
+    /// unassign, or `-1` for the project's default assignee.
     #[must_use]
     pub fn body(&self) -> serde_json::Value {
-        let account_id = match self.assignee {
-            AssigneeKind::User => serde_json::json!(self.account_id),
+        let id = match self.assignee {
+            AssigneeKind::User => {
+                serde_json::json!(self.account_id.as_ref().or(self.user_name.as_ref()))
+            }
             AssigneeKind::Nobody => serde_json::Value::Null,
             AssigneeKind::Default => serde_json::json!("-1"),
         };
-        serde_json::json!({ "accountId": account_id })
+        match self.id_kind {
+            JiraUserId::AccountId => serde_json::json!({ "accountId": id }),
+            JiraUserId::UserName => serde_json::json!({ "name": id }),
+        }
     }
 
     /// The assignee in words, for messages: `Alice (account ID …)`,
-    /// `account ID …`, `nobody` or `the project's default assignee`.
+    /// `account ID …` (`user name …` on Server and Data Center), `nobody` or
+    /// `the project's default assignee`.
     #[must_use]
     pub fn describe(&self) -> String {
-        let id = self.account_id.as_deref().unwrap_or_default();
+        let id = self
+            .account_id
+            .as_deref()
+            .or(self.user_name.as_deref())
+            .unwrap_or_default();
+        let noun = self.id_kind.noun();
         match (self.assignee, self.display_name.as_deref()) {
-            (AssigneeKind::User, Some(name)) => format!("{name} (account ID {id})"),
-            (AssigneeKind::User, None) => format!("account ID {id}"),
+            (AssigneeKind::User, Some(name)) => format!("{name} ({noun} {id})"),
+            (AssigneeKind::User, None) => format!("{noun} {id}"),
             (AssigneeKind::Nobody, _) => "nobody".to_string(),
             (AssigneeKind::Default, _) => "the project's default assignee".to_string(),
         }
     }
 
-    fn user(key: &str, account_id: String, display_name: Option<String>) -> Self {
+    fn user(key: &str, id_kind: JiraUserId, id: String, display_name: Option<String>) -> Self {
+        let (account_id, user_name) = match id_kind {
+            JiraUserId::AccountId => (Some(id), None),
+            JiraUserId::UserName => (None, Some(id)),
+        };
         Self {
             key: key.to_string(),
             assignee: AssigneeKind::User,
-            account_id: Some(account_id),
+            account_id,
+            user_name,
             display_name,
+            id_kind,
         }
     }
 
-    fn other(key: &str, assignee: AssigneeKind) -> Self {
+    fn other(key: &str, id_kind: JiraUserId, assignee: AssigneeKind) -> Self {
         Self {
             key: key.to_string(),
             assignee,
             account_id: None,
+            user_name: None,
             display_name: None,
+            id_kind,
         }
     }
 }
 
 /// What to do when a name or email matches no single user who can be
-/// assigned the issue.
-const OTHERWISE: &str =
-    "Give their account ID instead (`jira user search`, MCP `jira_user_search`, finds it)";
+/// assigned the issue, by how the deployment names users.
+const fn otherwise(kind: JiraUserId) -> &'static str {
+    match kind {
+        JiraUserId::AccountId => {
+            "Give their account ID instead (`jira user search`, MCP `jira_user_search`, finds it)"
+        }
+        JiraUserId::UserName => {
+            "Give their user name instead (`jira user search`, MCP `jira_user_search`, finds it)"
+        }
+    }
+}
 
 impl AtlassianClient {
     /// Resolves `who` (a display name, email, account ID, `me`, `none` or
     /// `default`; the keywords in any case) to the assignment of `key`. Only
     /// reads: `me` reads the current user, and a name or email is looked up
-    /// among the users who can be assigned `key`.
+    /// among the users who can be assigned `key`. On Server and Data Center
+    /// the user is named by user name, and a value is always looked up, since
+    /// no shape tells a user name from a display name.
     ///
     /// # Errors
     ///
-    /// When the key or `who` is empty, the client uses a personal access
-    /// token (Server and Data Center have no account IDs), or a name or email
-    /// matches no single user who can be assigned the issue.
+    /// When the key or `who` is empty, or a name or email matches no single
+    /// user who can be assigned the issue.
     pub async fn resolve_assignment(&self, key: &str, who: &str) -> Result<JiraAssignment> {
         self.assign_issue_path(key)?;
         let who = who.trim();
@@ -119,19 +161,27 @@ impl AtlassianClient {
                 "Name the assignee: a display name, email, account ID, `me`, `none` or `default`"
             );
         }
+        let kind = self.jira_user_id();
         let keyword = who.to_ascii_lowercase();
         Ok(match keyword.as_str() {
-            "none" => JiraAssignment::other(key, AssigneeKind::Nobody),
-            "default" => JiraAssignment::other(key, AssigneeKind::Default),
+            "none" => JiraAssignment::other(key, kind, AssigneeKind::Nobody),
+            "default" => JiraAssignment::other(key, kind, AssigneeKind::Default),
             "me" => {
                 let me = self.get_myself().await?;
-                JiraAssignment::user(key, me.account_id, Some(me.display_name))
+                let id = me.id().trim().to_string();
+                if id.is_empty() {
+                    bail!("Jira did not return the current user's {}", kind.noun());
+                }
+                JiraAssignment::user(key, kind, id, Some(me.display_name))
             }
-            _ if is_account_id(who) => JiraAssignment::user(key, who.to_string(), None),
+            _ if kind == JiraUserId::AccountId && is_account_id(who) => {
+                JiraAssignment::user(key, kind, who.to_string(), None)
+            }
             _ => {
                 let scope = AssignableScope::Issue(key.to_string());
-                let user = resolve_assignee_user(self, who, &scope, OTHERWISE).await?;
-                JiraAssignment::user(key, user.account_id, user.display_name)
+                let user = resolve_assignee_user(self, who, &scope, otherwise(kind)).await?;
+                let id = user.id().to_string();
+                JiraAssignment::user(key, kind, id, user.display_name)
             }
         })
     }
@@ -140,9 +190,8 @@ impl AtlassianClient {
     ///
     /// # Errors
     ///
-    /// When the key is empty, or the client uses a personal access token.
+    /// When the key is empty.
     pub fn assign_issue_path(&self, key: &str) -> Result<String> {
-        self.require_jira_cloud("Assigning an issue", ServerDcGap::AccountIds)?;
         let key = path_segment("issue key", key)?;
         Ok(self.jira_api_path(&format!("issue/{key}/assignee")))
     }
@@ -173,10 +222,10 @@ mod tests {
 
     use super::*;
     use crate::atlassian::auth::AtlassianAuth;
-    use crate::atlassian::jira_deployment::ServerDcUnsupported;
     use crate::atlassian::jira_write::MATCH_RULE;
 
     const ALICE: &str = "123456:00000000-0000-0000-0000-00000000000a";
+    const OTHERWISE: &str = otherwise(JiraUserId::AccountId);
 
     fn cloud(server: &MockServer) -> AtlassianClient {
         AtlassianClient::new(&server.uri(), "user@example.com", "token").unwrap()
@@ -416,22 +465,333 @@ mod tests {
         assert!(server.received_requests().await.unwrap().is_empty());
     }
 
-    #[tokio::test]
-    async fn a_personal_access_token_is_refused_before_anything_is_sent() {
-        let server = MockServer::start().await;
-        let client = AtlassianClient::with_auth(
+    // Server and Data Center. The mocks follow Atlassian's REST reference
+    // (`PUT /rest/api/2/issue/{key}/assignee` with `{"name": …}`, and the
+    // `username` parameter of `user/assignable/search`); none is checked
+    // against an instance (#388).
+
+    fn pat(server: &MockServer) -> AtlassianClient {
+        AtlassianClient::with_auth(
             &server.uri(),
             &AtlassianAuth::Bearer {
                 token: "pat".into(),
             },
         )
-        .unwrap();
-        for who in ["me", "none", "Alice"] {
-            let err = client.resolve_assignment("PROJ-1", who).await.unwrap_err();
-            let refused = err.downcast_ref::<ServerDcUnsupported>().unwrap();
-            assert_eq!(refused.gap, ServerDcGap::AccountIds);
-        }
+        .unwrap()
+    }
+
+    /// Mounts the Server/Data Center assignable search of `PROJ-1` for the
+    /// `username` text `query`, answering `users`.
+    async fn mount_dc_assignable(server: &MockServer, query: &str, users: serde_json::Value) {
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/user/assignable/search"))
+            .and(query_param("issueKey", "PROJ-1"))
+            .and(query_param("username", query))
+            .respond_with(ResponseTemplate::new(200).set_body_json(users))
+            .mount(server)
+            .await;
+    }
+
+    async fn mount_dc_put(server: &MockServer, body: serde_json::Value) {
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/2/issue/PROJ-1/assignee"))
+            .and(body_json(body))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    async fn dc_assign(server: &MockServer, who: &str) -> Result<JiraAssignment> {
+        let client = pat(server);
+        let assignment = client.resolve_assignment("PROJ-1", who).await?;
+        client.assign_issue(&assignment).await?;
+        Ok(assignment)
+    }
+
+    /// A Server/Data Center user, as the user searches return it.
+    fn dc_user(name: &str, display_name: &str, email: &str, active: bool) -> serde_json::Value {
+        serde_json::json!({
+            "name": name, "key": format!("JIRAUSER-{name}"), "displayName": display_name,
+            "emailAddress": email, "active": active
+        })
+    }
+
+    #[tokio::test]
+    async fn on_server_a_display_name_is_sent_as_the_users_name() {
+        let server = MockServer::start().await;
+        mount_dc_assignable(
+            &server,
+            "Alice Example",
+            serde_json::json!([
+                dc_user("alice", "Alice Example", "alice@example.com", true),
+                dc_user("alice2", "Alice Examples", "alice2@example.com", true)
+            ]),
+        )
+        .await;
+        mount_dc_put(&server, serde_json::json!({"name": "alice"})).await;
+        let assignment = dc_assign(&server, "Alice Example").await.unwrap();
+        assert_eq!(assignment.describe(), "Alice Example (user name alice)");
+        assert_eq!(
+            serde_norway::to_string(&assignment).unwrap(),
+            "key: PROJ-1\nassignee: user\nuser_name: alice\ndisplay_name: Alice Example\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn on_server_an_email_or_a_user_name_is_matched_in_full() {
+        let server = MockServer::start().await;
+        let found = serde_json::json!([
+            dc_user("alice", "Alice Example", "Alice@example.com", true),
+            dc_user("alice.b", "Alice B", "alice.b@example.com", true)
+        ]);
+        mount_dc_assignable(&server, "alice@example.com", found.clone()).await;
+        mount_dc_assignable(&server, "ALICE", found).await;
+        mount_dc_put(&server, serde_json::json!({"name": "alice"})).await;
+        // The first request matches the email, the second the user name,
+        // ignoring case; each sends `alice`.
+        let first = pat(&server)
+            .resolve_assignment("PROJ-1", "alice@example.com")
+            .await
+            .unwrap();
+        let second = pat(&server)
+            .resolve_assignment("PROJ-1", "ALICE")
+            .await
+            .unwrap();
+        assert_eq!(first.user_name.as_deref(), Some("alice"));
+        assert_eq!(second.user_name.as_deref(), Some("alice"));
+        pat(&server).assign_issue(&second).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn on_server_me_is_the_current_users_name() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/myself"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"name": "alice", "key": "JIRAUSER-1", "displayName": "Me"}),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        mount_dc_put(&server, serde_json::json!({"name": "alice"})).await;
+        let assignment = dc_assign(&server, "Me").await.unwrap();
+        assert_eq!(assignment.describe(), "Me (user name alice)");
+    }
+
+    #[tokio::test]
+    async fn on_server_me_without_a_user_name_is_refused() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/myself"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"displayName": "Me"})),
+            )
+            .mount(&server)
+            .await;
+        let err = pat(&server).resolve_assignment("PROJ-1", "me").await;
+        assert_eq!(
+            err.unwrap_err().to_string(),
+            "Jira did not return the current user's user name"
+        );
+    }
+
+    #[tokio::test]
+    async fn on_server_none_unassigns_and_default_asks_for_the_default() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/2/issue/PROJ-1/assignee"))
+            .and(body_json(serde_json::json!({"name": null})))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/2/issue/PROJ-1/assignee"))
+            .and(body_json(serde_json::json!({"name": "-1"})))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let none = dc_assign(&server, "None").await.unwrap();
+        assert_eq!(none.describe(), "nobody");
+        let default = dc_assign(&server, "default").await.unwrap();
+        assert_eq!(default.assignee, AssigneeKind::Default);
+        // Only the two PUTs: nothing was looked up.
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn on_server_a_user_name_that_looks_like_an_account_id_is_still_looked_up() {
+        // No shape tells a user name from a display name there, so nothing is
+        // sent as written.
+        let server = MockServer::start().await;
+        mount_dc_assignable(
+            &server,
+            ALICE,
+            serde_json::json!([dc_user("alice", "Alice", "a@example.com", true)]),
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/user/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .mount(&server)
+            .await;
+        let err = pat(&server)
+            .resolve_assignment("PROJ-1", ALICE)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("matches 0 active users"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn on_server_an_ambiguous_name_lists_the_candidates_by_user_name() {
+        let server = MockServer::start().await;
+        mount_dc_assignable(
+            &server,
+            "Sam",
+            serde_json::json!([
+                dc_user("sam1", "Sam", "sam@example.com", true),
+                dc_user("sam2", "sam", "", true),
+                dc_user("sam3", "Sam", "sam3@example.com", false)
+            ]),
+        )
+        .await;
+        let err = pat(&server)
+            .resolve_assignment("PROJ-1", "Sam")
+            .await
+            .unwrap_err()
+            .to_string();
+        let advice = otherwise(JiraUserId::UserName);
+        assert_eq!(
+            err,
+            format!(
+                "assignee `Sam` matches 2 active users who can be assigned PROJ-1, so it cannot \
+                 be applied. The matches: Sam <sam@example.com> (user name sam1); sam \
+                 (user name sam2). {advice}: {MATCH_RULE}"
+            )
+        );
+        let requests = server.received_requests().await.unwrap();
+        assert!(requests.iter().all(|r| r.method.as_str() == "GET"));
+    }
+
+    #[tokio::test]
+    async fn on_server_an_unknown_name_falls_back_to_the_site_search() {
+        // Nothing assignable matches, and the site's user the name finds
+        // cannot be assigned the issue.
+        let server = MockServer::start().await;
+        mount_dc_assignable(&server, "Bob", serde_json::json!([])).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/user/search"))
+            .and(query_param("username", "Bob"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!([dc_user(
+                    "bob",
+                    "Bob",
+                    "bob@example.com",
+                    true
+                )])),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        // The check by user name finds nobody.
+        mount_dc_assignable(&server, "bob", serde_json::json!([])).await;
+        let err = pat(&server)
+            .resolve_assignment("PROJ-1", "Bob")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("1 active account of that name on the site cannot be assigned PROJ-1"),
+            "{err}"
+        );
+        assert!(err.contains("Give their user name instead"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn on_server_the_site_search_finds_an_assignable_user() {
+        let server = MockServer::start().await;
+        mount_dc_assignable(&server, "Bob", serde_json::json!([])).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/user/search"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!([dc_user(
+                    "bob",
+                    "Bob",
+                    "bob@example.com",
+                    true
+                )])),
+            )
+            .mount(&server)
+            .await;
+        // The check by user name: the one user whose name it is.
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/user/assignable/search"))
+            .and(query_param("username", "bob"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!([dc_user(
+                    "bob",
+                    "Bob",
+                    "bob@example.com",
+                    true
+                )])),
+            )
+            .mount(&server)
+            .await;
+        let assignment = pat(&server)
+            .resolve_assignment("PROJ-1", "Bob")
+            .await
+            .unwrap();
+        assert_eq!(assignment.user_name.as_deref(), Some("bob"));
+    }
+
+    #[tokio::test]
+    async fn on_server_an_empty_assignee_or_key_is_refused_before_anything_is_sent() {
+        let server = MockServer::start().await;
+        let client = pat(&server);
+        assert!(client.resolve_assignment("PROJ-1", " ").await.is_err());
+        assert!(client.resolve_assignment("", "me").await.is_err());
         assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn on_server_the_request_goes_to_the_v2_path() {
+        let server = MockServer::start().await;
+        assert_eq!(
+            pat(&server).assign_issue_path("PROJ-1").unwrap(),
+            "/rest/api/2/issue/PROJ-1/assignee"
+        );
+        assert_eq!(
+            cloud(&server).assign_issue_path("PROJ-1").unwrap(),
+            "/rest/api/3/issue/PROJ-1/assignee"
+        );
+    }
+
+    #[tokio::test]
+    async fn on_server_a_refused_assignment_is_an_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/2/issue/PROJ-1/assignee"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                "errorMessages": ["User 'ghost' does not exist."],
+                "errors": {}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        mount_dc_assignable(
+            &server,
+            "ghost",
+            serde_json::json!([dc_user("ghost", "Ghost", "g@example.com", true)]),
+        )
+        .await;
+        let err = dc_assign(&server, "ghost").await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("User 'ghost' does not exist."),
+            "{err:#}"
+        );
     }
 
     #[tokio::test]

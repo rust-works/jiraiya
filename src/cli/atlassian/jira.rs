@@ -184,7 +184,8 @@ pub enum JiraSubcommands {
     /// is refused, with each of them listed. `--dry-run` shows the request
     /// without sending it: it looks up a name, email or `me`, but with an
     /// account ID, `none` or `default` it checks nothing, not even that the
-    /// issue exists. Jira Cloud only.
+    /// issue exists. On Jira Server and Data Center the user is named by user
+    /// name, and a value other than `me`, `none` and `default` is looked up.
     Assign(assign::AssignCommand),
     /// Manages comments on a JIRA issue.
     Comment(comment::CommentCommand),

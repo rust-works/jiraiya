@@ -2930,7 +2930,7 @@ Usage: assign [OPTIONS] <KEY> <USER>
 
 Arguments:
   <KEY>   Issue key (e.g., "PROJ-123"). Also takes the issue's URL
-  <USER>  The assignee: a display name or email (looked up among the users who can be assigned the issue), an account ID, `me`, `none` (unassign) or `default` (the project's default assignee)
+  <USER>  The assignee: a display name or email (looked up among the users who can be assigned the issue), an account ID (a user name on Server and Data Center), `me`, `none` (unassign) or `default` (the project's default assignee)
 
 Options:
       --dry-run  Shows the request without sending it. A name, email or `me` is still looked up; nothing else is checked
