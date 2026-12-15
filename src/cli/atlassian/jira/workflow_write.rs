@@ -130,6 +130,7 @@ impl WorkflowCopyCommand {
         );
         if self.dry_run {
             safe_writeln!(out, "Would copy workflow \"{source}\" to \"{name}\".")?;
+            write_screens(out, &plan)?;
             return write_request(out, "POST", WorkflowCopyPlan::PATH, &plan.body);
         }
         let created = client.send_workflow_copy(&plan).await?;
@@ -139,8 +140,24 @@ impl WorkflowCopyCommand {
             terminal::line(&created.name),
             terminal::line(&created.id)
         )?;
-        Ok(())
+        write_screens(out, &plan)
     }
+}
+
+/// Says which transition screens the copy shares with the source, or that it
+/// shares none.
+fn write_screens(out: &mut (dyn Write + Send), plan: &WorkflowCopyPlan) -> Result<()> {
+    if plan.shared_screens.is_empty() {
+        safe_writeln!(out, "{}", plan.screens_summary())?;
+        return Ok(());
+    }
+    write_list(
+        out,
+        "Transition screens the copy shares with the source:",
+        &plan.screen_lines(),
+    )?;
+    safe_writeln!(out, "{}", plan.screens_summary())?;
+    Ok(())
 }
 
 /// Creates a JIRA Cloud workflow from a definition.

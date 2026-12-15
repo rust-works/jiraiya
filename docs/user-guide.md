@@ -2556,6 +2556,22 @@ To remove a status that issues are in, say where they go: add Jira's
 as a result, `update` waits for its task and reports how it ended (`--timeout`,
 `--no-wait`).
 
+A copy **shares the source's transition screens.** A transition's screen is
+named by ID in its `system:transition-screen` rule, and `copy` keeps that ID, so
+the copy and the source show the same screen: adding a field to it with
+`jira screen field add` changes the transition in both workflows. `copy` and
+`copy --dry-run` list each transition that shows a screen (or say there is none),
+and `jira_workflow_copy` gives the same list as `shared_screens`. To give the
+copy screens of its own:
+
+1. Build a new screen with the `jira screen` commands (`screen create`, then
+   `screen field add` for each field the source's screen shows; `screen show`
+   on the source's screen lists them).
+2. `export` the copy and change the screen's ID, in the `parameters` of its
+   transitions' `transitionScreen` rule, to the new screen's.
+3. Run `update` with the file. It lists the change and the projects using the
+   workflow before it asks; a copy that no project uses reaches none.
+
 `copy` takes the source's description unless `--description` is given. `delete`
 refuses a workflow that a project or workflow scheme uses, and names them; a
 deleted workflow cannot be restored, so export it first. Statuses that a create

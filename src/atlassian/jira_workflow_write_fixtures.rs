@@ -66,6 +66,33 @@ pub fn export() -> Value {
     })
 }
 
+/// [`export`] with a screen on the `Create` transition (its ID given as a
+/// number) and another on `Done`.
+pub fn export_with_screens() -> Value {
+    let mut document = export();
+    let transitions = &mut document["workflows"][0]["transitions"];
+    transitions[0]["transitionScreen"] =
+        json!({"ruleKey": "system:transition-screen", "parameters": {"screenId": 10021}});
+    transitions[1]["transitionScreen"] =
+        json!({"ruleKey": "system:transition-screen", "parameters": {"screenId": " 10022 "}});
+    document
+}
+
+/// A site holding [`export_with_screens`] and answering a copy.
+pub async fn screen_site() -> MockServer {
+    let server = MockServer::start().await;
+    mount_workflow(&server, &export_with_screens()).await;
+    mount(
+        &server,
+        "POST",
+        "/rest/api/3/workflows/copy",
+        200,
+        json!({"workflows": [{"id": "copy-id", "name": "Mine"}]}),
+    )
+    .await;
+    server
+}
+
 /// Mounts `response` for `verb` `at`.
 pub async fn mount(server: &MockServer, verb: &str, at: &str, status: u16, body: Value) {
     Mock::given(method(verb))

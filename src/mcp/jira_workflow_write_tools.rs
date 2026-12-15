@@ -17,15 +17,15 @@ use serde_json::Value;
 
 use super::cancel::{tool_error_or_cancelled, TaskCall};
 use super::content_input::require_content_input;
-use super::dry_run::{dry_run_delete_yaml, dry_run_outcome_yaml};
+use super::dry_run::{dry_run_checked_yaml, dry_run_delete_yaml};
 use super::server::JiraiyaServer;
 use super::truncate::{build_truncated_result, write_result};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::interrupt::Cancelled;
 use crate::atlassian::jira_workflow_screen::WorkflowSelector;
 use crate::atlassian::jira_workflow_write::{
-    refuse, CreatedWorkflow, UpdatedWorkflow, WorkflowCopyPlan, WorkflowDefinition, WorkflowIssue,
-    WorkflowProject, WorkflowTask, WorkflowWrite, TASK_INTERVAL, TASK_TIMEOUT,
+    refuse, CreatedWorkflow, SharedScreen, UpdatedWorkflow, WorkflowCopyPlan, WorkflowDefinition,
+    WorkflowIssue, WorkflowProject, WorkflowTask, WorkflowWrite, TASK_INTERVAL, TASK_TIMEOUT,
 };
 use crate::cli::atlassian::helpers::create_client;
 
@@ -168,6 +168,19 @@ struct WorkflowCreated {
     warnings: Vec<String>,
 }
 
+/// What a copy did.
+#[derive(Serialize)]
+struct WorkflowCopied {
+    status: &'static str,
+    #[serde(flatten)]
+    workflow: CreatedWorkflow,
+    /// The transition screens the copy shares with the source; empty when it
+    /// shares none.
+    shared_screens: Vec<SharedScreen>,
+    /// What sharing the screens means, and how to separate them.
+    screens_note: String,
+}
+
 /// What an update did.
 #[derive(Serialize)]
 struct WorkflowUpdated {
@@ -240,21 +253,29 @@ pub(crate) async fn workflow_copy_yaml(
         ))
         .await?;
     if params.dry_run {
-        return dry_run_outcome_yaml(
+        return dry_run_checked_yaml(
             format!(
-                "Would copy workflow \"{}\" to \"{}\".",
-                plan.source_name, plan.name
+                "Would copy workflow \"{}\" to \"{}\". {}",
+                plan.source_name,
+                plan.name,
+                plan.screens_summary()
             ),
             "POST",
             WorkflowCopyPlan::PATH.to_string(),
-            Some(plan.body),
+            Some(plan.body.clone()),
+            plan.screen_lines()
+                .into_iter()
+                .map(|line| format!("Shared with the source: {line}"))
+                .collect(),
+            Vec::new(),
         );
     }
     call.check_not_cancelled()?;
-    yaml(&WorkflowCreated {
+    yaml(&WorkflowCopied {
         status: "copied",
         workflow: client.send_workflow_copy(&plan).await?,
-        warnings: Vec::new(),
+        screens_note: plan.screens_summary(),
+        shared_screens: plan.shared_screens,
     })
 }
 
@@ -486,7 +507,10 @@ impl JiraiyaServer {
         description = "Copy a JIRA Cloud workflow, with its statuses, transitions and rules, to \
                        a new workflow `name` that no project uses. Name the source with \
                        `workflow` (name or UUID) OR `project` and `issue_type`; `description` \
-                       defaults to the source's. Returns YAML `{status, id, name}`. Set \
+                       defaults to the source's. The copy keeps the source's transition \
+                       screens, so editing one changes both workflows: the answer lists them \
+                       as `shared_screens` (`dry_run` as `warnings`). Returns YAML `{status, \
+                       id, name, shared_screens, screens_note}`. Set \
                        `dry_run: true` to read the source and return the request without \
                        copying. Jira Cloud only. Mirrors `jiraiya jira workflow copy` (and \
                        `--dry-run`).",
