@@ -99,7 +99,8 @@ pub enum WorkflowSubcommands {
     /// The copy has the source's statuses, transitions and rules, and no
     /// project uses it. It is the simplest way to get a workflow of your own
     /// with the same rules. Name the source, or the project and issue type it
-    /// serves. Jira Cloud only.
+    /// serves. The copy keeps the source's transition screens, so editing one
+    /// changes both workflows: the output lists them. Jira Cloud only.
     Copy(WorkflowCopyCommand),
     /// Creates a JIRA Cloud workflow from a definition (mirrors the `jira_workflow_create` MCP tool).
     ///

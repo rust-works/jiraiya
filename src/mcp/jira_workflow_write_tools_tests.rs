@@ -5,8 +5,8 @@ use wiremock::MockServer;
 
 use super::*;
 use crate::atlassian::jira_workflow_write::test_fixtures::{
-    client, export, mount, mount_statuses, mount_usages, mount_validation, mount_workflow, site,
-    writes, ID,
+    client, export, mount, mount_statuses, mount_usages, mount_validation, mount_workflow,
+    screen_site, site, writes, ID,
 };
 use crate::mcp::cancel::with_task_call;
 
@@ -226,6 +226,69 @@ async fn create_and_copy_dry_run_and_write() {
         workflow_copy_yaml(&client, &params(json!({"name": "Mine"})))
             .await
             .is_err()
+    );
+}
+
+#[tokio::test]
+async fn a_copy_says_which_transition_screens_it_shares_with_the_source() {
+    let copy =
+        |dry_run: bool| params(json!({"workflow": "Gate", "name": "Mine", "dry_run": dry_run}));
+
+    let server = screen_site().await;
+    let client = client(&server);
+    let report = parsed(&workflow_copy_yaml(&client, &copy(true)).await.unwrap());
+    assert_eq!(report["dry_run"], true);
+    assert!(report["outcome"]
+        .as_str()
+        .unwrap()
+        .starts_with("Would copy workflow \"Gate\" to \"Mine\". The copy keeps the source's"));
+    assert_eq!(
+        report["warnings"],
+        json!([
+            "Shared with the source: Transition \"Create\" (ID 1): screen 10021",
+            "Shared with the source: Transition \"Done\" (ID 31): screen 10022"
+        ])
+    );
+    assert_eq!(report["body"]["workflowId"], ID);
+    assert!(writes(&server).await.is_empty());
+
+    let report = parsed(&workflow_copy_yaml(&client, &copy(false)).await.unwrap());
+    assert_eq!(report["status"], "copied");
+    assert_eq!(report["id"], "copy-id");
+    assert_eq!(
+        report["shared_screens"],
+        json!([
+            {"transition_id": "1", "transition_name": "Create", "screen_id": "10021"},
+            {"transition_id": "31", "transition_name": "Done", "screen_id": "10022"}
+        ])
+    );
+    assert!(report["screens_note"]
+        .as_str()
+        .unwrap()
+        .contains("changes both workflows"));
+
+    // With no screen the lists are empty, and the note says so.
+    let server = site(&[]).await;
+    mount(
+        &server,
+        "POST",
+        "/rest/api/3/workflows/copy",
+        200,
+        json!({"workflows": [{"id": "copy-id", "name": "Mine"}]}),
+    )
+    .await;
+    let client = crate::atlassian::jira_workflow_write::test_fixtures::client(&server);
+    let report = parsed(&workflow_copy_yaml(&client, &copy(true)).await.unwrap());
+    assert!(report.get("warnings").is_none());
+    assert!(report["outcome"]
+        .as_str()
+        .unwrap()
+        .ends_with("The copy shares no transition screens with the source."));
+    let report = parsed(&workflow_copy_yaml(&client, &copy(false)).await.unwrap());
+    assert_eq!(report["shared_screens"], json!([]));
+    assert_eq!(
+        report["screens_note"],
+        "The copy shares no transition screens with the source."
     );
 }
 

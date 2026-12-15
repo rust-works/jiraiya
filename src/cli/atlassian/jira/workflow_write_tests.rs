@@ -7,8 +7,8 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 use super::super::workflow::WorkflowCommand;
 use super::*;
 use crate::atlassian::jira_workflow_write::test_fixtures::{
-    client, export, mount, mount_statuses, mount_usages, mount_validation, mount_workflow, site,
-    writes, ID,
+    client, export, mount, mount_statuses, mount_usages, mount_validation, mount_workflow,
+    screen_site, site, writes, ID,
 };
 
 fn parse<C: Parser>(args: &[&str]) -> C {
@@ -307,11 +307,13 @@ async fn copy_copies_and_its_dry_run_sends_nothing() {
     for (args, expected) in [
         (
             &["Gate", "--name", "Mine", "--dry-run"][..],
-            "Would copy workflow \"Gate\" to \"Mine\".\n\nPOST /rest/api/3/workflows/copy\n{",
+            "Would copy workflow \"Gate\" to \"Mine\".\nThe copy shares no transition screens with \
+             the source.\n\nPOST /rest/api/3/workflows/copy\n{",
         ),
         (
             &["Gate", "--name", "Mine"][..],
-            "Copied workflow \"Gate\" to \"Mine\" (ID: copy-id).\n",
+            "Copied workflow \"Gate\" to \"Mine\" (ID: copy-id).\nThe copy shares no transition \
+             screens with the source.\n",
         ),
     ] {
         let command: WorkflowCopyCommand = parse(args);
@@ -319,6 +321,42 @@ async fn copy_copies_and_its_dry_run_sends_nothing() {
         command.run(&client(&server), &mut out).await.unwrap();
         assert!(text(out).starts_with(expected));
     }
+    assert_eq!(writes(&server).await, ["POST /rest/api/3/workflows/copy"]);
+}
+
+#[tokio::test]
+async fn copy_lists_the_transition_screens_it_shares_with_the_source() {
+    let server = screen_site().await;
+    let listing = "Transition screens the copy shares with the source:\n  - Transition \
+                   \"Create\" (ID 1): screen 10021\n  - Transition \"Done\" (ID 31): screen \
+                   10022\nThe copy keeps the source's transition screens, so editing one of them \
+                   changes both workflows.";
+
+    let command: WorkflowCopyCommand = parse(&["Gate", "--name", "Mine", "--dry-run"]);
+    let mut out = Vec::new();
+    command.run(&client(&server), &mut out).await.unwrap();
+    let out = text(out);
+    assert!(
+        out.starts_with(&format!(
+            "Would copy workflow \"Gate\" to \"Mine\".\n{listing}"
+        )),
+        "{out}"
+    );
+    assert!(out.contains(
+        "(see \"Writing workflows\" in the user guide).\n\nPOST /rest/api/3/workflows/copy\n{"
+    ));
+    assert!(writes(&server).await.is_empty());
+
+    let command: WorkflowCopyCommand = parse(&["Gate", "--name", "Mine"]);
+    let mut out = Vec::new();
+    command.run(&client(&server), &mut out).await.unwrap();
+    let out = text(out);
+    assert!(
+        out.starts_with(&format!(
+            "Copied workflow \"Gate\" to \"Mine\" (ID: copy-id).\n{listing}"
+        )),
+        "{out}"
+    );
     assert_eq!(writes(&server).await, ["POST /rest/api/3/workflows/copy"]);
 }
 

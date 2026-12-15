@@ -624,11 +624,85 @@ pub(crate) struct WorkflowCopyPlan {
     pub name: String,
     /// The request's body.
     pub body: Value,
+    /// The transition screens of the source, which the copy keeps.
+    pub shared_screens: Vec<SharedScreen>,
 }
 
 impl WorkflowCopyPlan {
     /// The request's path.
     pub const PATH: &'static str = "/rest/api/3/workflows/copy";
+
+    /// What to tell of the screens the copy shares with the source.
+    pub fn screens_summary(&self) -> String {
+        screens_summary(&self.shared_screens)
+    }
+
+    /// One line for each transition that shows a screen the copy shares.
+    pub fn screen_lines(&self) -> Vec<String> {
+        self.shared_screens.iter().map(SharedScreen::line).collect()
+    }
+}
+
+/// A transition screen of a workflow that a copy of it keeps, so that the copy
+/// and the source show the one screen.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SharedScreen {
+    /// ID of the transition that shows the screen.
+    pub transition_id: String,
+    /// Name of the transition.
+    pub transition_name: String,
+    /// ID of the screen.
+    pub screen_id: String,
+}
+
+impl SharedScreen {
+    /// `Transition "Done" (ID 31): screen 10021`.
+    pub fn line(&self) -> String {
+        format!(
+            "Transition \"{}\" (ID {}): screen {}",
+            terminal::line(&self.transition_name),
+            terminal::line(&self.transition_id),
+            terminal::line(&self.screen_id)
+        )
+    }
+}
+
+/// What to tell of `screens`, the transition screens a copy shares with its
+/// source.
+pub fn screens_summary(screens: &[SharedScreen]) -> String {
+    if screens.is_empty() {
+        return "The copy shares no transition screens with the source.".to_string();
+    }
+    "The copy keeps the source's transition screens, so editing one of them changes both \
+     workflows. To separate them, build a new screen, export the copy, change the screen ID in \
+     its transitions and run workflow update (see \"Writing workflows\" in the user guide)."
+        .to_string()
+}
+
+/// The screens the transitions of `workflow`, as Jira exports it, show.
+fn transition_screens(workflow: &Value) -> Vec<SharedScreen> {
+    let text = |value: &Value| match value {
+        Value::String(text) => text.trim().to_string(),
+        Value::Number(number) => number.to_string(),
+        _ => String::new(),
+    };
+    workflow["transitions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|transition| {
+            let parameters = &transition["transitionScreen"]["parameters"];
+            let screen_id = [&parameters["screenId"], &parameters["screen"]]
+                .into_iter()
+                .map(text)
+                .find(|id| !id.is_empty())?;
+            Some(SharedScreen {
+                transition_id: text(&transition["id"]),
+                transition_name: text(&transition["name"]),
+                screen_id,
+            })
+        })
+        .collect()
 }
 
 /// A create that may be sent, once nothing is in `problems`.
@@ -1051,6 +1125,7 @@ impl AtlassianClient {
                 "workflowName": name,
                 "description": description,
             }),
+            shared_screens: transition_screens(workflow),
         })
     }
 

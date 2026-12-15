@@ -6,8 +6,8 @@ use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::test_fixtures::{
-    body_sent, client, export, mount, mount_statuses, mount_usages, mount_workflow, site,
-    usage_path, writes, ID,
+    body_sent, client, export, mount, mount_statuses, mount_usages, mount_workflow, screen_site,
+    site, usage_path, writes, ID,
 };
 use super::*;
 
@@ -489,6 +489,82 @@ async fn a_copy_keeps_the_sources_description_and_refuses_a_taken_name() {
         .unwrap_err()
         .to_string();
     assert!(error.contains("already exists"), "{error}");
+}
+
+#[tokio::test]
+async fn a_copy_names_the_transition_screens_it_shares_with_the_source() {
+    let server = screen_site().await;
+    let plan = client(&server)
+        .plan_workflow_copy(&WorkflowSelector::NameOrId("Gate".into()), "Mine", None)
+        .await
+        .unwrap();
+    assert_eq!(
+        plan.shared_screens,
+        [
+            SharedScreen {
+                transition_id: "1".into(),
+                transition_name: "Create".into(),
+                screen_id: "10021".into()
+            },
+            SharedScreen {
+                transition_id: "31".into(),
+                transition_name: "Done".into(),
+                screen_id: "10022".into()
+            },
+        ]
+    );
+    assert_eq!(
+        plan.screen_lines(),
+        [
+            "Transition \"Create\" (ID 1): screen 10021",
+            "Transition \"Done\" (ID 31): screen 10022"
+        ]
+    );
+    assert!(plan
+        .screens_summary()
+        .contains("editing one of them changes both"));
+    // The request is unchanged: Jira's copy keeps the screens whatever is sent.
+    assert_eq!(
+        plan.body,
+        json!({"workflowId": ID, "workflowName": "Mine", "description": "Gated done"})
+    );
+}
+
+#[tokio::test]
+async fn a_copy_of_a_workflow_with_no_transition_screen_says_so() {
+    let server = site(&[]).await;
+    let plan = client(&server)
+        .plan_workflow_copy(&WorkflowSelector::NameOrId("Gate".into()), "Mine", None)
+        .await
+        .unwrap();
+    assert!(plan.shared_screens.is_empty());
+    assert!(plan.screen_lines().is_empty());
+    assert_eq!(
+        plan.screens_summary(),
+        "The copy shares no transition screens with the source."
+    );
+}
+
+#[test]
+fn only_a_rule_that_names_a_screen_counts_as_one() {
+    let workflow = json!({"transitions": [
+        {"id": "1", "name": "A", "transitionScreen": {"ruleKey": "r", "parameters": {}}},
+        {"id": "2", "name": "B", "transitionScreen": {"ruleKey": "r", "parameters": {"screenId": " "}}},
+        {"id": "3", "name": "C", "transitionScreen": {"ruleKey": "r"}},
+        {"id": "4", "name": "D", "transitionScreen": {"parameters": {"screen": "7"}}},
+        {"id": "5", "name": "E"}
+    ]});
+    let screens = transition_screens(&workflow);
+    assert_eq!(screens.len(), 1);
+    assert_eq!(screens[0].transition_name, "D");
+    assert_eq!(screens[0].screen_id, "7");
+    assert!(transition_screens(&json!({})).is_empty());
+    let hostile = SharedScreen {
+        transition_id: "1".into(),
+        transition_name: "Done\u{1b}[31m".into(),
+        screen_id: "9".into(),
+    };
+    assert!(!hostile.line().contains('\u{1b}'));
 }
 
 #[tokio::test]
