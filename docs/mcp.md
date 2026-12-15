@@ -1935,10 +1935,10 @@ for a dry run, wherever they replace or remove configuration
 `jira_screen_field_move`, `jira_screen_scheme_update`,
 `jira_screen_scheme_delete` and the `jira_issue_type_screen_scheme_` `update`,
 `set_default`, `map`, `unmap`, `delete` and `assign` tools).
-The create tools, and `jira_screen_copy`, take none. `jira_screen_tab_add` and `jira_screen_field_add`
-take `allow_broad_reach: true` instead, needed only where the screen reaches more
-than one project, is the Default Screen, or what it reaches is not known; the
-refusal names what it reaches.
+The create tools, and `jira_screen_copy`, take none. `jira_screen_tab_add` and
+`jira_screen_field_add` take `allow_broad_reach: true` instead, needed only where
+the screen reaches more than one project, is the Default Screen, or what it
+reaches is not known; the refusal names what it reaches.
 
 `confirm` is optional and defaults to `false`, so leaving it out is the same as
 passing `confirm: false`. Without it they return an error such as ``Refusing to
