@@ -1859,13 +1859,17 @@ fn write_log(
         "=== {outcome}: {downloaded} downloaded, {clobbered} clobbered, {skipped} skipped, {failed} failed{incomplete} ==="
     );
 
-    // Append to log file
-    if let Ok(mut existing) = std::fs::read_to_string(&path) {
-        existing.push_str(&buf);
-        let _ = std::fs::write(&path, existing);
-    } else {
-        let _ = std::fs::write(&path, buf);
-    }
+    // The earlier runs are kept as bytes, so a log with text that is not UTF-8
+    // is not lost. Only a regular file is read: a link left at the path (to a
+    // file elsewhere, or to nothing) is neither read nor written through, and
+    // `replace_file` replaces it (rust-works/jiraiya#978).
+    let mut log = match std::fs::symlink_metadata(&path) {
+        Ok(entry) if entry.is_file() => std::fs::read(&path).unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    log.extend_from_slice(buf.as_bytes());
+    // A log that cannot be written does not fail the download.
+    let _ = replace_file(&path, &log);
 }
 
 /// Generates a filesystem-safe slug from a page title.
@@ -2178,6 +2182,76 @@ mod tests {
         // The second run was cancelled, and its summary says so.
         assert!(content.contains("=== done: 0 downloaded"), "{content}");
         assert!(content.contains("=== cancelled: 0 downloaded"), "{content}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_log_replaces_a_symbolic_link_instead_of_writing_through_it() {
+        use std::os::unix::fs::symlink;
+
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("target.txt");
+        std::fs::write(&target, "not a log\n").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("download.log");
+        symlink(&target, &log).unwrap();
+
+        write_log(dir.path(), "run1", &[], &DownloadStats::new(), false);
+
+        // The link's target is untouched, and its text is not copied across.
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "not a log\n");
+        assert!(!std::fs::symlink_metadata(&log).unwrap().is_symlink());
+        let content = std::fs::read_to_string(&log).unwrap();
+        assert!(content.contains("=== run1 ==="), "{content}");
+        assert!(!content.contains("not a log"), "{content}");
+
+        // A later run appends to the regular file that replaced the link.
+        write_log(dir.path(), "run2", &[], &DownloadStats::new(), false);
+        let content = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            content.contains("run1") && content.contains("run2"),
+            "{content}"
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "not a log\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_log_replaces_a_dangling_symbolic_link() {
+        use std::os::unix::fs::symlink;
+
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("missing.txt");
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("download.log");
+        symlink(&target, &log).unwrap();
+
+        write_log(dir.path(), "run1", &[], &DownloadStats::new(), false);
+
+        assert!(!target.exists(), "the log was written through the link");
+        assert!(std::fs::read_to_string(&log).unwrap().contains("run1"));
+    }
+
+    #[test]
+    fn write_log_keeps_an_earlier_log_that_is_not_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("download.log");
+        std::fs::write(&log, b"old \xff entry\n").unwrap();
+
+        write_log(dir.path(), "run1", &[], &DownloadStats::new(), false);
+
+        let content = std::fs::read(&log).unwrap();
+        assert!(content.starts_with(b"old \xff entry\n"));
+        assert!(String::from_utf8_lossy(&content).contains("=== run1 ==="));
+    }
+
+    #[test]
+    fn write_log_does_not_panic_when_the_log_cannot_be_written() {
+        let dir = tempfile::tempdir().unwrap();
+        // A directory where the log belongs: the write fails, and the run goes on.
+        std::fs::create_dir(dir.path().join("download.log")).unwrap();
+        write_log(dir.path(), "run1", &[], &DownloadStats::new(), false);
+        assert!(dir.path().join("download.log").is_dir());
     }
 
     #[test]
