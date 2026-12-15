@@ -911,6 +911,56 @@ mod tests {
             assert!(error.contains("of type \"blogpost\""), "{error}");
             assert!(error.contains("--blog"), "{error}");
         }
+
+        // The other way round: a page asked for as a blog post.
+        mount_content(&server, "13", "page", 1, "<p/>").await;
+        let error = api
+            .read_storage_body(BlogPost, "13", None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("leave out `--blog`"), "{error}");
+        assert_eq!(writes(&server).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_read_that_fails_or_has_no_old_body_is_an_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/content/12"))
+            .and(query_param("status", "historical"))
+            .respond_with(ok(json!({"id": "12", "type": "page", "title": "Title"})))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        mount_content(&server, "12", "page", 7, "<p/>").await;
+        let api = dc(&server);
+        // An old version without a body is not an empty one.
+        api.read_storage_body(Page, "12", Some(3))
+            .await
+            .unwrap_err();
+
+        let error = api.read_storage_body(Page, "99", None).await.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("Failed to read content 99"),
+            "{error:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reply_to_a_comment_on_nothing_known_is_not_sent() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/content/7"))
+            .respond_with(ok(comment("7", None, &[])))
+            .mount(&server)
+            .await;
+        let error = dc(&server)
+            .reply_storage_comment("7", CommentKind::Footer, "<p>r</p>")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("nothing was sent"), "{error}");
         assert_eq!(writes(&server).await, 0);
     }
 
@@ -1020,6 +1070,18 @@ mod tests {
         assert!(matches!(
             error.downcast_ref::<AtlassianError>(),
             Some(AtlassianError::VersionConflict { based_on: 7, .. })
+        ));
+
+        // Another 409, such as for a title in use, is not one.
+        server.reset().await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(409).set_body_string("title in use"))
+            .mount(&server)
+            .await;
+        let error = api.send_storage_write(&plan).await.unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<AtlassianError>(),
+            Some(AtlassianError::ApiRequestFailed { status: 409, .. })
         ));
     }
 

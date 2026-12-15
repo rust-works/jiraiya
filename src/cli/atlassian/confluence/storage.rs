@@ -518,6 +518,9 @@ mod tests {
             let mut value = content_json(id, "comment", 1, "<p>a,b</p>");
             value["history"] = json!({"createdDate": created});
             value["extensions"] = json!({"location": location});
+            if id == "2" {
+                value["ancestors"] = json!([{"id": "1", "type": "comment"}]);
+            }
             value
         };
         Mock::given(method("GET"))
@@ -546,12 +549,50 @@ mod tests {
             .unwrap();
         let csv = comments_listing(&comments).csv_view();
         assert!(csv.contains("\"<p>a,b</p>\""), "{csv}");
+        let mut text = Vec::new();
+        crate::cli::atlassian::format::write_listing(
+            &comments,
+            &OutputFormat::Table,
+            &mut text,
+            || comments_listing(&comments),
+        )
+        .unwrap();
+        let text = String::from_utf8(text).unwrap();
+        assert!(text.contains("reply to 1"), "{text}");
         assert!(comments_listing(&[]).table_view().contains("No comments."));
         for output in [OutputFormat::Table, OutputFormat::Json] {
             run_list_comments(&api, BlogPost, "12", CommentKindFilter::All, 1, &output)
                 .await
                 .unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn a_comment_without_a_returned_id_or_change_is_still_reported() {
+        let server = MockServer::start().await;
+        mount_content(&server, "12", "page", 1, "<p/>").await;
+        let mut parent = content_json("7", "comment", 2, "<p>old</p>");
+        parent["container"] = json!({"id": "12", "type": "page"});
+        Mock::given(method("GET"))
+            .and(path("/rest/api/content/7"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(parent))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/content"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let api = dc(&server);
+        run_add_comment(&api, Page, "12", "<p>c</p>").await.unwrap();
+        run_reply(&api, "7", CommentKind::Footer, "<p>r</p>")
+            .await
+            .unwrap();
+        run_edit_comment(&api, "7", CommentKind::Footer, "<p>old</p>", Some(2))
+            .await
+            .unwrap();
+        assert_eq!(writes(&server).await, 2);
     }
 
     #[tokio::test]
