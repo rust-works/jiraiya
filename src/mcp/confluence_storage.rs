@@ -23,6 +23,18 @@ pub(super) fn is_storage(format: Option<&str>) -> bool {
     format.is_some_and(|format| format.eq_ignore_ascii_case("storage"))
 }
 
+/// Checks the `format` of a comment tool that is not writing storage format: it
+/// reads `content` as JFM and nothing else, so any other value is refused
+/// rather than ignored.
+pub(super) fn require_jfm(format: Option<&str>) -> Result<()> {
+    match format {
+        Some(other) if !other.eq_ignore_ascii_case("jfm") => {
+            bail!("Invalid format \"{other}\": must be \"jfm\" or \"storage\"")
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Refuses the parameters of the converted formats that were given.
 pub(super) fn refuse_converted_params(params: &[(bool, &str)]) -> Result<()> {
     if let Some((_, name)) = params.iter().find(|(given, _)| *given) {
@@ -199,6 +211,7 @@ mod tests {
     use wiremock::matchers::{body_json, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    use crate::atlassian::auth::test_util::EnvGuard;
     use crate::mcp::server::JiraiyaServer;
     use crate::test_support::wiki::{content_json, mount_content, PatEnv, STORAGE_BODY};
 
@@ -533,5 +546,33 @@ mod tests {
         unknown["format"] = json!("wiki");
         let error = texts(tools.confluence_comment_reply(params(unknown)).await).unwrap_err();
         assert!(error.contains("Invalid format"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn comment_tools_refuse_a_format_they_would_drop() {
+        let server = MockServer::start().await;
+        let guard = EnvGuard::take();
+        let _home = guard.set_credentials(&server.uri());
+        let tools = JiraiyaServer::new();
+        // Read as JFM, this would be posted as that literal text.
+        let adf = json!({"version": 1, "type": "doc", "content": []}).to_string();
+        for format in ["adf", "ADF", "wiki", ""] {
+            let add = json!({"id": "12", "content": adf, "format": format});
+            let answer = json!({
+                "comment_id": "7", "kind": "footer", "content": adf, "format": format
+            });
+            for result in [
+                tools.confluence_comment_add(params(add)).await,
+                tools.confluence_comment_reply(params(answer.clone())).await,
+                tools.confluence_comment_edit(params(answer)).await,
+            ] {
+                let error = texts(result).unwrap_err();
+                assert!(error.contains("must be \"jfm\" or \"storage\""), "{error}");
+            }
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+        for format in [None, Some("jfm"), Some("JFM")] {
+            super::require_jfm(format).unwrap();
+        }
     }
 }

@@ -125,7 +125,8 @@ pub struct CreateCommand {
     /// Shows what would be sent without creating. Reads the site to check the
     /// issue type, the parent and the fields the create screen requires, and an
     /// assignee, a priority or custom fields; without credentials only the input
-    /// is checked.
+    /// is checked. With `--format wiki` only the input is checked: nothing is
+    /// read from the site.
     #[arg(long)]
     pub dry_run: bool,
 }

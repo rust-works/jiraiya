@@ -6059,7 +6059,8 @@ returns the body and then, apart from it, the version, which a write takes as
 - **What is refused as input.** A JFM document, an ADF document and a section or
   rendered read. Markdown without frontmatter cannot be told apart from storage
   format, so it is sent as it is.
-- **Creating** takes `--space` and `--title`, and for a page `--parent`.
+- **Creating** takes `--space` and `--title`, and for a page `--parent`. A dry
+  run of a create checks the input alone: it reads nothing from the site.
 - **Comments.** New comments and replies are footer comments. Adding an inline
   comment, and replying to one, are refused.
 - **What Confluence does with it.** Confluence checks the XHTML, and may
