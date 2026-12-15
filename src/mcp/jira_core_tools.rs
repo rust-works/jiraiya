@@ -81,6 +81,7 @@ use super::dry_run::{
     dry_run_delete_yaml, dry_run_outcome_yaml, dry_run_request_yaml, dry_run_sequence_yaml,
 };
 use super::error::tool_error;
+use super::jira_wiki::{self, is_wiki};
 use super::local_path::resolve_local_path;
 use super::output_file::{prepare_output_file, OutputFile};
 use super::patch_tools::{SectionReadParams, SECTION_NOT_ADF};
@@ -95,7 +96,9 @@ pub struct JiraReadParams {
     /// JIRA issue key (e.g., `PROJ-123`).
     pub key: String,
     /// Output format — `jfm` (default) returns JFM markdown with YAML
-    /// frontmatter; `adf` returns the raw ADF description payload as JSON.
+    /// frontmatter; `adf` returns the raw ADF description payload as JSON;
+    /// `wiki` (Jira Server and Data Center) returns the description's wiki
+    /// markup and nothing else, as Jira holds it, empty when there is none.
     #[serde(default)]
     pub format: Option<String>,
     /// Fields to include beyond the standard ones, each a field ID (e.g.
@@ -289,6 +292,13 @@ pub struct JiraCreateParams {
     /// Give each field once: a name and its ID together are rejected.
     #[serde(default)]
     pub custom_fields: Option<std::collections::BTreeMap<String, serde_json::Value>>,
+    /// Format of the description: `jfm` (default), or `wiki` to send
+    /// `description` (or `description_path`) as it is, as the wiki markup of
+    /// an issue of Jira Server or Data Center. With `wiki`, `project` and
+    /// `summary` are required, `document` and `custom_fields` are not taken,
+    /// and a dry run reads nothing from the site.
+    #[serde(default)]
+    pub format: Option<String>,
     /// When true, validate and return the would-be request (method, path,
     /// body) without creating the issue. Defaults to `false`.
     #[serde(default)]
@@ -336,7 +346,10 @@ pub struct JiraWriteParams {
     #[serde(default)]
     pub content_path: Option<String>,
     /// Content format — `jfm` (default) parses Markdown/JFM; `adf` accepts
-    /// a raw ADF JSON document.
+    /// a raw ADF JSON document; `wiki` (Jira Server and Data Center) sends
+    /// `content` as it is, as the description and nothing else (no
+    /// frontmatter, `assignee`, `reporter` or `fields`; a blank one does not
+    /// clear the description).
     #[serde(default)]
     pub format: Option<String>,
     /// Assignee `accountId`. The empty string `""` clears the assignee;
@@ -568,9 +581,11 @@ pub struct JiraCommentParams {
     /// as the call would. Defaults to `false`.
     #[serde(default)]
     pub dry_run: bool,
-    /// Body format for listed comments (`action = "list"` only) — `"jfm"`
-    /// (default) renders each comment's `body` as JFM markdown; `"adf"`
-    /// returns the raw ADF JSON as `body_adf`.
+    /// Body format — `"jfm"` (default) renders each listed comment's `body` as
+    /// JFM markdown; `"adf"` returns the raw ADF JSON as `body_adf`; `"wiki"`
+    /// (Jira Server and Data Center) returns wiki markup as `body_wiki`, or
+    /// with `action = "add"` sends `body` as it is. `"jfm"` and `"adf"` apply
+    /// to `action = "list"` only.
     #[serde(default)]
     pub format: Option<String>,
     /// Uploads the images a local path names in the JFM body (e.g.
@@ -686,7 +701,9 @@ pub struct JiraCommentReadParams {
     /// `action = "list"`).
     pub comment_id: String,
     /// Output format — `"jfm"` (default) returns JFM markdown; `"adf"` returns
-    /// the raw ADF comment body as JSON. Not `"adf"` when `section` is set.
+    /// the raw ADF comment body as JSON; `"wiki"` (Jira Server and Data
+    /// Center) returns the body's wiki markup as Jira holds it. Only `"jfm"`
+    /// when `section` is set.
     #[serde(default)]
     pub format: Option<String>,
     /// `section`, `level` and `occurrence`: return one section of the comment's
@@ -702,6 +719,10 @@ pub struct JiraCommentEditParams {
     pub key: String,
     /// Comment ID to update.
     pub comment_id: String,
+    /// Format of the body: `jfm` (default), or `wiki` to send it as it is, as
+    /// the wiki markup of a comment on Jira Server or Data Center.
+    #[serde(default)]
+    pub format: Option<String>,
     /// New comment body (JFM markdown — see resource `jiraiya://specs/jfm`).
     /// Mutually exclusive with `body_path`; exactly one is required.
     #[serde(default)]
@@ -891,6 +912,8 @@ async fn unwritten_in_write(
 enum ReadFormat {
     Jfm,
     Adf,
+    /// Server and Data Center wiki markup, which is not converted.
+    Wiki,
 }
 
 impl ReadFormat {
@@ -898,7 +921,10 @@ impl ReadFormat {
         match raw.map(str::to_ascii_lowercase).as_deref() {
             None | Some("jfm") => Ok(Self::Jfm),
             Some("adf") => Ok(Self::Adf),
-            Some(other) => anyhow::bail!("unknown format {other:?} (expected 'jfm' or 'adf')"),
+            Some("wiki") => Ok(Self::Wiki),
+            Some(other) => {
+                anyhow::bail!("unknown format {other:?} (expected 'jfm', 'adf' or 'wiki')")
+            }
         }
     }
 
@@ -907,9 +933,13 @@ impl ReadFormat {
         match self {
             Self::Jfm => "jfm",
             Self::Adf => "adf",
+            Self::Wiki => "wiki",
         }
     }
 }
+
+/// Wiki markup is passed through, so no converting path takes it.
+const WIKI_NOT_CONVERTED: &str = "format \"wiki\" is not converted";
 
 fn yaml_result<T: serde::Serialize>(data: &T) -> Result<String> {
     serde_norway::to_string(data).context("Failed to serialize result as YAML")
@@ -924,6 +954,60 @@ fn ok_text(text: String) -> Result<CallToolResult, McpError> {
 // Split out from the tool handlers so they can be tested against a
 // wiremock-backed [`AtlassianClient`] without needing real credentials.
 
+/// `jira_write` with `format: "wiki"`: `content` is the description, and
+/// nothing else is written.
+async fn run_jira_write_wiki(
+    client: &AtlassianClient,
+    params: &JiraWriteParams,
+    content: Option<&str>,
+) -> Result<String> {
+    if params.assignee.is_some()
+        || params.reporter.is_some()
+        || params.fields.is_some()
+        || params.upload_images
+    {
+        anyhow::bail!(
+            "`format: \"wiki\"` writes the description and nothing else: leave out `assignee`, \
+             `reporter`, `fields` and `upload_images`"
+        );
+    }
+    let content = content.ok_or_else(|| {
+        anyhow::anyhow!("`content` (or `content_path`) is required with `format: \"wiki\"`")
+    })?;
+    jira_wiki::write_description(client, &params.key, content, params.dry_run).await
+}
+
+/// `jira_create` with `format: "wiki"`: the description is sent as it is, and
+/// the rest comes from the parameters.
+async fn run_jira_create_wiki(
+    client: &AtlassianClient,
+    params: &JiraCreateParams,
+    document: Option<&str>,
+    description: Option<&str>,
+) -> Result<String> {
+    if document.is_some() || params.custom_fields.is_some() {
+        anyhow::bail!(
+            "`format: \"wiki\"` takes `project`, `summary`, `issue_type` and `description`: \
+             leave out `document` and `custom_fields`"
+        );
+    }
+    let project = params
+        .project
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("`project` is required with `format: \"wiki\"`"))?;
+    let summary = params
+        .summary
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("`summary` is required with `format: \"wiki\"`"))?;
+    let issue = jira_wiki::NewIssue {
+        project,
+        issue_type: params.issue_type.as_deref().unwrap_or("Task"),
+        summary,
+        description: description.unwrap_or_default(),
+    };
+    jira_wiki::create_issue(client, &issue, params.dry_run).await
+}
+
 /// Fetches a JIRA issue and renders it in `format`. When `output_file` is
 /// set, writes the rendered content to disk and returns a YAML summary
 /// instead of the body.
@@ -935,12 +1019,19 @@ async fn run_jira_read(
     output_file: Option<&OutputFile>,
     selection: FieldSelection,
 ) -> Result<String> {
+    if matches!(format, ReadFormat::Wiki) {
+        let text = jira_wiki::read_description(client, key).await?;
+        return match output_file {
+            Some(output) => output.write_yaml(&text, format.label()),
+            None => Ok(text),
+        };
+    }
     let standard = matches!(selection, FieldSelection::Standard);
     let issue = client.get_issue_with_fields(key, selection).await?;
     let rendered = if standard || !matches!(format, ReadFormat::Adf) {
         let by_id = match format {
             ReadFormat::Jfm => ids_to_key_by(client, [&issue]).await,
-            ReadFormat::Adf => BTreeSet::new(),
+            ReadFormat::Adf | ReadFormat::Wiki => BTreeSet::new(),
         };
         render_jira_issue(&issue, instance_url, &format, &by_id)?
     } else {
@@ -1033,6 +1124,7 @@ async fn run_jira_read_many(
                 key: entry.key,
             })
             .collect(),
+        ReadFormat::Wiki => anyhow::bail!(WIKI_NOT_CONVERTED),
     };
     let items: Vec<ReadManyItem> = rendered
         .into_iter()
@@ -1075,6 +1167,7 @@ fn render_jira_issue(
                 .unwrap_or(serde_json::Value::Null);
             serde_json::to_string_pretty(&adf).context("Failed to serialize ADF JSON")
         }
+        ReadFormat::Wiki => anyhow::bail!(WIKI_NOT_CONVERTED),
     }
 }
 
@@ -1194,6 +1287,25 @@ async fn run_jira_create(client: &AtlassianClient, params: &JiraCreateParams) ->
         params.description_path.as_deref(),
         "description",
     )?;
+
+    match params
+        .format
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        None | Some("jfm") => {}
+        Some("wiki") => {
+            return run_jira_create_wiki(
+                client,
+                params,
+                document.as_deref(),
+                description.as_deref(),
+            )
+            .await;
+        }
+        Some(other) => anyhow::bail!("unknown format {other:?} (expected 'jfm' or 'wiki')"),
+    }
 
     if let Some(document) = document.as_deref() {
         if description.is_some() {
@@ -1643,6 +1755,7 @@ async fn run_jira_write(
                     let stored = AttachmentRefs::of_description(client, key, &adf).await?;
                     ValidatedAdfDocument::try_new_over(adf, None, &stored)?
                 }
+                ReadFormat::Wiki => anyhow::bail!(WIKI_NOT_CONVERTED),
             };
             check_marks(&validated)?;
             Some(validated)
@@ -2085,6 +2198,7 @@ fn render_jira_comments_yaml(
 ) -> Result<String> {
     match format {
         ReadFormat::Adf => yaml_result(&comments),
+        ReadFormat::Wiki => anyhow::bail!(WIKI_NOT_CONVERTED),
         ReadFormat::Jfm => {
             let views: Vec<JiraCommentJfmView<'_>> = comments
                 .iter()
@@ -2146,8 +2260,20 @@ async fn run_jira_comment(
                 anyhow::bail!("`internal` and `dry_run` apply only when action is \"add\"");
             }
             let format = ReadFormat::parse(mode.format)?;
+            if matches!(format, ReadFormat::Wiki) {
+                return jira_wiki::list_comments(client, key, limit).await;
+            }
             let comments = client.get_comments(key, limit).await?;
             render_jira_comments_yaml(key, &comments, format)
+        }
+        "add" if is_wiki(mode.format) => {
+            if mode.internal {
+                anyhow::bail!("`format: \"wiki\"` adds an ordinary comment: leave out `internal`");
+            }
+            let text =
+                body.ok_or_else(|| anyhow::anyhow!("`body` is required when action is \"add\""))?;
+            let visibility = visibility.map(|v| v.to_visibility("comment")).transpose()?;
+            jira_wiki::add_comment(client, key, text, visibility.as_ref(), mode.dry_run).await
         }
         "add" => {
             if mode.format.is_some() {
@@ -2188,6 +2314,9 @@ async fn run_jira_comment_read(
     format: ReadFormat,
     selector: Option<&SectionSelector>,
 ) -> Result<String> {
+    if matches!(format, ReadFormat::Wiki) {
+        return Ok(client.get_wiki_comment(key, comment_id).await?.body_wiki);
+    }
     let comment = client.get_comment(key, comment_id).await?;
     if let Some(selector) = selector {
         let item = jira_content_item(key.to_string(), comment.body_adf);
@@ -2220,6 +2349,7 @@ async fn run_jira_comment_read(
             let adf = comment.body_adf.unwrap_or(serde_json::Value::Null);
             serde_json::to_string_pretty(&adf).context("Failed to serialize ADF JSON")
         }
+        ReadFormat::Wiki => anyhow::bail!(WIKI_NOT_CONVERTED),
     }
 }
 
@@ -2242,6 +2372,30 @@ async fn run_jira_comment_edit(
         .await?;
     check_comment_edited(key, &updated, visibility.as_ref(), Caller::Mcp)?;
     yaml_result(&updated)
+}
+
+/// `jira_comment_edit` with `format: "wiki"`.
+async fn run_jira_comment_edit_wiki(
+    client: &AtlassianClient,
+    params: &JiraCommentEditParams,
+    body: &str,
+) -> Result<String> {
+    if params.upload_images {
+        anyhow::bail!("`format: \"wiki\"` sends the body as it is: leave out `upload_images`");
+    }
+    let visibility = visibility_change(
+        "comment",
+        params.visibility.as_ref(),
+        params.clear_visibility,
+    )?;
+    jira_wiki::edit_comment(
+        client,
+        &params.key,
+        &params.comment_id,
+        body,
+        visibility.as_ref(),
+    )
+    .await
 }
 
 /// Deletes a comment from an issue. Refuses without an explicit `confirm`. A
@@ -2343,6 +2497,14 @@ async fn read_issue(params: &JiraReadParams, output_file: Option<&OutputFile>) -
             );
         }
     }
+    if matches!(format, ReadFormat::Wiki)
+        && (section.is_some() || !matches!(selection, FieldSelection::Standard))
+    {
+        anyhow::bail!(
+            "`format: \"wiki\"` reads the description alone: leave out `fields`, `all_fields`, \
+             `field` and `section`"
+        );
+    }
     let (client, instance_url) = create_client()?;
     if let Some(selector) = section {
         return run_jira_read_section(
@@ -2398,7 +2560,10 @@ impl JiraiyaServer {
                        section has changed since), and `jira_write` refuses it, since it is not \
                        the whole body. \
                        To read several issues in one call, use `jira_read_many`. \
-                       Mirrors `jiraiya jira read`.",
+                       Mirrors `jiraiya jira read`. \
+                       On Jira Server and Data Center (a personal access token) only \
+                       `format = \"wiki\"` reads a description: it returns the wiki markup as \
+                       Jira holds it, with nothing added.",
         annotations(
             title = "Read Jira issue",
             read_only_hint = true,
@@ -2444,6 +2609,11 @@ impl JiraiyaServer {
     ) -> Result<CallToolResult, McpError> {
         let text = (async {
             let format = ReadFormat::parse(params.format.as_deref())?;
+            if matches!(format, ReadFormat::Wiki) {
+                anyhow::bail!(
+                    "`format: \"wiki\"` is read one issue at a time: call `jira_read` for each"
+                );
+            }
             let selection =
                 read_selection(params.fields.as_deref(), params.all_fields.unwrap_or(false))?;
             let (client, instance_url) = create_client()?;
@@ -2551,7 +2721,9 @@ impl JiraiyaServer {
                        the create screen requires that is left empty. A parent \
                        is an issue key, not a URL or an issue ID. Returns the new issue key and \
                        self URL as YAML. Creates a single issue; to create several issues at once \
-                       (and optionally link them, e.g. epic decomposition) use `jira_bulk_create`.",
+                       (and optionally link them, e.g. epic decomposition) use `jira_bulk_create`. \
+                       On Jira Server and Data Center use `format = \"wiki\"`, with \
+                       `project`, `summary` and `description` as wiki markup.",
         annotations(
             title = "Create Jira issue",
             read_only_hint = false,
@@ -2662,7 +2834,9 @@ impl JiraiyaServer {
                        `parent` that does not exist or cannot hold the issue. `notify_users: false` \
                        asks Jira not to email watchers about the edit, which it need not honour \
                        (see the parameter). Mirrors the CLI's `jiraiya jira write --dry-run` (and \
-                       `--no-notify`).",
+                       `--no-notify`). \
+                       On Jira Server and Data Center use `format = \"wiki\"`, which sends \
+                       `content` as it is, as the description and nothing else.",
         annotations(
             title = "Update Jira issue",
             read_only_hint = false,
@@ -2684,6 +2858,12 @@ impl JiraiyaServer {
         .map_err(tool_error)?;
         let (client, _instance_url) = create_client().map_err(tool_error)?;
         let client = client.with_edit_notifications(params.notify_users);
+        if matches!(format, ReadFormat::Wiki) {
+            let text = run_jira_write_wiki(&client, &params, content.as_deref())
+                .await
+                .map_err(tool_error)?;
+            return Ok(opening_record_result(params.dry_run, 1, text));
+        }
         let content = match format {
             ReadFormat::Jfm => {
                 let left = unwritten_in_write(&client, &params, content.as_deref())
@@ -2718,7 +2898,7 @@ impl JiraiyaServer {
                 .await
                 .map_err(tool_error)?
             }
-            ReadFormat::Adf => content,
+            ReadFormat::Adf | ReadFormat::Wiki => content,
         };
         let text = run_jira_write(
             &client,
@@ -2993,7 +3173,9 @@ impl JiraiyaServer {
                        for a restricted comment, for an issue that is not a customer request \
                        and in other kinds of project). To read one comment or a `section` of it \
                        use `jira_comment_read`; to edit one section in place use \
-                       `jira_comment_patch`, or `jira_comment_edit` to replace the whole comment.",
+                       `jira_comment_patch`, or `jira_comment_edit` to replace the whole comment. \
+                       On Jira Server and Data Center pass `format = \"wiki\"` to `list` or \
+                       `add`: bodies are wiki markup, as it is.",
         annotations(
             title = "List or add Jira comments",
             read_only_hint = false,
@@ -3012,7 +3194,13 @@ impl JiraiyaServer {
                 .map_err(tool_error)?;
         let (client, _instance_url) = create_client().map_err(tool_error)?;
         // An internal comment is plain text, so it embeds nothing.
-        let body = if params.action == "add" && !params.internal {
+        let wiki = params.action == "add" && is_wiki(params.format.as_deref());
+        if wiki && params.upload_images {
+            return Err(tool_error(anyhow::anyhow!(
+                "`format: \"wiki\"` sends the body as it is: leave out `upload_images`"
+            )));
+        }
+        let body = if params.action == "add" && !params.internal && !wiki {
             let (client, params_ref) = (&client, &params);
             embed_issue_images(
                 client,
@@ -3081,7 +3269,9 @@ impl JiraiyaServer {
                        edited, as `content`, while `jira_comment_edit` refuses it so a single \
                        section cannot overwrite the whole comment. To list all comments on an \
                        issue or add a new one, use `jira_comment`. Mirrors `jiraiya jira \
-                       comment read`.",
+                       comment read`. \
+                       On Jira Server and Data Center use `format = \"wiki\"`, which returns \
+                       the wiki markup as Jira holds it.",
         annotations(
             title = "Read Jira comment",
             read_only_hint = true,
@@ -3099,6 +3289,9 @@ impl JiraiyaServer {
             let selector = params.section.selector()?;
             if selector.is_some() && matches!(format, ReadFormat::Adf) {
                 anyhow::bail!(SECTION_NOT_ADF);
+            }
+            if selector.is_some() && matches!(format, ReadFormat::Wiki) {
+                anyhow::bail!("`format: \"wiki\"` reads the whole body: leave out `section`");
             }
             let (client, instance_url) = create_client()?;
             run_jira_comment_read(
@@ -3144,7 +3337,9 @@ impl JiraiyaServer {
                        it: `true` does not mean that a customer can see the comment (see \
                        `jira_comment`). \
                        `notify_users: false` asks Jira not to email watchers about the edit, \
-                       which it need not honour (see the parameter).",
+                       which it need not honour (see the parameter). \
+                       On Jira Server and Data Center use `format = \"wiki\"`, which sends the \
+                       body as it is.",
         annotations(
             title = "Edit Jira comment",
             read_only_hint = false,
@@ -3162,6 +3357,25 @@ impl JiraiyaServer {
                 .map_err(tool_error)?;
         let (client, _instance_url) = create_client().map_err(tool_error)?;
         let client = client.with_edit_notifications(params.notify_users);
+        match params
+            .format
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            None | Some("jfm") => {}
+            Some("wiki") => {
+                let text = run_jira_comment_edit_wiki(&client, &params, &body)
+                    .await
+                    .map_err(tool_error)?;
+                return Ok(opening_record_result(false, 1, text));
+            }
+            Some(other) => {
+                return Err(tool_error(anyhow::anyhow!(
+                    "unknown format {other:?} (expected 'jfm' or 'wiki')"
+                )));
+            }
+        }
         let body = {
             let (client, params_ref) = (&client, &params);
             embed_issue_images(
@@ -4512,6 +4726,7 @@ mod tests {
         issue_type: Option<&str>,
     ) -> JiraCreateParams {
         JiraCreateParams {
+            format: None,
             description_path: None,
             document_path: None,
             document: None,
@@ -4527,6 +4742,7 @@ mod tests {
     /// Builds `JiraCreateParams` for the document path with an optional project override.
     fn jira_create_doc_params(document: &str, project: Option<&str>) -> JiraCreateParams {
         JiraCreateParams {
+            format: None,
             description_path: None,
             document_path: None,
             document: Some(document.to_string()),
@@ -4583,6 +4799,7 @@ mod tests {
 
         let client = mock_client(&server.uri());
         let params = JiraCreateParams {
+            format: None,
             document: None,
             document_path: None,
             project: Some("PROJ".to_string()),
@@ -4602,6 +4819,7 @@ mod tests {
         // Both inline and path supplied → error before any HTTP.
         let client = mock_client("http://127.0.0.1:1");
         let params = JiraCreateParams {
+            format: None,
             document: None,
             document_path: None,
             project: Some("PROJ".to_string()),
@@ -4624,6 +4842,7 @@ mod tests {
         // before any HTTP (covers the document-side path branch).
         let client = mock_client("http://127.0.0.1:1");
         let params = JiraCreateParams {
+            format: None,
             document: Some("---\ntype: jira\n---\n\nB\n".to_string()),
             document_path: Some("/tmp/whatever.md".to_string()),
             project: None,
@@ -4974,6 +5193,7 @@ mod tests {
         let doc = "---\ntype: jira\ninstance: https://org.atlassian.net\nproject: PROJ\nsummary: T\n---\n\nBody\n";
         let client = mock_client("http://127.0.0.1:1");
         let params = JiraCreateParams {
+            format: None,
             description_path: None,
             document_path: None,
             document: Some(doc.to_string()),
@@ -4997,6 +5217,7 @@ mod tests {
         let mut fields = std::collections::BTreeMap::new();
         fields.insert("Story Points".to_string(), serde_json::json!(5));
         let params = JiraCreateParams {
+            format: None,
             description_path: None,
             document_path: None,
             document: Some(doc.to_string()),
@@ -5117,6 +5338,7 @@ mod tests {
             serde_json::Value::String("Unplanned".to_string()),
         );
         let params = JiraCreateParams {
+            format: None,
             description_path: None,
             document_path: None,
             document: None,
@@ -5173,6 +5395,7 @@ mod tests {
 
             let client = mock_client(&server.uri());
             let params = JiraCreateParams {
+                format: None,
                 description_path: None,
                 document_path: None,
                 document: None,
@@ -5222,6 +5445,7 @@ mod tests {
 
         let client = mock_client(&server.uri());
         let params = JiraCreateParams {
+            format: None,
             description_path: None,
             document_path: None,
             document: None,
@@ -5661,6 +5885,7 @@ mod tests {
             serde_json::Value::String("PROJ-1".to_string()),
         );
         let params = JiraCreateParams {
+            format: None,
             description_path: None,
             document_path: None,
             document: None,
@@ -5695,6 +5920,7 @@ mod tests {
 
         let client = mock_client(&server.uri());
         let params = JiraCreateParams {
+            format: None,
             description_path: None,
             document_path: None,
             document: None,
@@ -9522,6 +9748,7 @@ mod tests {
 
         let result = JiraiyaServer::new()
             .jira_comment_edit(Parameters(JiraCommentEditParams {
+                format: None,
                 key: "PROJ-1".to_string(),
                 comment_id: "100".to_string(),
                 body: None,
@@ -9687,6 +9914,7 @@ mod tests {
         // Neither body source supplied → tool error before any client/HTTP.
         let err = JiraiyaServer::new()
             .jira_comment_edit(Parameters(JiraCommentEditParams {
+                format: None,
                 key: "PROJ-1".to_string(),
                 comment_id: "100".to_string(),
                 body: None,
@@ -10067,6 +10295,7 @@ mod tests {
 
         let result = JiraiyaServer::new()
             .jira_comment_edit(Parameters(JiraCommentEditParams {
+                format: None,
                 key: "PROJ-1".to_string(),
                 comment_id: "100".to_string(),
                 body: Some("Now with ![shot](attachment:246725)".to_string()),
@@ -11283,6 +11512,7 @@ mod tests {
         crate::test_support::mount_issue_types(&server, "PROJ").await;
         let client = mock_client(&server.uri());
         let params = JiraCreateParams {
+            format: None,
             description_path: None,
             document_path: None,
             document: None,
@@ -11335,6 +11565,7 @@ mod tests {
         mount_team_screen(&server).await;
         let client = mock_client(&server.uri());
         let params = |custom_fields: serde_json::Value, dry_run| JiraCreateParams {
+            format: None,
             description_path: None,
             document_path: None,
             document: None,
@@ -11388,6 +11619,7 @@ mod tests {
     async fn run_jira_create_dry_run_still_validates_adf() {
         let client = mock_client("http://127.0.0.1:1");
         let params = JiraCreateParams {
+            format: None,
             description_path: None,
             document_path: None,
             document: None,
@@ -11432,6 +11664,7 @@ mod tests {
             serde_json::Value::String("Unplanned".to_string()),
         );
         let params = JiraCreateParams {
+            format: None,
             description_path: None,
             document_path: None,
             document: None,
@@ -11714,6 +11947,7 @@ mod tests {
         crate::test_support::mount_issue_types(&server, "PROJ").await;
         let client = mock_client(&server.uri());
         let params = JiraCreateParams {
+            format: None,
             description_path: None,
             document_path: None,
             document: None,

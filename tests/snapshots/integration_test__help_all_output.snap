@@ -3614,7 +3614,7 @@ Arguments:
 
 Options:
       --format <FORMAT>
-          Input format [default: jfm] [possible values: jfm, adf]
+          Input format. `wiki` sends the input as it is, as the body of a comment on Jira Server or Data Center [default: jfm] [possible values: jfm, adf, wiki]
       --visibility-type <VISIBILITY_TYPE>
           Restricts the comment to a group or project role. Pair with `--visibility-value` or `--visibility-id` [possible values: group, role]
       --visibility-value <VISIBILITY_VALUE>
@@ -3664,7 +3664,7 @@ Arguments:
 
 Options:
       --format <FORMAT>
-          Input format [default: jfm] [possible values: jfm, adf]
+          Input format. `wiki` sends the input as it is, as the body of a comment on Jira Server or Data Center [default: jfm] [possible values: jfm, adf, wiki]
       --visibility-type <VISIBILITY_TYPE>
           Restricts the comment to a group or project role. Pair with `--visibility-value` or `--visibility-id` [possible values: group, role]
       --visibility-value <VISIBILITY_VALUE>
@@ -3695,6 +3695,7 @@ Arguments:
 Options:
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
       --limit <LIMIT>    Maximum number of comments to return. Use 0 for unlimited [default: 0]
+      --format <FORMAT>  Reads the bodies as Jira Server and Data Center wiki markup, as they are (`body_wiki` in JSON and YAML). Needed there; Jira Cloud has none [possible values: wiki]
   -h, --help             Print help (see more with '--help')
 
 
@@ -3742,7 +3743,7 @@ Arguments:
 
 Options:
       --out-file <PATH>    Output file (writes to stdout if omitted)
-      --format <FORMAT>    Output format [default: jfm] [possible values: jfm, adf]
+      --format <FORMAT>    Output format. `wiki` gives the body as Jira Server and Data Center hold it, and works only there [default: jfm] [possible values: jfm, adf, wiki]
       --section <HEADING>  Outputs only the section under this heading, given as `read` shows it or as plain text; a leading `##` gives its level. The section is the heading and what follows it, up to the next heading of its level or higher in the same container, as for `patch --section`. The output is marked as one section: `edit` and `write` refuse it, and `patch --section` of the same heading takes it back, edited, as the section's new body. JFM only
       --level <LEVEL>      The level of the section's heading (1 to 6), to choose among headings of the same text
       --occurrence <N>     Which of the headings that match to take, counting from 1 in document order. Without it, more than one match is refused
@@ -3853,7 +3854,7 @@ Arguments:
   [FILE]  Input file containing JFM markdown or ADF JSON (reads from stdin if omitted or "-")
 
 Options:
-      --format <FORMAT>         Input format [default: jfm] [possible values: jfm, adf]
+      --format <FORMAT>         Input format. `wiki` sends the input as it is, as the description of an issue of Jira Server or Data Center; --project and --summary are then required [default: jfm] [possible values: jfm, adf, wiki]
       --project <PROJECT>       Project key (e.g., "PROJ"). Overrides frontmatter. Also takes the project's URL
       --type <TYPE>             Issue type (e.g., "Task", "Bug", "Story"). Overrides frontmatter
       --summary <SUMMARY>       Issue summary/title. Overrides frontmatter
@@ -5620,7 +5621,7 @@ Arguments:
 
 Options:
       --out-file <PATH>    Output file (writes to stdout if omitted)
-      --format <FORMAT>    Output format [default: jfm] [possible values: jfm, adf]
+      --format <FORMAT>    Output format. `wiki` gives one issue's description alone, as Jira Server and Data Center hold it, and works only there [default: jfm] [possible values: jfm, adf, wiki]
       --fields <FIELDS>    Custom fields to include (comma-separated). Each entry may be a field ID (e.g. `customfield_10088`) or a human name (e.g. `"Acceptance Criteria"`)
       --all-fields         Include every custom field populated on the issue
       --field <FIELD>      Rich-text field whose section `--section` reads instead of the description, by field ID (e.g. `customfield_10088`) or display name (e.g. `"Acceptance Criteria"`, `"Environment"`)
@@ -7341,7 +7342,7 @@ Arguments:
   [FILE]  Input file (reads from stdin if omitted or "-"). Pass `--no-content`, or omit when `--assignee`/`--reporter`/`--set-field` is supplied alone, to leave the description untouched
 
 Options:
-      --format <FORMAT>         Input format [default: jfm] [possible values: jfm, adf]
+      --format <FORMAT>         Input format. `wiki` sends the input as it is, as the description and nothing else, to Jira Server or Data Center: no frontmatter is read, no other field is written, and a blank input does not clear the description [default: jfm] [possible values: jfm, adf, wiki]
       --no-content              Skips reading the description and leaves it untouched. Use with `--assignee`, `--reporter`, or `--set-field` to update other fields without rewriting the body
       --assignee <ACCOUNT_ID>   Sets the assignee `accountId`. The empty string `""` clears the assignee; `-1` triggers JIRA automatic assignment. Use `jiraiya jira user assignable --issue KEY` (or `jira user search`) to resolve a name or email to an `accountId`
       --reporter <ACCOUNT_ID>   Sets the reporter `accountId`. The empty string `""` clears it where the project allows an issue without one; there is no automatic reporter

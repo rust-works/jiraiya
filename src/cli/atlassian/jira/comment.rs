@@ -25,7 +25,7 @@ use crate::atlassian::media_embed::{has_embeddable_images, ApproveUploads, JiraA
 use crate::atlassian::request_url::path_segment;
 use crate::atlassian::section_view::{refuse_view, JiraSectionTarget};
 use crate::cli::atlassian::format::{
-    print_listing, Cell, ContentFormat, Listing, OutputFormat, Table,
+    print_listing, Cell, ContentFormat, JiraContentFormat, Listing, OutputFormat, Table, WikiFormat,
 };
 use crate::cli::atlassian::helpers::{
     ask_on_terminal, confirm_uploads, create_client, embed_input_images, input_name, output_text,
@@ -35,6 +35,7 @@ use crate::cli::atlassian::jira::comment_audience::NewComment;
 use crate::cli::atlassian::jira::visibility::{
     self, check_visibility_applied, Caller, RestrictedItem, VisibilityArgs, VisibilityEditArgs,
 };
+use crate::cli::atlassian::jira::wiki;
 use crate::cli::atlassian::pasted_url;
 use crate::cli::atlassian::patch::{embed_and_run_patch, PatchArgs};
 use crate::cli::atlassian::section::{output_section_for, PlainSectionArgs};
@@ -134,13 +135,23 @@ pub struct ListCommand {
     /// Maximum number of comments to return. Use 0 for unlimited.
     #[arg(long, default_value_t = 0)]
     pub limit: u32,
+
+    /// Reads the bodies as Jira Server and Data Center wiki markup, as they
+    /// are (`body_wiki` in JSON and YAML). Needed there; Jira Cloud has none.
+    #[arg(long, value_enum)]
+    pub format: Option<WikiFormat>,
 }
 
 impl ListCommand {
     /// Fetches and displays comments.
     pub async fn execute(self) -> Result<()> {
         let (client, _instance_url) = create_client()?;
-        run_list_comments(&client, &self.key, self.limit, &self.output).await
+        match self.format {
+            Some(WikiFormat::Wiki) => {
+                wiki::run_list_comments(&client, &self.key, self.limit, &self.output).await
+            }
+            None => run_list_comments(&client, &self.key, self.limit, &self.output).await,
+        }
     }
 }
 
@@ -158,9 +169,10 @@ pub struct ReadCommand {
     #[arg(long = "out-file", value_name = "PATH")]
     pub out_file: Option<String>,
 
-    /// Output format.
-    #[arg(long, value_enum, default_value_t = ContentFormat::Jfm)]
-    pub format: ContentFormat,
+    /// Output format. `wiki` gives the body as Jira Server and Data Center
+    /// hold it, and works only there.
+    #[arg(long, value_enum, default_value_t = JiraContentFormat::Jfm)]
+    pub format: JiraContentFormat,
 
     /// `--section`, `--level` and `--occurrence`: reads one section of the
     /// comment's body.
@@ -174,18 +186,31 @@ impl ReadCommand {
         self.dispatch(create_client).await
     }
 
-    async fn dispatch<F>(self, make_client: F) -> Result<()>
+    pub(super) async fn dispatch<F>(self, make_client: F) -> Result<()>
     where
         F: FnOnce() -> Result<(AtlassianClient, String)>,
     {
-        let selector = self.section.selector(&self.format)?;
+        let Some(format) = self.format.converted() else {
+            if self.section.section.is_some() {
+                anyhow::bail!("--format wiki reads the whole body: leave out --section");
+            }
+            let (client, _instance_url) = make_client()?;
+            return wiki::run_read_comment(
+                &client,
+                &self.key,
+                &self.comment_id,
+                self.out_file.as_deref(),
+            )
+            .await;
+        };
+        let selector = self.section.selector(&format)?;
         let (client, instance_url) = make_client()?;
         run_read_comment(
             &client,
             &instance_url,
             &self.key,
             &self.comment_id,
-            &self.format,
+            &format,
             selector.as_ref(),
             self.out_file.as_deref(),
         )
@@ -256,9 +281,10 @@ pub struct AddCommand {
     /// Input file (reads from stdin if omitted or "-").
     pub file: Option<String>,
 
-    /// Input format.
-    #[arg(long, value_enum, default_value_t = ContentFormat::Jfm)]
-    pub format: ContentFormat,
+    /// Input format. `wiki` sends the input as it is, as the body of a
+    /// comment on Jira Server or Data Center.
+    #[arg(long, value_enum, default_value_t = JiraContentFormat::Jfm)]
+    pub format: JiraContentFormat,
 
     /// Who may see the comment; unrestricted when omitted.
     #[command(flatten)]
@@ -286,15 +312,18 @@ impl AddCommand {
     /// comment.
     pub async fn execute(self) -> Result<()> {
         let file = self.file.as_deref();
+        let Some(format) = self.format.converted() else {
+            return self.execute_wiki(create_client).await;
+        };
         let input = read_input(file)?;
         // An internal comment is plain text, so it embeds nothing.
-        let embeds = matches!(self.format, ContentFormat::Jfm)
+        let embeds = matches!(format, ContentFormat::Jfm)
             && !self.internal
             && has_embeddable_images(&input, self.upload_images);
         let early = if embeds {
             None
         } else {
-            Some(parse_comment_text(&input, file, &self.format)?)
+            Some(parse_comment_text(&input, file, &format)?)
         };
         let visibility = self.visibility.into_visibility("comment")?;
         let (client, _instance_url) = create_client()?;
@@ -302,7 +331,7 @@ impl AddCommand {
             adf
         } else {
             let store = JiraAttachmentStore::new(&client, &self.key);
-            let (client, key, format) = (&client, self.key.as_str(), &self.format);
+            let (client, key, format) = (&client, self.key.as_str(), &format);
             let (visibility, internal) = (visibility.as_ref(), self.internal);
             let embedded = embed_input_images(
                 &store,
@@ -322,13 +351,38 @@ impl AddCommand {
                 },
             )
             .await?;
-            parse_comment_text(&embedded.markdown, file, &self.format)?
+            parse_comment_text(&embedded.markdown, file, format)?
         };
         let comment = NewComment::new(&adf, visibility.as_ref(), self.internal, Caller::Cli)?;
         run_add_comment(
             &client,
             &self.key,
             &comment,
+            self.dry_run,
+            &mut std::io::stdout(),
+        )
+        .await
+    }
+
+    /// `--format wiki`: the input is the comment's body, as it is.
+    pub(super) async fn execute_wiki<F>(self, make_client: F) -> Result<()>
+    where
+        F: FnOnce() -> Result<(AtlassianClient, String)>,
+    {
+        if self.internal || self.upload_images {
+            anyhow::bail!(
+                "--format wiki adds an ordinary comment of the input as it is: leave out \
+                 --internal and --upload-images"
+            );
+        }
+        let input = read_input(self.file.as_deref())?;
+        let visibility = self.visibility.into_visibility("comment")?;
+        let (client, _instance_url) = make_client()?;
+        wiki::run_add_comment(
+            &client,
+            &self.key,
+            &input,
+            visibility.as_ref(),
             self.dry_run,
             &mut std::io::stdout(),
         )
@@ -353,9 +407,10 @@ pub struct EditCommand {
     /// Input file (reads from stdin if omitted or "-").
     pub file: Option<String>,
 
-    /// Input format.
-    #[arg(long, value_enum, default_value_t = ContentFormat::Jfm)]
-    pub format: ContentFormat,
+    /// Input format. `wiki` sends the input as it is, as the body of a
+    /// comment on Jira Server or Data Center.
+    #[arg(long, value_enum, default_value_t = JiraContentFormat::Jfm)]
+    pub format: JiraContentFormat,
 
     /// The restriction to set or remove; the comment's current one is kept
     /// when omitted.
@@ -374,8 +429,11 @@ impl EditCommand {
     /// comment.
     pub async fn execute(self) -> Result<()> {
         let file = self.file.as_deref();
+        let Some(format) = self.format.converted() else {
+            return self.execute_wiki(create_client).await;
+        };
         let input = read_input(file)?;
-        let embeds = matches!(self.format, ContentFormat::Jfm)
+        let embeds = matches!(format, ContentFormat::Jfm)
             && has_embeddable_images(&input, self.upload_images);
         let early = if embeds {
             None
@@ -387,7 +445,7 @@ impl EditCommand {
                 Ok(comment.body_adf)
             })
             .await?;
-            Some(parse_comment_over(&input, file, &self.format, &stored)?)
+            Some(parse_comment_over(&input, file, &format, &stored)?)
         };
         let visibility = self.visibility.into_change("comment")?;
         let (client, _instance_url) = create_client()?;
@@ -396,7 +454,7 @@ impl EditCommand {
             adf
         } else {
             let store = JiraAttachmentStore::new(&client, &self.key);
-            let (client, format) = (&client, &self.format);
+            let (client, format) = (&client, &format);
             let (key, comment_id) = (self.key.as_str(), self.comment_id.as_str());
             let embedded = embed_input_images(
                 &store,
@@ -411,13 +469,35 @@ impl EditCommand {
                 },
             )
             .await?;
-            parse_comment_text(&embedded.markdown, file, &self.format)?
+            parse_comment_text(&embedded.markdown, file, format)?
         };
         run_edit_comment(
             &client,
             &self.key,
             &self.comment_id,
             &adf,
+            visibility.as_ref(),
+        )
+        .await
+    }
+
+    /// `--format wiki`: the input is the comment's new body, as it is.
+    pub(super) async fn execute_wiki<F>(self, make_client: F) -> Result<()>
+    where
+        F: FnOnce() -> Result<(AtlassianClient, String)>,
+    {
+        if self.upload_images {
+            anyhow::bail!("--format wiki sends the input as it is: leave out --upload-images");
+        }
+        let input = read_input(self.file.as_deref())?;
+        let visibility = self.visibility.into_change("comment")?;
+        let (client, _instance_url) = make_client()?;
+        let client = client.with_edit_notifications(!self.no_notify);
+        wiki::run_edit_comment(
+            &client,
+            &self.key,
+            &self.comment_id,
+            &input,
             visibility.as_ref(),
         )
         .await
@@ -1210,6 +1290,7 @@ mod tests {
                 key: "PROJ-1".to_string(),
                 output: OutputFormat::Table,
                 limit: 0,
+                format: None,
             }),
         };
         assert!(matches!(cmd.command, CommentSubcommands::List(_)));
@@ -1221,7 +1302,7 @@ mod tests {
             command: CommentSubcommands::Add(AddCommand {
                 key: "PROJ-1".to_string(),
                 file: None,
-                format: ContentFormat::Jfm,
+                format: JiraContentFormat::Jfm,
                 visibility: VisibilityArgs::default(),
                 internal: false,
                 dry_run: false,
@@ -1238,7 +1319,7 @@ mod tests {
                 key: "PROJ-1".to_string(),
                 comment_id: "100".to_string(),
                 file: None,
-                format: ContentFormat::Jfm,
+                format: JiraContentFormat::Jfm,
                 visibility: VisibilityEditArgs::default(),
                 upload_images: false,
                 no_notify: false,
@@ -2321,7 +2402,7 @@ mod tests {
                 key: "PROJ-1".to_string(),
                 comment_id: "100".to_string(),
                 file: Some(file.to_str().unwrap().to_string()),
-                format: ContentFormat::Jfm,
+                format: JiraContentFormat::Jfm,
                 visibility,
                 upload_images: false,
                 no_notify: false,
@@ -2360,7 +2441,7 @@ mod tests {
             command: CommentSubcommands::Add(AddCommand {
                 key: "PROJ-1".to_string(),
                 file: Some(file.to_str().unwrap().to_string()),
-                format: ContentFormat::Jfm,
+                format: JiraContentFormat::Jfm,
                 visibility: role_args(),
                 internal: false,
                 dry_run: false,
@@ -2439,7 +2520,7 @@ mod tests {
                 CommentSubcommands::Add(AddCommand {
                     key: "PROJ-1".to_string(),
                     file: path(),
-                    format: ContentFormat::Jfm,
+                    format: JiraContentFormat::Jfm,
                     visibility: VisibilityArgs::default(),
                     internal: false,
                     dry_run: false,
@@ -2449,7 +2530,7 @@ mod tests {
                     key: "PROJ-1".to_string(),
                     comment_id: "100".to_string(),
                     file: path(),
-                    format: ContentFormat::Jfm,
+                    format: JiraContentFormat::Jfm,
                     visibility: VisibilityEditArgs::default(),
                     upload_images: false,
                     no_notify: false,
@@ -3012,7 +3093,7 @@ mod tests {
             key: "PROJ-1".to_string(),
             comment_id: "100".to_string(),
             file: Some(file.to_str().unwrap().to_string()),
-            format: ContentFormat::Adf,
+            format: JiraContentFormat::Adf,
             visibility: VisibilityEditArgs::default(),
             upload_images: false,
             no_notify: false,

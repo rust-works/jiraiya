@@ -53,6 +53,7 @@ pub(crate) mod version;
 pub(crate) mod visibility;
 pub(crate) mod vote;
 pub(crate) mod watcher;
+pub(crate) mod wiki;
 pub(crate) mod workflow;
 pub(crate) mod workflow_write;
 pub(crate) mod worklog;
@@ -422,7 +423,7 @@ impl JiraCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::atlassian::format::{ContentFormat, OutputFormat};
+    use crate::cli::atlassian::format::{JiraContentFormat, OutputFormat};
 
     #[test]
     fn jira_subcommands_read_variant() {
@@ -431,7 +432,7 @@ mod tests {
                 keys: vec!["PROJ-1".to_string()],
                 out_file: None,
                 output: None,
-                format: ContentFormat::Jfm,
+                format: JiraContentFormat::Jfm,
                 fields: vec![],
                 all_fields: false,
                 field: None,
@@ -449,7 +450,7 @@ mod tests {
             command: JiraSubcommands::Write(write::WriteCommand {
                 key: "PROJ-1".to_string(),
                 file: None,
-                format: ContentFormat::Jfm,
+                format: JiraContentFormat::Jfm,
                 no_content: false,
                 assignee: None,
                 reporter: None,
@@ -482,7 +483,7 @@ mod tests {
         let cmd = JiraCommand {
             command: JiraSubcommands::Create(create::CreateCommand {
                 file: None,
-                format: ContentFormat::Jfm,
+                format: JiraContentFormat::Jfm,
                 project: Some("PROJ".to_string()),
                 r#type: None,
                 summary: Some("Test".to_string()),
@@ -541,6 +542,7 @@ mod tests {
                     key: "PROJ-1".to_string(),
                     output: OutputFormat::Table,
                     limit: 0,
+                    format: None,
                 }),
             }),
             instance: crate::cli::atlassian::InstanceArg::default(),

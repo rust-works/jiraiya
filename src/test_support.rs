@@ -3861,3 +3861,33 @@ pub(crate) mod board_compare {
         .await;
     }
 }
+
+/// Mocks of the Server and Data Center bodies that are passed through as they
+/// are (ADR-0012).
+pub(crate) mod wiki {
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// Mocks the read of the description of issue `key`, `None` for none.
+    pub(crate) async fn mount_description(server: &MockServer, key: &str, text: Option<&str>) {
+        Mock::given(method("GET"))
+            .and(path(format!("/rest/api/2/issue/{key}")))
+            .and(query_param("fields", "description"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "1", "key": key, "fields": {"description": text}
+            })))
+            .mount(server)
+            .await;
+    }
+
+    /// Comment `id` with `body`, as REST API v2 answers it.
+    pub(crate) fn comment_json(id: &str, body: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "author": {"name": "jdoe", "displayName": "J Doe"},
+            "body": body,
+            "created": "2026-01-02T03:04:05.000+0000",
+            "updated": "2026-01-02T03:04:05.000+0000",
+        })
+    }
+}

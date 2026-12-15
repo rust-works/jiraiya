@@ -14,10 +14,11 @@ use crate::atlassian::jira_bulk_read::{BulkEntry, BulkOutcome};
 use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_types::{FieldSelection, JiraIssue};
 use crate::atlassian::section_view::JiraSectionTarget;
-use crate::cli::atlassian::format::ContentFormat;
+use crate::cli::atlassian::format::{ContentFormat, JiraContentFormat};
 use crate::cli::atlassian::helpers::{
     create_client, issue_fields_value, output_text, run_read, run_read_jira_with_fields,
 };
+use crate::cli::atlassian::jira::wiki;
 use crate::cli::atlassian::pasted_url;
 use crate::cli::atlassian::section::{output_section, output_section_for, SectionArgs};
 use crate::cli::atlassian::web::{self, WebArgs};
@@ -42,9 +43,10 @@ pub struct ReadCommand {
     #[arg(long = "output", hide = true, conflicts_with_all = ["web", "print"])]
     pub output: Option<String>,
 
-    /// Output format.
-    #[arg(long, value_enum, default_value_t = ContentFormat::Jfm, conflicts_with_all = ["web", "print"])]
-    pub format: ContentFormat,
+    /// Output format. `wiki` gives one issue's description alone, as Jira
+    /// Server and Data Center hold it, and works only there.
+    #[arg(long, value_enum, default_value_t = JiraContentFormat::Jfm, conflicts_with_all = ["web", "print"])]
+    pub format: JiraContentFormat,
 
     /// Custom fields to include (comma-separated). Each entry may be a
     /// field ID (e.g. `customfield_10088`) or a human name (e.g.
@@ -89,7 +91,10 @@ impl ReadCommand {
         if keys.is_empty() {
             anyhow::bail!("No issue keys provided. Pass one or more keys, e.g. PROJ-1 PROJ-2");
         }
-        let section = self.section.selector(&self.format)?;
+        let Some(format) = self.format.converted() else {
+            return self.execute_wiki(&keys, create_client).await;
+        };
+        let section = self.section.selector(&format)?;
         if section.is_some() && keys.len() > 1 {
             anyhow::bail!("--section reads one issue: give one key");
         }
@@ -123,7 +128,7 @@ impl ReadCommand {
                 &client,
                 &instance_url,
                 &keys,
-                &self.format,
+                &format,
                 selection,
                 self.out_file.as_deref(),
             )
@@ -134,7 +139,7 @@ impl ReadCommand {
             run_read_jira_with_fields(
                 key,
                 self.out_file.as_deref(),
-                &self.format,
+                &format,
                 sel,
                 &client,
                 &instance_url,
@@ -142,15 +147,30 @@ impl ReadCommand {
             .await
         } else {
             let api = JiraApi::new(client);
-            run_read(
-                key,
-                self.out_file.as_deref(),
-                &self.format,
-                &api,
-                &instance_url,
-            )
-            .await
+            run_read(key, self.out_file.as_deref(), &format, &api, &instance_url).await
         }
+    }
+
+    /// `--format wiki`: the description of one issue, and nothing else.
+    pub(super) async fn execute_wiki<F>(&self, keys: &[String], make_client: F) -> Result<()>
+    where
+        F: FnOnce() -> Result<(AtlassianClient, String)>,
+    {
+        let [key] = keys else {
+            anyhow::bail!("--format wiki reads the description of one issue: give one key");
+        };
+        if !self.fields.is_empty()
+            || self.all_fields
+            || self.field.is_some()
+            || self.section.section.is_some()
+        {
+            anyhow::bail!(
+                "--format wiki reads the description alone: leave out --fields, --all-fields, \
+                 --field and --section"
+            );
+        }
+        let (client, _instance_url) = make_client()?;
+        wiki::run_read_description(&client, key, self.out_file.as_deref()).await
     }
 }
 
@@ -370,7 +390,7 @@ mod tests {
             keys: vec!["PROJ-42".to_string()],
             out_file: Some("out.md".to_string()),
             output: None,
-            format: ContentFormat::Adf,
+            format: JiraContentFormat::Adf,
             fields: vec![],
             all_fields: false,
             field: None,
@@ -379,7 +399,7 @@ mod tests {
         };
         assert_eq!(cmd.keys, ["PROJ-42"]);
         assert_eq!(cmd.out_file.as_deref(), Some("out.md"));
-        assert!(matches!(cmd.format, ContentFormat::Adf));
+        assert!(matches!(cmd.format, JiraContentFormat::Adf));
     }
 
     #[test]
@@ -388,14 +408,14 @@ mod tests {
             keys: vec!["PROJ-1".to_string()],
             out_file: None,
             output: None,
-            format: ContentFormat::default(),
+            format: JiraContentFormat::default(),
             fields: vec![],
             all_fields: false,
             field: None,
             web: crate::cli::atlassian::web::WebArgs::default(),
             section: crate::cli::atlassian::section::SectionArgs::default(),
         };
-        assert!(matches!(cmd.format, ContentFormat::Jfm));
+        assert!(matches!(cmd.format, JiraContentFormat::Jfm));
         assert!(cmd.out_file.is_none());
         assert!(cmd.fields.is_empty());
         assert!(!cmd.all_fields);
@@ -407,7 +427,7 @@ mod tests {
             keys: vec!["PROJ-9".to_string()],
             out_file: None,
             output: None,
-            format: ContentFormat::Jfm,
+            format: JiraContentFormat::Jfm,
             fields: vec!["customfield_10088".to_string(), "Sprint".to_string()],
             all_fields: false,
             field: None,
@@ -423,7 +443,7 @@ mod tests {
             keys: vec!["PROJ-9".to_string()],
             out_file: None,
             output: None,
-            format: ContentFormat::Jfm,
+            format: JiraContentFormat::Jfm,
             fields: vec![],
             all_fields: true,
             field: None,
@@ -444,7 +464,7 @@ mod tests {
             keys: vec!["PROJ-1".to_string()],
             out_file: None,
             output: Some("issue.md".to_string()),
-            format: ContentFormat::Jfm,
+            format: JiraContentFormat::Jfm,
             fields: vec![],
             all_fields: false,
             field: None,
@@ -691,7 +711,7 @@ mod tests {
             keys: strings(&[" ", ""]),
             out_file: None,
             output: None,
-            format: ContentFormat::Jfm,
+            format: JiraContentFormat::Jfm,
             fields: vec![],
             all_fields: false,
             field: None,
@@ -718,7 +738,7 @@ mod tests {
             keys: strings(&["PROJ-1", "PROJ-2", "PROJ-1"]),
             out_file: Some(out.to_str().unwrap().to_string()),
             output: None,
-            format: ContentFormat::Jfm,
+            format: JiraContentFormat::Jfm,
             fields: vec![],
             all_fields: true,
             field: None,
@@ -781,7 +801,7 @@ mod tests {
             keys: strings(&["PROJ-1"]),
             out_file: Some(out.to_str().unwrap().to_string()),
             output: None,
-            format: ContentFormat::Jfm,
+            format: JiraContentFormat::Jfm,
             fields: strings(&["customfield_10001"]),
             all_fields: false,
             field: None,

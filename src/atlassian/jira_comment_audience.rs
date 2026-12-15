@@ -399,8 +399,21 @@ fn note_marks(node: &AdfNode, text: Option<&str>, unsupported: &mut BTreeSet<Str
 /// Answers the read of `key`'s project with the project type `kind`.
 #[cfg(test)]
 pub(crate) async fn mount_project_type(server: &wiremock::MockServer, key: &str, kind: &str) {
+    mount_project_type_at(server, 3, key, kind).await;
+}
+
+/// [`mount_project_type`] under REST API `version`.
+#[cfg(test)]
+pub(crate) async fn mount_project_type_at(
+    server: &wiremock::MockServer,
+    version: u8,
+    key: &str,
+    kind: &str,
+) {
     wiremock::Mock::given(wiremock::matchers::method("GET"))
-        .and(wiremock::matchers::path(format!("/rest/api/3/issue/{key}")))
+        .and(wiremock::matchers::path(format!(
+            "/rest/api/{version}/issue/{key}"
+        )))
         .and(wiremock::matchers::query_param("fields", "project"))
         .respond_with(
             wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({

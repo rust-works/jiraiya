@@ -52,7 +52,8 @@ impl ServerDcGap {
         match self {
             Self::RichText => {
                 "it reads or writes rich text as ADF, and Server and Data Center use wiki \
-                 markup instead"
+                 markup instead (`--format wiki`, MCP `format: \"wiki\"`, on `jira read`, \
+                 `write`, `create` and `comment list/read/add/edit` passes it through as it is)"
             }
             Self::CloudOnly => "it uses an endpoint that only Jira Cloud serves",
             Self::CloudOnlyField => {

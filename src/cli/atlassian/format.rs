@@ -87,6 +87,40 @@ pub enum ContentFormat {
     Adf,
 }
 
+/// Content format of the Jira commands that also pass wiki markup through
+/// ([ADR-0012](../../../docs/adrs/adr-0012.md)).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum JiraContentFormat {
+    /// JFM markdown with YAML frontmatter.
+    #[default]
+    Jfm,
+    /// Raw Atlassian Document Format JSON.
+    Adf,
+    /// Jira Server and Data Center wiki markup, sent and returned as it is.
+    Wiki,
+}
+
+impl JiraContentFormat {
+    /// The format whose bodies are converted to and from ADF; `None` for wiki
+    /// markup, which is not converted.
+    #[must_use]
+    pub const fn converted(self) -> Option<ContentFormat> {
+        match self {
+            Self::Jfm => Some(ContentFormat::Jfm),
+            Self::Adf => Some(ContentFormat::Adf),
+            Self::Wiki => None,
+        }
+    }
+}
+
+/// The body format a Jira listing of comments may be asked for, beside its
+/// own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum WikiFormat {
+    /// Jira Server and Data Center wiki markup, as it is.
+    Wiki,
+}
+
 /// One cell of a [`Table`]: the value `csv` and `plain` write, whole, and what
 /// `table` shows when that differs.
 #[derive(Clone, Debug, Default)]

@@ -3478,7 +3478,7 @@ ADF, and they name users by user name rather than account ID. A command either
 calls the v2 endpoint, or is refused before anything is sent:
 
 ```text
-Error: Reading a Jira issue is not supported on Jira Server/Data Center yet: it reads or writes rich text as ADF, and Server and Data Center use wiki markup instead, so nothing was sent. See "Jira Server and Data Center" in the user guide for what works there
+Error: Reading a Jira issue is not supported on Jira Server/Data Center yet: it reads or writes rich text as ADF, and Server and Data Center use wiki markup instead (`--format wiki`, MCP `format: "wiki"`, on `jira read`, `write`, `create` and `comment list/read/add/edit` passes it through as it is), so nothing was sent. See "Jira Server and Data Center" in the user guide for what works there
 ```
 
 These commands, and their MCP tools, work with a personal access token:
@@ -3487,6 +3487,7 @@ These commands, and their MCP tools, work with a personal access token:
 |-------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | Issues                  | `search` (and `--count`), `edit-meta`, `changelog`, `delete`, `label add/remove`, `link create` (without a comment), `link list/remove/types`, `link remote create/list/delete`                 |
 | Transitions             | `transition list`, and `transition execute` without a comment or a rich-text field (user-valued custom fields take user names; the system assignee and reporter cannot be set)                 |
+| Rich text               | `read`, `write`, `create` and `comment list/read/add/edit`, with [`--format wiki`](#wiki-markup-on-server-and-data-center) only                                                                           |
 | Comments and worklogs   | `comment delete`, `worklog add` and `worklog edit` without a comment (the reply shows none), `worklog delete`                                                                                  |
 | Notifications           | `notify` (`--user` takes user names)                                                                                                                                                           |
 | Votes                   | `vote list/add/remove` (voters are named by user name there)                                                                                                                                   |
@@ -3505,8 +3506,10 @@ work too.
 
 These are refused until each gets its Server/Data Center form:
 
-- **Rich text** (ADF on Cloud, wiki markup there): `read`, `write`, `patch`,
-  `edit`, `create`, `clone`, `comment list/read/add/edit/patch`,
+- **Rich text** (ADF on Cloud, wiki markup there): without
+  [`--format wiki`](#wiki-markup-on-server-and-data-center), `read`, `write`,
+  `create` and `comment list/read/add/edit`; with any format, `patch`, `edit`,
+  `clone`, `comment patch`,
   `worklog list/timesheet`, and a comment on `link create`,
   `transition execute`, `worklog add` or `worklog edit`.
 - **Cloud-only endpoints**: `read` with several keys (MCP `jira_read_many`),
@@ -3557,6 +3560,58 @@ reporter cannot be set on a transition under a personal access token.
 `changelog` gives each author's user name as `author_name`. `priority list --project` reads
 `/rest/api/2/priority/page`, which only Data Center 9 and later serve; older
 versions answer with an error that says so.
+
+#### Wiki markup on Server and Data Center
+
+`--format wiki` (MCP `format: "wiki"`) reads and writes the description and
+comment bodies as the wiki markup the site holds, unconverted
+([ADR-0012](adrs/adr-0012.md)). The requests follow Atlassian's Data Center REST
+reference; they have not been run against a Server or Data Center site.
+
+```bash
+jiraiya jira read PROJ-1 --format wiki --out-file desc.wiki   # the description alone
+jiraiya jira write PROJ-1 desc.wiki --format wiki             # replaces it
+jiraiya jira create body.wiki --format wiki --project PROJ --type Task --summary "Title"
+jiraiya jira comment list PROJ-1 --format wiki -o yaml        # bodies as body_wiki
+jiraiya jira comment read PROJ-1 10001 --format wiki
+jiraiya jira comment add PROJ-1 note.wiki --format wiki
+jiraiya jira comment edit PROJ-1 10001 note.wiki --format wiki
+```
+
+| Tool                | With `format: "wiki"`                                                        |
+|---------------------|------------------------------------------------------------------------------|
+| `jira_read`         | returns the description alone (`jira_read_to_file` writes it)                |
+| `jira_write`        | sends `content` or `content_path` as the description                         |
+| `jira_create`       | sends `description`; needs `project` and `summary`                           |
+| `jira_comment`      | `list` gives `body_wiki`; `add` sends `body` or `body_path`                  |
+| `jira_comment_read` | returns the comment's body alone                                             |
+| `jira_comment_edit` | sends `body` or `body_path`                                                  |
+
+- **The body is sent and returned byte for byte.** A read has no frontmatter and
+  no added newline, and a write sends the whole input, its last newline and any
+  CRLF included. Redirect the output or use `--out-file` for an exact copy: a
+  terminal is shown it [without control characters](#control-characters-in-output).
+  A `table` or `plain` listing of comments is for reading too.
+- **Only the body is written.** `write` takes no `--set-field`, `--assignee` or
+  `--reporter` with it, and `create` takes `--project`, `--summary` and `--type`
+  but no `--set-field` (MCP: no `document`, `custom_fields` or `fields`). There
+  is no `--upload-images`: name an attachment in the markup itself
+  (`!shot.png!`).
+- **A document is not wiki markup.** Input with JFM frontmatter, a section or
+  rendered read, or an ADF document is refused. Markdown without frontmatter
+  cannot be told apart and is sent as it is.
+- **A write does not clear a description.** A blank input is refused when the
+  issue has a description, and a comment is never blank.
+- **Nothing is sent when nothing changes.** `write` reads the description first.
+  Jira has no version of an issue to check, so a change made between that read
+  and the write is overwritten.
+- **Comments.** `add` reads the issue's project type and warns as on Cloud when
+  customers may see the comment; `--internal` is not available. A restriction
+  takes `--visibility-value` (Server and Data Center name groups only). `edit`
+  keeps a restriction by sending it back with the body.
+- **Dry runs.** `create --dry-run` checks the input and shows the request; it
+  does not check the create screen.
+- **Jira Cloud** takes ADF, so it refuses `wiki`.
 
 Confluence commands with a personal access token are listed in
 [Confluence Server and Data Center](#confluence-server-and-data-center).

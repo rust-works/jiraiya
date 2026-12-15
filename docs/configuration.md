@@ -330,6 +330,8 @@ jiraiya --profile self-hosted auth status
   Users are named by user name there, where Cloud takes an account ID. Those
   that carry rich text (ADF on Cloud, wiki markup there), use Cloud-only
   endpoints or name users by account ID are refused before anything is sent.
+  [`--format wiki`](user-guide.md#wiki-markup-on-server-and-data-center) reads,
+  writes, creates and comments in wiki markup, unconverted.
   The user guide lists
   [what works on Jira Server and Data Center](user-guide.md#jira-server-and-data-center).
   Confluence commands call the v1 REST API (`/rest/api`), in its own form

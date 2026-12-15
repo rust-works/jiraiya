@@ -28,13 +28,14 @@ use crate::atlassian::media_embed::{
     embed_body_over, has_embeddable_images, ApproveUploads, JiraAttachmentStore, LeftAsIs,
 };
 use crate::atlassian::pasted_url::{check_unread_pasted_urls, offline_reason};
-use crate::cli::atlassian::format::ContentFormat;
+use crate::cli::atlassian::format::{ContentFormat, JiraContentFormat};
 use crate::cli::atlassian::helpers::{
     apply_prompt, ask_on_terminal, confirm_uploads, create_client, prepare_write,
     print_jira_document_dry_run, print_jira_fields_dry_run, print_jira_offline_dry_run, read_input,
     run_write_jira_document_asking, run_write_jira_with_resolved_fields, FieldPreview,
     NO_NOTIFY_LINE, NO_NOTIFY_UPLOAD_HELP, UPLOAD_IMAGES_HELP,
 };
+use crate::cli::atlassian::jira::wiki;
 use crate::cli::atlassian::pasted_url;
 use crate::utils::terminal::{safe_eprintln, safe_println};
 
@@ -58,9 +59,12 @@ pub struct WriteCommand {
     /// alone, to leave the description untouched.
     pub file: Option<String>,
 
-    /// Input format.
-    #[arg(long, value_enum, default_value_t = ContentFormat::Jfm)]
-    pub format: ContentFormat,
+    /// Input format. `wiki` sends the input as it is, as the description and
+    /// nothing else, to Jira Server or Data Center: no frontmatter is read,
+    /// no other field is written, and a blank input does not clear the
+    /// description.
+    #[arg(long, value_enum, default_value_t = JiraContentFormat::Jfm)]
+    pub format: JiraContentFormat,
 
     /// Skips reading the description and leaves it untouched. Use with
     /// `--assignee`, `--reporter`, or `--set-field` to update other fields
@@ -157,7 +161,7 @@ impl WriteCommand {
 
     /// [`Self::dispatch`], putting the question before an upload to `approve`
     /// and the one before the write to `confirm`.
-    async fn dispatch_asking<F, C>(
+    pub(super) async fn dispatch_asking<F, C>(
         self,
         make_client: F,
         approve: ApproveUploads<'_>,
@@ -167,6 +171,10 @@ impl WriteCommand {
         F: FnOnce() -> Result<AtlassianClient>,
         C: FnOnce(&str) -> Result<bool>,
     {
+        let Some(format) = self.format.converted() else {
+            return self.dispatch_wiki(make_client, confirm).await;
+        };
+
         let scalars = parse_set_fields(&self.set_fields)?;
 
         // Checked here so that a dry run, which may build no fields, refuses
@@ -182,7 +190,7 @@ impl WriteCommand {
             );
         }
 
-        if matches!(self.format, ContentFormat::Adf) && !scalars.is_empty() {
+        if matches!(format, ContentFormat::Adf) && !scalars.is_empty() {
             anyhow::bail!(
                 "--set-field is only supported with --format jfm; ADF writes take a raw payload"
             );
@@ -194,7 +202,7 @@ impl WriteCommand {
         // "fields-only" update and should not block on stdin.
         let skip_body = self.no_content || (self.file.is_none() && other_fields_present);
 
-        if !skip_body && matches!(self.format, ContentFormat::Jfm) {
+        if !skip_body && matches!(format, ContentFormat::Jfm) {
             let input = read_input(self.file.as_deref())?;
             if has_embeddable_images(&input, self.upload_images) {
                 let client = make_client()?;
@@ -256,7 +264,7 @@ impl WriteCommand {
         let body_adf = if skip_body {
             None
         } else {
-            let (adf, _title, _source) = prepare_write(self.file.as_deref(), &self.format)?;
+            let (adf, _title, _source) = prepare_write(self.file.as_deref(), &format)?;
             check_marks(&adf)?;
             Some(adf)
         };
@@ -290,6 +298,37 @@ impl WriteCommand {
             &resolved,
             &client,
         )
+        .await
+    }
+
+    /// `--format wiki`: the input is the description, as it is.
+    async fn dispatch_wiki<F, C>(self, make_client: F, confirm: C) -> Result<()>
+    where
+        F: FnOnce() -> Result<AtlassianClient>,
+        C: FnOnce(&str) -> Result<bool>,
+    {
+        if self.no_content
+            || !self.set_fields.is_empty()
+            || self.assignee.is_some()
+            || self.reporter.is_some()
+            || self.upload_images
+        {
+            anyhow::bail!(
+                "--format wiki writes the description and nothing else: leave out --no-content, \
+                 --set-field, --assignee, --reporter and --upload-images"
+            );
+        }
+        let text = read_input(self.file.as_deref())?;
+        if self.dry_run {
+            wiki::run_write_dry_run(&self.key, &text, make_client).await?;
+            self.print_no_notify_preview();
+            return Ok(());
+        }
+        let client = make_client()?;
+        let prompt = apply_prompt(0, &self.key);
+        wiki::run_write_description(&client, &self.key, &text, self.force, false, || {
+            confirm(&prompt)
+        })
         .await
     }
 
@@ -626,7 +665,7 @@ mod tests {
         WriteCommand {
             key: key.to_string(),
             file: None,
-            format: ContentFormat::Jfm,
+            format: JiraContentFormat::Jfm,
             no_content: false,
             assignee: None,
             reporter: None,
@@ -699,7 +738,7 @@ mod tests {
 
         let mut c = cmd("PROJ-1");
         c.file = Some(file_path.to_str().unwrap().to_string());
-        c.format = ContentFormat::Adf;
+        c.format = JiraContentFormat::Adf;
         c.set_fields = vec!["Priority=High".to_string()];
         c.dry_run = true;
 
@@ -1071,7 +1110,7 @@ mod tests {
 
         let mut c = cmd("PROJ-1");
         c.file = Some(file_path.to_str().unwrap().to_string());
-        c.format = ContentFormat::Adf;
+        c.format = JiraContentFormat::Adf;
         c.dry_run = true;
         let err = c.dispatch(no_credentials).await.unwrap_err();
         assert!(err.to_string().contains("ADF validation failed"), "{err}");
@@ -1086,7 +1125,7 @@ mod tests {
 
         let mut c = cmd("PROJ-1");
         c.file = Some(file_path.to_str().unwrap().to_string());
-        c.format = ContentFormat::Adf;
+        c.format = JiraContentFormat::Adf;
         c.force = false;
         c.dry_run = true;
 
@@ -1160,11 +1199,14 @@ mod tests {
         )
         .unwrap();
         let rt = tokio::runtime::Runtime::new().unwrap();
-        for (file, format) in [(&adf, ContentFormat::Adf), (&jfm, ContentFormat::Jfm)] {
+        for (file, format) in [
+            (&adf, JiraContentFormat::Adf),
+            (&jfm, JiraContentFormat::Jfm),
+        ] {
             for dry_run in [false, true] {
                 let mut c = cmd("PROJ-1");
                 c.file = Some(file.to_str().unwrap().to_string());
-                c.format = format.clone();
+                c.format = format;
                 c.dry_run = dry_run;
                 // A client that was asked for would fail with another error.
                 let err = rt.block_on(c.dispatch(no_credentials)).unwrap_err();
@@ -1209,7 +1251,7 @@ mod tests {
 
         let mut c = cmd("PROJ-1");
         c.file = Some(path);
-        c.format = ContentFormat::Adf;
+        c.format = JiraContentFormat::Adf;
         c.execute_with_client(mock_client(&server.uri()))
             .await
             .unwrap();
@@ -1238,7 +1280,7 @@ mod tests {
 
         let mut c = cmd("PROJ-1");
         c.file = Some(path.to_str().unwrap().to_string());
-        c.format = ContentFormat::Adf;
+        c.format = JiraContentFormat::Adf;
         c.execute_with_client(mock_client(&server.uri()))
             .await
             .unwrap();
@@ -2646,7 +2688,7 @@ mod tests {
         fs::write(&path, json).unwrap();
         let mut c = cmd("PROJ-1");
         c.file = Some(path.to_str().unwrap().to_string());
-        c.format = ContentFormat::Adf;
+        c.format = JiraContentFormat::Adf;
         c
     }
 
@@ -3234,7 +3276,7 @@ mod tests {
             for mut c in [jfm, raw] {
                 c.dry_run = true;
                 // Not through `dispatch`, which would resolve the reference.
-                let result = if matches!(c.format, ContentFormat::Jfm) {
+                let result = if matches!(c.format, JiraContentFormat::Jfm) {
                     let input = fs::read_to_string(c.file.as_deref().unwrap()).unwrap();
                     let document = JiraDocument::parse(&input).unwrap();
                     c.write_document(

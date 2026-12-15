@@ -34,6 +34,8 @@ pub(crate) enum AddedBy {
     /// The comment of a new issue link: `jira link create --comment`, MCP
     /// `jira_link_create` `comment`.
     LinkCreate,
+    /// A wiki markup comment on Server and Data Center.
+    WikiComment,
 }
 
 impl AddedBy {
@@ -50,6 +52,10 @@ impl AddedBy {
                 "For a note to the team only, run the transition without `comment` and add the \
                  note with `jira_comment` (`action: \"add\"`, `internal: true`)",
             ),
+            Self::WikiComment => {
+                "jiraiya adds no internal comment on Server and Data Center: for a note to the \
+                 team only, add it in Jira"
+            }
             Self::LinkCreate => caller.either(
                 "For a note to the team only, create the link without `--comment` and add the \
                  note with `jira comment add --internal`",
@@ -105,6 +111,31 @@ pub(crate) async fn check_public_comment(
     caller: Caller,
 ) -> Result<()> {
     client.require_jira_cloud("Adding a Jira comment", ServerDcGap::RichText)?;
+    warn_public_comment(client, key, visibility, added_by, caller).await
+}
+
+/// [`check_public_comment`] of a wiki markup comment, which only Server and
+/// Data Center take.
+pub(crate) async fn check_wiki_comment_audience(
+    client: &AtlassianClient,
+    key: &str,
+    visibility: Option<&JiraVisibility>,
+    added_by: AddedBy,
+    caller: Caller,
+) -> Result<()> {
+    client.require_jira_wiki()?;
+    warn_public_comment(client, key, visibility, added_by, caller).await
+}
+
+/// Reads who would see an ordinary comment on `key`, and warns when that may
+/// be customers.
+async fn warn_public_comment(
+    client: &AtlassianClient,
+    key: &str,
+    visibility: Option<&JiraVisibility>,
+    added_by: AddedBy,
+    caller: Caller,
+) -> Result<()> {
     let audience = read_audience(client, key).await?;
     if let Some(warning) =
         public_comment_warning(key, &audience, visibility.is_some(), added_by, caller)
