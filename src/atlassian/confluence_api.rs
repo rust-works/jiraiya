@@ -161,6 +161,7 @@ mod likes;
 mod owner;
 mod permissions;
 mod properties;
+mod raw_storage;
 mod rendered;
 mod rendered_fill;
 mod restriction_grant;
@@ -203,6 +204,11 @@ pub use properties::{
     ConfluenceProperty, ConfluencePropertyDeletePlan, ConfluencePropertyEntity,
     ConfluencePropertyListPage, ConfluencePropertySetPlan, ConfluencePropertyVersion,
     ConfluencePropertyWriteOutcome, DEFAULT_PROPERTY_LIST_LIMIT,
+};
+pub(crate) use raw_storage::check_comment_body_storage;
+pub use raw_storage::{
+    NewStorageContent, StorageComment, StorageCommentEdit, StorageContent, StorageVersionCheck,
+    StorageWrite,
 };
 pub use restriction_grant::RestrictionGrantPlan;
 pub(crate) use restrictions::content_noun;

@@ -3624,7 +3624,7 @@ Confluence commands with a personal access token are listed in
 jiraiya confluence read 12345678
 jiraiya confluence read 12345678 --out-file page.md
 jiraiya confluence read 12345678 --format adf
-jiraiya confluence read 12345678 --format storage     # raw XHTML storage format, read-only
+jiraiya confluence read 12345678 --format storage     # raw XHTML storage format (read-only on Cloud)
 jiraiya confluence read 12345678 --version 3          # an older version
 jiraiya confluence read 12345678 --rendered           # as the page shows, read-only
 
@@ -4481,7 +4481,7 @@ number; writing to it is refused.
 jiraiya confluence blog list --space ENG                  # every space's without --space
 jiraiya confluence blog list --space ENG --status trashed --sort -created-date
 jiraiya confluence blog read 23456789 --out-file post.md
-jiraiya confluence blog read 23456789 --format storage     # raw XHTML storage format, read-only
+jiraiya confluence blog read 23456789 --format storage     # raw XHTML storage format (read-only on Cloud)
 jiraiya confluence blog read 23456789 --version 2          # an older version
 jiraiya confluence blog read 23456789 --rendered           # with macros expanded
 jiraiya confluence blog edit 23456789                     # in your editor
@@ -5922,25 +5922,26 @@ account ID. A command either calls the v1 endpoint, or is refused before
 anything is sent:
 
 ```text
-Error: Reading a Confluence page or blog post is not supported on Confluence Server/Data Center yet: it reads or writes the body as ADF, and Server and Data Center use storage format instead, so nothing was sent. See "Confluence Server and Data Center" in the user guide for what works there
+Error: Reading a Confluence page or blog post is not supported on Confluence Server/Data Center yet: it reads or writes the body as ADF, and Server and Data Center use storage format instead (`--format storage`, MCP `format: "storage"`, on `confluence` and `confluence blog` `read`, `write` and `create`, and on `comment list/add/reply/edit`, passes it through as it is), so nothing was sent. See "Confluence Server and Data Center" in the user guide for what works there
 ```
 
 These commands, and their MCP tools, work with a personal access token:
 
-| Area        | Commands                                                                 |
-|-------------|--------------------------------------------------------------------------|
-| Search      | `search` (CQL or the filters), and the Confluence half of `jiraiya search` |
-| Labels      | `label list`, `label add`, `label remove`                                |
-| Tree        | `children` (an ID or `--space`, and `--recursive`)                       |
-| Spaces      | `space list`, `space get`, `space pages`                                 |
-| History     | `history`                                                                |
-| Blog posts  | `blog list`, `blog delete`                                               |
-| Deleting    | `delete` (single page to the trash, or with `--purge`), `comment delete` |
-| Attachments | `attachment list`, `download`, `upload`, `update`, `delete`              |
-| Watchers    | `watcher status/add/remove` on a page or a space                         |
-| Users       | `user get`                                                               |
-| Tasks       | `long-task status`                                                       |
-| Other       | `auth status --service confluence`                                       |
+| Area        | Commands                                                                                                                                                            |
+|-------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| Search      | `search` (CQL or the filters), and the Confluence half of `jiraiya search`                                                                                          |
+| Labels      | `label list`, `label add`, `label remove`                                                                                                                           |
+| Tree        | `children` (an ID or `--space`, and `--recursive`)                                                                                                                  |
+| Spaces      | `space list`, `space get`, `space pages`                                                                                                                            |
+| History     | `history`                                                                                                                                                           |
+| Blog posts  | `blog list`, `blog delete`                                                                                                                                          |
+| Bodies      | `read`, `write`, `create`, `blog read/write/create` and `comment list/add/reply/edit`, with `--format storage` ([below](#storage-format-on-server-and-data-center)) |
+| Deleting    | `delete` (single page to the trash, or with `--purge`), `comment delete`                                                                                            |
+| Attachments | `attachment list`, `download`, `upload`, `update`, `delete`                                                                                                         |
+| Watchers    | `watcher status/add/remove` on a page or a space                                                                                                                    |
+| Users       | `user get`                                                                                                                                                          |
+| Tasks       | `long-task status`                                                                                                                                                  |
+| Other       | `auth status --service confluence`                                                                                                                                  |
 
 Some of them answer differently there, because the v1 API does:
 
@@ -6000,11 +6001,11 @@ work too.
 
 These are refused until each gets its Server/Data Center form:
 
-- **Rendered and storage-format reads** (`read --rendered`, `read --format storage`), which use REST API v2.
-- **Bodies** (ADF on Cloud, storage format there): `read`, `write`, `edit`,
-  `create`, `publish`, `restore` from the trash, `download`, `push`, `compare`,
-  every `blog` command that reads or writes a body, and
-  `comment list/replies/add/add-inline/edit/reply/audit/reanchor`.
+- **Rendered reads** (`read --rendered`), which use REST API v2.
+- **Bodies** (ADF on Cloud, storage format there) without `--format storage`,
+  and every command that does not take it: `edit`, `patch`, `publish`,
+  `restore` from the trash, `download`, `push`, `compare`, `create --template`
+  and `comment replies/add-inline/audit/reanchor`.
 - **Discarding a draft**: `delete --draft` and `blog delete --draft`.
 - **Cloud-only endpoints**: `delete --recursive`, `move`, `copy`,
   `restore --version`, `archive`, `views`, `likes`, `stale`, every `folder`,
@@ -6015,6 +6016,61 @@ These are refused until each gets its Server/Data Center form:
 - **A different request or response**: `space create/update/delete`,
   `attachment restore`, `property` and `watcher list`.
 - **Account IDs**: `set-owner`.
+
+#### Storage format on Server and Data Center
+
+Server and Data Center hold a body in storage format, an XHTML dialect.
+`--format storage` passes it through as it is: a read gives the string
+Confluence holds, a write sends the input whole, and nothing is converted,
+trimmed or added. JFM is not available there
+([ADR-0012](adrs/adr-0012.md) records why).
+
+```bash
+jiraiya confluence read 12345678 --format storage --out-file page.xml
+# stderr: The page is at version 7: a write with --format storage takes --expected-version 7
+jiraiya confluence write 12345678 page.xml --format storage --expected-version 7 --dry-run
+jiraiya confluence write 12345678 page.xml --format storage --expected-version 7
+jiraiya confluence create body.xml --format storage --space ENG --title "New page" --parent 12345678
+
+jiraiya confluence blog read 23456789 --format storage
+jiraiya confluence blog create body.xml --format storage --space ENG --title "News"
+
+jiraiya confluence comment list 12345678 --format storage -o yaml   # body_storage, replies included
+jiraiya confluence comment add 12345678 comment.xml --format storage
+jiraiya confluence comment reply 34567890 reply.xml --kind footer --format storage
+jiraiya confluence comment edit 34567890 comment.xml --kind footer --format storage --expected-version 2
+```
+
+The MCP tools `confluence_read`, `confluence_write`, `confluence_create`, their
+`confluence_blog_*` forms, `confluence_read_to_file` and
+`confluence_comment_list/add/reply/edit` take `format: "storage"`. A read
+returns the body and then, apart from it, the version, which a write takes as
+`expected_version`.
+
+- **The version.** A body carries none, so a write of a page or blog post needs
+  `--expected-version`, or `--ignore-version` to replace whatever is there. The
+  update also names the version it makes, so Confluence refuses it when an edit
+  lands in between. `comment edit` takes `--expected-version` as it does on
+  Cloud, optionally.
+- **What a write changes.** The body, and with `--message` the version message.
+  The title, parent and labels stay. A body Confluence already holds is not
+  sent (`--allow-unchanged` sends it). A blank body is not written over one
+  that is not blank, and a comment is never blank.
+- **What is refused as input.** A JFM document, an ADF document and a section or
+  rendered read. Markdown without frontmatter cannot be told apart from storage
+  format, so it is sent as it is.
+- **Creating** takes `--space` and `--title`, and for a page `--parent`.
+- **Comments.** New comments and replies are footer comments. Adding an inline
+  comment, and replying to one, are refused.
+- **What Confluence does with it.** Confluence checks the XHTML, and may
+  rewrite what it stores (adding macro IDs, for one), so a later read need not
+  match the file byte for byte.
+- **Cloud** gives storage format to `read` only, and refuses it for a write, a
+  create or a comment.
+
+These requests are written from Atlassian's Data Center REST reference and
+tested against a mock server. They have not been sent to a Server or Data
+Center site.
 
 ## Combined search
 

@@ -113,6 +113,40 @@ impl JiraContentFormat {
     }
 }
 
+/// Content format of the Confluence commands that also pass storage format
+/// through ([ADR-0012](../../../docs/adrs/adr-0012.md)).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum ConfluenceWriteFormat {
+    /// JFM markdown with YAML frontmatter.
+    #[default]
+    Jfm,
+    /// Raw Atlassian Document Format JSON.
+    Adf,
+    /// Confluence storage format, sent as it is (Server and Data Center).
+    Storage,
+}
+
+impl ConfluenceWriteFormat {
+    /// The format whose bodies are converted to and from ADF; `None` for
+    /// storage format, which is not converted.
+    #[must_use]
+    pub const fn converted(self) -> Option<ContentFormat> {
+        match self {
+            Self::Jfm => Some(ContentFormat::Jfm),
+            Self::Adf => Some(ContentFormat::Adf),
+            Self::Storage => None,
+        }
+    }
+}
+
+/// The body format a Confluence listing of comments may be asked for, beside
+/// its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum StorageFormat {
+    /// Confluence storage format, as it is (Server and Data Center).
+    Storage,
+}
+
 /// The body format a Jira listing of comments may be asked for, beside its
 /// own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]

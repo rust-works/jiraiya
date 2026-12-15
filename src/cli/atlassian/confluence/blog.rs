@@ -14,7 +14,7 @@ use crate::atlassian::confluence_api::ConfluenceApi;
 use crate::atlassian::confluence_types::{BlogPostSummaryPage, ConfluenceContentType};
 use crate::atlassian::confluence_write::check_version_message;
 use crate::cli::atlassian::format::{
-    print_listing, Cell, ContentFormat, Listing, OutputFormat, Table,
+    print_listing, Cell, ConfluenceWriteFormat, Listing, OutputFormat, Table,
 };
 use crate::cli::atlassian::helpers::{
     create_client, run_edit, UPLOAD_IMAGES_EDIT_HELP, UPLOAD_IMAGES_HELP,
@@ -423,9 +423,17 @@ pub struct WriteBlogCommand {
     /// Input file (reads from stdin if omitted or "-").
     pub file: Option<String>,
 
-    /// Input format.
-    #[arg(long, value_enum, default_value_t = ContentFormat::Jfm)]
-    pub format: ContentFormat,
+    /// Input format. `storage` sends the input as it is, as the body, to
+    /// Confluence Server or Data Center: no frontmatter is read, the title
+    /// stays, and --expected-version or --ignore-version is required.
+    #[arg(long, value_enum, default_value_t = ConfluenceWriteFormat::Jfm)]
+    pub format: ConfluenceWriteFormat,
+
+    /// With `--format storage`, the version the new body was written from (a
+    /// read reports it). The write is refused if the blog post has changed
+    /// since.
+    #[arg(long, value_name = "VERSION", conflicts_with = "ignore_version")]
+    pub expected_version: Option<u32>,
 
     /// Writes a document that describes a page, another blog post or another
     /// site, applying only its title and body. Warns if the body carries
@@ -490,6 +498,7 @@ impl From<WriteBlogCommand> for WriteCommand {
             id: cmd.id,
             file: cmd.file,
             format: cmd.format,
+            expected_version: cmd.expected_version,
             allow_mismatch: cmd.allow_mismatch,
             ignore_version: cmd.ignore_version,
             detach_comments: cmd.detach_comments,
@@ -567,9 +576,11 @@ pub struct CreateBlogCommand {
     /// JSON (reads from stdin if omitted or "-").
     pub file: Option<String>,
 
-    /// Input format.
-    #[arg(long, value_enum, default_value_t = ContentFormat::Jfm)]
-    pub format: ContentFormat,
+    /// Input format. `storage` sends the input as it is, as the body of a new
+    /// blog post on Confluence Server or Data Center; --space and --title are
+    /// then required.
+    #[arg(long, value_enum, default_value_t = ConfluenceWriteFormat::Jfm)]
+    pub format: ConfluenceWriteFormat,
 
     /// Space key (e.g., "ENG"). Overrides frontmatter; required when the input
     /// has no `space_key`, as with `--format adf`. Also takes a URL in the space.
@@ -758,6 +769,7 @@ mod tests {
     use super::*;
     use crate::atlassian::client::AtlassianClient;
     use crate::atlassian::confluence_types::BlogPostSummary;
+    use crate::cli::atlassian::format::ContentFormat;
     use crate::cli::atlassian::helpers::run_read;
 
     fn list_command(space: Option<&str>, output: OutputFormat) -> ListCommand {
@@ -1199,7 +1211,8 @@ mod tests {
             message: None,
             id: "777".to_string(),
             file: Some("post.md".to_string()),
-            format: ContentFormat::Adf,
+            format: ConfluenceWriteFormat::Adf,
+            expected_version: None,
             allow_mismatch: true,
             ignore_version: true,
             detach_comments: true,
@@ -1218,7 +1231,7 @@ mod tests {
 
         let create = CreateCommand::from(CreateBlogCommand {
             file: None,
-            format: ContentFormat::Jfm,
+            format: ConfluenceWriteFormat::Jfm,
             space: Some("ENG".to_string()),
             title: Some("T".to_string()),
             unlink_media: true,
@@ -1345,7 +1358,8 @@ mod tests {
                 message: None,
                 id: "777".to_string(),
                 file: body.clone(),
-                format: ContentFormat::Adf,
+                format: ConfluenceWriteFormat::Adf,
+                expected_version: None,
                 allow_mismatch: false,
                 ignore_version: false,
                 detach_comments: false,
@@ -1358,7 +1372,7 @@ mod tests {
             }),
             BlogSubcommands::Create(CreateBlogCommand {
                 file: body,
-                format: ContentFormat::Adf,
+                format: ConfluenceWriteFormat::Adf,
                 space: Some("ENG".to_string()),
                 title: Some("T".to_string()),
                 unlink_media: false,

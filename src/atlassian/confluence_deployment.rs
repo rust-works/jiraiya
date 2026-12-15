@@ -51,7 +51,9 @@ impl ConfluenceServerDcGap {
         match self {
             Self::RichText => {
                 "it reads or writes the body as ADF, and Server and Data Center use storage \
-                 format instead"
+                 format instead (`--format storage`, MCP `format: \"storage\"`, on `confluence` \
+                 and `confluence blog` `read`, `write` and `create`, and on `comment \
+                 list/add/reply/edit`, passes it through as it is)"
             }
             Self::CloudOnly => "it uses an endpoint that only Confluence Cloud serves",
             Self::V1Form => {

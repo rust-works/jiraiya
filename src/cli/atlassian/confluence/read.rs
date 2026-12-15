@@ -7,6 +7,7 @@ use crate::atlassian::adf_patch::SectionSelector;
 use crate::atlassian::api::{AtlassianApi, ContentItem};
 use crate::atlassian::confluence_api::{ConfluenceApi, READ_CLI};
 use crate::atlassian::confluence_types::ConfluenceContentType;
+use crate::cli::atlassian::confluence::storage;
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::{create_client, output_text, render_content_item};
 use crate::cli::atlassian::pasted_url;
@@ -22,7 +23,8 @@ pub enum ConfluenceReadFormat {
     Jfm,
     /// Raw Atlassian Document Format JSON.
     Adf,
-    /// Confluence XHTML storage format (read-only: no command writes it back).
+    /// Confluence XHTML storage format. Cloud gives it to read only; `write`
+    /// and `create` take it back on Server and Data Center.
     Storage,
 }
 
@@ -55,8 +57,10 @@ pub struct ReadCommand {
     pub output: Option<String>,
 
     /// Output format: `jfm` (markdown with frontmatter), `adf` (raw ADF JSON)
-    /// or `storage` (Confluence XHTML storage format, read-only: no command
-    /// writes it back).
+    /// or `storage` (Confluence XHTML storage format). Cloud gives storage
+    /// format to read only. On Server and Data Center it is the one format
+    /// that works: the body is given as it is, the version is reported on
+    /// standard error, and `write --format storage` takes the body back.
     #[arg(long, value_enum, default_value_t = ConfluenceReadFormat::Jfm, conflicts_with_all = ["web", "print"])]
     pub format: ConfluenceReadFormat,
 
@@ -166,8 +170,9 @@ pub(super) fn section_for_confluence_read(
 
 /// Fetches `content_type` content `id`'s body in Confluence XHTML storage
 /// format, at historical `version` if one is given, and outputs it to
-/// `out_file` (or stdout) as read-only text. When the ID is the other type's,
-/// the error names the command that reads it.
+/// `out_file` (or stdout). When the ID is the other type's, the error names
+/// the command that reads it. On Server and Data Center see
+/// [`storage::run_read`].
 pub(super) async fn run_read_storage_content(
     api: &ConfluenceApi,
     content_type: ConfluenceContentType,
@@ -175,6 +180,9 @@ pub(super) async fn run_read_storage_content(
     version: Option<u32>,
     out_file: Option<&str>,
 ) -> Result<()> {
+    if api.is_server_dc() {
+        return storage::run_read(api, content_type, id, version, out_file).await;
+    }
     let storage = api.get_storage_content(content_type, id, version).await;
     let storage = api
         .hint_content_type(storage, content_type, id, READ_CLI)

@@ -146,39 +146,12 @@ mod tests {
     use wiremock::matchers::{body_json, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    use crate::atlassian::auth::test_util::AUTH_ENV_MUTEX;
-    use crate::atlassian::auth::{ATLASSIAN_INSTANCE_URL, ATLASSIAN_PAT};
     use crate::atlassian::jira_comment_audience::mount_project_type_at;
     use crate::mcp::server::JiraiyaServer;
-    use crate::test_support::wiki::{comment_json, mount_description};
+    use crate::test_support::wiki::{comment_json, mount_description, PatEnv};
 
     /// A body that a trim, a newline added or a conversion would change.
     const BODY: &str = "h1. Title\r\n\r\n* {{a}} [~jdoe] ${x}  \n---\n\n\n";
-
-    /// Signs the process in to `url` with a personal access token.
-    struct PatEnv {
-        _lock: crate::test_support::EnvLock,
-    }
-
-    impl PatEnv {
-        fn set(url: &str) -> Self {
-            let lock = AUTH_ENV_MUTEX
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            crate::test_support::redirect_home();
-            std::env::set_var(ATLASSIAN_INSTANCE_URL, url);
-            std::env::set_var(ATLASSIAN_PAT, "pat");
-            Self { _lock: lock }
-        }
-    }
-
-    impl Drop for PatEnv {
-        fn drop(&mut self) {
-            std::env::remove_var(ATLASSIAN_INSTANCE_URL);
-            std::env::remove_var(ATLASSIAN_PAT);
-            crate::test_support::restore_home();
-        }
-    }
 
     fn params<T: DeserializeOwned>(value: Value) -> Parameters<T> {
         Parameters(serde_json::from_value(value).unwrap())

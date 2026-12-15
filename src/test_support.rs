@@ -3868,6 +3868,74 @@ pub(crate) mod wiki {
     use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    use crate::atlassian::auth::test_util::AUTH_ENV_MUTEX;
+    use crate::atlassian::auth::{ATLASSIAN_INSTANCE_URL, ATLASSIAN_PAT};
+
+    /// A body that a trim, a newline added or removed, or a conversion would
+    /// change.
+    pub(crate) const STORAGE_BODY: &str = "<h1>T</h1>\r\n<p>a&nbsp;b ${x} {{y}}  </p>\n\
+        <ac:structured-macro ac:name=\"code\"><ac:plain-text-body><![CDATA[---\n]]>\
+        </ac:plain-text-body></ac:structured-macro>\n\n";
+
+    /// Signs the process in to `url` with a personal access token until it
+    /// is dropped.
+    pub(crate) struct PatEnv {
+        _lock: crate::test_support::EnvLock,
+    }
+
+    impl PatEnv {
+        pub(crate) fn set(url: &str) -> Self {
+            let lock = AUTH_ENV_MUTEX
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            super::redirect_home();
+            std::env::set_var(ATLASSIAN_INSTANCE_URL, url);
+            std::env::set_var(ATLASSIAN_PAT, "pat");
+            Self { _lock: lock }
+        }
+    }
+
+    impl Drop for PatEnv {
+        fn drop(&mut self) {
+            std::env::remove_var(ATLASSIAN_INSTANCE_URL);
+            std::env::remove_var(ATLASSIAN_PAT);
+            super::restore_home();
+        }
+    }
+
+    /// Content `id` of type `kind`, as REST API v1 answers it.
+    pub(crate) fn content_json(
+        id: &str,
+        kind: &str,
+        version: u32,
+        body: &str,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "type": kind,
+            "title": "Title",
+            "version": {"number": version, "when": "2026-01-02T03:04:05.000Z"},
+            "body": {"storage": {"value": body, "representation": "storage"}},
+        })
+    }
+
+    /// Mocks the reads of content `id`.
+    pub(crate) async fn mount_content(
+        server: &MockServer,
+        id: &str,
+        kind: &str,
+        version: u32,
+        body: &str,
+    ) {
+        Mock::given(method("GET"))
+            .and(path(format!("/rest/api/content/{id}")))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(content_json(id, kind, version, body)),
+            )
+            .mount(server)
+            .await;
+    }
+
     /// Mocks the read of the description of issue `key`, `None` for none.
     pub(crate) async fn mount_description(server: &MockServer, key: &str, text: Option<&str>) {
         Mock::given(method("GET"))

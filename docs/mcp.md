@@ -735,7 +735,10 @@ call the v1 REST API (`/rest/api`). Users are named there by user name, or
 `key:` and a user key. Every other
 Confluence tool fails with `... is not supported on Confluence Server/Data
 Center yet` before sending anything, and so does a `dry_run` preview that reads
-the site. The user guide lists
+the site. With
+[`format: "storage"`](user-guide.md#storage-format-on-server-and-data-center),
+pages, blog posts and comments are also read, written and created. The user
+guide lists
 [what works on Confluence Server and Data Center](user-guide.md#confluence-server-and-data-center).
 
 ### Shared and log (5 tools)
@@ -1135,12 +1138,20 @@ are not checked, and a `_meta` key inside the arguments is ignored.
 ### Storage-format reads
 
 `confluence_read` and `confluence_blog_read` (and their `*_to_file` siblings)
-take `format: "storage"` to return the raw Confluence XHTML storage body
-(`?body-format=storage`, with optional `version`). The output is **read-only**:
-no write or create tool accepts storage format. `format: "storage"` cannot be
-combined with `rendered` or `section`. An inline answer over the
+take `format: "storage"` to return the raw Confluence XHTML storage body (with
+optional `version`). `format: "storage"` cannot be combined with `rendered` or
+`section`.
+
+On **Cloud** the output is **read-only**: no write or create tool accepts
+storage format there. An inline answer over the
 [response size cap](#response-size-cap) is cut short; the `*_to_file` sibling
 writes it all.
+
+On **Server and Data Center** it is the one format that works, and the write,
+create and comment tools take it too
+([what is passed through](user-guide.md#storage-format-on-server-and-data-center)).
+A read returns the body whole, then the version as a second text, which
+`confluence_write` and `confluence_blog_write` take as `expected_version`.
 
 ### Rendered reads
 
@@ -2418,7 +2429,8 @@ or page.
 A rendered read (`rendered: true`, see [Rendered reads](#rendered-reads)) or
 storage-format read (`format: "storage"`, see
 [Storage-format reads](#storage-format-reads)) is never written back, so it is
-capped like the other tools. To keep a large
+capped like the other tools (on Server and Data Center a storage-format read is
+written back, so it is returned whole). To keep a large
 document out of the assistant's context, use `jira_read_to_file`,
 `jira_workflow_export_to_file`, `confluence_read_to_file` or
 `confluence_blog_read_to_file` (with

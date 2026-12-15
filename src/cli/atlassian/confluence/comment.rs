@@ -10,7 +10,9 @@ use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocumen
 use crate::atlassian::api::AtlassianApi;
 use crate::atlassian::attachment_refs::AttachmentRefs;
 use crate::atlassian::comment_body::{check_comment_body, render_comment_body_jfm};
-use crate::atlassian::confluence_api::{ConfluenceApi, OnReplies, BLOG_FLAG_CLI};
+use crate::atlassian::confluence_api::{
+    check_comment_body_storage, ConfluenceApi, OnReplies, BLOG_FLAG_CLI,
+};
 use crate::atlassian::confluence_links::{check_body, LinkWrite};
 use crate::atlassian::confluence_media::{
     check_comment_unknown_media, CommentWrite, OnUnknownMedia,
@@ -26,8 +28,10 @@ use crate::atlassian::media_embed::{has_embeddable_images, ConfluenceAttachmentS
 use crate::atlassian::request_url::path_segment;
 use crate::atlassian::section_view::refuse_view;
 use crate::atlassian::warnings;
+use crate::cli::atlassian::confluence::storage;
 use crate::cli::atlassian::format::{
-    print_listing, write_listing, Cell, ContentFormat, Listing, OutputFormat, Table,
+    print_listing, write_listing, Cell, ConfluenceWriteFormat, ContentFormat, Listing,
+    OutputFormat, StorageFormat, Table,
 };
 use crate::cli::atlassian::helpers::{
     create_client, embed_input_images, input_name, print_new_warnings, print_write_warnings,
@@ -185,6 +189,12 @@ pub struct ListCommand {
     /// Output format.
     #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table)]
     pub output: OutputFormat,
+
+    /// Reads the bodies as storage format, as they are (`body_storage` in JSON
+    /// and YAML), from Confluence Server or Data Center, replies included.
+    /// Needed there; Cloud comments are not listed this way.
+    #[arg(long, value_enum)]
+    pub format: Option<StorageFormat>,
 }
 
 impl ListCommand {
@@ -192,6 +202,17 @@ impl ListCommand {
     pub async fn execute(self) -> Result<()> {
         let (client, _instance_url) = create_client()?;
         let api = ConfluenceApi::new(client);
+        if self.format.is_some() {
+            return storage::run_list_comments(
+                &api,
+                ConfluenceContentType::from_blog_flag(self.blog),
+                &self.id,
+                self.kind,
+                self.limit,
+                &self.output,
+            )
+            .await;
+        }
         run_list_comments(
             &api,
             ConfluenceContentType::from_blog_flag(self.blog),
@@ -218,9 +239,10 @@ pub struct AddCommand {
     /// Input file (reads from stdin if omitted or "-").
     pub file: Option<String>,
 
-    /// Input format.
-    #[arg(long, value_enum, default_value_t = ContentFormat::Jfm)]
-    pub format: ContentFormat,
+    /// Input format. `storage` sends the input as it is, as the body of a
+    /// comment on Confluence Server or Data Center.
+    #[arg(long, value_enum, default_value_t = ConfluenceWriteFormat::Jfm)]
+    pub format: ConfluenceWriteFormat,
 
     /// Posts a body holding media whose attachment Confluence cannot find
     /// (`id=UNKNOWN_MEDIA_ID`), which Confluence stores as
@@ -238,10 +260,21 @@ impl AddCommand {
     /// comment.
     pub async fn execute(self) -> Result<()> {
         let content_type = ConfluenceContentType::from_blog_flag(self.blog);
+        let Some(format) = self.format.converted() else {
+            let body = read_storage_comment(
+                self.file.as_deref(),
+                &[
+                    (self.unlink_media, "--unlink-media"),
+                    (self.upload_images, "--upload-images"),
+                ],
+            )?;
+            let api = ConfluenceApi::new(create_client()?.0);
+            return storage::run_add_comment(&api, content_type, &self.id, &body).await;
+        };
         let (adf, api) = read_comment_with_images(
             CommentInput {
                 file: self.file.as_deref(),
-                format: self.format,
+                format,
                 write: CommentWrite::Add(content_type, &self.id),
                 unlink_media: self.unlink_media,
             },
@@ -388,9 +421,10 @@ pub struct ReplyCommand {
     #[arg(long, value_enum)]
     pub kind: CommentKindArg,
 
-    /// Input format.
-    #[arg(long, value_enum, default_value_t = ContentFormat::Jfm)]
-    pub format: ContentFormat,
+    /// Input format. `storage` sends the input as it is, as the body of a
+    /// comment on Confluence Server or Data Center.
+    #[arg(long, value_enum, default_value_t = ConfluenceWriteFormat::Jfm)]
+    pub format: ConfluenceWriteFormat,
 
     /// Posts a body holding media whose attachment Confluence cannot find
     /// (`id=UNKNOWN_MEDIA_ID`), which Confluence stores as
@@ -415,10 +449,22 @@ impl ReplyCommand {
     /// Reads input, embeds its images, converts it to ADF, and posts the
     /// reply.
     pub async fn execute(self) -> Result<()> {
+        let Some(format) = self.format.converted() else {
+            let body = read_storage_comment(
+                self.file.as_deref(),
+                &[
+                    (self.unlink_media, "--unlink-media"),
+                    (self.upload_images, "--upload-images"),
+                    (self.page_id.is_some(), "--page-id"),
+                ],
+            )?;
+            let api = ConfluenceApi::new(create_client()?.0);
+            return storage::run_reply(&api, &self.comment_id, self.kind.into(), &body).await;
+        };
         let (adf, api) = read_comment_with_images(
             CommentInput {
                 file: self.file.as_deref(),
-                format: self.format,
+                format,
                 write: CommentWrite::Reply(self.kind.into(), &self.comment_id),
                 unlink_media: self.unlink_media,
             },
@@ -667,9 +713,10 @@ pub struct EditCommand {
     /// Input file (reads from stdin if omitted or "-").
     pub file: Option<String>,
 
-    /// Input format.
-    #[arg(long, value_enum, default_value_t = ContentFormat::Jfm)]
-    pub format: ContentFormat,
+    /// Input format. `storage` sends the input as it is, as the body of a
+    /// comment on Confluence Server or Data Center.
+    #[arg(long, value_enum, default_value_t = ConfluenceWriteFormat::Jfm)]
+    pub format: ConfluenceWriteFormat,
 
     /// The `version` the new body was written from (from `comment list -o
     /// yaml`). The edit fails if the comment has changed since.
@@ -699,10 +746,29 @@ impl EditCommand {
     /// Reads input, embeds its images, converts it to ADF, and updates the
     /// comment.
     pub async fn execute(self) -> Result<()> {
+        let Some(format) = self.format.converted() else {
+            let body = read_storage_comment(
+                self.file.as_deref(),
+                &[
+                    (self.unlink_media, "--unlink-media"),
+                    (self.upload_images, "--upload-images"),
+                    (self.page_id.is_some(), "--page-id"),
+                ],
+            )?;
+            let api = ConfluenceApi::new(create_client()?.0);
+            return storage::run_edit_comment(
+                &api,
+                &self.comment_id,
+                self.kind.into(),
+                &body,
+                self.expected_version,
+            )
+            .await;
+        };
         let (adf, api) = read_comment_with_images(
             CommentInput {
                 file: self.file.as_deref(),
-                format: self.format,
+                format,
                 write: CommentWrite::Edit(self.kind.into(), &self.comment_id),
                 unlink_media: self.unlink_media,
             },
@@ -1125,6 +1191,17 @@ async fn read_comment_with_images(
     .await?;
     let adf = parse_comment_text(&embedded.markdown, input)?;
     Ok((adf, Some(api)))
+}
+
+/// Reads the body of a comment in storage format, refusing the `flags` that
+/// do not apply to it, before any credential is needed.
+fn read_storage_comment(file: Option<&str>, flags: &[(bool, &str)]) -> Result<String> {
+    if let Some((_, flag)) = flags.iter().find(|(given, _)| *given) {
+        anyhow::bail!("{flag} does not apply to --format storage, which sends the body as it is");
+    }
+    let body = read_input(file)?;
+    check_comment_body_storage(&body)?;
+    Ok(body)
 }
 
 /// Parses comment `text` read from `input.file` into a validated ADF document.
@@ -1971,6 +2048,7 @@ mod tests {
                 kind: CommentKindFilter::All,
                 limit: 25,
                 output: OutputFormat::Table,
+                format: None,
             }),
         };
         assert!(matches!(cmd.command, CommentSubcommands::List(_)));
@@ -1983,7 +2061,7 @@ mod tests {
                 id: "12345".to_string(),
                 blog: false,
                 file: None,
-                format: ContentFormat::Jfm,
+                format: ConfluenceWriteFormat::Jfm,
                 unlink_media: false,
                 upload_images: false,
             }),
@@ -2046,7 +2124,7 @@ mod tests {
                 comment_id: "555".to_string(),
                 kind: CommentKindArg::Footer,
                 file: None,
-                format: ContentFormat::Jfm,
+                format: ConfluenceWriteFormat::Jfm,
                 unlink_media: false,
                 page_id: None,
                 upload_images: false,
@@ -2548,7 +2626,7 @@ mod tests {
                 comment_id: "555".to_string(),
                 kind: CommentKindArg::Footer,
                 file: Some(file.to_string_lossy().into_owned()),
-                format: ContentFormat::Jfm,
+                format: ConfluenceWriteFormat::Jfm,
                 unlink_media: false,
                 page_id: None,
                 upload_images: false,
@@ -2994,6 +3072,7 @@ mod tests {
             kind: CommentKindFilter::All,
             limit: 25,
             output: OutputFormat::Yaml,
+            format: None,
         };
         assert!(cmd.execute().await.is_err());
     }
@@ -3034,6 +3113,7 @@ mod tests {
                 kind: CommentKindFilter::All,
                 limit: 25,
                 output: OutputFormat::Json,
+                format: None,
             }),
         };
         let result = cmd.execute().await;
@@ -3054,7 +3134,7 @@ mod tests {
             id: "12345".to_string(),
             blog: false,
             file: Some(body_path.to_str().unwrap().to_string()),
-            format: ContentFormat::Jfm,
+            format: ConfluenceWriteFormat::Jfm,
             unlink_media: false,
             upload_images: false,
         };
@@ -3086,7 +3166,7 @@ mod tests {
                 id: "12345".to_string(),
                 blog: false,
                 file: Some(body_path.to_str().unwrap().to_string()),
-                format: ContentFormat::Jfm,
+                format: ConfluenceWriteFormat::Jfm,
                 unlink_media: false,
                 upload_images: false,
             }),
@@ -4080,7 +4160,7 @@ mod tests {
         assert_eq!(cmd.comment_id, "555");
         assert_eq!(cmd.file.as_deref(), Some("note.json"));
         assert_eq!(cmd.kind, CommentKindArg::Inline);
-        assert!(matches!(cmd.format, ContentFormat::Adf));
+        assert!(matches!(cmd.format, ConfluenceWriteFormat::Adf));
     }
 
     #[test]
@@ -4662,6 +4742,14 @@ mod tests {
         ),
     ];
 
+    /// The `--format` of the commands that also take storage format.
+    fn write_format(format: &ContentFormat) -> ConfluenceWriteFormat {
+        match format {
+            ContentFormat::Jfm => ConfluenceWriteFormat::Jfm,
+            ContentFormat::Adf => ConfluenceWriteFormat::Adf,
+        }
+    }
+
     /// The four commands that send a comment body, reading it from `file`,
     /// each with how its refusal starts.
     fn comment_body_commands(
@@ -4676,7 +4764,7 @@ mod tests {
                     id: "12345".to_string(),
                     blog: false,
                     file: file.clone(),
-                    format: format.clone(),
+                    format: write_format(format),
                     unlink_media,
                     upload_images: false,
                 }),
@@ -4700,7 +4788,7 @@ mod tests {
                     comment_id: "555".to_string(),
                     file: file.clone(),
                     kind: CommentKindArg::Footer,
-                    format: format.clone(),
+                    format: write_format(format),
                     unlink_media,
                     page_id: None,
                     upload_images: false,
@@ -4712,7 +4800,7 @@ mod tests {
                     comment_id: "555".to_string(),
                     kind: CommentKindArg::Footer,
                     file,
-                    format: format.clone(),
+                    format: write_format(format),
                     expected_version: None,
                     unlink_media,
                     page_id: None,
@@ -5298,7 +5386,7 @@ mod tests {
         EditCommand {
             comment_id: "100".to_string(),
             file: Some(file.to_str().unwrap().to_string()),
-            format: ContentFormat::Adf,
+            format: ConfluenceWriteFormat::Adf,
             kind: CommentKindArg::Footer,
             expected_version: None,
             unlink_media: false,
