@@ -4668,8 +4668,8 @@ impl JiraiyaServer {
         description = "Assign a JIRA issue, unassign it, or give it the project's default \
                        assignee. `user` is a display name or email (looked up among the users \
                        who can be assigned the issue, app accounts included), an account ID \
-                       (sent as written; a user name on Server and Data Center, where a value \
-                       is always looked up), `me`, `none` (unassign) or `default`. A name or \
+                       (sent as written; on Server and Data Center a user name, which is \
+                       always looked up), `me`, `none` (unassign) or `default`. A name or \
                        email several users match is refused with each of them listed; \
                        `jira_user_assignable` lists who can be assigned. Returns YAML \
                        `{status: ok, key, assignee: user|none|default, account_id \

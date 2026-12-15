@@ -530,14 +530,16 @@ priorities and resolutions have no `is_default`. `jira_jql_check` is refused.
 `jira_filter_favourite` also use their Server/Data Center forms; changelog
 authors have no account ID there. So do `jira_user_search`, `jira_user_get`,
 `jira_user_assignable`, `jira_watcher_list/add/remove`,
-`jira_filter_share_list/add/remove`, `jira_assign` and `jira_priority_list` with `project`
-(Data Center 9 and later): users are named by user name there, so give a user
-name wherever a tool takes an `account_id`, and read `name` and `key` instead
-of `account_id` in their output. `jira_assign` sends `PUT /rest/api/2/issue/{key}/assignee`
-with `{"name": …}` (`null` for `none`, `"-1"` for `default`), looks up a display
-name or email among the assignable users, and reports `user_name` in place of
-`account_id`; these request shapes follow Atlassian's REST reference and are not
-verified against a real instance. `jira_notify` and `jira_transition` take user
+`jira_filter_share_list/add/remove`, `jira_assign` and `jira_priority_list`
+with `project` (Data Center 9 and later): users are named by user name there,
+so give a user name wherever a tool takes an `account_id`, and read `name` and
+`key` instead of `account_id` in their output. `jira_assign` sends
+`PUT /rest/api/2/issue/{key}/assignee` with `{"name": …}` (`null` for `none`,
+`"-1"` for `default`), looks up a display name, email or user name among the
+assignable users, and reports `user_name` in place of `account_id`. `me`,
+`none` and `default` are keywords there too. These request shapes follow
+Atlassian's REST reference and are not verified against a real instance.
+`jira_notify` and `jira_transition` take user
 names the same way, for `users` and for user-valued `custom_fields`, and
 `jira_changelog` and `jira_changelog_many` give each author's user name as
 `author_name`. The user guide lists
