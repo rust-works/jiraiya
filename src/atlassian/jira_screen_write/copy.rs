@@ -45,8 +45,8 @@ pub(crate) struct TabCopy {
 pub(crate) struct CopyStep {
     /// `POST`, `PUT` or `DELETE`.
     pub(crate) method: &'static str,
-    /// The path, with `<new screen ID>` and `<ID of tab "Name">` for what is
-    /// not known until it is made.
+    /// The path, with `<new screen ID>` and `<ID of the tab "Name">` for what
+    /// is not known until it is made.
     pub(crate) path: String,
     /// The body.
     pub(crate) body: Option<Value>,
@@ -133,17 +133,17 @@ impl ScreenCopyPlan {
     /// are sent.
     fn steps(&self) -> Vec<CopyStep> {
         let screen = "/rest/api/3/screens/<new screen ID>";
-        let tab_path = |name: &str| format!("{screen}/tabs/<ID of tab {name:?}>");
+        let first_tab = format!("{screen}/tabs/<ID of the new screen's first tab>");
         let mut steps = Vec::new();
         match self.tabs.first() {
             Some(first) => steps.push(CopyStep {
                 method: "PUT",
-                path: tab_path("the new screen's first tab"),
+                path: first_tab.clone(),
                 body: Some(json!({ "name": first.name })),
             }),
             None => steps.push(CopyStep {
                 method: "DELETE",
-                path: tab_path("the new screen's first tab"),
+                path: first_tab.clone(),
                 body: None,
             }),
         }
@@ -156,9 +156,9 @@ impl ScreenCopyPlan {
                 });
             }
             let path = if index == 0 {
-                tab_path("the new screen's first tab")
+                first_tab.clone()
             } else {
-                tab_path(&tab.name)
+                format!("{screen}/tabs/<ID of the tab {:?}>", tab.name)
             };
             for field in &tab.fields {
                 steps.push(CopyStep {
@@ -191,8 +191,9 @@ pub(crate) struct ScreenCopied {
 struct Made {
     screen: u64,
     name: String,
-    /// Tab name and ID.
-    tabs: Vec<(String, u64)>,
+    /// Tab name and ID, which is not known for a tab Jira added without
+    /// giving it.
+    tabs: Vec<(String, Option<u64>)>,
     /// The fields added, each as `tab: field`.
     fields: Vec<String>,
 }
@@ -201,11 +202,14 @@ impl Made {
     /// What to tell of a copy that stopped, after `error`.
     fn failure(&self, error: &anyhow::Error) -> anyhow::Error {
         let tabs = if self.tabs.is_empty() {
-            "none copied yet (it has the one tab Jira gave it)".to_string()
+            "none of the source's yet".to_string()
         } else {
             self.tabs
                 .iter()
-                .map(|(name, id)| format!("{name:?} ({id})"))
+                .map(|(name, id)| match id {
+                    Some(id) => format!("{name:?} ({id})"),
+                    None => format!("{name:?} (ID not known)"),
+                })
                 .collect::<Vec<_>>()
                 .join(", ")
         };
@@ -214,10 +218,16 @@ impl Made {
         } else {
             self.fields.join(", ")
         };
+        let others = if self.tabs.iter().any(|(_, id)| id.is_none()) {
+            "A tab Jira added without giving its ID is on the screen, and its fields were not \
+             added; see `jira screen show` for it. Nothing was deleted."
+        } else {
+            "Nothing else was made, and nothing was deleted."
+        };
         anyhow!(
             "{error:#}\nThe copy stopped part-way, so the new screen is incomplete. The source was \
              not changed. This command made: screen {id} {name:?}, with tabs {tabs}; fields \
-             added: {fields}.\nNothing else was made, and nothing was deleted. To remove it, run \
+             added: {fields}.\n{others} To remove it, run \
              `jira screen delete {id}` (MCP: `jira_screen_delete` with `confirm: true`): nothing \
              uses it, so Jira deletes it with its tabs and fields. Or finish it with `jira screen \
              tab add {id}` and `jira screen field add {id}`, then compare it with `jira screen \
@@ -228,12 +238,9 @@ impl Made {
     }
 }
 
-fn parsed_id(written: &ScreenWritten, what: &str) -> Result<u64> {
-    written
-        .id
-        .as_deref()
-        .and_then(|id| id.parse().ok())
-        .ok_or_else(|| anyhow!("Jira did not answer with the ID of the {what}"))
+/// The ID Jira answered a create with, if it gave one.
+fn parsed_id(written: &ScreenWritten) -> Option<u64> {
+    written.id.as_deref().and_then(|id| id.parse().ok())
 }
 
 impl AtlassianClient {
@@ -370,7 +377,7 @@ impl AtlassianClient {
                     );
                     self.send_screen_write(&write).await?;
                 }
-                made.tabs.push((wanted.name.clone(), own.id));
+                made.tabs.push((wanted.name.clone(), Some(own.id)));
                 self.copy_fields(&screen, own.id, wanted, made).await?;
                 next = tabs.next();
             }
@@ -399,8 +406,15 @@ impl AtlassianClient {
                 format!("`jira screen show {}`", screen.id),
             );
             let written = self.send_screen_write(&write).await?;
-            let tab = parsed_id(&written, "new tab")?;
+            let tab = parsed_id(&written);
             made.tabs.push((wanted.name.clone(), tab));
+            let tab = tab.ok_or_else(|| {
+                anyhow!(
+                    "Jira added the tab {:?} but did not answer with its ID, so its fields cannot \
+                     be put on it",
+                    wanted.name
+                )
+            })?;
             self.copy_fields(&screen, tab, wanted, made).await?;
             next = tabs.next();
         }
@@ -1047,6 +1061,238 @@ mod tests {
             copied.warnings[0].contains("could not be read back"),
             "{:?}",
             copied.warnings
+        );
+    }
+
+    /// The tabs of screen 40 as they read at each call: `first`, then
+    /// `later`. The first answer is used once.
+    async fn new_screen_tabs(server: &MockServer, first: Value, later: Value) {
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/screens/40/tabs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(first))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/screens/40/tabs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(later))
+            .with_priority(2)
+            .mount(server)
+            .await;
+    }
+
+    async fn mount_screen_40(server: &MockServer) {
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/screens"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "id": 40 })))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_tab_added_without_an_id_is_named_and_not_called_nothing_else() {
+        let server = site().await;
+        mount_screen_40(&server).await;
+        new_screen_tabs(
+            &server,
+            json!([{ "id": 400, "name": "Field Tab" }]),
+            json!([]),
+        )
+        .await;
+        mount_ok(
+            &server,
+            "PUT",
+            "/rest/api/3/screens/40/tabs/400",
+            json!({ "name": "General" }),
+            ResponseTemplate::new(200),
+            1,
+        )
+        .await;
+        for field in ["summary", "duedate"] {
+            mount_field(
+                &server,
+                400,
+                field,
+                ResponseTemplate::new(200).set_body_json(json!({ "id": field })),
+            )
+            .await;
+        }
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/screens/40/tabs"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({})))
+            .mount(&server)
+            .await;
+        let c = client(&server);
+        let plan = c.plan_screen_copy(10, "Copy", None).await.unwrap();
+        let error = format!("{:#}", c.send_screen_copy(&plan).await.unwrap_err());
+        for expected in [
+            "did not answer with its ID",
+            "\"Extra\"",
+            "\"Extra\" (ID not known)",
+            "\"General\" (400)",
+            "without giving its ID is on the screen",
+            "`jira screen delete 40`",
+        ] {
+            assert!(error.contains(expected), "{expected}: {error}");
+        }
+        assert!(!error.contains("Nothing else was made"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_new_screen_with_several_tabs_is_not_said_to_have_one() {
+        let server = site().await;
+        mount_screen_40(&server).await;
+        mount_get(
+            &server,
+            "/rest/api/3/screens/40/tabs",
+            json!([{ "id": 400, "name": "A" }, { "id": 401, "name": "B" }]),
+        )
+        .await;
+        let c = client(&server);
+        let plan = c.plan_screen_copy(10, "Copy", None).await.unwrap();
+        let error = format!("{:#}", c.send_screen_copy(&plan).await.unwrap_err());
+        assert!(error.contains("expected to have one tab"), "{error}");
+        assert!(error.contains("none of the source's yet"), "{error}");
+        assert!(!error.contains("the one tab Jira gave it"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_new_screen_with_no_tab_gets_every_tab_added() {
+        let server = site().await;
+        mount_screen_40(&server).await;
+        new_screen_tabs(
+            &server,
+            json!([]),
+            json!([{ "id": 400, "name": "General" }, { "id": 401, "name": "Extra" }]),
+        )
+        .await;
+        mount_get(
+            &server,
+            "/rest/api/3/screens/40/tabs/400/fields",
+            json!([{ "id": "summary", "name": "Summary" }, { "id": "duedate", "name": "Due date" }]),
+        )
+        .await;
+        mount_get(
+            &server,
+            "/rest/api/3/screens/40/tabs/401/fields",
+            json!([{ "id": "labels", "name": "Labels" }]),
+        )
+        .await;
+        for (name, id) in [("General", 400), ("Extra", 401)] {
+            mount_ok(
+                &server,
+                "POST",
+                "/rest/api/3/screens/40/tabs",
+                json!({ "name": name }),
+                ResponseTemplate::new(200).set_body_json(json!({ "id": id })),
+                1,
+            )
+            .await;
+        }
+        for (tab, field) in [(400, "summary"), (400, "duedate"), (401, "labels")] {
+            mount_field(
+                &server,
+                tab,
+                field,
+                ResponseTemplate::new(200).set_body_json(json!({ "id": field })),
+            )
+            .await;
+        }
+        let c = client(&server);
+        let plan = c.plan_screen_copy(10, "Copy", None).await.unwrap();
+        let copied = c.send_screen_copy(&plan).await.unwrap();
+        assert_eq!((copied.tabs, copied.fields), (2, 3));
+        assert!(copied.warnings.is_empty(), "{:?}", copied.warnings);
+    }
+
+    #[tokio::test]
+    async fn a_copy_whose_tabs_cannot_be_read_back_says_so() {
+        let server = copying().await;
+        mount_ok(
+            &server,
+            "PUT",
+            "/rest/api/3/screens/40/tabs/400",
+            json!({ "name": "General" }),
+            ResponseTemplate::new(200),
+            1,
+        )
+        .await;
+        mount_ok(
+            &server,
+            "POST",
+            "/rest/api/3/screens/40/tabs",
+            json!({ "name": "Extra" }),
+            ResponseTemplate::new(200).set_body_json(json!({ "id": 401 })),
+            1,
+        )
+        .await;
+        for (tab, field) in [(400, "summary"), (400, "duedate"), (401, "labels")] {
+            mount_field(
+                &server,
+                tab,
+                field,
+                ResponseTemplate::new(200).set_body_json(json!({ "id": field })),
+            )
+            .await;
+        }
+        // After the one read that fill needs, the tabs cannot be read.
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/screens/40/tabs"))
+            .respond_with(ResponseTemplate::new(500))
+            .with_priority(2)
+            .mount(&server)
+            .await;
+        let c = client(&server);
+        let plan = c.plan_screen_copy(10, "Copy", None).await.unwrap();
+        let copied = c.send_screen_copy(&plan).await.unwrap();
+        assert!(
+            copied.warnings[0].contains("could not be read back"),
+            "{:?}",
+            copied.warnings
+        );
+    }
+
+    #[tokio::test]
+    async fn the_dry_run_names_each_request_and_a_tab_with_no_fields() {
+        let server = site().await;
+        let plan = client(&server)
+            .plan_screen_copy(11, "Copy", None)
+            .await
+            .unwrap();
+        assert!(plan.notes().join("\n").contains("tab \"Only\": no fields"));
+        assert_eq!(
+            plan.step_lines(),
+            [
+                "PUT /rest/api/3/screens/<new screen ID>/tabs/<ID of the new screen's first \
+                 tab> {\"name\":\"Only\"}"
+            ]
+        );
+        let plan = client(&server)
+            .plan_screen_copy(10, "Copy", None)
+            .await
+            .unwrap();
+        let lines = plan.step_lines().join("\n");
+        assert!(
+            lines.contains("<ID of the new screen's first tab>/fields?"),
+            "{lines}"
+        );
+        assert!(!lines.contains("<ID of tab"), "{lines}");
+
+        // A source with no tab: the request with no body is shown as it is.
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/screens/10/tabs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        let plan = client(&server)
+            .plan_screen_copy(10, "Copy", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            plan.step_lines(),
+            ["DELETE /rest/api/3/screens/<new screen ID>/tabs/<ID of the new screen's first tab>"]
         );
     }
 

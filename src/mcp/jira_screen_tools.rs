@@ -703,9 +703,11 @@ impl JiraiyaServer {
                        copy call, so it is made with several requests; the source is only read, \
                        and the new screen is used by nothing. If one fails part-way, the error \
                        names what was made and how to remove it (`jira_screen_delete`); nothing \
-                       is deleted for you. Use it to give a copied workflow's transition screens \
-                       of their own. Requires Administer Jira. `dry_run: true` returns the plan \
-                       and requests. Jira Cloud only. Mirrors `jiraiya jira screen copy`.",
+                       is deleted for you. Fields go on the screen only, so one a project's \
+                       field configuration lacks stays hidden there, as on the source. Use it to \
+                       give a copied workflow's transition screens of their own. Requires \
+                       Administer Jira. `dry_run: true` returns the plan and requests. Jira Cloud \
+                       only. Mirrors `jiraiya jira screen copy`.",
         annotations(
             title = "Copy Jira screen",
             read_only_hint = false,

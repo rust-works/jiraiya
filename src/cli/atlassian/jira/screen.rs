@@ -76,7 +76,9 @@ pub enum ScreenSubcommands {
     /// source is only read, and the new screen is used by nothing. If a request
     /// fails part-way, the error names what was made and how to remove it
     /// (`screen delete`); nothing is deleted for you. The description is the
-    /// source's unless `--description` is given.
+    /// source's unless `--description` is given. Fields go on the screen only,
+    /// so one a project's field configuration lacks stays hidden there, as on
+    /// the source.
     Copy(CopyCommand),
     /// Changes a screen's name or description (mirrors the `jira_screen_update` MCP tool).
     ///
