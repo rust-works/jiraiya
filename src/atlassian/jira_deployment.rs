@@ -169,6 +169,16 @@ impl JiraUserId {
         }
     }
 
+    /// How a user field (the `assignee`, say) names the user whose ID is `id`
+    /// in a create or edit: `{"accountId": ...}` on Cloud, `{"name": ...}`
+    /// on Server and Data Center.
+    pub(crate) fn reference(self, id: &str) -> serde_json::Value {
+        match self {
+            Self::AccountId => serde_json::json!({ "accountId": id }),
+            Self::UserName => serde_json::json!({ "name": id }),
+        }
+    }
+
     /// Whether `returned`, the ID of a user Jira returned, names the user
     /// `wanted` names. User names are compared ignoring ASCII case, as
     /// Server and Data Center compare them. Neither is trimmed: `wanted` is
@@ -1026,21 +1036,39 @@ mod tests {
         refused!(s, |c| c.remove_issue_parent("PROJ-1"), gap);
     }
 
+    /// A frontmatter `assignee:` is looked up on both deployments (issue
+    /// #986), by user name on Server and Data Center.
     #[tokio::test]
-    async fn account_id_calls_are_refused_with_a_pat() {
+    async fn an_assignee_is_looked_up_by_user_name_with_a_pat() {
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, ResponseTemplate};
+        let s = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/user/assignable/search"))
+            .and(query_param("issueKey", "PROJ-1"))
+            .and(query_param("username", "Fred"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"name": "fred", "displayName": "Fred", "active": true}
+            ])))
+            .mount(&s)
+            .await;
+        let scope = AssignableScope::Issue("PROJ-1".to_string());
+        let id = crate::atlassian::jira_write::resolve_assignee(&pat(&s), "Fred", &scope, "")
+            .await
+            .unwrap();
+        assert_eq!(id, "fred");
+        assert_eq!(
+            sent(&s).await,
+            ["GET /rest/api/2/user/assignable/search?issueKey=PROJ-1&username=Fred&startAt=0&maxResults=100"]
+        );
+    }
+
+    /// What no Server/Data Center form has yet that names users: a
+    /// transition field given as a Cloud account ID.
+    #[tokio::test]
+    async fn a_transition_field_naming_an_account_id_is_refused_with_a_pat() {
         let s = MockServer::start().await;
         let gap = ServerDcGap::AccountIds;
-        // Resolving an `assignee:` name works in account IDs.
-        refused!(
-            s,
-            |c| crate::atlassian::jira_write::resolve_assignee(
-                c,
-                "Fred",
-                &AssignableScope::Issue("PROJ-1".to_string()),
-                "give an account ID"
-            ),
-            gap
-        );
         // A transition that sets a user field by account ID (issue #374).
         for user in [
             serde_json::json!({"accountId": "abc1"}),

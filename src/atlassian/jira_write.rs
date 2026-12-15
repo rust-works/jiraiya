@@ -915,10 +915,14 @@ async fn plan_assignee(
     let existing_id = current.assignee_account_id.as_deref().unwrap_or_default();
     let id_changed = !id.is_empty() && id != existing_id;
 
+    let kind = client.jira_user_id();
     if id_changed {
         if explicit.contains_key("assignee") {
             plan.overridden("assignee_account_id");
             return Ok(());
+        }
+        if kind == JiraUserId::UserName {
+            bail!(NO_ACCOUNT_IDS_ON_SERVER);
         }
         check_account_id("assignee_account_id", id)?;
         if name_changed {
@@ -953,24 +957,65 @@ async fn plan_assignee(
             preview_optional(""),
         );
     } else {
-        let account_id = resolve_assignee(
+        let otherwise = match kind {
+            JiraUserId::AccountId => {
+                "Give their account ID instead, in `assignee_account_id:` or as `jira write \
+                 --assignee` (the `assignee` parameter of `jira_write`; `jira user search`, MCP \
+                 `jira_user_search`, finds it)"
+            }
+            JiraUserId::UserName => {
+                "Give their user name in `assignee:` instead (`jira user search`, MCP \
+                 `jira_user_search`, finds it)"
+            }
+        };
+        let id = resolve_assignee(
             client,
             requested,
             &AssignableScope::Issue(current.key.clone()),
-            "Give their account ID instead, in `assignee_account_id:` or as `jira write \
-             --assignee` (the `assignee` parameter of `jira_write`; `jira user search`, MCP \
-             `jira_user_search`, finds it)",
+            otherwise,
         )
         .await?;
         plan.set(
             "assignee",
             "assignee",
-            serde_json::json!({ "accountId": account_id }),
+            kind.reference(&assigned_id(&id, requested, kind)?),
             preview_optional(existing),
             preview_str(requested),
         );
     }
     Ok(())
+}
+
+/// Why a document's `assignee_account_id` is refused on Server and Data
+/// Center, which have no account IDs. The assignee is named there in
+/// `assignee`, which is looked up, and a user name is matched in full.
+pub(crate) const NO_ACCOUNT_IDS_ON_SERVER: &str =
+    "`assignee_account_id` is not applied: Jira Server and Data Center have no account IDs. Name \
+     the assignee in `assignee`, by user name, display name or email, and remove \
+     `assignee_account_id`";
+
+/// Why a document's `reporter_account_id` is refused on Server and Data
+/// Center, which have no account IDs. A reporter is not looked up by name, so
+/// there is no other way to name one in a document.
+pub(crate) const NO_REPORTER_ACCOUNT_IDS_ON_SERVER: &str =
+    "`reporter_account_id` is not applied: Jira Server and Data Center have no account IDs, and \
+     a reporter is not looked up by name, so a document cannot set the reporter there. Remove \
+     `reporter_account_id`";
+
+/// The ID a lookup found for `assignee`, refused when empty: Jira sends no
+/// user name for some Server and Data Center users, and an empty one in the
+/// request could mean anything.
+pub(crate) fn assigned_id(id: &str, assignee: &str, kind: JiraUserId) -> Result<String> {
+    let id = id.trim();
+    if id.is_empty() {
+        bail!(
+            "Jira returned the user `{assignee}` matches with no {}, so the issue cannot be \
+             assigned to them by name; `jira user get` (`jira_user_get`) shows what it knows of \
+             them",
+            kind.noun()
+        );
+    }
+    Ok(id.to_string())
 }
 
 /// Plans the reporter from `reporter_account_id`.
@@ -1015,6 +1060,9 @@ async fn plan_reporter(
         return Ok(());
     }
     if id_changed {
+        if client.jira_user_id() == JiraUserId::UserName {
+            bail!(NO_REPORTER_ACCOUNT_IDS_ON_SERVER);
+        }
         check_account_id("reporter_account_id", id)?;
         let meta = match editmeta {
             Some(meta) => meta,
@@ -1098,6 +1146,9 @@ pub(crate) const MATCH_RULE: &str =
 /// who can be assigned `scope`, and returns their account ID. `otherwise`
 /// tells the user what to do when there is no such single user.
 ///
+/// On Server and Data Center the user is named by user name, not account ID
+/// (see [`JiraUserId`]), so what is returned is the user name there.
+///
 /// See [`resolve_assignee_user`], which also gives the user's display name.
 pub(crate) async fn resolve_assignee(
     client: &AtlassianClient,
@@ -1105,11 +1156,8 @@ pub(crate) async fn resolve_assignee(
     scope: &AssignableScope,
     otherwise: &str,
 ) -> Result<String> {
-    // This works in account IDs, which Server and Data Center do not have.
-    client.require_jira_cloud("Looking up an assignee by name", ServerDcGap::AccountIds)?;
-    Ok(resolve_assignee_user(client, assignee, scope, otherwise)
-        .await?
-        .account_id)
+    let user = resolve_assignee_user(client, assignee, scope, otherwise).await?;
+    Ok(user.id().to_string())
 }
 
 /// Finds the one active user `assignee` (a display name, email, or account ID
@@ -6744,5 +6792,255 @@ mod tests {
         .await;
         let plan = plan_other_sites_team(&server, "Ops").await;
         assert_eq!(plan.fields["customfield_10500"], OTHER_ID);
+    }
+
+    // ── a document's assignee on Server and Data Center (issue #986) ──
+
+    fn pat(server: &MockServer) -> AtlassianClient {
+        AtlassianClient::with_auth(
+            &server.uri(),
+            &crate::atlassian::auth::AtlassianAuth::Bearer {
+                token: "pat".into(),
+            },
+        )
+        .unwrap()
+    }
+
+    /// The issue as Server and Data Center give it: no account IDs.
+    fn dc_issue() -> JiraIssue {
+        JiraIssue {
+            assignee_account_id: None,
+            reporter_account_id: None,
+            ..issue()
+        }
+    }
+
+    fn dc_user(name: &str, display_name: &str, email: &str) -> serde_json::Value {
+        serde_json::json!({
+            "name": name, "key": format!("JIRAUSER-{name}"), "displayName": display_name,
+            "emailAddress": email, "active": true
+        })
+    }
+
+    async fn mount_dc_assignable(server: &MockServer, query: &str, users: serde_json::Value) {
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/user/assignable/search"))
+            .and(query_param("issueKey", "PROJ-1"))
+            .and(query_param("username", query))
+            .respond_with(ResponseTemplate::new(200).set_body_json(users))
+            .mount(server)
+            .await;
+    }
+
+    async fn dc_plan(server: &MockServer, doc: &JiraDocument) -> Result<FieldPlan> {
+        plan_document_fields(
+            &pat(server),
+            "PROJ-1",
+            &on_site(doc, server),
+            &dc_issue(),
+            &BTreeMap::new(),
+            &mut None,
+        )
+        .await
+    }
+
+    async fn paths_sent(server: &MockServer) -> Vec<String> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.url.path().to_string())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn on_server_an_assignee_is_looked_up_and_sent_by_user_name() {
+        for requested in ["Bob Example", "bob@example.com", "BOB"] {
+            let server = MockServer::start().await;
+            mount_dc_assignable(
+                &server,
+                requested,
+                serde_json::json!([
+                    dc_user("bob", "Bob Example", "bob@example.com"),
+                    dc_user("bobby", "Bob Example Jr", "bobby@example.com")
+                ]),
+            )
+            .await;
+            let doc = document(
+                &format!("summary: Old summary\nassignee: {requested}\n"),
+                "Body\n",
+            );
+            let plan = dc_plan(&server, &doc).await.unwrap();
+            assert_eq!(
+                plan.fields["assignee"],
+                serde_json::json!({"name": "bob"}),
+                "{requested}"
+            );
+            assert_eq!(
+                plan.changes["assignee"].to_string(),
+                format!(r#"assignee: "Alice Example" -> "{requested}""#)
+            );
+            assert_eq!(
+                paths_sent(&server).await,
+                ["/rest/api/2/user/assignable/search"],
+                "{requested}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn on_server_an_ambiguous_assignee_is_refused_with_user_names_listed() {
+        let server = MockServer::start().await;
+        mount_dc_assignable(
+            &server,
+            "Sam Example",
+            serde_json::json!([
+                dc_user("sam1", "Sam Example", "sam1@example.com"),
+                dc_user("sam2", "Sam Example", "sam2@example.com")
+            ]),
+        )
+        .await;
+        let doc = document("summary: Old summary\nassignee: Sam Example\n", "Body\n");
+        let err = dc_plan(&server, &doc).await.unwrap_err().to_string();
+        assert!(
+            err.contains(
+                "assignee `Sam Example` matches 2 active users who can be assigned PROJ-1"
+            ),
+            "{err}"
+        );
+        assert!(err.contains("sam1") && err.contains("sam2"), "{err}");
+        assert!(!err.contains("accountId"), "{err}");
+        assert!(
+            err.contains("Give their user name in `assignee:` instead"),
+            "{err}"
+        );
+        assert!(!err.contains("account ID instead"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn on_server_a_user_name_given_as_the_assignee_wins_over_display_names() {
+        let server = MockServer::start().await;
+        mount_dc_assignable(
+            &server,
+            "jdoe",
+            serde_json::json!([
+                dc_user("jdoe", "John Doe", "jdoe@example.com"),
+                dc_user("jdoe2", "jdoe", "other@example.com")
+            ]),
+        )
+        .await;
+        let doc = document("summary: Old summary\nassignee: jdoe\n", "Body\n");
+        let plan = dc_plan(&server, &doc).await.unwrap();
+        assert_eq!(plan.fields["assignee"], serde_json::json!({"name": "jdoe"}));
+    }
+
+    #[tokio::test]
+    async fn on_server_an_emptied_assignee_unassigns_without_a_lookup() {
+        let server = MockServer::start().await;
+        let doc = document("summary: Old summary\nassignee: ''\n", "Body\n");
+        let plan = dc_plan(&server, &doc).await.unwrap();
+        assert_eq!(plan.fields["assignee"], serde_json::Value::Null);
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn on_server_a_user_without_a_user_name_is_refused_not_sent_empty() {
+        let server = MockServer::start().await;
+        mount_dc_assignable(
+            &server,
+            "Ghost",
+            serde_json::json!([{"displayName": "Ghost", "active": true}]),
+        )
+        .await;
+        let doc = document("summary: Old summary\nassignee: Ghost\n", "Body\n");
+        let err = dc_plan(&server, &doc).await.unwrap_err().to_string();
+        assert!(err.contains("with no user name"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn on_server_an_account_id_in_the_document_is_refused_before_any_request() {
+        // Server and Data Center have no account IDs, and no shape tells a
+        // user name from a display name, so a name is never sent as written:
+        // it goes in `assignee`, which is looked up.
+        let server = MockServer::start().await;
+        for id in [BOB_ID, "bob"] {
+            let doc = document(
+                &format!("summary: Old summary\nassignee_account_id: {id}\n"),
+                "Body\n",
+            );
+            let err = dc_plan(&server, &doc).await.unwrap_err().to_string();
+            assert_eq!(err, NO_ACCOUNT_IDS_ON_SERVER);
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn on_server_an_explicit_assignee_still_overrides_the_document() {
+        let server = MockServer::start().await;
+        let doc = document(
+            "summary: Old summary\nassignee: Bob Example\nassignee_account_id: bob\n",
+            "Body\n",
+        );
+        let explicit =
+            BTreeMap::from([("assignee".to_string(), serde_json::json!({"name": "rita"}))]);
+        let plan = plan_document_fields(
+            &pat(&server),
+            "PROJ-1",
+            &on_site(&doc, &server),
+            &dc_issue(),
+            &explicit,
+            &mut None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(plan.fields["assignee"], serde_json::json!({"name": "rita"}));
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_cloud_assignee_is_still_looked_up_in_account_ids() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/user/assignable/search"))
+            .and(query_param("issueKey", "PROJ-1"))
+            .and(query_param("query", "Bob Example"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"accountId": BOB_ID, "displayName": "Bob Example", "active": true}
+            ])))
+            .mount(&server)
+            .await;
+        let doc = document("summary: Old summary\nassignee: Bob Example\n", "Body\n");
+        let plan = plan(&server, &doc).await.unwrap();
+        assert_eq!(
+            plan.fields["assignee"],
+            serde_json::json!({"accountId": BOB_ID})
+        );
+    }
+
+    #[tokio::test]
+    async fn on_server_a_reporter_account_id_is_refused_before_any_request() {
+        let server = MockServer::start().await;
+        let doc = document(
+            &format!("summary: Old summary\nreporter_account_id: {BOB_ID}\n"),
+            "Body\n",
+        );
+        let err = dc_plan(&server, &doc).await.unwrap_err().to_string();
+        assert_eq!(err, NO_REPORTER_ACCOUNT_IDS_ON_SERVER);
+        assert!(server.received_requests().await.unwrap().is_empty());
+        // An explicit reporter replaces the document's, as on Cloud.
+        let explicit =
+            BTreeMap::from([("reporter".to_string(), serde_json::json!({"name": "rita"}))]);
+        let plan = plan_document_fields(
+            &pat(&server),
+            "PROJ-1",
+            &on_site(&doc, &server),
+            &dc_issue(),
+            &explicit,
+            &mut None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(plan.fields["reporter"], serde_json::json!({"name": "rita"}));
     }
 }

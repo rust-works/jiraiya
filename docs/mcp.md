@@ -539,6 +539,12 @@ so give a user name wherever a tool takes an `account_id`, and read `name` and
 assignable users, and reports `user_name` in place of `account_id`. `me`,
 `none` and `default` are keywords there too. These request shapes follow
 Atlassian's REST reference and are not verified against a real instance.
+`jira_write` and `jira_create` still refuse a document on Server and Data Center
+as rich text, so nothing a user can do there changes yet. For when they stop
+refusing, they plan a document's `assignee:` by user name there (looked up among
+the assignable users, sent as `{"name": …}`), and refuse `assignee_account_id:`
+and `reporter_account_id:`, which have no form there; see
+[Jira Server and Data Center](user-guide.md#jira-server-and-data-center).
 `jira_notify` and `jira_transition` take user
 names the same way, for `users` and for user-valued `custom_fields`, and
 `jira_changelog` and `jira_changelog_many` give each author's user name as

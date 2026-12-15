@@ -2532,6 +2532,27 @@ mod tests {
         assert!(server.received_requests().await.unwrap().is_empty());
     }
 
+    /// The assignee does not change that (issue #986): a document with one is
+    /// refused as a create, before the assignee is looked up.
+    #[tokio::test]
+    async fn a_create_with_an_assignee_is_refused_first_with_a_pat() {
+        use crate::atlassian::jira_deployment::ServerDcUnsupported;
+        let server = wiremock::MockServer::start().await;
+        let mut params = sample_params();
+        params.assignee = Some("Alice Example".to_string());
+        let gap = |err: anyhow::Error| err.downcast_ref::<ServerDcUnsupported>().map(|e| e.gap);
+
+        let err = run_create(&pat_client(&server.uri()), &params)
+            .await
+            .unwrap_err();
+        assert_eq!(gap(err), Some(ServerDcGap::RichText));
+        let err = dry_run(&params, || Ok(pat_client(&server.uri())))
+            .await
+            .unwrap_err();
+        assert_eq!(gap(err), Some(ServerDcGap::RichText));
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
     /// A rendered read is refused in either format (rust-works/jiraiya#448).
     #[test]
     fn a_rendered_read_creates_nothing() {
