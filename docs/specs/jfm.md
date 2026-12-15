@@ -3677,8 +3677,11 @@ An image with any other address among text is not inline media: it is written
 as a link to the address, with the `!` dropped and anything after the `)`,
 such as a `{…}` block, kept as text. That includes an `attachment:` image that
 nothing embeds, which is warned of: a write that embeds none does not refuse it
-as it refuses one on a line of its own. `confluence push` uploads only the
-local images that are on lines of their own, and warns of the others.
+as it refuses one on a line of its own. So is a local path, unless the write
+uploads it first: `--upload-images` and `confluence push` upload the file and
+write the `mediaInline` of `type` `image` above for it
+(rust-works/jiraiya#980). One of these inside a link is still its alt text, with
+the link, and is not uploaded.
 
 A [caption](#mediasingle-with-caption) holds no image. One there that shows a
 file, an `attachment:` or a local path is replaced by its alt text, or left out

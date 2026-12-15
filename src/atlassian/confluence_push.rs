@@ -5,7 +5,7 @@
 //! local directory of `.md` files in deterministic parent-before-child order,
 //! maps directory structure (`index.md`, sibling `.md` files, and nested
 //! `<sub/>/index.md` or `<sub/>.md` pairs) onto a Confluence page hierarchy,
-//! uploads local block-level images as attachments on their owning page,
+//! uploads local images, on a line of their own or among text, as attachments on their owning page,
 //! rewrites relative `.md` links between pages in the tree to their Confluence
 //! URLs, and records page IDs, versions and attachment SHA-256 digests in
 //! `manifest.json` using `/`-separated portable paths.
@@ -25,6 +25,7 @@ use crate::atlassian::adf_schema::drift::hex_encode;
 use crate::atlassian::adf_validated::{fill_missing_local_ids, ValidatedAdfDocument};
 use crate::atlassian::api::{AtlassianApi, ContentItem, ContentMetadata};
 use crate::atlassian::attachment_refs::AttachmentRefs;
+use crate::atlassian::attrs::Attrs;
 use crate::atlassian::confluence_api::{
     title_taken, ConfluenceApi, ContentTypeHint, WRITE_CLI, WRITE_MCP,
 };
@@ -44,8 +45,8 @@ use crate::atlassian::editor_draft::{check_write_draft, OnEditorDraft};
 use crate::atlassian::inline_comment::{check_write_anchors, OnDetach};
 use crate::atlassian::interrupt::{self, Cancelled};
 use crate::atlassian::media_embed::{
-    classify_target, find_image_refs, percent_decode, read_image_file, resolve_image_file,
-    ImageDir, ImageTarget,
+    classify_target, find_image_refs, media_attr_block, percent_decode, read_image_file,
+    resolve_image_file, ImageDir, ImageTarget, MediaRef,
 };
 use crate::atlassian::warnings;
 use crate::utils::checked_file::{read_resolved_to_string, CheckedFile};
@@ -426,6 +427,9 @@ struct ParsedPage {
     local_images: Vec<LocalImage>,
     /// Map from raw `url` written in Markdown `media` attrs -> lowercase filename key.
     image_url_to_key: BTreeMap<String, String>,
+    /// Map from the placeholder `id` of each image among text, which the
+    /// conversion read as a `mediaInline`, -> lowercase filename key.
+    inline_images: BTreeMap<String, String>,
     md_links: Vec<InternalLink>,
     site: DocumentSite,
 }
@@ -1100,6 +1104,155 @@ fn report_inline_local_images(rel_path: &str, body: &str, blocks: &[String], hre
     }
 }
 
+/// What an image among text takes for its `id` until its file is uploaded:
+/// this and the number of the image among those of the page.
+const INLINE_IMAGE_ID_PREFIX: &str = "jiraiya-push-inline-";
+
+/// A local image of a page that is not a file image: one the conversion reads
+/// as a block image, or as a link to its path when it is among text.
+struct LocalPathImage {
+    start: usize,
+    end: usize,
+    alt: String,
+    attrs: Option<Attrs>,
+    /// The address, as the converted body holds it.
+    url: String,
+}
+
+/// The local images of `body` that name a path and no file, in order.
+fn local_path_images(body: &str) -> Vec<LocalPathImage> {
+    find_image_refs(body)
+        .into_iter()
+        .filter_map(|image| {
+            let url = read_image(&body[image.start..])?.url.trim().to_string();
+            let file = image.attrs.as_ref().is_some_and(is_file_image);
+            (!file && matches!(classify_target(&url), ImageTarget::LocalPath(_))).then(|| {
+                LocalPathImage {
+                    start: image.start,
+                    end: image.end,
+                    alt: image.alt.to_string(),
+                    attrs: image.attrs,
+                    url,
+                }
+            })
+        })
+        .collect()
+}
+
+/// `body` with each of `images` that `take` accepts, by its number, written
+/// as the file image it becomes once uploaded: `![alt](){type=file id=… }`,
+/// with a placeholder `id`. As `--upload-images` writes one.
+fn with_file_images(body: &str, images: &[LocalPathImage], take: impl Fn(usize) -> bool) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut copied = 0;
+    for (number, image) in images.iter().enumerate() {
+        if !take(number) || image.start < copied {
+            continue;
+        }
+        let media = MediaRef {
+            media_id: inline_image_id(number),
+            collection: String::new(),
+        };
+        out.push_str(&body[copied..image.start]);
+        out.push_str(&format!("![{}]()", image.alt));
+        out.push_str(&media_attr_block(&media, image.attrs.as_ref()));
+        copied = image.end;
+    }
+    out.push_str(&body[copied..]);
+    out
+}
+
+fn inline_image_id(number: usize) -> String {
+    format!("{INLINE_IMAGE_ID_PREFIX}{number}")
+}
+
+/// The number of the image that `node` stands for, if it is a `mediaInline`
+/// with a placeholder `id` ([`with_file_images`]).
+fn inline_placeholder(node: &AdfNode) -> Option<usize> {
+    if node.node_type != "mediaInline" {
+        return None;
+    }
+    node.attrs
+        .as_ref()?
+        .get("id")?
+        .as_str()?
+        .strip_prefix(INLINE_IMAGE_ID_PREFIX)?
+        .parse()
+        .ok()
+}
+
+/// The numbers of the placeholder images of `nodes` that hold nothing else:
+/// one with a mark (a link around the image, say) is not among them.
+fn collect_inline_placeholders(nodes: &[AdfNode], out: &mut Vec<usize>) {
+    for node in nodes {
+        if let Some(number) = inline_placeholder(node) {
+            if node.marks.as_ref().is_none_or(Vec::is_empty) {
+                out.push(number);
+            }
+        }
+        if let Some(children) = &node.content {
+            collect_inline_placeholders(children, out);
+        }
+    }
+}
+
+/// Converts `body` to ADF, with each local image among text written as inline
+/// media, to be uploaded like one on a line of its own. Returns the body that
+/// was converted, and the address of each image so written, by its number.
+///
+/// The conversion decides which images are among text, by reading each as a
+/// file image: one that comes out as a `mediaInline` with nothing around it is
+/// written so; every other stays as it is, a block image, or a link to its
+/// path, and the conversion warns of it, as it keeps only the alt text of one
+/// inside a link.
+fn body_with_inline_images(body: &str) -> (String, BTreeMap<usize, String>) {
+    let images = local_path_images(body);
+    if images.is_empty() {
+        return (body.to_string(), BTreeMap::new());
+    }
+    // A conversion that only finds out what each reads as: what it warns of is
+    // said by the one that follows.
+    let (probed, _) =
+        warnings::probe(|| markdown_to_adf(&with_file_images(body, &images, |_| true)));
+    let mut among_text = Vec::new();
+    if let Ok(probed) = probed {
+        collect_inline_placeholders(&probed.content, &mut among_text);
+    }
+    among_text.sort_unstable();
+    among_text.dedup();
+    if among_text.is_empty() {
+        return (body.to_string(), BTreeMap::new());
+    }
+    let converted = with_file_images(body, &images, |number| among_text.contains(&number));
+    let urls = among_text
+        .into_iter()
+        .filter_map(|number| Some((number, images.get(number)?.url.clone())))
+        .collect();
+    (converted, urls)
+}
+
+/// `nodes` without the placeholder images of `inline_images`, which name no
+/// file yet.
+fn remove_inline_placeholders(nodes: &mut Vec<AdfNode>, inline_images: &BTreeMap<String, String>) {
+    nodes.retain(|node| {
+        let id = node.attrs.as_ref().and_then(|a| a.get("id")?.as_str());
+        !(node.node_type == "mediaInline" && id.is_some_and(|id| inline_images.contains_key(id)))
+    });
+    for node in nodes {
+        if let Some(children) = &mut node.content {
+            remove_inline_placeholders(children, inline_images);
+        }
+    }
+}
+
+/// The body of `page` as it is before its images are uploaded: what the checks
+/// that look for media it holds already read.
+fn adf_before_upload(page: &ParsedPage) -> AdfDocument {
+    let mut doc = page.raw_adf.clone();
+    remove_inline_placeholders(&mut doc.content, &page.inline_images);
+    doc
+}
+
 fn collect_link_hrefs(nodes: &[AdfNode], out: &mut Vec<String>) {
     for node in nodes {
         for mark in node.marks.iter().flatten() {
@@ -1256,22 +1409,57 @@ fn materialize_adf(
     let mut doc = page.raw_adf.clone();
     rewrite_nodes(
         &mut doc.content,
-        &page.image_url_to_key,
-        file_ids,
-        owner_page_id,
+        &MediaTargets {
+            image_url_to_key: &page.image_url_to_key,
+            inline_images: &page.inline_images,
+            file_ids,
+            owner_page_id,
+        },
         &link_map,
     );
     doc
 }
 
+/// Where each local image of a page ends up.
+struct MediaTargets<'a> {
+    image_url_to_key: &'a BTreeMap<String, String>,
+    /// The key of each image among text, by its placeholder `id`.
+    inline_images: &'a BTreeMap<String, String>,
+    file_ids: &'a BTreeMap<String, String>,
+    owner_page_id: &'a str,
+}
+
 fn rewrite_nodes(
     nodes: &mut [AdfNode],
-    image_url_to_key: &BTreeMap<String, String>,
-    file_ids: &BTreeMap<String, String>,
-    owner_page_id: &str,
+    targets: &MediaTargets<'_>,
     link_map: &BTreeMap<&str, String>,
 ) {
+    let MediaTargets {
+        image_url_to_key,
+        inline_images,
+        file_ids,
+        owner_page_id,
+    } = *targets;
     for node in nodes {
+        if node.node_type == "mediaInline" {
+            let key = node
+                .attrs
+                .as_ref()
+                .and_then(Value::as_object)
+                .and_then(|attrs| attrs.get("id").and_then(Value::as_str))
+                .and_then(|id| inline_images.get(id));
+            if let Some(key) = key {
+                let file_id = file_ids.get(key).map_or(PREVIEW_FILE_ID, String::as_str);
+                if let Some(Value::Object(attrs)) = &mut node.attrs {
+                    attrs.insert("type".to_string(), json!("image"));
+                    attrs.insert("id".to_string(), json!(file_id));
+                    attrs.insert(
+                        "collection".to_string(),
+                        json!(format!("contentId-{owner_page_id}")),
+                    );
+                }
+            }
+        }
         if node.node_type == "media" {
             let matched_key = node
                 .attrs
@@ -1298,13 +1486,7 @@ fn rewrite_nodes(
             rewrite_marks(marks, link_map);
         }
         if let Some(children) = &mut node.content {
-            rewrite_nodes(
-                children,
-                image_url_to_key,
-                file_ids,
-                owner_page_id,
-                link_map,
-            );
+            rewrite_nodes(children, targets, link_map);
         }
     }
 }
@@ -1335,6 +1517,12 @@ struct UnsizedMediaFlags {
     inner_height: bool,
 }
 
+/// Where [`UnsizedMediaFlags`] keep the `mediaInline` of file `id`, apart from
+/// a `media` of the same file, which may be sized otherwise.
+fn inline_media_key(id: &str) -> String {
+    format!("inline:{id}")
+}
+
 fn collect_written_media_and_links(
     nodes: &[AdfNode],
     unsized_media: &mut BTreeMap<String, UnsizedMediaFlags>,
@@ -1350,6 +1538,25 @@ fn collect_written_media_and_links(
                     .and_then(Value::as_str)
                 {
                     written_hrefs.insert(href.to_string());
+                }
+            }
+        }
+        if node.node_type == "mediaInline" {
+            if let Some(attrs) = node.attrs.as_ref().and_then(Value::as_object) {
+                if let Some(id) = attrs.get("id").and_then(Value::as_str) {
+                    let no_w = !attrs.contains_key("width");
+                    let no_h = !attrs.contains_key("height");
+                    unsized_media
+                        .entry(inline_media_key(id))
+                        .and_modify(|e| {
+                            e.inner_width &= no_w;
+                            e.inner_height &= no_h;
+                        })
+                        .or_insert(UnsizedMediaFlags {
+                            outer_width: true,
+                            inner_width: no_w,
+                            inner_height: no_h,
+                        });
                 }
             }
         }
@@ -1445,6 +1652,24 @@ fn normalize_stored_value(
                     }
                 }
             }
+            // Confluence adds the dimensions of an image shown in a line.
+            if map.get("type").and_then(Value::as_str) == Some("mediaInline") {
+                if let Some(Value::Object(attrs)) = map.get_mut("attrs") {
+                    let flags = attrs
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .and_then(|id| unsized_media.get(&inline_media_key(id)))
+                        .copied();
+                    if let Some(flags) = flags {
+                        if flags.inner_width {
+                            attrs.remove("width");
+                        }
+                        if flags.inner_height {
+                            attrs.remove("height");
+                        }
+                    }
+                }
+            }
             if map.get("type").and_then(Value::as_str) == Some("mediaSingle") {
                 let mut matched_flags: Option<UnsizedMediaFlags> = None;
                 if let Some(Value::Array(children)) = map.get_mut("content") {
@@ -1529,7 +1754,7 @@ fn initial_create_adf(
             (link.raw_href.as_str(), rewritten)
         })
         .collect();
-    let mut doc = page.raw_adf.clone();
+    let mut doc = adf_before_upload(page);
     strip_local_media_and_rewrite_links(&mut doc.content, &page.image_url_to_key, &link_map);
     fill_missing_local_ids(&mut doc);
     doc
@@ -1681,8 +1906,10 @@ fn parse_all_pages(
             split_frontmatter(strip_bom(&raw)).with_context(|| format!("in {}", item.rel_path))?;
         let fm = parse_push_frontmatter(&item.rel_path, yaml)?;
 
+        // A local image among text is read as inline media, to be uploaded.
+        let (converted_body, inline_urls) = body_with_inline_images(&body);
         let mut raw_adf =
-            markdown_to_adf(&body).with_context(|| format!("in {}", item.rel_path))?;
+            markdown_to_adf(&converted_body).with_context(|| format!("in {}", item.rel_path))?;
         check_attributes(&raw_adf).with_context(|| format!("in {}", item.rel_path))?;
         // Before the leading heading is taken for the title.
         let mut body_hrefs = Vec::new();
@@ -1722,6 +1949,13 @@ fn parse_all_pages(
         let mut by_key_lower: BTreeMap<String, usize> = BTreeMap::new();
         let mut image_url_to_key: BTreeMap<String, String> = BTreeMap::new();
         let raw_urls_block = raw_urls.clone();
+        let mut inline_numbers = Vec::new();
+        collect_inline_placeholders(&raw_adf.content, &mut inline_numbers);
+        let inline_found: Vec<(String, String)> = inline_numbers
+            .into_iter()
+            .filter_map(|number| Some((inline_image_id(number), inline_urls.get(&number)?.clone())))
+            .collect();
+        raw_urls.extend(inline_found.iter().map(|(_, url)| url.clone()));
         for raw_url in raw_urls {
             if image_url_to_key.contains_key(&raw_url) {
                 continue;
@@ -1749,7 +1983,17 @@ fn parse_all_pages(
             }
         }
 
-        report_inline_local_images(&item.rel_path, &body, &raw_urls_block, &body_hrefs);
+        let inline_images: BTreeMap<String, String> = inline_found
+            .into_iter()
+            .filter_map(|(id, url)| Some((id, image_url_to_key.get(&url)?.clone())))
+            .collect();
+
+        report_inline_local_images(
+            &item.rel_path,
+            &converted_body,
+            &raw_urls_block,
+            &body_hrefs,
+        );
 
         let md_links = resolve_internal_links(&item.rel_path, &raw_adf, &by_rel_path)?;
 
@@ -1772,6 +2016,7 @@ fn parse_all_pages(
             source_body: body,
             local_images,
             image_url_to_key,
+            inline_images,
             md_links,
             site,
         });
@@ -1914,7 +2159,7 @@ pub async fn plan_push(api: Option<&ConfluenceApi>, options: PushOptions) -> Res
             None => {
                 // Brand-new page.
                 let media_warnings = check_unknown_media(
-                    &page.raw_adf,
+                    &adf_before_upload(&page),
                     BodyWrite::Create,
                     ConfluenceContentType::Page,
                     &page.title,
@@ -2007,7 +2252,7 @@ pub async fn plan_push(api: Option<&ConfluenceApi>, options: PushOptions) -> Res
             Some(page_id) => {
                 let manifest_entry = loaded_manifest.get(&page_id);
                 let media_warnings = check_unknown_media(
-                    &page.raw_adf,
+                    &adf_before_upload(&page),
                     BodyWrite::Document,
                     ConfluenceContentType::Page,
                     &page_id,
@@ -4036,6 +4281,11 @@ mod tests {
     /// `change`, applies the plan, and returns the error, having checked that
     /// no attachment was sent.
     async fn refused_after_planning(change: impl Fn(&Path)) -> String {
+        refused_after_planning_of("![x](img/x.png)", change).await
+    }
+
+    /// [`refused_after_planning`] for a page whose body is `body`.
+    async fn refused_after_planning_of(body: &str, change: impl Fn(&Path)) -> String {
         let server = MockServer::start().await;
         mount_space(&server, "ENG", "100").await;
         mount_free_titles(&server, "100").await;
@@ -4060,8 +4310,10 @@ mod tests {
         write_file_in(
             dir.path(),
             "pushed/page.md",
-            "---\ntype: confluence\ninstance: https://site.test\ntitle: Page\nspace_key: ENG\n\
-             ---\n\n![x](img/x.png)\n",
+            format!(
+                "---\ntype: confluence\ninstance: https://site.test\ntitle: Page\nspace_key: ENG\n\
+                 ---\n\n{body}\n"
+            ),
         );
         let api = test_api(&server);
         let plan = plan_push(Some(&api), default_options(&dir.path().join("pushed")))
@@ -5116,6 +5368,376 @@ mod tests {
                 req.url
             );
         }
+    }
+
+    /// Adds the dimensions Confluence gives an image it stores, as it does
+    /// for one shown in a line and for one in a block.
+    fn size_stored_images(node: &mut Value) {
+        let kind = node["type"].as_str().unwrap_or_default().to_string();
+        if kind == "mediaInline" {
+            node["attrs"]["width"] = json!(16);
+            node["attrs"]["height"] = json!(16);
+        }
+        if kind == "mediaSingle" {
+            node["attrs"]["width"] = json!(1);
+            node["attrs"]["widthType"] = json!("pixel");
+        }
+        if kind == "media" {
+            node["attrs"]["width"] = json!(1);
+            node["attrs"]["height"] = json!(1);
+        }
+        if let Some(children) = node["content"].as_array_mut() {
+            for child in children {
+                size_stored_images(child);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn push_uploads_an_image_among_text_once_and_a_second_push_changes_nothing() {
+        // Issue rust-works/jiraiya#980.
+        let server = MockServer::start().await;
+        mount_space(&server, "ENG", "100").await;
+        mount_free_titles(&server, "100").await;
+
+        let created: Arc<std::sync::Mutex<Vec<Value>>> = Arc::default();
+        let created_log = Arc::clone(&created);
+        let creator = SequentialPageCreator {
+            counter: Arc::new(AtomicUsize::new(0)),
+            space_id: "100".to_string(),
+        };
+        Mock::given(method("POST"))
+            .and(path("/wiki/api/v2/pages"))
+            .respond_with(move |req: &Request| {
+                created_log
+                    .lock()
+                    .unwrap()
+                    .push(serde_json::from_slice(&req.body).unwrap());
+                creator.respond(req)
+            })
+            .mount(&server)
+            .await;
+
+        let file_uuid = "22222222-3333-4444-5555-666666666666";
+        let uploaded = Arc::new(AtomicUsize::new(0));
+        let uploaded_for_list = Arc::clone(&uploaded);
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/1001/attachments"))
+            .respond_with(move |_: &Request| {
+                let results = if uploaded_for_list.load(Ordering::SeqCst) == 0 {
+                    json!([])
+                } else {
+                    json!([{"id": "att900", "title": "chart.png", "fileId": file_uuid,
+                            "version": {"number": 1}}])
+                };
+                ResponseTemplate::new(200).set_body_json(json!({ "results": results }))
+            })
+            .mount(&server)
+            .await;
+        let uploaded_for_post = Arc::clone(&uploaded);
+        Mock::given(method("POST"))
+            .and(path("/wiki/rest/api/content/1001/child/attachment"))
+            .respond_with(move |_: &Request| {
+                uploaded_for_post.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "results": [{"id": "att900", "title": "chart.png",
+                                 "version": {"number": 1}}]
+                }))
+            })
+            .mount(&server)
+            .await;
+
+        let stored: Arc<std::sync::Mutex<Value>> = Arc::new(std::sync::Mutex::new(
+            json!({"version": 1, "type": "doc", "content": []}),
+        ));
+        let stored_get = Arc::clone(&stored);
+        let version = Arc::new(AtomicUsize::new(1));
+        let version_get = Arc::clone(&version);
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/1001"))
+            .respond_with(move |_: &Request| {
+                let adf = stored_get.lock().unwrap().clone();
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "id": "1001",
+                    "title": "Overview",
+                    "status": "current",
+                    "spaceId": "100",
+                    "version": {"number": version_get.load(Ordering::SeqCst)},
+                    "body": {"atlas_doc_format": {"value": serde_json::to_string(&adf).unwrap()}}
+                }))
+            })
+            .mount(&server)
+            .await;
+        let stored_put = Arc::clone(&stored);
+        let version_put = Arc::clone(&version);
+        Mock::given(method("PUT"))
+            .and(path("/wiki/api/v2/pages/1001"))
+            .respond_with(move |req: &Request| {
+                let payload: Value = serde_json::from_slice(&req.body).unwrap();
+                let mut adf: Value =
+                    serde_json::from_str(payload["body"]["value"].as_str().unwrap()).unwrap();
+                size_stored_images(&mut adf);
+                *stored_put.lock().unwrap() = adf;
+                let next = payload["version"]["number"].as_u64().unwrap() as usize;
+                version_put.store(next, Ordering::SeqCst);
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"id": "1001", "version": {"number": next}}))
+            })
+            .mount(&server)
+            .await;
+
+        let dir = TempDir::new().unwrap();
+        write_file_in(dir.path(), "assets/chart.png", TINY_PNG);
+        write_file_in(
+            dir.path(),
+            "index.md",
+            "# Overview\n\nThe ![Chart](assets/chart.png) icon sits among text, and so does \
+             ![Chart](assets/chart.png?v=2).\n\n- a list item ![Chart](assets/chart.png)\n\n\
+             ![Chart](assets/chart.png)\n",
+        );
+
+        let api = test_api(&server);
+        let plan = plan_push(Some(&api), default_options(dir.path()))
+            .await
+            .unwrap();
+        assert_eq!(plan.counts.attachments_uploaded, 1, "{plan:?}");
+        let report = apply_push(&api, plan, |_| {}).await.unwrap();
+        assert_eq!(report.counts.attachments_uploaded, 1);
+        assert_eq!(uploaded.load(Ordering::SeqCst), 1);
+
+        // The page is created without the images, which have no file yet.
+        let creates = created.lock().unwrap().clone();
+        let first = creates[0]["body"]["value"].as_str().unwrap();
+        assert!(!first.contains("jiraiya-push-inline"), "{first}");
+        assert!(!first.contains("mediaInline"), "{first}");
+        // Then written with each, as media of the page's attachment.
+        let written = serde_json::to_string(&*stored.lock().unwrap()).unwrap();
+        assert!(!written.contains("jiraiya-push-inline"), "{written}");
+        assert_eq!(
+            written.matches(r#""type":"mediaInline""#).count(),
+            3,
+            "{written}"
+        );
+        assert_eq!(
+            written
+                .matches(&format!(
+                    r#""attrs":{{"alt":"Chart","collection":"contentId-1001","height":16,"id":"{file_uuid}","type":"image","width":16}}"#
+                ))
+                .count(),
+            3,
+            "{written}"
+        );
+        assert!(!written.contains("chart.png"), "{written}");
+
+        // A second push of the folder uploads nothing and writes nothing.
+        let before = server.received_requests().await.unwrap().len();
+        let replan = plan_push(Some(&api), default_options(dir.path()))
+            .await
+            .unwrap();
+        assert!(!replan.has_changes(), "{:?}", replan.pages);
+        assert_eq!(replan.counts.attachments_uploaded, 0);
+        assert_eq!(replan.counts.attachments_updated, 0);
+        apply_push(&api, replan, |_| {}).await.unwrap();
+        let after = server.received_requests().await.unwrap();
+        for req in &after[before..] {
+            assert_eq!(req.method.as_str(), "GET", "{} {}", req.method, req.url);
+        }
+        assert_eq!(uploaded.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn the_dimensions_confluence_adds_to_an_inline_image_are_not_a_change() {
+        let inline = |attrs: Value| {
+            json!({"type": "doc", "version": 1, "content": [{"type": "paragraph", "content": [
+                {"type": "mediaInline", "attrs": attrs}]}]})
+        };
+        let sized = inline(json!({"id": "f", "collection": "c", "type": "image",
+                                  "width": 16, "height": 16}));
+        let unsized_ = inline(json!({"id": "f", "collection": "c", "type": "image"}));
+        let written: AdfDocument = serde_json::from_value(unsized_).unwrap();
+        let normalized = normalize_stored_for_push(&sized, &written, "https://site.test");
+        assert!(same_body(&written, &normalized));
+        // A size the page was written with is its own.
+        let written_sized: AdfDocument = serde_json::from_value(inline(
+            json!({"id": "f", "collection": "c", "type": "image", "width": 20, "height": 20}),
+        ))
+        .unwrap();
+        let normalized = normalize_stored_for_push(&sized, &written_sized, "https://site.test");
+        assert!(!same_body(&written_sized, &normalized));
+        // Another file's size is not set aside.
+        let other: AdfDocument = serde_json::from_value(inline(
+            json!({"id": "g", "collection": "c", "type": "image"}),
+        ))
+        .unwrap();
+        let normalized = normalize_stored_for_push(&sized, &other, "https://site.test");
+        assert!(!same_body(&other, &normalized));
+    }
+
+    // ── The image rules hold for an image among text (rust-works/jiraiya#980) ──
+
+    /// `image`, written among text, as the page `refused_image` plans.
+    fn among_text(image: &str) -> String {
+        format!("see {image} here")
+    }
+
+    #[tokio::test]
+    async fn push_refuses_a_file_among_text_that_is_not_an_image() {
+        let dir = TempDir::new().unwrap();
+        for name in [".env", "spec.pdf"] {
+            write_file_in(dir.path(), name, "secret");
+        }
+        for image in [
+            "![x](.env)",
+            "![x](spec.pdf)",
+            "![x](.env?v=1)",
+            "![x](%2Eenv)",
+            "![x](nope.txt)",
+        ] {
+            let err = refused_image(dir.path(), &among_text(image)).await;
+            assert!(
+                err.starts_with("index.md: Refusing to upload ")
+                    && err.contains("must have one of the extensions"),
+                "{image}: {err}"
+            );
+        }
+        let err = refused_image(dir.path(), &among_text("![x](gone.png)")).await;
+        assert!(
+            err.starts_with("index.md: Failed to read image file ")
+                && err.contains("it does not exist"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn push_refuses_an_image_among_text_over_the_size_limit() {
+        let dir = TempDir::new().unwrap();
+        let file = fs::File::create(dir.path().join("big.png")).unwrap();
+        file.set_len(25 * 1024 * 1024 + 1).unwrap();
+        let err = refused_image(dir.path(), &among_text("![x](big.png)")).await;
+        assert!(
+            err.starts_with("index.md: Refusing to upload ")
+                && err.contains("more than the 25 MiB"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn push_refuses_an_absolute_or_outside_path_among_text() {
+        let parent = TempDir::new().unwrap();
+        write_file_in(parent.path(), "outside.png", TINY_PNG);
+        let docs = parent.path().join("docs");
+        fs::create_dir(&docs).unwrap();
+        let absolute = parent
+            .path()
+            .join("outside.png")
+            .display()
+            .to_string()
+            .replace('\\', "/");
+        for image in [
+            format!("![x]({absolute})"),
+            format!("![x]({})", absolute.replace('/', "%2F")),
+            "![x](/nowhere/pic.png)".to_string(),
+        ] {
+            let err = refused_image(&docs, &among_text(&image)).await;
+            assert!(
+                err.starts_with("index.md: Refusing the absolute image path"),
+                "{image}: {err}"
+            );
+        }
+        for image in [
+            "![x](../outside.png)",
+            "![x](%2E%2E/outside.png)",
+            "![x](..%2Foutside.png?v=1)",
+        ] {
+            let err = refused_image(&docs, &among_text(image)).await;
+            assert!(
+                err.contains("resolves outside the pushed directory"),
+                "{image}: {err}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn push_refuses_an_image_among_text_behind_a_link_leading_outside() {
+        let outside = TempDir::new().unwrap();
+        write_file_in(outside.path(), "pic.png", TINY_PNG);
+        let dir = TempDir::new().unwrap();
+        // The walk over the pages skips hidden entries, links among them.
+        std::os::unix::fs::symlink(outside.path(), dir.path().join(".assets")).unwrap();
+        let err = refused_image(dir.path(), &among_text("![x](.assets/pic.png)")).await;
+        assert!(
+            err.contains("resolves outside the pushed directory"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn push_attaches_images_among_text_named_with_and_without_a_query_or_fragment() {
+        let dir = TempDir::new().unwrap();
+        write_file_in(dir.path(), "shot.png", TINY_PNG);
+        write_file_in(dir.path(), "shot#2.png", TINY_PNG);
+        write_file_in(
+            dir.path(),
+            "index.md",
+            "# Home\n\nsee ![a](shot.png?v=1) and ![b](shot#2.png) and ![c](shot.png#top) here\n\n\
+             ![d](shot.png)\n",
+        );
+        let plan = plan_push(None, default_options(dir.path())).await.unwrap();
+        // `shot.png` once, however its references are written.
+        assert_eq!(plan.counts.attachments_uploaded, 2);
+    }
+
+    #[tokio::test]
+    async fn push_refuses_two_files_of_one_name_among_text_and_in_a_block() {
+        let dir = TempDir::new().unwrap();
+        write_file_in(dir.path(), "a/x.png", "one");
+        write_file_in(dir.path(), "b/x.png", "two");
+        write_file_in(
+            dir.path(),
+            "index.md",
+            "# Home\n\nsee ![a](a/x.png) here\n\n![b](b/x.png)\n",
+        );
+        let err = plan_push(None, default_options(dir.path()))
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("same attachment filename"),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn push_does_not_upload_an_image_among_text_rewritten_after_planning() {
+        let err = refused_after_planning_of("see ![x](img/x.png) here", |dir| {
+            fs::write(dir.join("pushed/img/x.png"), b"SECRET").unwrap();
+        })
+        .await;
+        assert!(err.contains("changed after it was checked"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn push_does_not_follow_a_link_put_in_place_of_an_image_among_text() {
+        let err = refused_after_planning_of("see ![x](img/x.png) here", |dir| {
+            fs::write(dir.join("outside/x.png"), b"png").unwrap();
+            let image = dir.join("pushed/img/x.png");
+            fs::remove_file(&image).unwrap();
+            std::os::unix::fs::symlink(dir.join("outside/x.png"), image).unwrap();
+        })
+        .await;
+        assert!(err.contains("a link, or something other than"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn push_does_not_follow_a_link_put_in_place_of_a_directory_of_an_image_among_text() {
+        let err = refused_after_planning_of("see ![x](img/x.png) here", |dir| {
+            fs::rename(dir.join("pushed/img"), dir.join("moved")).unwrap();
+            std::os::unix::fs::symlink(dir.join("outside"), dir.join("pushed/img")).unwrap();
+        })
+        .await;
+        assert!(err.contains("a link, or something other than"), "{err}");
     }
 
     // ── Updates, attachment updates, safety guards & conflicts ───────────────
@@ -7020,42 +7642,125 @@ mod tests {
 
     // ── an `attachment:` image nothing embeds (rust-works/jiraiya#915) ──
 
+    /// The `mediaInline` nodes of `adf`, by their `id`.
+    fn inline_media_ids(adf: &AdfDocument) -> Vec<String> {
+        fn walk(nodes: &[AdfNode], out: &mut Vec<String>) {
+            for node in nodes {
+                if node.node_type == "mediaInline" {
+                    let id = node.attrs.as_ref().and_then(|a| a.get("id"));
+                    out.push(id.and_then(Value::as_str).unwrap_or_default().to_string());
+                }
+                if let Some(children) = &node.content {
+                    walk(children, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(&adf.content, &mut out);
+        out
+    }
+
     #[tokio::test]
-    async fn push_warns_of_a_local_image_among_text() {
-        // Issue rust-works/jiraiya#947.
+    async fn push_plans_an_upload_for_a_local_image_among_text() {
+        // Issue rust-works/jiraiya#980: it was a link to the path, with a warning.
         let dir = TempDir::new().unwrap();
         write_file_in(dir.path(), "x.png", "png");
-        write_file_in(dir.path(), "f.png", "png");
-        write_file_in(dir.path(), "z.png", "png");
+        write_file_in(dir.path(), "y.png", "png2");
+        write_file_in(dir.path(), "z.png", "png3");
         write_file_in(
             dir.path(),
             "index.md",
-            "# T\n\n![a](x.png)\n\nsee ![b](x.png) here, ![c](y.png) there, \
-             ![d](https://example.com/d.png) and `![e](e.png)`\n\n\
+            "# T\n\ntext ![a](x.png) more\n\n![b](x.png)\n\n\
+             ## Head ![c](y.png)\n\n| a | b |\n|---|---|\n| ![d](z.png) | t |\n",
+        );
+        let (plan, warnings) = Box::pin(crate::atlassian::warnings::collect(plan_push(
+            None,
+            default_options(dir.path()),
+        )))
+        .await;
+        let plan = plan.unwrap();
+
+        // `x.png` once, for its two references.
+        assert_eq!(plan.counts.attachments_uploaded, 3, "{plan:?}");
+        let PlannedPageAction::Create {
+            attachments_to_upload,
+        } = &plan.pages[0].action
+        else {
+            panic!("{:?}", plan.pages[0].action);
+        };
+        assert_eq!(attachments_to_upload, &["x.png", "y.png", "z.png"]);
+        assert!(
+            !warnings.iter().any(|w| w.contains("so it is not uploaded")),
+            "{warnings:?}"
+        );
+        // Told that it shows among the text, which is what it does.
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("is written as an inline image")),
+            "{warnings:?}"
+        );
+        let parsed = &plan.internal[0].parsed;
+        assert_eq!(
+            inline_media_ids(&parsed.raw_adf).len(),
+            3,
+            "{:?}",
+            parsed.raw_adf
+        );
+        // It is not a link, nor a stand-in for a file still to be uploaded.
+        let json = serde_json::to_string(&parsed.raw_adf).unwrap();
+        assert!(!json.contains(r#""href":"x.png""#), "{json}");
+    }
+
+    #[tokio::test]
+    async fn push_keeps_an_image_inside_a_link_as_its_alt_text() {
+        let dir = TempDir::new().unwrap();
+        write_file_in(dir.path(), "x.png", "png");
+        // The block image `f.png` is uploaded, as it was.
+        write_file_in(dir.path(), "f.png", "png2");
+        // There is no file for the others: none is looked up.
+        write_file_in(
+            dir.path(),
+            "index.md",
+            "# T\n\nsee ![b](x.png) here, ![d](https://example.com/d.png) and `![e](e.png)`\n\n\
              [![f](f.png)](https://example.com)\n\nsee [![g](g.png)](https://example.com)\n\n\
              [see ![h](h.png) now](https://example.com) and [big](x.png)\n\n\
              ![i](i.png){type=file id=abc collection=c}\n\n\
-             ![j](j.png) {type=file id=abc collection=c}\n\n\
              ![b](){type=file id=abc collection=c}\n:::caption\n![k](k.png)\n:::\n\n\
-             see ![l](z.png) {type=file id=abc collection=c}\n",
+             see ![l](){type=file id=abc collection=c}\n",
         );
-        // The file images are of no page yet.
         let mut options = default_options(dir.path());
+        // The file images are of no page yet.
         options.unlink_media = true;
+        let plan = plan_push(None, options).await.unwrap();
+
+        assert_eq!(plan.counts.attachments_uploaded, 2, "{plan:?}");
+        let json = serde_json::to_string(&plan.internal[0].parsed.raw_adf).unwrap();
+        // An image in a link is its alt text, with the link.
+        assert!(json.contains(r#""text":"g""#), "{json}");
+        assert!(json.contains(r#""text":"see h now""#), "{json}");
+    }
+
+    #[tokio::test]
+    async fn push_still_warns_of_an_image_it_leaves_as_a_link() {
+        let dir = TempDir::new().unwrap();
+        // The link has the address of the image, which the warning looks for.
+        write_file_in(
+            dir.path(),
+            "index.md",
+            "# T\n\nsee [![g](g.png)](g.png) more\n",
+        );
         let (plan, warnings) = Box::pin(crate::atlassian::warnings::collect(plan_push(
-            None, options,
+            None,
+            default_options(dir.path()),
         )))
         .await;
-        plan.unwrap();
-        let warned: Vec<&String> = warnings
-            .iter()
-            .filter(|w| w.contains("is not on a line of its own"))
-            .collect();
+        let plan = plan.unwrap();
+        assert_eq!(plan.counts.attachments_uploaded, 0, "{plan:?}");
         assert!(
-            matches!(warned.as_slice(), [x, y, z]
-                if x.starts_with("index.md: the image \"x.png\"")
-                    && y.starts_with("index.md: the image \"y.png\"")
-                    && z.starts_with("index.md: the image \"z.png\"")),
+            warnings
+                .iter()
+                .any(|w| w.starts_with("index.md: the image \"g.png\" is not on a line of its own")),
             "{warnings:?}"
         );
     }

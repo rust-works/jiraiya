@@ -143,7 +143,7 @@ fn sanitize_alt(alt: &str) -> String {
 /// The `{type=file id=… collection=…}` block, keeping the other attributes
 /// of `extra` (such as `width` or `layout`) after the media triple, in the
 /// order they were written.
-fn media_attr_block(media: &MediaRef, extra: Option<&Attrs>) -> String {
+pub(crate) fn media_attr_block(media: &MediaRef, extra: Option<&Attrs>) -> String {
     let mut parts = vec![
         "type=file".to_string(),
         format_kv("id", &media.media_id),
