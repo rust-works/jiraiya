@@ -180,7 +180,18 @@ impl AtlassianClient {
             _ => {
                 let scope = AssignableScope::Issue(key.to_string());
                 let user = resolve_assignee_user(self, who, &scope, otherwise(kind)).await?;
-                let id = user.id().to_string();
+                let id = user.id().trim().to_string();
+                if id.is_empty() {
+                    // Jira sent no user name for the match (a Server or Data
+                    // Center user has one), and an empty one in the request
+                    // could mean anything.
+                    bail!(
+                        "Jira returned {} without a {}, so it cannot be assigned {key} by \
+                         name; `jira user get` (`jira_user_get`) shows what it knows of them",
+                        user.display_name.as_deref().unwrap_or("a user"),
+                        kind.noun()
+                    );
+                }
                 JiraAssignment::user(key, kind, id, user.display_name)
             }
         })
@@ -674,6 +685,87 @@ mod tests {
         );
         let requests = server.received_requests().await.unwrap();
         assert!(requests.iter().all(|r| r.method.as_str() == "GET"));
+    }
+
+    #[tokio::test]
+    async fn on_server_a_user_without_a_user_name_is_refused_not_sent_empty() {
+        let server = MockServer::start().await;
+        mount_dc_assignable(
+            &server,
+            "Ghost",
+            serde_json::json!([{"displayName": "Ghost", "key": "JIRAUSER-9", "active": true}]),
+        )
+        .await;
+        let err = pat(&server)
+            .resolve_assignment("PROJ-1", "Ghost")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with("Jira returned Ghost without a user name, so it cannot be assigned"),
+            "{err}"
+        );
+        let requests = server.received_requests().await.unwrap();
+        assert!(requests.iter().all(|r| r.method.as_str() == "GET"));
+    }
+
+    #[tokio::test]
+    async fn on_server_a_user_name_wins_over_another_users_display_name() {
+        let server = MockServer::start().await;
+        mount_dc_assignable(
+            &server,
+            "Sam",
+            serde_json::json!([
+                dc_user("sam", "Sam Smith", "sam.smith@example.com", true),
+                dc_user("sam2", "sam", "sam2@example.com", true)
+            ]),
+        )
+        .await;
+        mount_dc_put(&server, serde_json::json!({"name": "sam"})).await;
+        let assignment = dc_assign(&server, "Sam").await.unwrap();
+        assert_eq!(assignment.user_name.as_deref(), Some("sam"));
+    }
+
+    #[tokio::test]
+    async fn on_server_an_inactive_user_name_does_not_win() {
+        // The user name belongs to an inactive user, so the display name of
+        // the one active user is the only match.
+        let server = MockServer::start().await;
+        mount_dc_assignable(
+            &server,
+            "sam",
+            serde_json::json!([
+                dc_user("sam", "Sam Smith", "sam.smith@example.com", false),
+                dc_user("sam2", "sam", "sam2@example.com", true)
+            ]),
+        )
+        .await;
+        let assignment = pat(&server)
+            .resolve_assignment("PROJ-1", "sam")
+            .await
+            .unwrap();
+        assert_eq!(assignment.user_name.as_deref(), Some("sam2"));
+    }
+
+    #[tokio::test]
+    async fn on_cloud_an_account_id_does_not_win_over_a_display_name() {
+        // Cloud keeps listing every match, an account ID among them.
+        let server = MockServer::start().await;
+        mount_assignable(
+            &server,
+            "sam-1",
+            serde_json::json!([
+                {"accountId": "sam-1", "displayName": "Sam", "active": true},
+                {"accountId": "sam-2", "displayName": "sam-1", "active": true}
+            ]),
+        )
+        .await;
+        let err = cloud(&server)
+            .resolve_assignment("PROJ-1", "sam-1")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("matches 2 active users"), "{err}");
     }
 
     #[tokio::test]

@@ -1198,6 +1198,8 @@ fn candidates(kind: JiraUserId, users: &[JiraUserSearchResult]) -> String {
 
 /// The active users whose display name or email is `assignee`, ignoring case,
 /// or whose account ID (user name, on Server and Data Center) is `assignee`.
+/// On Server and Data Center a single user whose user name is `assignee` is
+/// the only match, even when other users' display names or emails read so.
 ///
 /// A search hit that shows no email is not taken for an email `assignee`, even
 /// when it is the only one. Jira's `query` matches the start of an address or
@@ -1208,6 +1210,18 @@ fn exact_matches<'a>(
     users: &'a [JiraUserSearchResult],
     assignee: &str,
 ) -> Vec<&'a JiraUserSearchResult> {
+    // On Server and Data Center a user name is unique and what the request
+    // sends, so the one active user whose user name is `assignee` wins over
+    // users whose display name or email happens to read the same.
+    if kind == JiraUserId::UserName {
+        let named: Vec<_> = users
+            .iter()
+            .filter(|u| u.active && kind.matches(u.id(), assignee))
+            .collect();
+        if let [_] = named.as_slice() {
+            return named;
+        }
+    }
     let wanted = assignee.to_lowercase();
     let same = |value: Option<&str>| value.is_some_and(|v| v.to_lowercase() == wanted);
     users

@@ -1444,16 +1444,21 @@ It still looks up a name, email or `me`, but with an account ID, `none` or
 transition, it does not ask first. The MCP `jira_assign` tool takes `key`,
 `user` and `dry_run`.
 
-On Jira Server and Data Center (a personal access token) the call is
+On Jira Server and Data Center (with a personal access token) the call is
 `PUT /rest/api/2/issue/{key}/assignee` with the user name, `{"name": …}`
 (`{"name": null}` for `none`, `{"name": "-1"}` for `default`), and the output
 gives `user_name` where Cloud gives `account_id`. A display name, email or user
 name is looked up among the users who can be assigned the issue
 (`/rest/api/2/user/assignable/search`, with `issueKey`), matched in full and
-ignoring case, and the match's user name is sent; an ambiguous name is refused
-with the candidates' user names listed. There is no shape to tell a user name
-from a display name, so a value is always looked up and none is sent as written.
-`me` is the current user's user name. These request shapes follow Atlassian's
+ignoring case, and the match's user name is sent; when one user's user name is
+the value given, that user is the match even if other users' display names or
+emails read the same. Any other ambiguous name is refused with the candidates'
+user names listed, and a match for which Jira sends no user name is refused
+rather than sent empty. There is no shape to tell a user name from a display
+name, so a value is always looked up and none is sent as written. `me`, `none`
+and `default` are keywords there too, so a user whose user name is one of them
+cannot be assigned by name with `jira assign`. `me` is the current user's user
+name. These request shapes follow Atlassian's
 Jira Server/Data Center REST reference and have not been checked against a
 real instance ([#388](https://github.com/rust-works/jiraiya/issues/388)).
 
