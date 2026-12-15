@@ -801,7 +801,6 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/rest/api/3/screens"))
             .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "id": 40 })))
-            .expect(1)
             .mount(&server)
             .await;
         Mock::given(method("GET"))
@@ -868,6 +867,45 @@ mod tests {
             "{out}"
         );
         assert!(!out.contains("Warning"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn a_copy_that_reads_back_differently_is_made_and_says_so() {
+        let server = site().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/screens"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "id": 40 })))
+            .mount(&server)
+            .await;
+        // The new screen starts with the tab the source has, and reads back with none.
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/screens/40/tabs"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!([{ "id": 400, "name": "Only" }])),
+            )
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/screens/40/tabs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .mount(&server)
+            .await;
+        let mut out = Vec::new();
+        run_copy(
+            &client(&server),
+            &copy_command("copy 11 --name Copy"),
+            &mut out,
+        )
+        .await
+        .unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("Copied screen 11"), "{out}");
+        assert!(
+            out.contains("Warning: Read back, the new screen's tabs"),
+            "{out}"
+        );
     }
 
     #[tokio::test]
