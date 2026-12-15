@@ -135,7 +135,9 @@ Cloud-only endpoints or account IDs are refused before anything is sent
 [what works on Jira Server and Data Center](docs/user-guide.md#jira-server-and-data-center).
 Confluence commands use the v1 REST API (`/rest/api`), in its own form where it
 differs from Cloud's (search, listings, attachments, deletes, users); those that
-need bodies (ADF), Cloud-only endpoints or account IDs are refused the same way:
+need bodies (ADF), Cloud-only endpoints or account IDs are refused the same way
+(`--format storage` reads, writes and creates pages, blog posts and comments in
+storage format):
 see
 [what works on Confluence Server and Data Center](docs/user-guide.md#confluence-server-and-data-center).
 
@@ -233,7 +235,7 @@ pipelines ([CSV and plain output](docs/user-guide.md#csv-and-plain-output)).
 # Read a page (current or a historical version)
 jiraiya confluence read 12345678
 jiraiya confluence read 12345678 --version 3
-# Read it as raw Confluence XHTML storage format, or as it shows with macros expanded (both read-only)
+# Read it as raw Confluence XHTML storage format (read-only on Cloud), or as it shows with macros expanded (read-only)
 jiraiya confluence read 12345678 --format storage
 jiraiya confluence read 12345678 --rendered
 

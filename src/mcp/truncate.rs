@@ -373,6 +373,7 @@ mod tests {
         calls.sort();
         let expected = [
             ("mcp/atlassian_tools.rs", 1),
+            ("mcp/confluence_storage.rs", 1),
             ("mcp/confluence_template_tools.rs", 1),
             ("mcp/confluence_tools.rs", 1),
             ("mcp/jira_core_tools.rs", 3),

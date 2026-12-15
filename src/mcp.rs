@@ -19,6 +19,7 @@ pub mod confluence_property_tools;
 pub mod confluence_push_tools;
 pub mod confluence_space_tools;
 pub mod confluence_state_tools;
+pub(crate) mod confluence_storage;
 pub mod confluence_template_tools;
 pub mod confluence_tools;
 pub mod content_input;

@@ -7,7 +7,7 @@ use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::api::{AtlassianApi, ContentItem};
 use crate::atlassian::attachment_refs::AttachmentRefs;
 use crate::atlassian::client::AtlassianClient;
-use crate::atlassian::confluence_api::{ConfluenceApi, WRITE_CLI};
+use crate::atlassian::confluence_api::{ConfluenceApi, StorageVersionCheck, WRITE_CLI};
 use crate::atlassian::confluence_links::{body_warnings, LinkWrite};
 use crate::atlassian::confluence_media::{
     check_unknown_media, resolve_write_media, BodyWrite, OnUnknownMedia, RebuiltMedia,
@@ -25,8 +25,10 @@ use crate::atlassian::media_embed::{
     has_embeddable_images, ApproveUploads, ConfluenceAttachmentStore,
 };
 use crate::atlassian::pasted_url::offline_reason;
+use crate::atlassian::raw_body::{check_raw_body, RawFormat};
 use crate::atlassian::recheck::recheck_write_with_media;
-use crate::cli::atlassian::format::ContentFormat;
+use crate::cli::atlassian::confluence::storage;
+use crate::cli::atlassian::format::ConfluenceWriteFormat;
 use crate::cli::atlassian::helpers::{
     apply_prompt, ask_on_terminal, confirm_uploads, create_client, embed_input_images,
     print_dry_run, print_new_warnings, print_version_message, print_write_warnings, read_input,
@@ -45,9 +47,16 @@ pub struct WriteCommand {
     /// Input file (reads from stdin if omitted or "-").
     pub file: Option<String>,
 
-    /// Input format.
-    #[arg(long, value_enum, default_value_t = ContentFormat::Jfm)]
-    pub format: ContentFormat,
+    /// Input format. `storage` sends the input as it is, as the body, to
+    /// Confluence Server or Data Center: no frontmatter is read, the title
+    /// stays, and --expected-version or --ignore-version is required.
+    #[arg(long, value_enum, default_value_t = ConfluenceWriteFormat::Jfm)]
+    pub format: ConfluenceWriteFormat,
+
+    /// With `--format storage`, the version the new body was written from (a
+    /// read reports it). The write is refused if the content has changed since.
+    #[arg(long, value_name = "VERSION", conflicts_with = "ignore_version")]
+    pub expected_version: Option<u32>,
 
     /// Writes a document that describes another page, site or content type,
     /// applying only its title and body. Warns if the body carries borrowed
@@ -127,7 +136,7 @@ impl WriteCommand {
     where
         F: FnOnce() -> Result<(AtlassianClient, String)>,
     {
-        let embeds = matches!(self.format, ContentFormat::Jfm)
+        let embeds = matches!(self.format, ConfluenceWriteFormat::Jfm)
             && has_embeddable_images(&input, self.upload_images);
         let (input, uploaded, made, make_client) = if embeds {
             let (client, instance_url) = make_client()?;
@@ -170,8 +179,11 @@ impl WriteCommand {
     /// Reads `input` in the command's format.
     fn page_content(&self, input: &str) -> Result<PageContent> {
         match self.format {
-            ContentFormat::Jfm => PageContent::from_document(input),
-            ContentFormat::Adf => PageContent::from_adf_json(input),
+            ConfluenceWriteFormat::Jfm => PageContent::from_document(input),
+            ConfluenceWriteFormat::Adf => PageContent::from_adf_json(input),
+            ConfluenceWriteFormat::Storage => {
+                anyhow::bail!("--format storage is sent as it is, not read as a document")
+            }
         }
     }
 
@@ -314,6 +326,15 @@ impl WriteCommand {
         C: FnOnce(&str) -> Result<bool>,
     {
         check_version_message(self.message.as_deref())?;
+        if self.format == ConfluenceWriteFormat::Storage {
+            return self.write_storage(content_type, make_client, confirm).await;
+        }
+        if self.expected_version.is_some() {
+            anyhow::bail!(
+                "--expected-version is only for --format storage: a JFM document carries its \
+                 version in its frontmatter"
+            );
+        }
         let input = read_input(self.file.as_deref())?;
         let on_mismatch = if self.allow_mismatch {
             OnMismatch::Allow
@@ -412,6 +433,56 @@ impl WriteCommand {
             confirm,
             &api,
         )
+        .await
+    }
+
+    /// `--format storage`: the input is the body, as it is.
+    async fn write_storage<F, C>(
+        &self,
+        content_type: ConfluenceContentType,
+        make_client: F,
+        confirm: C,
+    ) -> Result<()>
+    where
+        F: FnOnce() -> Result<(AtlassianClient, String)>,
+        C: FnOnce(&str) -> Result<bool>,
+    {
+        for (given, flag) in [
+            (self.allow_mismatch, "--allow-mismatch"),
+            (self.detach_comments, "--detach-comments"),
+            (self.unlink_media, "--unlink-media"),
+            (self.overwrite_editor_draft, "--overwrite-editor-draft"),
+            (self.upload_images, "--upload-images"),
+        ] {
+            if given {
+                anyhow::bail!(
+                    "{flag} does not apply to --format storage, which sends the body as it is"
+                );
+            }
+        }
+        let check = StorageVersionCheck::choose(
+            self.expected_version,
+            self.ignore_version,
+            "--expected-version",
+            "--ignore-version",
+        )?;
+        let body = read_input(self.file.as_deref())?;
+        check_raw_body(&body, RawFormat::Storage)?;
+        let (client, _) = make_client()?;
+        let write = storage::WriteStorage {
+            content_type,
+            id: &self.id,
+            body: &body,
+            check,
+            message: self.message.as_deref(),
+            allow_unchanged: self.allow_unchanged,
+            force: self.force,
+            dry_run: self.dry_run,
+        };
+        let prompt = apply_prompt(0, &format!("{content_type} {}", self.id));
+        storage::run_write(&ConfluenceApi::new(client), &write, move || {
+            confirm(&prompt)
+        })
         .await
     }
 
@@ -639,7 +710,8 @@ mod tests {
             message: None,
             id: "12345".to_string(),
             file: Some(file.to_str().unwrap().to_string()),
-            format: ContentFormat::Jfm,
+            format: ConfluenceWriteFormat::Jfm,
+            expected_version: None,
             allow_mismatch: false,
             ignore_version: false,
             detach_comments: false,
@@ -1402,7 +1474,7 @@ mod tests {
         let adf_json = r#"{"version":1,"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"Hello"}]}]}"#;
         fs::write(&file_path, adf_json).unwrap();
         let mut cmd = command(&file_path);
-        cmd.format = ContentFormat::Adf;
+        cmd.format = ConfluenceWriteFormat::Adf;
         cmd.dry_run = true;
         cmd.dispatch(ConfluenceContentType::Page, || {
             anyhow::bail!("no credentials")
@@ -1416,7 +1488,7 @@ mod tests {
         // Issue rust-works/jiraiya#312: Confluence returns a task written in
         // storage format without a task id as `"localId": null`.
         let adf_json = r#"{"version":1,"type":"doc","content":[{"type":"taskList","attrs":{"localId":""},"content":[{"type":"taskItem","attrs":{"state":"TODO","localId":null},"content":[{"type":"text","text":"one"}]},{"type":"taskItem","attrs":{"state":"DONE","localId":null},"content":[{"type":"text","text":"two"}]}]}]}"#;
-        let (result, sent) = write(adf_json, |cmd| cmd.format = ContentFormat::Adf).await;
+        let (result, sent) = write(adf_json, |cmd| cmd.format = ConfluenceWriteFormat::Adf).await;
         result.unwrap();
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0]["body"]["representation"], "atlas_doc_format");
@@ -1433,7 +1505,7 @@ mod tests {
         );
 
         let (result, sent) = write(adf_json, |cmd| {
-            cmd.format = ContentFormat::Adf;
+            cmd.format = ConfluenceWriteFormat::Adf;
             cmd.dry_run = true;
         })
         .await;
@@ -1461,7 +1533,7 @@ mod tests {
             for dry_run in [false, true] {
                 let mut cmd = command(file);
                 if adf_format {
-                    cmd.format = ContentFormat::Adf;
+                    cmd.format = ConfluenceWriteFormat::Adf;
                 }
                 cmd.dry_run = dry_run;
                 let err = cmd
@@ -2000,7 +2072,7 @@ mod tests {
         let adf_json = r#"{"version":1,"type":"doc","content":[{"type":"paragraph","content":[{"type":"mediaInline","attrs":{"id":"UNKNOWN_MEDIA_ID","collection":"","__fileName":"notes.txt"}}]}]}"#;
         fs::write(&file_path, adf_json).unwrap();
         let mut cmd = command(&file_path);
-        cmd.format = ContentFormat::Adf;
+        cmd.format = ConfluenceWriteFormat::Adf;
         cmd.dry_run = true;
         let err = cmd
             .dispatch(ConfluenceContentType::Page, no_credentials)
@@ -2158,13 +2230,13 @@ mod tests {
             let body = document.split_once("\n---\n").unwrap().1.to_string();
             for input in [document, body] {
                 std::fs::write(&path, &input).unwrap();
-                for format in [ContentFormat::Jfm, ContentFormat::Adf] {
+                for format in [ConfluenceWriteFormat::Jfm, ConfluenceWriteFormat::Adf] {
                     for flags in [&["--force"][..], &["--dry-run"], &["--allow-mismatch"]] {
                         let mut command = WriteCommand::try_parse_from(
                             ["write", "12345", file].iter().chain(flags),
                         )
                         .unwrap();
-                        command.format = format.clone();
+                        command.format = format;
 
                         let error = command
                             .dispatch(content_type, || anyhow::bail!("a client was built"))
@@ -2824,7 +2896,7 @@ mod tests {
     ) -> (Result<()>, Vec<serde_json::Value>) {
         let server = mock_page_holding("Old", stored, "current", 3, serde_json::json!([])).await;
         write_to(server, &body.to_string(), |cmd| {
-            cmd.format = ContentFormat::Adf;
+            cmd.format = ConfluenceWriteFormat::Adf;
             cmd.dry_run = dry_run;
         })
         .await

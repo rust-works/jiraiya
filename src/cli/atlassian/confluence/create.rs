@@ -8,7 +8,7 @@ use clap::Parser;
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::client::AtlassianClient;
-use crate::atlassian::confluence_api::{ConfluenceApi, TemplatePage};
+use crate::atlassian::confluence_api::{ConfluenceApi, NewStorageContent, TemplatePage};
 use crate::atlassian::confluence_links::{check_body, LinkWrite};
 use crate::atlassian::confluence_media::{check_unknown_media, BodyWrite, OnUnknownMedia};
 use crate::atlassian::confluence_template::parse_variables;
@@ -19,7 +19,8 @@ use crate::atlassian::create::{resolve_confluence_create, DocumentSite};
 use crate::atlassian::pasted_url::offline_reason;
 use crate::atlassian::section_view::refuse_view;
 use crate::atlassian::warnings;
-use crate::cli::atlassian::format::ContentFormat;
+use crate::cli::atlassian::confluence::storage;
+use crate::cli::atlassian::format::{ConfluenceWriteFormat, ContentFormat};
 use crate::cli::atlassian::helpers::{create_client, read_input};
 use crate::cli::atlassian::pasted_url;
 use crate::utils::terminal::{self, safe_eprintln, safe_println};
@@ -31,9 +32,11 @@ pub struct CreateCommand {
     /// JSON (reads from stdin if omitted or "-").
     pub file: Option<String>,
 
-    /// Input format.
-    #[arg(long, value_enum, default_value_t = ContentFormat::Jfm)]
-    pub format: ContentFormat,
+    /// Input format. `storage` sends the input as it is, as the body of new
+    /// content on Confluence Server or Data Center; --space and --title are
+    /// then required.
+    #[arg(long, value_enum, default_value_t = ConfluenceWriteFormat::Jfm)]
+    pub format: ConfluenceWriteFormat,
 
     /// ID of a template to create the page from (see `confluence template
     /// list`), instead of an input file. Needs `--space` and `--title`; the
@@ -158,6 +161,9 @@ impl CreateCommand {
             return run_template_create(&ConfluenceApi::new(make_client()?), &create, self.dry_run)
                 .await;
         }
+        if self.format == ConfluenceWriteFormat::Storage {
+            return self.create_storage(content_type, make_client).await;
+        }
         let params = self.resolve_params_as(content_type)?;
 
         if self.dry_run {
@@ -167,6 +173,48 @@ impl CreateCommand {
         let client = make_client()?;
         check_site(&params, &client)?;
         run_create(&ConfluenceApi::new(client), &params).await
+    }
+
+    /// `--format storage`: the input is the body, as it is, and the rest
+    /// comes from flags.
+    async fn create_storage<F>(
+        &self,
+        content_type: ConfluenceContentType,
+        make_client: F,
+    ) -> Result<()>
+    where
+        F: FnOnce() -> Result<AtlassianClient>,
+    {
+        for (given, flag) in [
+            (self.private, "--private"),
+            (self.root_level, "--root-level"),
+            (self.live, "--live"),
+            (self.unlink_media, "--unlink-media"),
+            (!self.vars.is_empty(), "--var"),
+        ] {
+            if given {
+                anyhow::bail!("{flag} does not apply to --format storage");
+            }
+        }
+        let space = self
+            .space
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("--space is required with --format storage"))?;
+        let title = self
+            .title
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("--title is required with --format storage"))?;
+        let body = read_input(self.file.as_deref())?;
+        let new = NewStorageContent {
+            content_type,
+            space,
+            title,
+            parent_id: self.parent.as_deref(),
+            body: &body,
+        };
+        // Refused before any credential is read.
+        new.request()?;
+        storage::run_create(&ConfluenceApi::new(make_client()?), &new, self.dry_run).await
     }
 
     /// Resolves a create from template `template_id`, checking what can be
@@ -224,9 +272,10 @@ impl CreateCommand {
         if content_type == ConfluenceContentType::BlogPost && self.parent.is_some() {
             anyhow::bail!("A blog post has no parent page");
         }
-        let params = match self.format {
-            ContentFormat::Jfm => self.resolve_from_jfm(content_type),
-            ContentFormat::Adf => self.resolve_from_adf(content_type),
+        let params = match self.format.converted() {
+            Some(ContentFormat::Jfm) => self.resolve_from_jfm(content_type),
+            Some(ContentFormat::Adf) => self.resolve_from_adf(content_type),
+            None => anyhow::bail!("--format storage is sent as it is, not read as a document"),
         }?;
         check_page_title(&params.title)?;
         params
@@ -502,7 +551,7 @@ mod tests {
 
         let cmd = CreateCommand {
             file: Some(file_path.to_str().unwrap().to_string()),
-            format: ContentFormat::Jfm,
+            format: ConfluenceWriteFormat::Jfm,
             space: None,
             title: None,
             parent: None,
@@ -530,7 +579,7 @@ mod tests {
 
         let cmd = CreateCommand {
             file: Some(file_path.to_str().unwrap().to_string()),
-            format: ContentFormat::Jfm,
+            format: ConfluenceWriteFormat::Jfm,
             space: None,
             title: None,
             parent: None,
@@ -559,7 +608,7 @@ mod tests {
 
         let cmd = CreateCommand {
             file: Some(file_path.to_str().unwrap().to_string()),
-            format: ContentFormat::Jfm,
+            format: ConfluenceWriteFormat::Jfm,
             space: None,
             title: None,
             parent: None,
@@ -586,7 +635,7 @@ mod tests {
 
         let cmd = CreateCommand {
             file: Some(file_path.to_str().unwrap().to_string()),
-            format: ContentFormat::Jfm,
+            format: ConfluenceWriteFormat::Jfm,
             space: Some("NEW".to_string()),
             title: Some("New Title".to_string()),
             parent: Some("99999".to_string()),
@@ -614,7 +663,7 @@ mod tests {
 
         let cmd = CreateCommand {
             file: Some(file_path.to_str().unwrap().to_string()),
-            format: ContentFormat::Jfm,
+            format: ConfluenceWriteFormat::Jfm,
             space: None,
             title: None,
             parent: None,
@@ -640,7 +689,7 @@ mod tests {
 
         let cmd = CreateCommand {
             file: Some(file_path.to_str().unwrap().to_string()),
-            format: ContentFormat::Adf,
+            format: ConfluenceWriteFormat::Adf,
             space: Some("ENG".to_string()),
             title: Some("New Page".to_string()),
             parent: None,
@@ -670,7 +719,7 @@ mod tests {
         .unwrap();
         let cmd = CreateCommand {
             file: Some(jfm.to_str().unwrap().to_string()),
-            format: ContentFormat::Jfm,
+            format: ConfluenceWriteFormat::Jfm,
             space: None,
             title: None,
             parent: None,
@@ -705,7 +754,10 @@ mod tests {
             r#"{"version":1,"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"a","marks":[{"type":"link","attrs":{"href":"https://example.com","title":"t"}}]},{"type":"text","text":" "},{"type":"text","text":"b","marks":[{"type":"link","attrs":{"href":"javascript:x"}}]}]}]}"#,
         )
         .unwrap();
-        for (file, format) in [(&jfm, ContentFormat::Jfm), (&adf, ContentFormat::Adf)] {
+        for (file, format) in [
+            (&jfm, ConfluenceWriteFormat::Jfm),
+            (&adf, ConfluenceWriteFormat::Adf),
+        ] {
             let cmd = CreateCommand {
                 file: Some(file.to_str().unwrap().to_string()),
                 format,
@@ -746,7 +798,10 @@ mod tests {
             r#"{"version":1,"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"docs","marks":[{"type":"link","attrs":{"href":"a\u0001b"}}]}]}]}"#,
         )
         .unwrap();
-        for (file, format) in [(&jfm, ContentFormat::Jfm), (&adf, ContentFormat::Adf)] {
+        for (file, format) in [
+            (&jfm, ConfluenceWriteFormat::Jfm),
+            (&adf, ConfluenceWriteFormat::Adf),
+        ] {
             let cmd = CreateCommand {
                 file: Some(file.to_str().unwrap().to_string()),
                 format,
@@ -781,7 +836,7 @@ mod tests {
 
         let cmd = CreateCommand {
             file: Some(file_path.to_str().unwrap().to_string()),
-            format: ContentFormat::Adf,
+            format: ConfluenceWriteFormat::Adf,
             space: None,
             title: Some("Title".to_string()),
             parent: None,
@@ -806,7 +861,7 @@ mod tests {
 
         let cmd = CreateCommand {
             file: Some(file_path.to_str().unwrap().to_string()),
-            format: ContentFormat::Adf,
+            format: ConfluenceWriteFormat::Adf,
             space: Some("ENG".to_string()),
             title: None,
             parent: None,
@@ -834,7 +889,7 @@ mod tests {
 
         let cmd = CreateCommand {
             file: Some(file_path.to_str().unwrap().to_string()),
-            format: ContentFormat::Jfm,
+            format: ConfluenceWriteFormat::Jfm,
             space: None,
             title: None,
             parent: None,
@@ -861,7 +916,7 @@ mod tests {
 
         let cmd = CreateCommand {
             file: Some(file_path.to_str().unwrap().to_string()),
-            format: ContentFormat::Adf,
+            format: ConfluenceWriteFormat::Adf,
             space: Some("ENG".to_string()),
             title: Some("Test".to_string()),
             parent: None,
@@ -916,7 +971,7 @@ mod tests {
         fs::write(&file_path, r#"{"version":1,"type":"doc","content":[]}"#).unwrap();
         let mut cmd = CreateCommand {
             file: Some(file_path.to_str().unwrap().to_string()),
-            format: ContentFormat::Adf,
+            format: ConfluenceWriteFormat::Adf,
             space: Some("ENG".to_string()),
             title: Some("Test".to_string()),
             parent: None,
@@ -967,7 +1022,7 @@ mod tests {
         let _home = guard.set_credentials(&server.uri());
         CreateCommand {
             file: Some(file_path.to_str().unwrap().to_string()),
-            format: ContentFormat::Adf,
+            format: ConfluenceWriteFormat::Adf,
             space: Some("ENG".to_string()),
             title: Some("Test".to_string()),
             parent: None,
@@ -1131,7 +1186,7 @@ mod tests {
     fn create_command_defaults() {
         let cmd = CreateCommand {
             file: None,
-            format: ContentFormat::default(),
+            format: ConfluenceWriteFormat::default(),
             space: None,
             title: None,
             parent: None,
@@ -1221,7 +1276,7 @@ mod tests {
         fs::write(&file_path, content).unwrap();
         let cmd = CreateCommand {
             file: Some(file_path.to_str().unwrap().to_string()),
-            format: ContentFormat::Jfm,
+            format: ConfluenceWriteFormat::Jfm,
             space: None,
             title: None,
             parent: None,
@@ -1320,7 +1375,7 @@ mod tests {
         fs::write(&file_path, document).unwrap();
         let cmd = CreateCommand {
             file: Some(file_path.to_str().unwrap().to_string()),
-            format: ContentFormat::Jfm,
+            format: ConfluenceWriteFormat::Jfm,
             space: None,
             title: None,
             parent: None,
@@ -1465,7 +1520,7 @@ mod tests {
         assert!(sent.is_empty());
 
         let (_dir, mut cmd) = blog_command("Body\n");
-        cmd.format = ContentFormat::Adf;
+        cmd.format = ConfluenceWriteFormat::Adf;
         cmd.parent = Some("5".to_string());
         let err = cmd
             .resolve_params_as(ConfluenceContentType::BlogPost)
@@ -1941,7 +1996,10 @@ mod tests {
 
     /// A create of a page or blog post "New page" in space `ENG` from a file
     /// of `body` in `format`, with the temporary directory that holds it.
-    fn media_create(body: &str, format: ContentFormat) -> (tempfile::TempDir, CreateCommand) {
+    fn media_create(
+        body: &str,
+        format: ConfluenceWriteFormat,
+    ) -> (tempfile::TempDir, CreateCommand) {
         let (dir, mut cmd) = blog_command(body);
         cmd.format = format;
         cmd.space = Some("ENG".to_string());
@@ -1956,14 +2014,14 @@ mod tests {
         );
         let adf = unknown_media_adf().to_string();
         for (body, format) in [
-            (document.as_str(), ContentFormat::Jfm),
-            (UNKNOWN_MEDIA_MARKDOWN, ContentFormat::Jfm),
-            (adf.as_str(), ContentFormat::Adf),
+            (document.as_str(), ConfluenceWriteFormat::Jfm),
+            (UNKNOWN_MEDIA_MARKDOWN, ConfluenceWriteFormat::Jfm),
+            (adf.as_str(), ConfluenceWriteFormat::Adf),
         ] {
             for content_type in [ConfluenceContentType::Page, ConfluenceContentType::BlogPost] {
                 for dry_run in [false, true] {
                     let server = wiremock::MockServer::start().await;
-                    let (_dir, mut cmd) = media_create(body, format.clone());
+                    let (_dir, mut cmd) = media_create(body, format);
                     cmd.dry_run = dry_run;
                     let client = crate::atlassian::client::AtlassianClient::new(
                         &server.uri(),
@@ -2013,7 +2071,7 @@ mod tests {
                 )
                 .mount(&server)
                 .await;
-            let (_dir, mut cmd) = media_create(UNKNOWN_MEDIA_MARKDOWN, ContentFormat::Jfm);
+            let (_dir, mut cmd) = media_create(UNKNOWN_MEDIA_MARKDOWN, ConfluenceWriteFormat::Jfm);
             cmd.unlink_media = true;
             let client = crate::atlassian::client::AtlassianClient::new(
                 &server.uri(),
@@ -2072,15 +2130,19 @@ mod tests {
         for (body, format, named) in [
             (
                 BORROWED_MEDIA_MARKDOWN,
-                ContentFormat::Jfm,
+                ConfluenceWriteFormat::Jfm,
                 "with file ID \"aaa\"",
             ),
-            (adf.as_str(), ContentFormat::Adf, "named \"note.txt\""),
+            (
+                adf.as_str(),
+                ConfluenceWriteFormat::Adf,
+                "named \"note.txt\"",
+            ),
         ] {
             for content_type in [ConfluenceContentType::Page, ConfluenceContentType::BlogPost] {
                 for dry_run in [false, true] {
                     let server = wiremock::MockServer::start().await;
-                    let (_dir, mut cmd) = media_create(body, format.clone());
+                    let (_dir, mut cmd) = media_create(body, format);
                     cmd.dry_run = dry_run;
                     let client = crate::atlassian::client::AtlassianClient::new(
                         &server.uri(),
@@ -2115,7 +2177,7 @@ mod tests {
     fn a_draft_document_with_another_pages_media_is_offered_the_upload() {
         let document =
             format!("---\ntype: confluence\nstatus: draft\n---\n\n{BORROWED_MEDIA_MARKDOWN}");
-        let (_dir, cmd) = media_create(&document, ContentFormat::Jfm);
+        let (_dir, cmd) = media_create(&document, ConfluenceWriteFormat::Jfm);
         let err = cmd.resolve_params().unwrap_err().to_string();
         assert!(
             err.contains("or create the page anyway and then upload files of the same names"),
@@ -2135,7 +2197,7 @@ mod tests {
             )
             .mount(&server)
             .await;
-        let (_dir, mut cmd) = media_create(BORROWED_MEDIA_MARKDOWN, ContentFormat::Jfm);
+        let (_dir, mut cmd) = media_create(BORROWED_MEDIA_MARKDOWN, ConfluenceWriteFormat::Jfm);
         cmd.unlink_media = true;
         let client =
             crate::atlassian::client::AtlassianClient::new(&server.uri(), "user@test.com", "token")
@@ -2191,7 +2253,8 @@ mod tests {
 
     #[tokio::test]
     async fn unlink_media_dry_run_warns_without_credentials() {
-        let (_dir, mut cmd) = media_create(&unknown_media_adf().to_string(), ContentFormat::Adf);
+        let (_dir, mut cmd) =
+            media_create(&unknown_media_adf().to_string(), ConfluenceWriteFormat::Adf);
         cmd.unlink_media = true;
         cmd.dry_run = true;
         let (result, warnings) =
@@ -2410,8 +2473,10 @@ mod tests {
                         title: T\nspace_key: ENG\n---\n\n![a](attachment:a.png)\n";
         for content_type in [ConfluenceContentType::Page, ConfluenceContentType::BlogPost] {
             for dry_run in [false, true] {
-                for (format, input) in [(ContentFormat::Jfm, document), (ContentFormat::Adf, &adf)]
-                {
+                for (format, input) in [
+                    (ConfluenceWriteFormat::Jfm, document),
+                    (ConfluenceWriteFormat::Adf, &adf),
+                ] {
                     let (_dir, mut cmd) = blog_command(input);
                     cmd.format = format;
                     cmd.dry_run = dry_run;
@@ -2419,7 +2484,7 @@ mod tests {
                     cmd.title = Some("T".to_string());
                     // A blog post's document says that it is one.
                     if content_type == ConfluenceContentType::BlogPost
-                        && matches!(cmd.format, ContentFormat::Jfm)
+                        && matches!(cmd.format, ConfluenceWriteFormat::Jfm)
                     {
                         fs::write(
                             cmd.file.as_deref().unwrap(),

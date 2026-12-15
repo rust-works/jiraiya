@@ -454,7 +454,7 @@ Arguments:
   [FILE]  Input file containing a JFM document, markdown without frontmatter, or ADF JSON (reads from stdin if omitted or "-")
 
 Options:
-      --format <FORMAT>  Input format [default: jfm] [possible values: jfm, adf]
+      --format <FORMAT>  Input format. `storage` sends the input as it is, as the body of a new blog post on Confluence Server or Data Center; --space and --title are then required [default: jfm] [possible values: jfm, adf, storage]
       --space <SPACE>    Space key (e.g., "ENG"). Overrides frontmatter; required when the input has no `space_key`, as with `--format adf`. Also takes a URL in the space
       --title <TITLE>    Blog post title. Overrides frontmatter; required when the input has no `title`, as with `--format adf`
       --unlink-media     Creates from a body holding media the new blog post would not show: media of a stored file, such as a page's attachment, which Confluence keeps by file name alone (a file of that name uploaded to the blog post then shows), and media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which it stores as `UNKNOWN_ATTACHMENT`. Without it such a create is refused
@@ -625,18 +625,19 @@ Arguments:
   [FILE]  Input file (reads from stdin if omitted or "-")
 
 Options:
-      --format <FORMAT>         Input format [default: jfm] [possible values: jfm, adf]
-      --allow-mismatch          Writes a document that describes a page, another blog post or another site, applying only its title and body. Warns if the body carries borrowed `annotation` marks or attachment media from other content
-      --ignore-version          Overwrites the blog post even when it has changed since the version the document was read at
-      --detach-comments         Writes a body that drops the highlight of open inline comments, detaching them from the text. Without it such a write is refused
-      --unlink-media            Writes a body holding media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`) as `UNKNOWN_ATTACHMENT`, unlinking them. Unchanged media already on the blog post keeps its reference from storage format without this flag; any other unknown media is refused without it
-      --allow-unchanged         Sends the write even when the document has the blog post's own title and body. Without it such a write is skipped, unless `--message` is given. Confluence may accept the sent write without making a new version, and the command then says so
-      --overwrite-editor-draft  Writes even though the blog post's draft in the Confluence editor differs from it, discarding unpublished changes it may hold. Without it such a write is refused
-      --message <TEXT>          A message to store with the new version, which `confluence history --blog` shows. A write with a message is sent even when the document has the blog post's own title and body, except to a draft, which keeps no message
-      --force                   Skips the confirmation prompt
-      --dry-run                 Shows what would change without writing. Reads the blog post to compare it with the document. With `--upload-images` nothing is uploaded
-      --upload-images           Uploads the images a local path names in the JFM body (e.g. `![shot](img/shot.png)`, relative to the input file's directory) as attachments and embeds them, reusing an attachment of the same name and size. Only an image file (by extension) inside the input file's directory is uploaded: an absolute path, a symbolic link or a path leading out of it is refused. Without it local image paths are sent as they are; `![alt](attachment:<id or filename>)` is embedded either way
-  -h, --help                    Print help (see more with '--help')
+      --format <FORMAT>             Input format. `storage` sends the input as it is, as the body, to Confluence Server or Data Center: no frontmatter is read, the title stays, and --expected-version or --ignore-version is required [default: jfm] [possible values: jfm, adf, storage]
+      --expected-version <VERSION>  With `--format storage`, the version the new body was written from (a read reports it). The write is refused if the blog post has changed since
+      --allow-mismatch              Writes a document that describes a page, another blog post or another site, applying only its title and body. Warns if the body carries borrowed `annotation` marks or attachment media from other content
+      --ignore-version              Overwrites the blog post even when it has changed since the version the document was read at
+      --detach-comments             Writes a body that drops the highlight of open inline comments, detaching them from the text. Without it such a write is refused
+      --unlink-media                Writes a body holding media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`) as `UNKNOWN_ATTACHMENT`, unlinking them. Unchanged media already on the blog post keeps its reference from storage format without this flag; any other unknown media is refused without it
+      --allow-unchanged             Sends the write even when the document has the blog post's own title and body. Without it such a write is skipped, unless `--message` is given. Confluence may accept the sent write without making a new version, and the command then says so
+      --overwrite-editor-draft      Writes even though the blog post's draft in the Confluence editor differs from it, discarding unpublished changes it may hold. Without it such a write is refused
+      --message <TEXT>              A message to store with the new version, which `confluence history --blog` shows. A write with a message is sent even when the document has the blog post's own title and body, except to a draft, which keeps no message
+      --force                       Skips the confirmation prompt
+      --dry-run                     Shows what would change without writing. Reads the blog post to compare it with the document. With `--upload-images` nothing is uploaded
+      --upload-images               Uploads the images a local path names in the JFM body (e.g. `![shot](img/shot.png)`, relative to the input file's directory) as attachments and embeds them, reusing an attachment of the same name and size. Only an image file (by extension) inside the input file's directory is uploaded: an absolute path, a symbolic link or a path leading out of it is refused. Without it local image paths are sent as they are; `![alt](attachment:<id or filename>)` is embedded either way
+  -h, --help                        Print help (see more with '--help')
 
 
 ================================================================================
@@ -862,7 +863,7 @@ Arguments:
 
 Options:
       --blog             The ID is a blog post's
-      --format <FORMAT>  Input format [default: jfm] [possible values: jfm, adf]
+      --format <FORMAT>  Input format. `storage` sends the input as it is, as the body of a comment on Confluence Server or Data Center [default: jfm] [possible values: jfm, adf, storage]
       --unlink-media     Posts a body holding media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which Confluence stores as `UNKNOWN_ATTACHMENT`, a broken reference. Without it such a comment is refused
       --upload-images    Uploads the images a local path names in the JFM body (e.g. `![shot](img/shot.png)`, relative to the input file's directory) as attachments and embeds them, reusing an attachment of the same name and size. Only an image file (by extension) inside the input file's directory is uploaded: an absolute path, a symbolic link or a path leading out of it is refused. Without it local image paths are sent as they are; `![alt](attachment:<id or filename>)` is embedded either way
   -h, --help             Print help (see more with '--help')
@@ -940,7 +941,7 @@ Arguments:
 
 Options:
       --kind <KIND>                 Whether the target is a footer or inline comment (the v2 API uses separate endpoints) [possible values: footer, inline]
-      --format <FORMAT>             Input format [default: jfm] [possible values: jfm, adf]
+      --format <FORMAT>             Input format. `storage` sends the input as it is, as the body of a comment on Confluence Server or Data Center [default: jfm] [possible values: jfm, adf, storage]
       --expected-version <VERSION>  The `version` the new body was written from (from `comment list -o yaml`). The edit fails if the comment has changed since
       --unlink-media                Edits with a body holding media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which Confluence stores as `UNKNOWN_ATTACHMENT`, unlinking them. Without it such an edit is refused
       --page-id <PAGE_ID>           ID of the page (or blog post) the comment is on. Needed only to embed images (`attachment:` references or `--upload-images`), which resolve against that page's attachments. Another ID is then refused, with nothing uploaded. For a comment on an attachment, give the page that holds the attachment
@@ -964,6 +965,7 @@ Options:
       --kind <KIND>      Which kind of comments to show [default: all] [possible values: footer, inline, all]
       --limit <LIMIT>    Maximum number of comments to display, 0 for unlimited (default: 25) [default: 25]
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+      --format <FORMAT>  Reads the bodies as storage format, as they are (`body_storage` in JSON and YAML), from Confluence Server or Data Center, replies included. Needed there; Cloud comments are not listed this way [possible values: storage]
   -h, --help             Print help (see more with '--help')
 
 
@@ -1037,7 +1039,7 @@ Arguments:
 
 Options:
       --kind <KIND>        Whether the comment is a footer or inline comment (the v2 API uses separate endpoints) [possible values: footer, inline]
-      --format <FORMAT>    Input format [default: jfm] [possible values: jfm, adf]
+      --format <FORMAT>    Input format. `storage` sends the input as it is, as the body of a comment on Confluence Server or Data Center [default: jfm] [possible values: jfm, adf, storage]
       --unlink-media       Posts a body holding media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which Confluence stores as `UNKNOWN_ATTACHMENT`, a broken reference. Without it such a reply is refused
       --page-id <PAGE_ID>  ID of the page (or blog post) the comment is on. Needed only to embed images (`attachment:` references or `--upload-images`), which resolve against that page's attachments. Another ID is then refused, with nothing uploaded. For a comment on an attachment, give the page that holds the attachment
       --upload-images      Uploads the images a local path names in the JFM body (e.g. `![shot](img/shot.png)`, relative to the input file's directory) as attachments and embeds them, reusing an attachment of the same name and size. Only an image file (by extension) inside the input file's directory is uploaded: an absolute path, a symbolic link or a path leading out of it is refused. Without it local image paths are sent as they are; `![alt](attachment:<id or filename>)` is embedded either way
@@ -1161,7 +1163,7 @@ Arguments:
   [FILE]  Input file containing a JFM document, markdown without frontmatter, or ADF JSON (reads from stdin if omitted or "-")
 
 Options:
-      --format <FORMAT>   Input format [default: jfm] [possible values: jfm, adf]
+      --format <FORMAT>   Input format. `storage` sends the input as it is, as the body of new content on Confluence Server or Data Center; --space and --title are then required [default: jfm] [possible values: jfm, adf, storage]
       --template <ID>     ID of a template to create the page from (see `confluence template list`), instead of an input file. Needs `--space` and `--title`; the page is published and given the template's labels
       --var <NAME=VALUE>  Fills the template variable NAME with VALUE (repeatable). A variable given no value shows on the page as `{NAME}`, with a warning
       --space <SPACE>     Space key (e.g., "ENG"). Overrides frontmatter; required when the input has no `space_key`, as with `--format adf`. Also takes a URL in the space
@@ -1807,7 +1809,7 @@ Arguments:
 
 Options:
       --out-file <PATH>    Output file (writes to stdout if omitted)
-      --format <FORMAT>    Output format: `jfm` (markdown with frontmatter), `adf` (raw ADF JSON) or `storage` (Confluence XHTML storage format, read-only: no command writes it back) [default: jfm] [possible values: jfm, adf, storage]
+      --format <FORMAT>    Output format: `jfm` (markdown with frontmatter), `adf` (raw ADF JSON) or `storage` (Confluence XHTML storage format). Cloud gives storage format to read only. On Server and Data Center it is the one format that works: the body is given as it is, the version is reported on standard error, and `write --format storage` takes the body back [default: jfm] [possible values: jfm, adf, storage]
       --version <VERSION>  Read a specific historical version instead of the current head (e.g. `--version 3`). Confluence stores each version as an immutable snapshot; omit for the latest
       --web                Opens the result in the web browser instead of outputting it. No request is sent; the URL is built from the instance URL
       --print              With `--web`, prints the URL instead of opening it. The URL is also printed when there is no display: an SSH session on macOS or Windows, or neither `DISPLAY` nor `WAYLAND_DISPLAY` set on Linux [alias: --no-browser]
@@ -2736,18 +2738,19 @@ Arguments:
   [FILE]  Input file (reads from stdin if omitted or "-")
 
 Options:
-      --format <FORMAT>         Input format [default: jfm] [possible values: jfm, adf]
-      --allow-mismatch          Writes a document that describes another page, site or content type, applying only its title and body. Warns if the body carries borrowed `annotation` marks or attachment media from another page
-      --ignore-version          Overwrites the page even when it has changed since the document was read: it is at another version or, for a live doc, no longer has the content of the document's `digest`
-      --detach-comments         Writes a body that drops the highlight of open inline comments, detaching them from the text. Without it such a write is refused
-      --unlink-media            Writes a body holding media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`) as `UNKNOWN_ATTACHMENT`, unlinking them. Unchanged media already on the page keeps its reference from storage format without this flag; any other unknown media is refused without it
-      --allow-unchanged         Sends the write even when the document has the page's own title and body. Without it such a write is skipped, unless `--message` is given. Confluence may accept the sent write without making a new version, and the command then says so
-      --overwrite-editor-draft  Writes even though the page's draft in the Confluence editor differs from the page, discarding unpublished changes it may hold. Without it such a write is refused
-      --message <TEXT>          A message to store with the new version, which `confluence history` shows. A write with a message is sent even when the document has the page's own title and body, except to a draft, which keeps no message
-      --force                   Skips the confirmation prompt
-      --dry-run                 Shows what would change without writing. Reads the page to compare it with the document. With `--upload-images` nothing is uploaded
-      --upload-images           Uploads the images a local path names in the JFM body (e.g. `![shot](img/shot.png)`, relative to the input file's directory) as attachments and embeds them, reusing an attachment of the same name and size. Only an image file (by extension) inside the input file's directory is uploaded: an absolute path, a symbolic link or a path leading out of it is refused. Without it local image paths are sent as they are; `![alt](attachment:<id or filename>)` is embedded either way
-  -h, --help                    Print help (see more with '--help')
+      --format <FORMAT>             Input format. `storage` sends the input as it is, as the body, to Confluence Server or Data Center: no frontmatter is read, the title stays, and --expected-version or --ignore-version is required [default: jfm] [possible values: jfm, adf, storage]
+      --expected-version <VERSION>  With `--format storage`, the version the new body was written from (a read reports it). The write is refused if the content has changed since
+      --allow-mismatch              Writes a document that describes another page, site or content type, applying only its title and body. Warns if the body carries borrowed `annotation` marks or attachment media from another page
+      --ignore-version              Overwrites the page even when it has changed since the document was read: it is at another version or, for a live doc, no longer has the content of the document's `digest`
+      --detach-comments             Writes a body that drops the highlight of open inline comments, detaching them from the text. Without it such a write is refused
+      --unlink-media                Writes a body holding media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`) as `UNKNOWN_ATTACHMENT`, unlinking them. Unchanged media already on the page keeps its reference from storage format without this flag; any other unknown media is refused without it
+      --allow-unchanged             Sends the write even when the document has the page's own title and body. Without it such a write is skipped, unless `--message` is given. Confluence may accept the sent write without making a new version, and the command then says so
+      --overwrite-editor-draft      Writes even though the page's draft in the Confluence editor differs from the page, discarding unpublished changes it may hold. Without it such a write is refused
+      --message <TEXT>              A message to store with the new version, which `confluence history` shows. A write with a message is sent even when the document has the page's own title and body, except to a draft, which keeps no message
+      --force                       Skips the confirmation prompt
+      --dry-run                     Shows what would change without writing. Reads the page to compare it with the document. With `--upload-images` nothing is uploaded
+      --upload-images               Uploads the images a local path names in the JFM body (e.g. `![shot](img/shot.png)`, relative to the input file's directory) as attachments and embeds them, reusing an attachment of the same name and size. Only an image file (by extension) inside the input file's directory is uploaded: an absolute path, a symbolic link or a path leading out of it is refused. Without it local image paths are sent as they are; `![alt](attachment:<id or filename>)` is embedded either way
+  -h, --help                        Print help (see more with '--help')
 
 
 ================================================================================

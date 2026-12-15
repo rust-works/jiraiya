@@ -16,6 +16,8 @@ use crate::atlassian::section_view::refuse_view;
 pub(crate) enum RawFormat {
     /// Jira Server and Data Center wiki markup.
     Wiki,
+    /// Confluence storage format, on Server and Data Center.
+    Storage,
 }
 
 impl RawFormat {
@@ -23,6 +25,7 @@ impl RawFormat {
     pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::Wiki => "wiki",
+            Self::Storage => "storage",
         }
     }
 
@@ -30,6 +33,7 @@ impl RawFormat {
     pub(crate) const fn noun(self) -> &'static str {
         match self {
             Self::Wiki => "wiki markup",
+            Self::Storage => "storage format",
         }
     }
 }
@@ -102,6 +106,20 @@ mod tests {
         ] {
             check_raw_body(body, RawFormat::Wiki).unwrap();
         }
+    }
+
+    #[test]
+    fn storage_format_is_taken_as_it_is_and_a_document_is_refused() {
+        let body = "<h2>T</h2>\r\n<ac:structured-macro ac:name=\"toc\"/>\r\n\r\n";
+        check_raw_body(body, RawFormat::Storage).unwrap();
+        let message = check_raw_body(
+            "---\ntype: confluence\npage_id: '1'\n---\n\nBody\n",
+            RawFormat::Storage,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(message.contains("not storage format"), "{message}");
+        assert!(message.contains("Format storage"), "{message}");
     }
 
     #[test]

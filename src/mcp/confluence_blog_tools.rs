@@ -18,10 +18,13 @@ use crate::cli::atlassian::helpers::create_client;
 use crate::data::yaml::to_yaml;
 
 use super::cancel::tool_error_or_cancelled;
+use super::confluence_storage;
 use super::confluence_tools::{
-    change_result, check_restore_params, create_content, delete_or_discard, parse_format,
-    publish_text, read_as_of, read_content, read_result, restore_text, write_content_with_images,
-    ConfluenceCreateParams, ConfluenceRestoreParams, DeleteOptions, WriteOptions,
+    change_result, check_restore_params, create_content, delete_or_discard, noted_read_result,
+    parse_format, publish_text, read_as_of, read_content, read_content_noted,
+    refuse_expected_version, restore_text, write_content_with_images, write_storage_tool,
+    ConfluenceCreateParams, ConfluenceRestoreParams, ConfluenceWriteParams, DeleteOptions,
+    WriteOptions,
 };
 use super::content_input::require_content_input;
 use super::error::tool_error;
@@ -65,8 +68,10 @@ pub struct ConfluenceBlogReadParams {
     /// Confluence blog post ID (e.g., "12345678").
     pub id: String,
     /// Output format: `"jfm"` (default, AI-friendly markdown), `"adf"`
-    /// (raw ADF JSON), or `"storage"` (Confluence XHTML storage format,
-    /// read-only: no tool writes it back).
+    /// (raw ADF JSON), or `"storage"` (Confluence XHTML storage format).
+    /// Cloud gives storage format to read only. On Server and Data Center it
+    /// is the one format that works: the body is returned as it is, then the
+    /// version, which a write back takes as `expected_version`.
     #[serde(default)]
     pub format: Option<String>,
     /// Read a specific historical version instead of the current head (e.g.
@@ -147,7 +152,9 @@ pub struct ConfluenceBlogCreateParams {
     /// and a leading `~` against the home directory.
     #[serde(default)]
     pub content_path: Option<String>,
-    /// Format of `content`: `"jfm"` (default markdown) or `"adf"` (raw ADF JSON).
+    /// Format of `content`: `"jfm"` (default markdown), `"adf"` (raw ADF
+    /// JSON), or `"storage"` on Confluence Server and Data Center, which sends
+    /// `content` as it is and needs `space_key` and `title`.
     /// Ignored for the `document` path (a document is always JFM).
     #[serde(default)]
     pub format: Option<String>,
@@ -186,9 +193,17 @@ pub struct ConfluenceBlogWriteParams {
     /// and a leading `~` against the home directory.
     #[serde(default)]
     pub content_path: Option<String>,
-    /// Format of `content`: `"jfm"` (default markdown) or `"adf"` (raw ADF JSON).
+    /// Format of `content`: `"jfm"` (default markdown), `"adf"` (raw ADF
+    /// JSON), or `"storage"` on Confluence Server and Data Center, which sends
+    /// `content` as it is as the body, keeps the title, and needs
+    /// `expected_version` or `ignore_version`.
     #[serde(default)]
     pub format: Option<String>,
+    /// With `format: "storage"`, the version the new body was written from
+    /// (`confluence_blog_read` reports it). The write is refused if the blog
+    /// post has changed since.
+    #[serde(default)]
+    pub expected_version: Option<u32>,
     /// Writes a document whose frontmatter describes other content (a page,
     /// another blog post or another site), applying only its title and body.
     /// Warns if the body carries borrowed `annotation` marks or attachment
@@ -373,6 +388,26 @@ fn create_params(params: ConfluenceBlogCreateParams) -> ConfluenceCreateParams {
     }
 }
 
+/// The page write parameters of a blog post's.
+fn write_params(params: ConfluenceBlogWriteParams) -> ConfluenceWriteParams {
+    ConfluenceWriteParams {
+        id: params.id,
+        content: params.content,
+        content_path: params.content_path,
+        format: params.format,
+        expected_version: params.expected_version,
+        allow_mismatch: params.allow_mismatch,
+        ignore_version: params.ignore_version,
+        detach_comments: params.detach_comments,
+        unlink_media: params.unlink_media,
+        allow_unchanged: params.allow_unchanged,
+        overwrite_editor_draft: params.overwrite_editor_draft,
+        version_message: params.version_message,
+        dry_run: params.dry_run,
+        upload_images: params.upload_images,
+    }
+}
+
 // ── Tool handlers ────────────────────────────────────────────────────
 
 #[allow(missing_docs)] // #[tool_router] generates a pub `confluence_blog_tool_router` fn.
@@ -424,7 +459,7 @@ impl JiraiyaServer {
                        written to a page by mistake. Preserve its `annotation-id` spans and \
                        `localId` attributes when editing: the spans anchor inline comments. Pass format=\"adf\" for the raw ADF \
                        JSON, or format=\"storage\" for the raw Confluence XHTML storage format \
-                       (read-only: no tool writes it back, cut off at the response size limit). Pass `version` to read that historical version instead of the latest. \
+                       (Cloud gives it to read only, cut off at the response size limit; on Server and Data Center it is the one format that works, returned whole with its version, and the write tool takes it back). Pass `version` to read that historical version instead of the latest. \
                        Pass `section` (with `level`/`occurrence`) to read only the section under \
                        a heading, which `confluence_blog_patch` takes back, edited, as `content`, \
                        and `confluence_blog_write` refuses. \
@@ -456,7 +491,7 @@ impl JiraiyaServer {
             &self.tool_access,
         )
         .map_err(tool_error)?;
-        let text = read_content(
+        let (text, note) = read_content_noted(
             ConfluenceContentType::BlogPost,
             &params.id,
             read_as.clone(),
@@ -465,7 +500,7 @@ impl JiraiyaServer {
         )
         .await
         .map_err(tool_error)?;
-        Ok(read_result(&read_as, text))
+        Ok(noted_read_result(&read_as, text, note))
     }
 
     /// Tool: fetch a blog post into a local file.
@@ -540,7 +575,8 @@ impl JiraiyaServer {
                        result carries a warning. Set `dry_run: true` to validate, make the same \
                        checks and \
                        return the request that would be sent without creating it. \
-                       Returns the new blog post's ID. Mirrors `jiraiya confluence blog create`.",
+                       Returns the new blog post's ID. On Confluence Server and Data Center pass `format: \"storage\"` with `space_key`, `title` and `content`, which is sent as it is. \
+                       Mirrors `jiraiya confluence blog create`.",
         annotations(
             title = "Create Confluence blog post",
             read_only_hint = false,
@@ -593,7 +629,8 @@ impl JiraiyaServer {
                        message. \
                        When Confluence accepts a write but makes no new version, the result says \
                        which version the blog post is still at. Set `dry_run: true` to validate, \
-                       read the blog post and return the request that would be sent. Mirrors \
+                       read the blog post and return the request that would be sent. On Confluence Server and Data Center pass `format: \"storage\"` with `expected_version` (or `ignore_version: true`): the body is sent as it is. \
+                       Mirrors \
                        `jiraiya confluence blog write --force`.",
         annotations(
             title = "Overwrite Confluence blog post",
@@ -607,6 +644,14 @@ impl JiraiyaServer {
         &self,
         Parameters(params): Parameters<ConfluenceBlogWriteParams>,
     ) -> Result<CallToolResult, McpError> {
+        if confluence_storage::is_storage(params.format.as_deref()) {
+            let dry_run = params.dry_run;
+            let text = write_storage_tool(ConfluenceContentType::BlogPost, &write_params(params))
+                .await
+                .map_err(tool_error)?;
+            return Ok(change_result(dry_run, text));
+        }
+        refuse_expected_version(params.expected_version).map_err(tool_error)?;
         let format = parse_format(params.format.as_deref()).map_err(tool_error)?;
         let content = require_content_input(
             params.content.as_deref(),
@@ -914,6 +959,7 @@ mod tests {
 
     fn write(content: &str) -> ConfluenceBlogWriteParams {
         ConfluenceBlogWriteParams {
+            expected_version: None,
             version_message: None,
             id: "777".to_string(),
             content: Some(content.to_string()),

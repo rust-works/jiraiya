@@ -27,12 +27,13 @@ use crate::atlassian::attachment_refs::AttachmentRefs;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::comment_body::{check_comment_body, render_comment_body_jfm};
 use crate::atlassian::confluence_api::{
-    former_parent_note, inactive_entry_note, label_names, owner_unchanged_message,
-    partition_labels, request_path, version_restore_path, AttachmentDeleteTarget, ConfluenceApi,
-    ContentRemoval, OnReplies, RestrictionSubject, SubtreeDeletePlan, SubtreeDeleteReport,
-    SubtreeItem, ATTACHMENTS_MCP, BLOG_FLAG_MCP, DELETE_MCP, DOWNLOAD_MCP, LABELS_MCP,
-    LONG_TASK_WAIT_INTERVAL, OWNER_MCP, PUBLISH_MCP, READ_MCP, READ_TO_FILE_MCP,
-    RESTORED_PAGE_PLACE, RESTORE_MCP, SUBTREE_MCP, WRITE_MCP,
+    check_comment_body_storage, former_parent_note, inactive_entry_note, label_names,
+    owner_unchanged_message, partition_labels, request_path, version_restore_path,
+    AttachmentDeleteTarget, ConfluenceApi, ContentRemoval, NewStorageContent, OnReplies,
+    RestrictionSubject, SubtreeDeletePlan, SubtreeDeleteReport, SubtreeItem, ATTACHMENTS_MCP,
+    BLOG_FLAG_MCP, DELETE_MCP, DOWNLOAD_MCP, LABELS_MCP, LONG_TASK_WAIT_INTERVAL, OWNER_MCP,
+    PUBLISH_MCP, READ_MCP, READ_TO_FILE_MCP, RESTORED_PAGE_PLACE, RESTORE_MCP, SUBTREE_MCP,
+    WRITE_MCP,
 };
 use crate::atlassian::confluence_links::{body_warnings, check_body, LinkWrite};
 use crate::atlassian::confluence_media::{
@@ -69,6 +70,7 @@ use crate::atlassian::media_embed::{
     confluence_jfm, embed_body, has_embeddable_images, ConfluenceAttachmentStore,
 };
 use crate::atlassian::pasted_url::offline_reason;
+use crate::atlassian::raw_body::{check_raw_body, RawFormat};
 use crate::atlassian::request_url::path_segment;
 use crate::atlassian::section_view::{refuse_view, section_document};
 use crate::atlassian::warnings;
@@ -87,6 +89,7 @@ use crate::utils::download::{ensure_nothing_overwritten, save_download};
 use crate::utils::path::attachment_filename;
 
 use super::cancel::{tool_error_or_cancelled, Cancelled, TaskCall};
+use super::confluence_storage;
 use super::confluence_template_tools::{run_create_tool, ConfluenceCreateToolParams};
 use super::content_input::{name_blank_comment_file, require_content_input, resolve_content_input};
 use super::dry_run::{
@@ -109,8 +112,10 @@ pub struct ConfluenceReadParams {
     /// Confluence page ID (e.g., "12345678").
     pub id: String,
     /// Output format: `"jfm"` (default, AI-friendly markdown), `"adf"`
-    /// (raw ADF JSON), or `"storage"` (Confluence XHTML storage format,
-    /// read-only: no tool writes it back).
+    /// (raw ADF JSON), or `"storage"` (Confluence XHTML storage format).
+    /// Cloud gives storage format to read only. On Server and Data Center it
+    /// is the one format that works: the body is returned as it is, then the
+    /// version, which a write back takes as `expected_version`.
     #[serde(default)]
     pub format: Option<String>,
     /// Read a specific historical version instead of the current head (e.g.
@@ -240,7 +245,9 @@ pub struct ConfluenceCreateParams {
     /// `12345678`). Overrides frontmatter `parent_id:`.
     #[serde(default)]
     pub parent_id: Option<String>,
-    /// Format of `content`: `"jfm"` (default markdown) or `"adf"` (raw ADF JSON).
+    /// Format of `content`: `"jfm"` (default markdown), `"adf"` (raw ADF
+    /// JSON), or `"storage"` on Confluence Server and Data Center, which sends
+    /// `content` as it is and needs `space_key` and `title`.
     /// Ignored for the `document` path (a document is always JFM).
     #[serde(default)]
     pub format: Option<String>,
@@ -288,9 +295,17 @@ pub struct ConfluenceWriteParams {
     /// and a leading `~` against the home directory.
     #[serde(default)]
     pub content_path: Option<String>,
-    /// Format of `content`: `"jfm"` (default markdown) or `"adf"` (raw ADF JSON).
+    /// Format of `content`: `"jfm"` (default markdown), `"adf"` (raw ADF
+    /// JSON), or `"storage"` on Confluence Server and Data Center, which sends
+    /// `content` as it is as the body, keeps the title, and needs
+    /// `expected_version` or `ignore_version`.
     #[serde(default)]
     pub format: Option<String>,
+    /// With `format: "storage"`, the version the new body was written from
+    /// (`confluence_read` reports it). The write is refused if the page has
+    /// changed since.
+    #[serde(default)]
+    pub expected_version: Option<u32>,
     /// Writes a document whose frontmatter describes another page, site or
     /// content type, applying only its title and body. Warns if the body
     /// carries borrowed `annotation` marks or attachment media from another
@@ -889,7 +904,9 @@ pub struct ConfluenceCommentListParams {
     #[serde(default)]
     pub limit: Option<usize>,
     /// Body format — `"jfm"` (default) renders each comment's `body` as JFM
-    /// markdown; `"adf"` returns the raw ADF JSON as `body_adf`.
+    /// markdown; `"adf"` returns the raw ADF JSON as `body_adf`; `"storage"`,
+    /// on Confluence Server and Data Center, returns it as it is, as
+    /// `body_storage`, replies included.
     #[serde(default)]
     pub format: Option<String>,
 }
@@ -930,6 +947,10 @@ pub struct ConfluenceCommentAddParams {
     /// Defaults to `false`.
     #[serde(default)]
     pub upload_images: bool,
+    /// `"storage"`, on Confluence Server and Data Center, sends `content` as it
+    /// is, as the comment's storage format. Otherwise leave it out.
+    #[serde(default)]
+    pub format: Option<String>,
 }
 
 /// Parameters for the `confluence_comment_add_inline` tool.
@@ -1043,6 +1064,10 @@ pub struct ConfluenceCommentReplyParams {
     /// Defaults to `false`.
     #[serde(default)]
     pub upload_images: bool,
+    /// `"storage"`, on Confluence Server and Data Center, sends `content` as it
+    /// is, as the comment's storage format. Otherwise leave it out.
+    #[serde(default)]
+    pub format: Option<String>,
 }
 
 /// Parameters for the `confluence_comment_audit` tool.
@@ -1131,6 +1156,10 @@ pub struct ConfluenceCommentEditParams {
     /// Defaults to `false`.
     #[serde(default)]
     pub upload_images: bool,
+    /// `"storage"`, on Confluence Server and Data Center, sends `content` as it
+    /// is, as the comment's storage format. Otherwise leave it out.
+    #[serde(default)]
+    pub format: Option<String>,
 }
 
 /// Parameters for the `confluence_comment_delete` tool.
@@ -1855,6 +1884,18 @@ pub(super) fn read_result(read_as: &ReadAs, text: String) -> CallToolResult {
     }
 }
 
+/// [`read_result`], or the answer of a body in storage format with its note.
+pub(super) fn noted_read_result(
+    read_as: &ReadAs,
+    text: String,
+    note: Option<String>,
+) -> CallToolResult {
+    match note {
+        Some(note) => confluence_storage::read_result(text, note),
+        None => read_result(read_as, text),
+    }
+}
+
 /// Renders a [`ContentItem`] as either JFM markdown or pretty ADF JSON.
 fn render_content_item(
     item: &ContentItem,
@@ -2150,6 +2191,16 @@ pub enum CommentKindSelector {
     All,
 }
 
+impl From<CommentKindSelector> for CommentKindFilter {
+    fn from(kind: CommentKindSelector) -> Self {
+        match kind {
+            CommentKindSelector::Footer => Self::Footer,
+            CommentKindSelector::Inline => Self::Inline,
+            CommentKindSelector::All => Self::All,
+        }
+    }
+}
+
 impl CommentKindSelector {
     /// Parses the MCP `kind` string. `None` and `"all"` map to [`Self::All`].
     pub fn parse(raw: Option<&str>) -> Result<Self> {
@@ -2268,11 +2319,7 @@ pub async fn list_comments_yaml(
     limit: usize,
     format: ContentFormat,
 ) -> Result<String> {
-    let kind = match kind {
-        CommentKindSelector::Footer => CommentKindFilter::Footer,
-        CommentKindSelector::Inline => CommentKindFilter::Inline,
-        CommentKindSelector::All => CommentKindFilter::All,
-    };
+    let kind = CommentKindFilter::from(kind);
     let comments = api
         .hint_content_type(
             fetch_comments(api, content_type, id, kind).await,
@@ -3678,7 +3725,7 @@ impl JiraiyaServer {
                        does not detach those comments. Pass format=\"adf\" for the raw ADF JSON \
                        (the on-the-wire document model) only when you need exact node structure. \
                        Pass format=\"storage\" for the raw Confluence XHTML storage format \
-                       (read-only: no tool writes it back, cut off at the response size limit). \
+                       (Cloud gives it to read only, cut off at the response size limit; on Server and Data Center it is the one format that works, returned whole with its version, and the write tool takes it back). \
                        Pass `rendered: true` to see what the page shows, with macros (include, \
                        excerpt-include, table of contents, Jira issues and others) expanded by \
                        Confluence into readable markdown: a read-only document that no write \
@@ -3720,10 +3767,16 @@ impl JiraiyaServer {
             &self.tool_access,
         )
         .map_err(tool_error)?;
-        let text = run_confluence_read(&params.id, read_as.clone(), None, params.version)
-            .await
-            .map_err(tool_error)?;
-        Ok(read_result(&read_as, text))
+        let (text, note) = read_content_noted(
+            ConfluenceContentType::Page,
+            &params.id,
+            read_as.clone(),
+            None,
+            params.version,
+        )
+        .await
+        .map_err(tool_error)?;
+        Ok(noted_read_result(&read_as, text, note))
     }
 
     /// Tool: fetch a Confluence page into a local file.
@@ -3874,6 +3927,7 @@ impl JiraiyaServer {
                        as text; a variable given none shows on the page as `{name}`, with a \
                        warning, and a name the template lacks is an error. \
                        Returns the new page's ID. \
+                       On Confluence Server and Data Center pass `format: \"storage\"` with `space_key`, `title` and `content`, which is sent as it is. \
                        Mirrors `jiraiya confluence create` (and its `--dry-run` and \
                        `--template`).",
         annotations(
@@ -3943,7 +3997,8 @@ impl JiraiyaServer {
                        version, the result says which version the page is still at. Set `dry_run: \
                        true` first when uncertain about required fields or formatting — validates \
                        the input, reads the page, and returns the request that would be sent \
-                       (method, path, body) without updating it. Mirrors `jiraiya confluence write \
+                       (method, path, body) without updating it. On Confluence Server and Data Center pass `format: \"storage\"` with `expected_version` (or `ignore_version: true`): the body is sent as it is. \
+                       Mirrors `jiraiya confluence write \
                        --force` (and `--dry-run`).",
         annotations(
             title = "Overwrite Confluence page",
@@ -3957,6 +4012,13 @@ impl JiraiyaServer {
         &self,
         Parameters(params): Parameters<ConfluenceWriteParams>,
     ) -> Result<CallToolResult, McpError> {
+        if confluence_storage::is_storage(params.format.as_deref()) {
+            let text = write_storage_tool(ConfluenceContentType::Page, &params)
+                .await
+                .map_err(tool_error)?;
+            return Ok(change_result(params.dry_run, text));
+        }
+        refuse_expected_version(params.expected_version).map_err(tool_error)?;
         let format = parse_format(params.format.as_deref()).map_err(tool_error)?;
         let content = require_content_input(
             params.content.as_deref(),
@@ -4921,7 +4983,8 @@ impl JiraiyaServer {
                        Comment authors are returned as Atlassian account IDs \
                        (e.g. `557058:...`) — resolve them to display names with \
                        `confluence_user_get` (pass every distinct author ID in one \
-                       call). Mirrors `jiraiya confluence comment list`.",
+                       call). On Confluence Server and Data Center pass `format: \"storage\"` for each body as it is (`body_storage`). \
+                       Mirrors `jiraiya confluence comment list`.",
         annotations(
             title = "List Confluence comments",
             read_only_hint = true,
@@ -4935,6 +4998,19 @@ impl JiraiyaServer {
         Parameters(params): Parameters<ConfluenceCommentListParams>,
     ) -> Result<CallToolResult, McpError> {
         let kind = CommentKindSelector::parse(params.kind.as_deref()).map_err(tool_error)?;
+        if confluence_storage::is_storage(params.format.as_deref()) {
+            let (client, _url) = create_client().map_err(tool_error)?;
+            let yaml = confluence_storage::list_comments(
+                &ConfluenceApi::new(client),
+                ConfluenceContentType::from_blog_flag(params.blog),
+                &params.id,
+                kind.into(),
+                params.limit.unwrap_or(25),
+            )
+            .await
+            .map_err(tool_error)?;
+            return Ok(build_truncated_result(yaml));
+        }
         let format = parse_format(params.format.as_deref()).map_err(tool_error)?;
         let (client, _url) = create_client().map_err(tool_error)?;
         let api = ConfluenceApi::new(client);
@@ -4969,7 +5045,8 @@ impl JiraiyaServer {
                        an attachment of the same name and size. \
                        For inline (anchored) comments, use \
                        `confluence_comment_add_inline`. Returns YAML with the content's `id` \
-                       and the new comment's `comment_id`. Mirrors \
+                       and the new comment's `comment_id`. On Confluence Server and Data Center pass `format: \"storage\"`: the body is sent as it is. \
+                       Mirrors \
                        `jiraiya confluence comment add`.",
         annotations(
             title = "Add Confluence comment",
@@ -4989,6 +5066,22 @@ impl JiraiyaServer {
             "content",
         )
         .map_err(tool_error)?;
+        if confluence_storage::is_storage(params.format.as_deref()) {
+            let yaml = async {
+                confluence_storage::refuse_converted_params(&[
+                    (params.unlink_media, "unlink_media"),
+                    (params.upload_images, "upload_images"),
+                ])?;
+                check_comment_body_storage(&content)?;
+                let api = ConfluenceApi::new(create_client()?.0);
+                let content_type = ConfluenceContentType::from_blog_flag(params.blog);
+                confluence_storage::add_comment(&api, content_type, &params.id, &content).await
+            }
+            .await
+            .map_err(tool_error)?;
+            return Ok(write_result(false, yaml));
+        }
+        parse_format(params.format.as_deref()).map_err(tool_error)?;
         let (client, _url) = create_client().map_err(tool_error)?;
         let api = ConfluenceApi::new(client);
         let content_type = ConfluenceContentType::from_blog_flag(params.blog);
@@ -5127,7 +5220,8 @@ impl JiraiyaServer {
                        overwriting a change made since you read it. A body holding media \
                        whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`, as \
                        listed while it is in the trash) is refused unless `unlink_media: \
-                       true`, which unlinks it for good. Returns YAML. Mirrors \
+                       true`, which unlinks it for good. Returns YAML. On Confluence Server and Data Center pass `format: \"storage\"`: the body is sent as it is. \
+                       Mirrors \
                        `jiraiya confluence comment edit`.",
         annotations(
             title = "Edit Confluence comment",
@@ -5148,6 +5242,29 @@ impl JiraiyaServer {
         )
         .map_err(tool_error)?;
         let kind = parse_comment_kind(&params.kind).map_err(tool_error)?;
+        if confluence_storage::is_storage(params.format.as_deref()) {
+            let yaml = async {
+                confluence_storage::refuse_converted_params(&[
+                    (params.unlink_media, "unlink_media"),
+                    (params.upload_images, "upload_images"),
+                    (params.page_id.is_some(), "page_id"),
+                ])?;
+                check_comment_body_storage(&content)?;
+                let api = ConfluenceApi::new(create_client()?.0);
+                confluence_storage::edit_comment(
+                    &api,
+                    &params.comment_id,
+                    kind,
+                    &content,
+                    params.expected_version,
+                )
+                .await
+            }
+            .await
+            .map_err(tool_error)?;
+            return Ok(write_result(false, yaml));
+        }
+        parse_format(params.format.as_deref()).map_err(tool_error)?;
         require_page_for_images(params.page_id.as_deref(), &content, params.upload_images)
             .map_err(tool_error)?;
         let (client, _url) = create_client().map_err(tool_error)?;
@@ -5310,7 +5427,8 @@ impl JiraiyaServer {
                        (`id=UNKNOWN_MEDIA_ID`) is refused unless `unlink_media: true`. \
                        Returns YAML with the new comment's `id` (absent, with a note in \
                        `message`, if Confluence did not name it) and the \
-                       `parent_comment_id` it was attached to. Mirrors \
+                       `parent_comment_id` it was attached to. On Confluence Server and Data Center pass `format: \"storage\"`: the body is sent as it is. An inline comment cannot be replied to there. \
+                       Mirrors \
                        `jiraiya confluence comment reply`.",
         annotations(
             title = "Reply to Confluence comment",
@@ -5331,6 +5449,22 @@ impl JiraiyaServer {
             "content",
         )
         .map_err(tool_error)?;
+        if confluence_storage::is_storage(params.format.as_deref()) {
+            let yaml = async {
+                confluence_storage::refuse_converted_params(&[
+                    (params.unlink_media, "unlink_media"),
+                    (params.upload_images, "upload_images"),
+                    (params.page_id.is_some(), "page_id"),
+                ])?;
+                check_comment_body_storage(&content)?;
+                let api = ConfluenceApi::new(create_client()?.0);
+                confluence_storage::reply(&api, &params.comment_id, kind, &content).await
+            }
+            .await
+            .map_err(tool_error)?;
+            return Ok(write_result(false, yaml));
+        }
+        parse_format(params.format.as_deref()).map_err(tool_error)?;
         require_page_for_images(params.page_id.as_deref(), &content, params.upload_images)
             .map_err(tool_error)?;
         let (client, _url) = create_client().map_err(tool_error)?;
@@ -6471,6 +6605,21 @@ pub(super) async fn read_content(
     output_file: Option<&OutputFile>,
     version: Option<u32>,
 ) -> Result<String> {
+    read_content_noted(content_type, id, read_as, output_file, version)
+        .await
+        .map(|(text, _)| text)
+}
+
+/// [`read_content`], with what is said apart from an inline answer: the
+/// version of a body in storage format on Server and Data Center. A summary of
+/// `output_file` names it itself.
+pub(super) async fn read_content_noted(
+    content_type: ConfluenceContentType,
+    id: &str,
+    read_as: impl Into<ReadAs>,
+    output_file: Option<&OutputFile>,
+    version: Option<u32>,
+) -> Result<(String, Option<String>)> {
     let (client, instance_url) = create_client()?;
     let api = ConfluenceApi::new(client);
     let hint = if output_file.is_some() {
@@ -6485,6 +6634,7 @@ pub(super) async fn read_content(
         };
         api.hint_content_type(item, content_type, id, hint).await
     };
+    let mut note = None;
     let (text, label) = match read_as.into() {
         ReadAs::Source(format) => {
             let item = source().await?;
@@ -6503,6 +6653,11 @@ pub(super) async fn read_content(
             api.fill_rendered_macros(&mut content, jira).await;
             (content.to_document(&instance_url)?, "rendered")
         }
+        ReadAs::Storage if api.is_server_dc() => {
+            let (body, held) = confluence_storage::read(&api, content_type, id, version).await?;
+            note = Some(held);
+            (body, "storage")
+        }
         ReadAs::Storage => {
             let storage = api.get_storage_content(content_type, id, version).await;
             let storage = api
@@ -6512,8 +6667,15 @@ pub(super) async fn read_content(
         }
     };
     match output_file {
-        Some(output) => output.write_yaml(&text, label),
-        None => Ok(text),
+        Some(output) => {
+            let mut summary = output.write_yaml(&text, label)?;
+            if let Some(note) = note {
+                summary.push_str(&note.replacen(" (", "  # (", 1));
+                summary.push('\n');
+            }
+            Ok((summary, None))
+        }
+        None => Ok((text, note)),
     }
 }
 
@@ -6560,6 +6722,18 @@ pub(super) async fn create_content_with(
     params: &ConfluenceCreateParams,
     options: NewContentOptions,
 ) -> Result<String> {
+    if confluence_storage::is_storage(params.format.as_deref()) {
+        if params.document.is_none() && params.document_path.is_none() {
+            return create_storage_tool(content_type, params, options).await;
+        }
+        // Cloud ignores `format` with a document.
+        if ConfluenceApi::new(create_client()?.0).is_server_dc() {
+            anyhow::bail!(
+                "`document` is a JFM document: with `format: \"storage\"`, give the body alone \
+                 as `content`, with `space_key` and `title`. Nothing was sent"
+            );
+        }
+    }
     // A document's status is checked once its frontmatter is read.
     options.check(
         content_type,
@@ -6915,6 +7089,88 @@ pub(super) async fn write_content_with_images(
             content
         };
     write_content(content_type, id, &content, format, options).await
+}
+
+/// Refuses `expected_version` where nothing would check it.
+pub(super) fn refuse_expected_version(expected_version: Option<u32>) -> Result<()> {
+    if expected_version.is_some() {
+        anyhow::bail!(
+            "`expected_version` is only for `format: \"storage\"`: a JFM document carries its \
+             version in its frontmatter"
+        );
+    }
+    Ok(())
+}
+
+/// `confluence_write` and `confluence_blog_write` with `format: "storage"`.
+pub(super) async fn write_storage_tool(
+    content_type: ConfluenceContentType,
+    params: &ConfluenceWriteParams,
+) -> Result<String> {
+    confluence_storage::refuse_converted_params(&[
+        (params.allow_mismatch, "allow_mismatch"),
+        (params.detach_comments, "detach_comments"),
+        (params.unlink_media, "unlink_media"),
+        (params.overwrite_editor_draft, "overwrite_editor_draft"),
+        (params.upload_images, "upload_images"),
+    ])?;
+    let body = require_content_input(
+        params.content.as_deref(),
+        params.content_path.as_deref(),
+        "content",
+    )?;
+    check_raw_body(&body, RawFormat::Storage)?;
+    let (client, _url) = create_client()?;
+    confluence_storage::write(
+        &ConfluenceApi::new(client),
+        &confluence_storage::Write {
+            content_type,
+            id: &params.id,
+            body: &body,
+            expected_version: params.expected_version,
+            ignore_version: params.ignore_version,
+            message: params.version_message.as_deref(),
+            allow_unchanged: params.allow_unchanged,
+            dry_run: params.dry_run,
+        },
+    )
+    .await
+}
+
+/// A create with `format: "storage"`, whose body is `content` as it is.
+async fn create_storage_tool(
+    content_type: ConfluenceContentType,
+    params: &ConfluenceCreateParams,
+    options: NewContentOptions,
+) -> Result<String> {
+    confluence_storage::refuse_converted_params(&[
+        (options.private, "private"),
+        (options.root_level, "root_level"),
+        (options.live_doc, "live"),
+        (params.unlink_media, "unlink_media"),
+    ])?;
+    let body = resolve_content_input(
+        params.content.as_deref(),
+        params.content_path.as_deref(),
+        "content",
+    )?
+    .context("`content` or `content_path` is required with `format: \"storage\"`")?;
+    let new = NewStorageContent {
+        content_type,
+        space: params
+            .space_key
+            .as_deref()
+            .context("`space_key` is required with `format: \"storage\"`")?,
+        title: params
+            .title
+            .as_deref()
+            .context("`title` is required with `format: \"storage\"`")?,
+        parent_id: params.parent_id.as_deref(),
+        body: &body,
+    };
+    new.request()?;
+    let (client, _url) = create_client()?;
+    confluence_storage::create(&ConfluenceApi::new(client), &new, params.dry_run).await
 }
 
 /// Writes `content` to the page or blog post `id`.
@@ -11707,6 +11963,7 @@ mod tests {
         let server = make_server();
         let result = server
             .confluence_write(Parameters(ConfluenceWriteParams {
+                expected_version: None,
                 version_message: None,
                 allow_mismatch: false,
                 ignore_version: false,
@@ -11766,6 +12023,7 @@ mod tests {
         let server = make_server();
         let result = server
             .confluence_write(Parameters(ConfluenceWriteParams {
+                expected_version: None,
                 version_message: None,
                 allow_mismatch: false,
                 ignore_version: false,
@@ -11827,6 +12085,7 @@ mod tests {
 
     fn media_write(content: &str, unlink_media: bool, dry_run: bool) -> ConfluenceWriteParams {
         ConfluenceWriteParams {
+            expected_version: None,
             version_message: None,
             allow_mismatch: false,
             ignore_version: false,
@@ -12158,6 +12417,7 @@ mod tests {
 
     fn unchanged_write(allow_unchanged: bool, dry_run: bool) -> ConfluenceWriteParams {
         ConfluenceWriteParams {
+            expected_version: None,
             version_message: None,
             allow_mismatch: false,
             ignore_version: false,
@@ -12411,6 +12671,7 @@ mod tests {
 
     fn commented_write(detach_comments: bool, dry_run: bool) -> ConfluenceWriteParams {
         ConfluenceWriteParams {
+            expected_version: None,
             version_message: None,
             allow_mismatch: false,
             ignore_version: false,
@@ -12593,6 +12854,7 @@ mod tests {
         let server = make_server();
         let err = server
             .confluence_write(Parameters(ConfluenceWriteParams {
+                expected_version: None,
                 version_message: None,
                 allow_mismatch: false,
                 ignore_version: false,
@@ -12620,6 +12882,7 @@ mod tests {
         let server = make_server();
         let err = server
             .confluence_write(Parameters(ConfluenceWriteParams {
+                expected_version: None,
                 version_message: None,
                 allow_mismatch: false,
                 ignore_version: false,
@@ -12646,6 +12909,7 @@ mod tests {
         let server = make_server();
         let result = server
             .confluence_write(Parameters(ConfluenceWriteParams {
+                expected_version: None,
                 version_message: None,
                 allow_mismatch: false,
                 ignore_version: false,
@@ -12672,6 +12936,7 @@ mod tests {
         let server = make_server();
         let result = server
             .confluence_write(Parameters(ConfluenceWriteParams {
+                expected_version: None,
                 version_message: None,
                 allow_mismatch: false,
                 ignore_version: false,
@@ -17839,6 +18104,7 @@ mod tests {
         let _env = EnvGuard::set(&srv.uri());
         let result = make_server()
             .confluence_comment_edit(Parameters(ConfluenceCommentEditParams {
+                format: None,
                 expected_version: None,
                 comment_id: "555".to_string(),
                 kind: "footer".to_string(),

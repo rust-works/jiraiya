@@ -35,6 +35,7 @@ pub(crate) mod set_owner;
 pub(crate) mod space;
 pub(crate) mod stale;
 pub(crate) mod status;
+pub(crate) mod storage;
 pub(crate) mod task;
 pub(crate) mod template;
 pub(crate) mod user;
@@ -485,7 +486,7 @@ impl ConfluenceCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::atlassian::format::{ContentFormat, OutputFormat};
+    use crate::cli::atlassian::format::{ConfluenceWriteFormat, OutputFormat};
 
     #[test]
     fn confluence_subcommands_comment_variant() {
@@ -497,6 +498,7 @@ mod tests {
                     kind: comment::CommentKindFilter::All,
                     limit: 25,
                     output: OutputFormat::Table,
+                    format: None,
                 }),
             }),
             instance: crate::cli::atlassian::InstanceArg::default(),
@@ -529,7 +531,8 @@ mod tests {
                 message: None,
                 id: "12345".to_string(),
                 file: None,
-                format: ContentFormat::Adf,
+                format: ConfluenceWriteFormat::Adf,
+                expected_version: None,
                 allow_mismatch: false,
                 ignore_version: false,
                 detach_comments: false,
@@ -582,7 +585,7 @@ mod tests {
         let cmd = ConfluenceCommand {
             command: ConfluenceSubcommands::Create(create::CreateCommand {
                 file: None,
-                format: ContentFormat::Jfm,
+                format: ConfluenceWriteFormat::Jfm,
                 space: Some("ENG".to_string()),
                 title: Some("Test".to_string()),
                 parent: None,
