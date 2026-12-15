@@ -5731,6 +5731,55 @@ mod tests {
         page.assert_push_again_changes_nothing().await;
     }
 
+    /// A file can be a block image and an inline one on the same page; each
+    /// kind is told apart by its own place, whatever the other's.
+    #[tokio::test]
+    async fn a_file_as_block_and_inline_images_of_different_sizes_is_not_rewritten() {
+        let page = push_page_with_chart(
+            "# Overview\n\n![a](assets/chart.png){width=20}\n\nText ![a](assets/chart.png) \
+             and ![a](assets/chart.png){width=30}.\n\n![a](assets/chart.png)\n",
+        )
+        .await;
+        let written = serde_json::to_string(&*page.stored.lock().unwrap()).unwrap();
+        assert_eq!(
+            written.matches(r#""type":"mediaSingle""#).count(),
+            2,
+            "{written}"
+        );
+        assert_eq!(
+            written.matches(r#""type":"mediaInline""#).count(),
+            2,
+            "{written}"
+        );
+        assert!(written.contains(r#""width":30"#), "{written}");
+        page.assert_push_again_changes_nothing().await;
+    }
+
+    /// A size Confluence added cannot be told from one that was written, so
+    /// taking `{width=20}` off a block image is not seen as a change either,
+    /// nor is taking it off one of a file shown twice.
+    #[tokio::test]
+    async fn dropping_the_width_of_a_block_image_is_a_known_limit() {
+        let page = push_page_with_chart("# Overview\n\n![a](assets/chart.png){width=20}\n").await;
+        write_file_in(
+            page.dir.path(),
+            "index.md",
+            "# Overview\n\n![a](assets/chart.png)\n",
+        );
+        page.assert_push_again_changes_nothing().await;
+
+        let page = push_page_with_chart(
+            "# Overview\n\n![a](assets/chart.png){width=20}\n\n![a](assets/chart.png)\n",
+        )
+        .await;
+        write_file_in(
+            page.dir.path(),
+            "index.md",
+            "# Overview\n\n![a](assets/chart.png)\n\n![a](assets/chart.png)\n",
+        );
+        page.assert_push_again_changes_nothing().await;
+    }
+
     #[test]
     fn the_dimensions_confluence_adds_to_an_inline_image_are_not_a_change() {
         let inline = |attrs: Value| {
