@@ -1539,9 +1539,14 @@ struct UnsizedMediaFlags {
 /// place among those of the file.
 type InlineSizes = BTreeMap<String, Vec<(bool, bool)>>;
 
+/// For each file `id`, in document order, the [`UnsizedMediaFlags`] of each
+/// block image (`mediaSingle` > `media`) of it that was written, told apart by
+/// place as [`InlineSizes`] are (rust-works/jiraiya#988).
+type BlockSizes = BTreeMap<String, Vec<UnsizedMediaFlags>>;
+
 fn collect_written_media_and_links(
     nodes: &[AdfNode],
-    unsized_media: &mut BTreeMap<String, UnsizedMediaFlags>,
+    block_sizes: &mut BlockSizes,
     inline_sizes: &mut InlineSizes,
     written_hrefs: &mut BTreeSet<String>,
 ) {
@@ -1581,18 +1586,13 @@ fn collect_written_media_and_links(
                             if let Some(id) = m_attrs.get("id").and_then(Value::as_str) {
                                 let no_w = !m_attrs.contains_key("width");
                                 let no_h = !m_attrs.contains_key("height");
-                                unsized_media
-                                    .entry(id.to_string())
-                                    .and_modify(|e| {
-                                        e.outer_width &= no_outer_width;
-                                        e.inner_width &= no_w;
-                                        e.inner_height &= no_h;
-                                    })
-                                    .or_insert(UnsizedMediaFlags {
+                                block_sizes.entry(id.to_string()).or_default().push(
+                                    UnsizedMediaFlags {
                                         outer_width: no_outer_width,
                                         inner_width: no_w,
                                         inner_height: no_h,
-                                    });
+                                    },
+                                );
                             }
                         }
                     }
@@ -1600,7 +1600,7 @@ fn collect_written_media_and_links(
             }
         }
         if let Some(children) = &node.content {
-            collect_written_media_and_links(children, unsized_media, inline_sizes, written_hrefs);
+            collect_written_media_and_links(children, block_sizes, inline_sizes, written_hrefs);
         }
     }
 }
@@ -1634,36 +1634,43 @@ fn canonicalize_confluence_page_href(
     written_hrefs.contains(&short).then_some(short)
 }
 
-/// Pairs each `mediaInline` of a stored body with the one written in its
-/// place.
-struct InlineNormalizer<'a> {
-    written: &'a InlineSizes,
+/// Pairs each image of a stored body with the one written in its place: the
+/// first of a file with the first written of it, and so on.
+struct PlaceNormalizer<'a, T> {
+    written: &'a BTreeMap<String, Vec<T>>,
     /// How many of each file's have been paired.
     seen: BTreeMap<String, usize>,
 }
 
-impl InlineNormalizer<'_> {
-    /// Whether the written `mediaInline` of file `id` that the next stored one
-    /// stands for omitted its `width` and `height`.
-    fn next(&mut self, id: &str) -> Option<(bool, bool)> {
+impl<'a, T: Copy> PlaceNormalizer<'a, T> {
+    fn new(written: &'a BTreeMap<String, Vec<T>>) -> Self {
+        Self {
+            written,
+            seen: BTreeMap::new(),
+        }
+    }
+
+    /// What was written of the image of file `id` that the next stored one
+    /// stands for. `None` if more of the file are stored than were written.
+    fn next(&mut self, id: &str) -> Option<T> {
         let seen = self.seen.entry(id.to_string()).or_default();
-        let sizes = self.written.get(id)?.get(*seen).copied();
+        let written = self.written.get(id)?.get(*seen).copied();
         *seen += 1;
-        sizes
+        written
     }
 }
 
 fn normalize_stored_value(
     value: &mut Value,
     base: &str,
-    unsized_media: &BTreeMap<String, UnsizedMediaFlags>,
-    inline: &mut InlineNormalizer<'_>,
+    blocks: &mut PlaceNormalizer<'_, UnsizedMediaFlags>,
+    inline: &mut PlaceNormalizer<'_, (bool, bool)>,
     written_hrefs: &BTreeSet<String>,
 ) {
     match value {
         Value::Array(items) => {
             for item in items {
-                normalize_stored_value(item, base, unsized_media, inline, written_hrefs);
+                normalize_stored_value(item, base, blocks, inline, written_hrefs);
             }
         }
         Value::Object(map) => {
@@ -1709,8 +1716,7 @@ fn normalize_stored_value(
                                     == Some("file"))
                                 .then(|| m_attrs.get("id").and_then(Value::as_str))
                                 .flatten()
-                                .and_then(|id| unsized_media.get(id))
-                                .copied();
+                                .and_then(|id| blocks.next(id));
                                 if let Some(f) = flags {
                                     matched_flags = Some(f);
                                     if f.inner_width {
@@ -1734,7 +1740,7 @@ fn normalize_stored_value(
             }
             if let Some(Value::Array(children)) = map.get_mut("content") {
                 for child in children {
-                    normalize_stored_value(child, base, unsized_media, inline, written_hrefs);
+                    normalize_stored_value(child, base, blocks, inline, written_hrefs);
                 }
             }
         }
@@ -1748,12 +1754,12 @@ fn normalize_stored_value(
 /// nodes, and folds `/pages/{id}/{Title+Slug}#frag` links back to
 /// `/pages/{id}#frag` when `written` carries that exact target link.
 fn normalize_stored_for_push(stored: &Value, written: &AdfDocument, instance_url: &str) -> Value {
-    let mut unsized_media = BTreeMap::new();
+    let mut block_sizes = BlockSizes::new();
     let mut inline_sizes = InlineSizes::new();
     let mut written_hrefs = BTreeSet::new();
     collect_written_media_and_links(
         &written.content,
-        &mut unsized_media,
+        &mut block_sizes,
         &mut inline_sizes,
         &mut written_hrefs,
     );
@@ -1761,11 +1767,8 @@ fn normalize_stored_for_push(stored: &Value, written: &AdfDocument, instance_url
     normalize_stored_value(
         &mut out,
         instance_url.trim_end_matches('/'),
-        &unsized_media,
-        &mut InlineNormalizer {
-            written: &inline_sizes,
-            seen: BTreeMap::new(),
-        },
+        &mut PlaceNormalizer::new(&block_sizes),
+        &mut PlaceNormalizer::new(&inline_sizes),
         &written_hrefs,
     );
     out
@@ -5416,13 +5419,17 @@ mod tests {
                 }
             }
         }
-        if kind == "mediaSingle" {
+        // Only a block image that has no size is given one.
+        if kind == "mediaSingle" && node["attrs"]["width"].is_null() {
             node["attrs"]["width"] = json!(1);
             node["attrs"]["widthType"] = json!("pixel");
         }
         if kind == "media" {
-            node["attrs"]["width"] = json!(1);
-            node["attrs"]["height"] = json!(1);
+            for key in ["width", "height"] {
+                if node["attrs"][key].is_null() {
+                    node["attrs"][key] = json!(1);
+                }
+            }
         }
         if let Some(children) = node["content"].as_array_mut() {
             for child in children {
@@ -5626,6 +5633,89 @@ mod tests {
         page.assert_push_again_changes_nothing().await;
     }
 
+    /// The page `markdown`, pushed and stored, and what was stored.
+    async fn stored_block_images(markdown: &str) -> (PushedPage, String) {
+        let page = push_page_with_chart(markdown).await;
+        let written = serde_json::to_string(&*page.stored.lock().unwrap()).unwrap();
+        assert_eq!(
+            written.matches(r#""type":"mediaSingle""#).count(),
+            markdown.matches("![a](").count(),
+            "{written}"
+        );
+        (page, written)
+    }
+
+    // Issue rust-works/jiraiya#988: one file shown as several block images.
+
+    #[tokio::test]
+    async fn a_file_as_two_block_images_one_sized_and_one_not_is_not_rewritten() {
+        let (page, written) = stored_block_images(
+            "# Overview\n\n![a](assets/chart.png){width=20}\n\n![a](assets/chart.png)\n",
+        )
+        .await;
+        assert!(written.contains(r#""width":20"#), "{written}");
+        page.assert_push_again_changes_nothing().await;
+    }
+
+    #[tokio::test]
+    async fn a_file_as_two_block_images_the_unsized_one_first_is_not_rewritten() {
+        let (page, _) = stored_block_images(
+            "# Overview\n\n![a](assets/chart.png)\n\n![a](assets/chart.png){width=20}\n",
+        )
+        .await;
+        page.assert_push_again_changes_nothing().await;
+    }
+
+    /// A block image's own height is `imageHeight`: `height` is not read.
+    #[tokio::test]
+    async fn a_file_as_two_block_images_one_sized_by_height_is_not_rewritten() {
+        let (page, written) = stored_block_images(
+            "# Overview\n\n![a](assets/chart.png){imageHeight=30}\n\n![a](assets/chart.png)\n",
+        )
+        .await;
+        assert!(written.contains(r#""height":30"#), "{written}");
+        page.assert_push_again_changes_nothing().await;
+    }
+
+    #[tokio::test]
+    async fn a_file_as_two_block_images_sized_differently_is_not_rewritten() {
+        let (page, _) = stored_block_images(
+            "# Overview\n\n![a](assets/chart.png){width=20}\n\n![a](assets/chart.png){width=40}\n",
+        )
+        .await;
+        page.assert_push_again_changes_nothing().await;
+    }
+
+    #[tokio::test]
+    async fn a_file_as_three_block_images_is_not_rewritten() {
+        let (page, _) = stored_block_images(
+            "# Overview\n\n![a](assets/chart.png)\n\n![a](assets/chart.png){width=20}\n\n\
+             ![a](assets/chart.png){imageHeight=30}\n",
+        )
+        .await;
+        page.assert_push_again_changes_nothing().await;
+    }
+
+    #[tokio::test]
+    async fn changing_a_sized_block_image_of_a_file_shown_twice_is_a_change() {
+        let (page, _) = stored_block_images(
+            "# Overview\n\n![a](assets/chart.png){width=20}\n\n![a](assets/chart.png)\n",
+        )
+        .await;
+        for changed in [
+            "# Overview\n\n![a](assets/chart.png){width=30}\n\n![a](assets/chart.png)\n",
+            "# Overview\n\n![a](assets/chart.png){width=20}\n",
+            "# Overview\n\n![a](assets/chart.png){width=20}\n\n![a](assets/chart.png)\n\n\
+             ![a](assets/chart.png)\n",
+        ] {
+            write_file_in(page.dir.path(), "index.md", changed);
+            let replan = plan_push(Some(&page.api), default_options(page.dir.path()))
+                .await
+                .unwrap();
+            assert!(replan.has_changes(), "{changed}: {:?}", replan.pages);
+        }
+    }
+
     /// A size Confluence added cannot be told from one that was written, so
     /// taking `{width=50}` off an image is not seen as a change. A block image
     /// is the same.
@@ -5696,6 +5786,53 @@ mod tests {
         .unwrap();
         let normalized = normalize_stored_for_push(&sized, &other, "https://site.test");
         assert!(!same_body(&other, &normalized));
+    }
+
+    #[test]
+    fn the_dimensions_confluence_adds_to_a_block_image_are_told_apart_by_place() {
+        let block = |outer: Value, inner: Value| {
+            let mut media = json!({"id": "f", "collection": "c", "type": "file"});
+            media
+                .as_object_mut()
+                .unwrap()
+                .extend(inner.as_object().unwrap().clone());
+            let mut single = json!({"layout": "center"});
+            single
+                .as_object_mut()
+                .unwrap()
+                .extend(outer.as_object().unwrap().clone());
+            json!({"type": "mediaSingle", "attrs": single,
+                   "content": [{"type": "media", "attrs": media}]})
+        };
+        let doc = |blocks: Vec<Value>| json!({"type": "doc", "version": 1, "content": blocks});
+        let none = || block(json!({}), json!({}));
+        let added = || {
+            block(
+                json!({"width": 1, "widthType": "pixel"}),
+                json!({"width": 1, "height": 1}),
+            )
+        };
+        let sized = || block(json!({"width": 20}), json!({"height": 1}));
+        let check = |written: Vec<Value>, stored: Vec<Value>| {
+            let written: AdfDocument = serde_json::from_value(doc(written)).unwrap();
+            let normalized = normalize_stored_for_push(&doc(stored), &written, "https://site.test");
+            same_body(&written, &normalized)
+        };
+        // One file, sized in one place and not in another, in either order.
+        assert!(check(vec![sized(), none()], vec![sized(), added()]));
+        assert!(check(vec![none(), sized()], vec![added(), sized()]));
+        assert!(check(
+            vec![none(), sized(), none()],
+            vec![added(), sized(), added()]
+        ));
+        // A change to the sized one is one.
+        let moved = block(json!({"width": 30}), json!({"height": 1}));
+        assert!(!check(vec![sized(), none()], vec![moved, added()]));
+        // So is one that is not in the place it was written in.
+        assert!(!check(vec![sized(), none()], vec![added(), sized()]));
+        // And an image more, or fewer.
+        assert!(!check(vec![sized()], vec![sized(), added()]));
+        assert!(!check(vec![sized(), none()], vec![sized()]));
     }
 
     // ── The image rules hold for an image among text (rust-works/jiraiya#980) ──
@@ -6871,6 +7008,14 @@ mod tests {
                 },
                 {
                     "type": "mediaSingle",
+                    "attrs": { "layout": "center", "width": 680, "widthType": "pixel" },
+                    "content": [{
+                        "type": "media",
+                        "attrs": { "type": "file", "id": fid_mixed, "collection": "contentId-1", "width": 10, "height": 20 }
+                    }]
+                },
+                {
+                    "type": "mediaSingle",
                     "attrs": { "layout": "center", "width": 50, "widthType": "percentage" },
                     "content": [{
                         "type": "media",
@@ -6915,10 +7060,16 @@ mod tests {
         assert!(out["content"][1]["content"][0]["attrs"]
             .get("height")
             .is_none());
-        // `fid_mixed` kept explicit dimensions because one occurrence in `written` was sized:
-        assert_eq!(out["content"][2]["attrs"]["width"], 50);
-        assert_eq!(out["content"][2]["content"][0]["attrs"]["width"], 100);
-        assert_eq!(out["content"][2]["content"][0]["attrs"]["height"], 80);
+        // `fid_mixed` is shown twice: the first, unsized, lost the dimensions
+        // Confluence added, and the second, sized, kept its own
+        // (rust-works/jiraiya#988):
+        assert!(out["content"][2]["attrs"].get("width").is_none());
+        assert!(out["content"][2]["content"][0]["attrs"]
+            .get("width")
+            .is_none());
+        assert_eq!(out["content"][3]["attrs"]["width"], 50);
+        assert_eq!(out["content"][3]["content"][0]["attrs"]["width"], 100);
+        assert_eq!(out["content"][3]["content"][0]["attrs"]["height"], 80);
     }
 
     #[tokio::test]
