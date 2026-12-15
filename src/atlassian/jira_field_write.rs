@@ -31,6 +31,7 @@ use serde_json::{json, Map, Value};
 
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_deployment::ServerDcGap;
+use crate::atlassian::jira_scheme::TEAM_MANAGED;
 use crate::atlassian::jira_types::JiraFieldOption;
 use crate::atlassian::request_url::{path_segment, query_value};
 use crate::atlassian::unconfirmed_create::Create;
@@ -858,7 +859,7 @@ impl AtlassianClient {
             let project = self.get_project(name.trim()).await.with_context(|| {
                 format!("Failed to read project {name}, so nothing was changed")
             })?;
-            if project.style.as_deref() == Some("next-gen") {
+            if project.style.as_deref() == Some(TEAM_MANAGED) {
                 bail!(
                     "Project {} is team-managed, and these changes are for company-managed \
                      projects only, so nothing was changed",

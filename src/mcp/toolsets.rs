@@ -213,7 +213,7 @@ pub const TOOLSETS: &[Toolset] = &[
     },
     Toolset {
         name: "jira-projects",
-        description: "Projects, roles, schemes, workflows, screens, issue types, statuses, fields, priorities and resolutions",
+        description: "Projects, roles, schemes, workflows, screens, issue types, statuses, fields, field contexts and schemes, priorities and resolutions",
         tools: &[
             "jira_project_list",
             "jira_project_read",
