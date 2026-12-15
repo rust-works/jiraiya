@@ -12082,6 +12082,41 @@ mod tests {
         assert!(server.received_requests().await.unwrap().is_empty());
     }
 
+    /// The assignee does not change that (issue #986): a document with one
+    /// is refused as a rich-text write or create, before the assignee is
+    /// looked up.
+    #[tokio::test]
+    async fn a_document_with_an_assignee_is_refused_with_a_pat_before_any_request() {
+        let server = MockServer::start().await;
+        let client = pat_client(&server.uri());
+        let created = "---\ntype: jira\nproject: PROJ\nsummary: A task\nissue_type: Task\n\
+                       assignee: Alice Example\n---\n\nBody\n";
+        let written = "---\ntype: jira\ninstance: ''\nkey: PROJ-1\nsummary: A task\n\
+                       assignee: Alice Example\n---\n\nBody\n";
+        for dry_run in [false, true] {
+            let params = JiraCreateParams {
+                dry_run,
+                ..jira_create_doc_params(created, None)
+            };
+            assert_rich_text_refusal(&run_jira_create(&client, &params).await.unwrap_err());
+            let err = run_jira_write(
+                &client,
+                &mock_cache(),
+                "PROJ-1",
+                Some(written),
+                ReadFormat::Jfm,
+                None,
+                None,
+                None,
+                dry_run,
+            )
+            .await
+            .unwrap_err();
+            assert_rich_text_refusal(&err);
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
     // ── user-valued custom fields by account ID (issue #374) ──
 
     /// Invented account IDs.

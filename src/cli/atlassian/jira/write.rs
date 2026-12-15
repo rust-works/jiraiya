@@ -2805,6 +2805,41 @@ mod tests {
         assert_eq!(traffic(&server).await.0, ["GET"]);
     }
 
+    /// The assignee is not what keeps a document write from a Server or Data
+    /// Center site (issue #986): the whole write is, as a rich-text one. It
+    /// is refused before a request is made, the lookup of the assignee
+    /// included.
+    #[tokio::test]
+    async fn a_document_with_an_assignee_is_refused_on_server_before_any_request() {
+        use crate::atlassian::jira_deployment::ServerDcUnsupported;
+        let dir = tempfile::tempdir().unwrap();
+        let server = wiremock::MockServer::start().await;
+        for frontmatter in [
+            "key: PROJ-1\nsummary: New\nassignee: Bob Example\n",
+            "key: PROJ-1\nsummary: New\nassignee_account_id: bob\n",
+        ] {
+            for dry_run in [false, true] {
+                let client = AtlassianClient::with_auth(
+                    &server.uri(),
+                    &crate::atlassian::auth::AtlassianAuth::Bearer {
+                        token: "pat".into(),
+                    },
+                )
+                .unwrap();
+                let mut c = cmd("PROJ-1");
+                c.file = Some(write_document(&dir, frontmatter));
+                c.dry_run = dry_run;
+                let err = c.execute_with_client(client).await.unwrap_err();
+                assert_eq!(
+                    err.downcast_ref::<ServerDcUnsupported>().map(|e| e.gap),
+                    Some(ServerDcGap::RichText),
+                    "{err:#}"
+                );
+            }
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn a_raw_write_and_its_dry_run_are_refused_on_server_before_any_request() {
         use crate::atlassian::jira_deployment::ServerDcUnsupported;

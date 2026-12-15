@@ -27,6 +27,7 @@ use crate::atlassian::document::{
     JfmFrontmatter, JiraCreateFrontmatter,
 };
 use crate::atlassian::jira_create_check::NewIssue;
+use crate::atlassian::jira_deployment::JiraUserId;
 use crate::atlassian::jira_hierarchy::check_parent_input;
 use crate::atlassian::jira_label::check_labels;
 use crate::atlassian::jira_marks::check_marks;
@@ -38,8 +39,8 @@ use crate::atlassian::jira_types::{
     AssignableScope, CreateScreen, EditMeta, JiraCreatedIssue, JiraField,
 };
 use crate::atlassian::jira_write::{
-    check_account_id, matching_ids, overridden_warning, resolve_assignee, site_spelling,
-    FRONTMATTER_KEYS,
+    assigned_id, check_account_id, matching_ids, overridden_warning, resolve_assignee,
+    site_spelling, FRONTMATTER_KEYS, NO_ACCOUNT_IDS_ON_SERVER, NO_REPORTER_ACCOUNT_IDS_ON_SERVER,
 };
 
 // ── override warnings ───────────────────────────────────────────────────────
@@ -722,6 +723,15 @@ pub async fn plan_create_fields(
         anyhow::bail!(SUMMARY_NOT_A_FIELD);
     }
 
+    // Server and Data Center have no account IDs to send as written. An
+    // explicit assignee replaces the document's, as on Cloud.
+    let kind = client.jira_user_id();
+    if kind == JiraUserId::UserName
+        && create.assignee_account_id.is_some()
+        && !explicit.contains_key("assignee")
+    {
+        anyhow::bail!(NO_ACCOUNT_IDS_ON_SERVER);
+    }
     let mut plan = CreateFields {
         fields: offline_create_fields(create),
         ..CreateFields::default()
@@ -755,23 +765,37 @@ pub async fn plan_create_fields(
         if explicit.contains_key("assignee") {
             plan.overridden(create, "assignee");
         } else {
-            let account_id = resolve_assignee(
+            let otherwise = match kind {
+                JiraUserId::AccountId => {
+                    "Give their account ID instead, in `assignee_account_id:` (`jira user \
+                     search`, MCP `jira_user_search`, finds it), or create the issue without \
+                     `assignee:` and assign it with `jira assign`"
+                }
+                JiraUserId::UserName => {
+                    "Give their user name in `assignee:` instead (`jira user search`, MCP \
+                     `jira_user_search`, finds it), or create the issue without `assignee:` and \
+                     assign it with `jira assign`"
+                }
+            };
+            let id = resolve_assignee(
                 client,
                 assignee,
                 &AssignableScope::Projects(vec![create.project.clone()]),
-                "Give their account ID instead, in `assignee_account_id:` (`jira user search`, \
-                 MCP `jira_user_search`, finds it), or create the issue without `assignee:` and \
-                 assign it with `jira assign`",
+                otherwise,
             )
             .await?;
             plan.fields.insert(
                 "assignee".to_string(),
-                serde_json::json!({ "accountId": account_id }),
+                kind.reference(&assigned_id(&id, assignee, kind)?),
             );
         }
     }
 
     if let Some(id) = &create.reporter_account_id {
+        // A `--set-field` cannot set the reporter, so nothing replaces it.
+        if kind == JiraUserId::UserName {
+            anyhow::bail!(NO_REPORTER_ACCOUNT_IDS_ON_SERVER);
+        }
         // As for the parent: a document read from an issue carries its
         // reporter, which a caller without the permission cannot set.
         if screen
@@ -3985,5 +4009,203 @@ mod tests {
             plan.unwrap();
             assert!(warnings.is_empty(), "{warnings:?}");
         }
+    }
+
+    // ── the assignee on Server and Data Center (issue #986) ──
+
+    fn pat(server: &wiremock::MockServer) -> AtlassianClient {
+        AtlassianClient::with_auth(
+            &server.uri(),
+            &crate::atlassian::auth::AtlassianAuth::Bearer {
+                token: "pat".into(),
+            },
+        )
+        .unwrap()
+    }
+
+    /// A Server/Data Center site whose assignable search of project `PROJ`
+    /// answers `users` for the `username` text `query`.
+    async fn dc_site(query: &str, users: serde_json::Value) -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path(
+            "/rest/api/2/user/assignable/search",
+        ))
+        .and(wiremock::matchers::query_param("project", "PROJ"))
+        .and(wiremock::matchers::query_param("username", query))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(users))
+        .mount(&server)
+        .await;
+        server
+    }
+
+    fn dc_user(name: &str, display_name: &str, email: &str) -> serde_json::Value {
+        serde_json::json!({
+            "name": name, "key": format!("JIRAUSER-{name}"), "displayName": display_name,
+            "emailAddress": email, "active": true
+        })
+    }
+
+    #[tokio::test]
+    async fn on_server_the_assignee_is_looked_up_and_sent_by_user_name() {
+        for requested in ["Alice Example", "alice@example.com", "ALICE"] {
+            let server = dc_site(
+                requested,
+                serde_json::json!([
+                    dc_user("alice", "Alice Example", "alice@example.com"),
+                    dc_user("alicia", "Alice Examples", "alicia@example.com")
+                ]),
+            )
+            .await;
+            let create = resolve(&format!("assignee: {requested}\n")).unwrap();
+            let plan = plan_create_fields(&pat(&server), &create).await.unwrap();
+            assert_eq!(
+                serde_json::to_value(&plan.fields).unwrap(),
+                serde_json::json!({"assignee": {"name": "alice"}}),
+                "{requested}"
+            );
+            let sent: Vec<_> = server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .map(|r| r.url.path().to_string())
+                .collect();
+            assert_eq!(sent, ["/rest/api/2/user/assignable/search"], "{requested}");
+        }
+    }
+
+    #[tokio::test]
+    async fn on_server_an_ambiguous_assignee_is_refused_with_user_names_listed() {
+        let server = dc_site(
+            "Sam Example",
+            serde_json::json!([
+                dc_user("sam1", "Sam Example", "sam1@example.com"),
+                dc_user("sam2", "Sam Example", "sam2@example.com")
+            ]),
+        )
+        .await;
+        let create = resolve("assignee: Sam Example\n").unwrap();
+        let err = plan_create_fields(&pat(&server), &create)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(
+                "assignee `Sam Example` matches 2 active users who can be assigned issues in PROJ"
+            ),
+            "{err}"
+        );
+        assert!(err.contains("sam1") && err.contains("sam2"), "{err}");
+        assert!(
+            err.contains("Give their user name in `assignee:` instead"),
+            "{err}"
+        );
+        assert!(err.contains("`jira assign`"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn on_server_a_user_without_a_user_name_is_refused_not_sent_empty() {
+        let server = dc_site(
+            "Ghost",
+            serde_json::json!([{"displayName": "Ghost", "active": true}]),
+        )
+        .await;
+        let create = resolve("assignee: Ghost\n").unwrap();
+        let err = plan_create_fields(&pat(&server), &create)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("with no user name"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn on_server_an_account_id_in_the_document_is_refused_before_any_request() {
+        let server = wiremock::MockServer::start().await;
+        let create = resolve(&format!("assignee_account_id: {BOB_ID}\n")).unwrap();
+        let err = plan_create_fields(&pat(&server), &create)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, NO_ACCOUNT_IDS_ON_SERVER);
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn on_server_an_assignee_that_is_a_user_name_not_in_the_shape_of_an_account_id_is_looked_up(
+    ) {
+        // `assignee_account_id:` keeps its check of the shape of an account
+        // ID, since a document is read before the deployment is known; a
+        // user name goes in `assignee:`.
+        let err = resolve("assignee_account_id: jdoe\n").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(r#"`assignee_account_id` "jdoe" is not an account ID"#),
+            "{err}"
+        );
+        let server = dc_site(
+            "jdoe",
+            serde_json::json!([dc_user("jdoe", "John Doe", "jdoe@example.com")]),
+        )
+        .await;
+        let create = resolve("assignee: jdoe\n").unwrap();
+        let plan = plan_create_fields(&pat(&server), &create).await.unwrap();
+        assert_eq!(plan.fields["assignee"], serde_json::json!({"name": "jdoe"}));
+    }
+
+    #[tokio::test]
+    async fn on_server_an_explicit_assignee_replaces_the_documents_account_id() {
+        // As on `jira write`: the explicit value wins, and the document's
+        // `assignee_account_id` is then not refused.
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_create_screen_in(
+            &server,
+            2,
+            "PROJ",
+            "Task",
+            serde_json::json!({
+                "assignee": {"name": "Assignee", "schema": {"type": "user",
+                    "custom": "com.atlassian.jira.plugin.system.customfieldtypes:userpicker"}},
+            }),
+        )
+        .await;
+        let mut create = resolve(&format!("assignee_account_id: {BOB_ID}\n")).unwrap();
+        create.set_fields = BTreeMap::from([("assignee".to_string(), CAROL_ID.into())]);
+        let plan = plan_create_fields(&pat(&server), &create).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(&plan.fields).unwrap(),
+            serde_json::json!({"assignee": {"accountId": CAROL_ID}})
+        );
+        // Without the explicit value it is refused, after the screen is read.
+        create.set_fields.clear();
+        let err = plan_create_fields(&pat(&server), &create).await;
+        assert_eq!(err.unwrap_err().to_string(), NO_ACCOUNT_IDS_ON_SERVER);
+    }
+
+    #[tokio::test]
+    async fn on_server_a_reporter_account_id_is_refused() {
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_create_screen_in(
+            &server,
+            2,
+            "PROJ",
+            "Task",
+            serde_json::json!({
+                "reporter": {"name": "Reporter", "schema": {"type": "user", "system": "reporter"}},
+            }),
+        )
+        .await;
+        let create = resolve(&format!("reporter_account_id: {BOB_ID}\n")).unwrap();
+        let err = plan_create_fields(&pat(&server), &create)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, NO_REPORTER_ACCOUNT_IDS_ON_SERVER);
+        // Cloud sends it as it always has.
+        let site = create_site().await;
+        let plan = plan_create_fields(&client(&site), &create).await.unwrap();
+        assert_eq!(
+            plan.fields["reporter"],
+            serde_json::json!({"accountId": BOB_ID})
+        );
     }
 }

@@ -1245,6 +1245,10 @@ start of an address or name, so nothing in such an answer shows that the user
 has the address asked for. Give the account ID in `assignee_account_id`
 instead (`jira user search`, MCP `jira_user_search`, finds it).
 
+On Jira Server and Data Center, `assignee` is looked up by user name and
+`assignee_account_id` is refused; see the
+[user guide](../user-guide.md#jira-server-and-data-center).
+
 The reporter is set by account ID only. When `reporter_account_id` differs
 from the issue's reporter, the reporter is set to that account ID; a changed
 `reporter` alongside it is not looked up, with a warning. A changed `reporter`

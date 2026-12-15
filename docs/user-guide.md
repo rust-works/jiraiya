@@ -3508,7 +3508,8 @@ A document's `assignee:` (a display name or email) is resolved the same way:
 among the users who can be assigned the issue on `jira write`, and among those
 who can be assigned issues in the project on `jira create`. An email matches only
 where Jira shows it to you; for a user who hides theirs, give the account ID in
-`assignee_account_id:`.
+`assignee_account_id:` (Server and Data Center have none; see
+[Jira Server and Data Center](#jira-server-and-data-center)).
 [`jira assign`](#assigning-issues) resolves a name the same way. Since that list
 leaves out app accounts, a name that matches no one in it is looked up as
 `user search` does (among its first thousand users), each active account it
@@ -3694,6 +3695,26 @@ account ID on Cloud (`--account-id`, `--user`, `user:` shares, MCP
 instead of `account_id`, and tables head that column `USERNAME`. A filter's
 editors are its shares that let edit, so `filter share remove --edit` removes
 the share, view included.
+
+Document writes and creates are still refused on Server and Data Center as
+rich text (the refusal list above), so a frontmatter `assignee:` cannot be used
+there yet and this changes nothing a user can do. What is in place, for when they
+are not refused: `jira write` and `jira create` plan the document's `assignee:`
+by user name there. It is looked up among the users who can be assigned the issue
+(`jira write`) or issues in the project (`jira create`), matched in full as
+`jira assign` matches it (a user name wins over another user's display name), and
+the match's user name goes in the field as `{"name": …}` where Cloud sends
+`{"accountId": …}`. An ambiguous name is refused with the candidates' user names,
+and a match for which Jira sends no user name is refused rather than sent empty.
+`assignee_account_id:` and `reporter_account_id:` have no form there, as Server
+and Data Center have no account IDs: the planners refuse them with a message
+(on `jira create` only a value in the shape of an account ID gets that message,
+since the shape is checked when the document is read, before the site is known;
+any other gets the account-ID error, which also says to use `assignee:`). Name
+the assignee in `assignee:` instead; a reporter cannot be set from a document
+there. These request shapes follow Atlassian's REST reference and have not been
+checked against a real instance
+([#388](https://github.com/rust-works/jiraiya/issues/388)).
 
 `transition execute --set-field` (MCP `jira_transition` `custom_fields`) sends a
 user-valued custom field `{"name": …}`, and `notify --user` (MCP `jira_notify`

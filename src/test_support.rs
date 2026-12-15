@@ -1993,9 +1993,21 @@ pub(crate) async fn mount_create_screen(
     issue_type: &str,
     fields: serde_json::Value,
 ) {
+    mount_create_screen_in(server, 3, project, issue_type, fields).await;
+}
+
+/// [`mount_create_screen`] for REST API version `api`: 3 on Jira Cloud, 2 on
+/// Server and Data Center.
+pub(crate) async fn mount_create_screen_in(
+    server: &wiremock::MockServer,
+    api: u8,
+    project: &str,
+    issue_type: &str,
+    fields: serde_json::Value,
+) {
     wiremock::Mock::given(wiremock::matchers::method("GET"))
         .and(wiremock::matchers::path(format!(
-            "/rest/api/3/issue/createmeta/{project}/issuetypes"
+            "/rest/api/{api}/issue/createmeta/{project}/issuetypes"
         )))
         .respond_with(
             wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -2022,7 +2034,7 @@ pub(crate) async fn mount_create_screen(
         .collect();
     wiremock::Mock::given(wiremock::matchers::method("GET"))
         .and(wiremock::matchers::path(format!(
-            "/rest/api/3/issue/createmeta/{project}/issuetypes/{CREATE_SCREEN_ISSUE_TYPE_ID}"
+            "/rest/api/{api}/issue/createmeta/{project}/issuetypes/{CREATE_SCREEN_ISSUE_TYPE_ID}"
         )))
         .respond_with(
             wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
