@@ -2581,9 +2581,10 @@ the copy and the source show the same screen: adding a field to it with
 and `jira_workflow_copy` gives the same list as `shared_screens`. To give the
 copy screens of its own:
 
-1. Build a new screen with the `jira screen` commands (`screen create`, then
-   `screen field add` for each field the source's screen shows; `screen show`
-   on the source's screen lists them).
+1. Copy each shared screen with `jira screen copy SCREEN_ID --name NAME` (the
+   screen IDs are the ones `copy` listed; [Changing
+   screens](#changing-screens-and-screen-schemes) says what the copy makes).
+   Its output gives the new screen's ID, and `--dry-run` shows the plan first.
 2. `export` the copy and change the screen's ID, in the `parameters` of its
    transitions' `transitionScreen` rule, to the new screen's.
 3. Run `update` with the file. It lists the change and the projects using the
@@ -2645,6 +2646,7 @@ three can be shared, so one change can show in many projects.
 
 ```bash
 jiraiya jira screen create --name "PROJ bug screen"          # with one empty tab
+jiraiya jira screen copy 10001 --name "PROJ bug screen"      # tabs and fields of 10001, in order
 jiraiya jira screen update 10001 --description "Bugs"
 jiraiya jira screen delete 10001                             # only while unused
 jiraiya jira screen tab add 10001 --name Details
@@ -2703,6 +2705,22 @@ printed.
   default also changes that configuration for every project the screen reaches,
   one shared with other projects included, so jiraiya sends the add with
   `skipFieldAssociation=true`.
+- `screen copy` makes a new screen with the source's tabs, in order, and the
+  fields on each tab, in order; its description is the source's unless
+  `--description` is given. Jira Cloud has no call that copies a screen, so it
+  reads the source (which it does not change) and sends the calls of `screen
+  create`, `tab add` and `field add` (with `skipFieldAssociation=true`, as
+  above): the new screen's own first tab is renamed to the source's first, and
+  one is added for each other. Nothing uses the new screen, so it reaches no
+  project and asks nothing. `--dry-run` reads the source and prints the plan and
+  the requests. It is several requests, so one can fail after the screen exists:
+  the error then names the screen, its tabs and the fields made, and says how to
+  remove it (`screen delete`, which Jira allows while nothing uses the screen).
+  jiraiya deletes nothing itself; remove it or finish it with `tab add` and
+  `field add`. When the copy is done the new screen is read back, and a tab or
+  field order that differs from the source's is printed as a warning. Fields
+  stay on the screen only, as with `field add`: a field that was not
+  associated with the projects' field configuration still needs that.
 - Atlassian marks creating, updating and deleting screens experimental.
 
 All of these need the *Administer Jira* global permission.

@@ -637,8 +637,9 @@ impl WorkflowCopyPlan {
     pub fn screens_summary(&self) -> String {
         screens_summary(
             &self.shared_screens,
-            "To separate them, build a new screen, export the copy, change the screen ID in its \
-             transitions and run workflow update (see \"Writing workflows\" in the user guide).",
+            "To separate them, copy each screen (jira screen copy), export the copy, change the \
+             screen ID in its transitions to the new screen's and run workflow update (see \
+             \"Writing workflows\" in the user guide).",
         )
     }
 
@@ -647,10 +648,9 @@ impl WorkflowCopyPlan {
     pub fn screens_summary_mcp(&self) -> String {
         screens_summary(
             &self.shared_screens,
-            "To separate them, build a new screen (jira_screen_create, then jira_screen_field_add \
-             for each field; jira_screen_get on the source's screen lists them), export the copy \
-             with jira_workflow_export, change the screen ID in the `transitionScreen` rule of \
-             its transitions, and send it with jira_workflow_update.",
+            "To separate them, copy each screen with jira_screen_copy, export the copy with \
+             jira_workflow_export, change the screen ID in the `transitionScreen` rule of its \
+             transitions to the new screen's, and send it with jira_workflow_update.",
         )
     }
 
