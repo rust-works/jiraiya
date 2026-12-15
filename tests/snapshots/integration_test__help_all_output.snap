@@ -454,11 +454,11 @@ Arguments:
   [FILE]  Input file containing a JFM document, markdown without frontmatter, or ADF JSON (reads from stdin if omitted or "-")
 
 Options:
-      --format <FORMAT>  Input format [default: jfm] [possible values: jfm, adf]
+      --format <FORMAT>  Input format. `storage` sends the input as it is, as the body of a new blog post on Confluence Server or Data Center; --space and --title are then required [default: jfm] [possible values: jfm, adf, storage]
       --space <SPACE>    Space key (e.g., "ENG"). Overrides frontmatter; required when the input has no `space_key`, as with `--format adf`. Also takes a URL in the space
       --title <TITLE>    Blog post title. Overrides frontmatter; required when the input has no `title`, as with `--format adf`
       --unlink-media     Creates from a body holding media the new blog post would not show: media of a stored file, such as a page's attachment, which Confluence keeps by file name alone (a file of that name uploaded to the blog post then shows), and media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which it stores as `UNKNOWN_ATTACHMENT`. Without it such a create is refused
-      --dry-run          Shows what would be sent without creating. Makes the create's checks: reads the space, and for a published blog post looks the title up among the blog posts of the day
+      --dry-run          Shows what would be sent without creating. Makes the create's checks: reads the space, and for a published blog post looks the title up among the blog posts of the day. With `--format storage` only the input is checked: nothing is read from the site
   -h, --help             Print help (see more with '--help')
 
 
@@ -625,18 +625,19 @@ Arguments:
   [FILE]  Input file (reads from stdin if omitted or "-")
 
 Options:
-      --format <FORMAT>         Input format [default: jfm] [possible values: jfm, adf]
-      --allow-mismatch          Writes a document that describes a page, another blog post or another site, applying only its title and body. Warns if the body carries borrowed `annotation` marks or attachment media from other content
-      --ignore-version          Overwrites the blog post even when it has changed since the version the document was read at
-      --detach-comments         Writes a body that drops the highlight of open inline comments, detaching them from the text. Without it such a write is refused
-      --unlink-media            Writes a body holding media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`) as `UNKNOWN_ATTACHMENT`, unlinking them. Unchanged media already on the blog post keeps its reference from storage format without this flag; any other unknown media is refused without it
-      --allow-unchanged         Sends the write even when the document has the blog post's own title and body. Without it such a write is skipped, unless `--message` is given. Confluence may accept the sent write without making a new version, and the command then says so
-      --overwrite-editor-draft  Writes even though the blog post's draft in the Confluence editor differs from it, discarding unpublished changes it may hold. Without it such a write is refused
-      --message <TEXT>          A message to store with the new version, which `confluence history --blog` shows. A write with a message is sent even when the document has the blog post's own title and body, except to a draft, which keeps no message
-      --force                   Skips the confirmation prompt
-      --dry-run                 Shows what would change without writing. Reads the blog post to compare it with the document. With `--upload-images` nothing is uploaded
-      --upload-images           Uploads the images a local path names in the JFM body (e.g. `![shot](img/shot.png)`, relative to the input file's directory) as attachments and embeds them, reusing an attachment of the same name and size. Only an image file (by extension) inside the input file's directory is uploaded: an absolute path, a symbolic link or a path leading out of it is refused. Without it local image paths are sent as they are; `![alt](attachment:<id or filename>)` is embedded either way
-  -h, --help                    Print help (see more with '--help')
+      --format <FORMAT>             Input format. `storage` sends the input as it is, as the body, to Confluence Server or Data Center: no frontmatter is read, the title stays, and --expected-version or --ignore-version is required [default: jfm] [possible values: jfm, adf, storage]
+      --expected-version <VERSION>  With `--format storage`, the version the new body was written from (a read reports it). The write is refused if the blog post has changed since
+      --allow-mismatch              Writes a document that describes a page, another blog post or another site, applying only its title and body. Warns if the body carries borrowed `annotation` marks or attachment media from other content
+      --ignore-version              Overwrites the blog post even when it has changed since the version the document was read at
+      --detach-comments             Writes a body that drops the highlight of open inline comments, detaching them from the text. Without it such a write is refused
+      --unlink-media                Writes a body holding media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`) as `UNKNOWN_ATTACHMENT`, unlinking them. Unchanged media already on the blog post keeps its reference from storage format without this flag; any other unknown media is refused without it
+      --allow-unchanged             Sends the write even when the document has the blog post's own title and body. Without it such a write is skipped, unless `--message` is given. Confluence may accept the sent write without making a new version, and the command then says so
+      --overwrite-editor-draft      Writes even though the blog post's draft in the Confluence editor differs from it, discarding unpublished changes it may hold. Without it such a write is refused
+      --message <TEXT>              A message to store with the new version, which `confluence history --blog` shows. A write with a message is sent even when the document has the blog post's own title and body, except to a draft, which keeps no message
+      --force                       Skips the confirmation prompt
+      --dry-run                     Shows what would change without writing. Reads the blog post to compare it with the document. With `--upload-images` nothing is uploaded
+      --upload-images               Uploads the images a local path names in the JFM body (e.g. `![shot](img/shot.png)`, relative to the input file's directory) as attachments and embeds them, reusing an attachment of the same name and size. Only an image file (by extension) inside the input file's directory is uploaded: an absolute path, a symbolic link or a path leading out of it is refused. Without it local image paths are sent as they are; `![alt](attachment:<id or filename>)` is embedded either way
+  -h, --help                        Print help (see more with '--help')
 
 
 ================================================================================
@@ -862,7 +863,7 @@ Arguments:
 
 Options:
       --blog             The ID is a blog post's
-      --format <FORMAT>  Input format [default: jfm] [possible values: jfm, adf]
+      --format <FORMAT>  Input format. `storage` sends the input as it is, as the body of a comment on Confluence Server or Data Center [default: jfm] [possible values: jfm, adf, storage]
       --unlink-media     Posts a body holding media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which Confluence stores as `UNKNOWN_ATTACHMENT`, a broken reference. Without it such a comment is refused
       --upload-images    Uploads the images a local path names in the JFM body (e.g. `![shot](img/shot.png)`, relative to the input file's directory) as attachments and embeds them, reusing an attachment of the same name and size. Only an image file (by extension) inside the input file's directory is uploaded: an absolute path, a symbolic link or a path leading out of it is refused. Without it local image paths are sent as they are; `![alt](attachment:<id or filename>)` is embedded either way
   -h, --help             Print help (see more with '--help')
@@ -940,7 +941,7 @@ Arguments:
 
 Options:
       --kind <KIND>                 Whether the target is a footer or inline comment (the v2 API uses separate endpoints) [possible values: footer, inline]
-      --format <FORMAT>             Input format [default: jfm] [possible values: jfm, adf]
+      --format <FORMAT>             Input format. `storage` sends the input as it is, as the body of a comment on Confluence Server or Data Center [default: jfm] [possible values: jfm, adf, storage]
       --expected-version <VERSION>  The `version` the new body was written from (from `comment list -o yaml`). The edit fails if the comment has changed since
       --unlink-media                Edits with a body holding media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which Confluence stores as `UNKNOWN_ATTACHMENT`, unlinking them. Without it such an edit is refused
       --page-id <PAGE_ID>           ID of the page (or blog post) the comment is on. Needed only to embed images (`attachment:` references or `--upload-images`), which resolve against that page's attachments. Another ID is then refused, with nothing uploaded. For a comment on an attachment, give the page that holds the attachment
@@ -964,6 +965,7 @@ Options:
       --kind <KIND>      Which kind of comments to show [default: all] [possible values: footer, inline, all]
       --limit <LIMIT>    Maximum number of comments to display, 0 for unlimited (default: 25) [default: 25]
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+      --format <FORMAT>  Reads the bodies as storage format, as they are (`body_storage` in JSON and YAML), from Confluence Server or Data Center, replies included. Needed there; Cloud comments are not listed this way [possible values: storage]
   -h, --help             Print help (see more with '--help')
 
 
@@ -1037,7 +1039,7 @@ Arguments:
 
 Options:
       --kind <KIND>        Whether the comment is a footer or inline comment (the v2 API uses separate endpoints) [possible values: footer, inline]
-      --format <FORMAT>    Input format [default: jfm] [possible values: jfm, adf]
+      --format <FORMAT>    Input format. `storage` sends the input as it is, as the body of a comment on Confluence Server or Data Center [default: jfm] [possible values: jfm, adf, storage]
       --unlink-media       Posts a body holding media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which Confluence stores as `UNKNOWN_ATTACHMENT`, a broken reference. Without it such a reply is refused
       --page-id <PAGE_ID>  ID of the page (or blog post) the comment is on. Needed only to embed images (`attachment:` references or `--upload-images`), which resolve against that page's attachments. Another ID is then refused, with nothing uploaded. For a comment on an attachment, give the page that holds the attachment
       --upload-images      Uploads the images a local path names in the JFM body (e.g. `![shot](img/shot.png)`, relative to the input file's directory) as attachments and embeds them, reusing an attachment of the same name and size. Only an image file (by extension) inside the input file's directory is uploaded: an absolute path, a symbolic link or a path leading out of it is refused. Without it local image paths are sent as they are; `![alt](attachment:<id or filename>)` is embedded either way
@@ -1161,7 +1163,7 @@ Arguments:
   [FILE]  Input file containing a JFM document, markdown without frontmatter, or ADF JSON (reads from stdin if omitted or "-")
 
 Options:
-      --format <FORMAT>   Input format [default: jfm] [possible values: jfm, adf]
+      --format <FORMAT>   Input format. `storage` sends the input as it is, as the body of new content on Confluence Server or Data Center; --space and --title are then required [default: jfm] [possible values: jfm, adf, storage]
       --template <ID>     ID of a template to create the page from (see `confluence template list`), instead of an input file. Needs `--space` and `--title`; the page is published and given the template's labels
       --var <NAME=VALUE>  Fills the template variable NAME with VALUE (repeatable). A variable given no value shows on the page as `{NAME}`, with a warning
       --space <SPACE>     Space key (e.g., "ENG"). Overrides frontmatter; required when the input has no `space_key`, as with `--format adf`. Also takes a URL in the space
@@ -1171,7 +1173,7 @@ Options:
       --root-level        Creates the page at the root level of the space, outside the tree of its home page, with no parent. A document's `parent_id` is not applied, with a warning
       --live              Creates a live doc, whose edits Confluence publishes by itself, instead of a page. It cannot be a draft: a document with `status: draft` is refused
       --unlink-media      Creates from a body, or a template, holding media the new page would not show: media of a stored file, such as another page's attachment, which Confluence keeps by file name alone (a file of that name uploaded to the new page then shows), and media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which it stores as `UNKNOWN_ATTACHMENT`. Without it such a create is refused
-      --dry-run           Shows what would be sent without creating. Makes the create's checks: reads the space, looks up the title in it, and reads the parent (and reads the template, with `--template`)
+      --dry-run           Shows what would be sent without creating. Makes the create's checks: reads the space, looks up the title in it, and reads the parent (and reads the template, with `--template`). With `--format storage` only the input is checked: nothing is read from the site
   -h, --help              Print help (see more with '--help')
 
 
@@ -1807,7 +1809,7 @@ Arguments:
 
 Options:
       --out-file <PATH>    Output file (writes to stdout if omitted)
-      --format <FORMAT>    Output format: `jfm` (markdown with frontmatter), `adf` (raw ADF JSON) or `storage` (Confluence XHTML storage format, read-only: no command writes it back) [default: jfm] [possible values: jfm, adf, storage]
+      --format <FORMAT>    Output format: `jfm` (markdown with frontmatter), `adf` (raw ADF JSON) or `storage` (Confluence XHTML storage format). Cloud gives storage format to read only. On Server and Data Center it is the one format that works: the body is given as it is, the version is reported on standard error, and `write --format storage` takes the body back [default: jfm] [possible values: jfm, adf, storage]
       --version <VERSION>  Read a specific historical version instead of the current head (e.g. `--version 3`). Confluence stores each version as an immutable snapshot; omit for the latest
       --web                Opens the result in the web browser instead of outputting it. No request is sent; the URL is built from the instance URL
       --print              With `--web`, prints the URL instead of opening it. The URL is also printed when there is no display: an SSH session on macOS or Windows, or neither `DISPLAY` nor `WAYLAND_DISPLAY` set on Linux [alias: --no-browser]
@@ -2506,7 +2508,7 @@ Usage: user <COMMAND>
 
 Commands:
   search  Searches Confluence users by display name (mirrors the `confluence_user_search` MCP tool)
-  get     Resolves account IDs to user records — the reverse of `search` (mirrors the `confluence_user_get` MCP tool)
+  get     Resolves account IDs (user names or keys on Server/Data Center) to user records — the reverse of `search` (mirrors the `confluence_user_get` MCP tool)
   help    Print this message or the help of the given subcommand(s)
 
 Options:
@@ -2515,14 +2517,14 @@ Options:
 
 ================================================================================
 
-jiraiya confluence user get - Resolves account IDs to user records — the reverse of `search` (mirrors the `confluence_user_get` MCP tool)
+jiraiya confluence user get - Resolves account IDs (user names or keys on Server/Data Center) to user records — the reverse of `search` (mirrors the `confluence_user_get` MCP tool)
 
-Resolves account IDs to user records — the reverse of `search` (mirrors the `confluence_user_get` MCP tool)
+Resolves account IDs (user names or keys on Server/Data Center) to user records — the reverse of `search` (mirrors the `confluence_user_get` MCP tool)
 
 Usage: get [OPTIONS] --account-id <ACCOUNT_ID>
 
 Options:
-      --account-id <ACCOUNT_ID>  Account ID to resolve (repeat for a bulk lookup). Unknown or deactivated IDs are returned as a stub record with an `error` field rather than failing the whole batch
+      --account-id <ACCOUNT_ID>  Account ID to resolve (repeat for a bulk lookup). On Server/Data Center, give a user name, or `key:` and a user key. Unknown or deactivated IDs are returned as a stub record with an `error` field rather than failing the whole batch
   -o, --output <OUTPUT>          Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help                     Print help (see more with '--help')
 
@@ -2592,7 +2594,7 @@ Arguments:
 Options:
       --space <SPACE>            Key of a space (e.g. `ENG`), instead of a page. Also takes a URL in the space
       --label <LABEL>            Name of a label, instead of a page
-      --account-id <ACCOUNT_ID>  Atlassian `accountId` of the user. Defaults to the authenticated user
+      --account-id <ACCOUNT_ID>  Atlassian `accountId` of the user. On Server/Data Center, give a user name, or `key:` and a user key. Defaults to the authenticated user
   -h, --help                     Print help
 
 
@@ -2629,7 +2631,7 @@ Arguments:
 Options:
       --space <SPACE>            Key of a space (e.g. `ENG`), instead of a page. Also takes a URL in the space
       --label <LABEL>            Name of a label, instead of a page
-      --account-id <ACCOUNT_ID>  Atlassian `accountId` of the user. Defaults to the authenticated user
+      --account-id <ACCOUNT_ID>  Atlassian `accountId` of the user. On Server/Data Center, give a user name, or `key:` and a user key. Defaults to the authenticated user
       --force                    Skips the confirmation prompt
       --dry-run                  Prints what would be removed without removing it. Reads whether the user is watching
   -h, --help                     Print help (see more with '--help')
@@ -2649,7 +2651,7 @@ Arguments:
 Options:
       --space <SPACE>            Key of a space (e.g. `ENG`), instead of a page. Also takes a URL in the space
       --label <LABEL>            Name of a label, instead of a page
-      --account-id <ACCOUNT_ID>  Atlassian `accountId` of the user. Defaults to the authenticated user
+      --account-id <ACCOUNT_ID>  Atlassian `accountId` of the user. On Server/Data Center, give a user name, or `key:` and a user key. Defaults to the authenticated user
   -h, --help                     Print help
 
 
@@ -2736,18 +2738,19 @@ Arguments:
   [FILE]  Input file (reads from stdin if omitted or "-")
 
 Options:
-      --format <FORMAT>         Input format [default: jfm] [possible values: jfm, adf]
-      --allow-mismatch          Writes a document that describes another page, site or content type, applying only its title and body. Warns if the body carries borrowed `annotation` marks or attachment media from another page
-      --ignore-version          Overwrites the page even when it has changed since the document was read: it is at another version or, for a live doc, no longer has the content of the document's `digest`
-      --detach-comments         Writes a body that drops the highlight of open inline comments, detaching them from the text. Without it such a write is refused
-      --unlink-media            Writes a body holding media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`) as `UNKNOWN_ATTACHMENT`, unlinking them. Unchanged media already on the page keeps its reference from storage format without this flag; any other unknown media is refused without it
-      --allow-unchanged         Sends the write even when the document has the page's own title and body. Without it such a write is skipped, unless `--message` is given. Confluence may accept the sent write without making a new version, and the command then says so
-      --overwrite-editor-draft  Writes even though the page's draft in the Confluence editor differs from the page, discarding unpublished changes it may hold. Without it such a write is refused
-      --message <TEXT>          A message to store with the new version, which `confluence history` shows. A write with a message is sent even when the document has the page's own title and body, except to a draft, which keeps no message
-      --force                   Skips the confirmation prompt
-      --dry-run                 Shows what would change without writing. Reads the page to compare it with the document. With `--upload-images` nothing is uploaded
-      --upload-images           Uploads the images a local path names in the JFM body (e.g. `![shot](img/shot.png)`, relative to the input file's directory) as attachments and embeds them, reusing an attachment of the same name and size. Only an image file (by extension) inside the input file's directory is uploaded: an absolute path, a symbolic link or a path leading out of it is refused. Without it local image paths are sent as they are; `![alt](attachment:<id or filename>)` is embedded either way
-  -h, --help                    Print help (see more with '--help')
+      --format <FORMAT>             Input format. `storage` sends the input as it is, as the body, to Confluence Server or Data Center: no frontmatter is read, the title stays, and --expected-version or --ignore-version is required [default: jfm] [possible values: jfm, adf, storage]
+      --expected-version <VERSION>  With `--format storage`, the version the new body was written from (a read reports it). The write is refused if the content has changed since
+      --allow-mismatch              Writes a document that describes another page, site or content type, applying only its title and body. Warns if the body carries borrowed `annotation` marks or attachment media from another page
+      --ignore-version              Overwrites the page even when it has changed since the document was read: it is at another version or, for a live doc, no longer has the content of the document's `digest`
+      --detach-comments             Writes a body that drops the highlight of open inline comments, detaching them from the text. Without it such a write is refused
+      --unlink-media                Writes a body holding media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`) as `UNKNOWN_ATTACHMENT`, unlinking them. Unchanged media already on the page keeps its reference from storage format without this flag; any other unknown media is refused without it
+      --allow-unchanged             Sends the write even when the document has the page's own title and body. Without it such a write is skipped, unless `--message` is given. Confluence may accept the sent write without making a new version, and the command then says so
+      --overwrite-editor-draft      Writes even though the page's draft in the Confluence editor differs from the page, discarding unpublished changes it may hold. Without it such a write is refused
+      --message <TEXT>              A message to store with the new version, which `confluence history` shows. A write with a message is sent even when the document has the page's own title and body, except to a draft, which keeps no message
+      --force                       Skips the confirmation prompt
+      --dry-run                     Shows what would change without writing. Reads the page to compare it with the document. With `--upload-images` nothing is uploaded
+      --upload-images               Uploads the images a local path names in the JFM body (e.g. `![shot](img/shot.png)`, relative to the input file's directory) as attachments and embeds them, reusing an attachment of the same name and size. Only an image file (by extension) inside the input file's directory is uploaded: an absolute path, a symbolic link or a path leading out of it is refused. Without it local image paths are sent as they are; `![alt](attachment:<id or filename>)` is embedded either way
+  -h, --help                        Print help (see more with '--help')
 
 
 ================================================================================
@@ -2821,58 +2824,100 @@ JIRA issue management, search, agile boards, and more
 Usage: jira [OPTIONS] <COMMAND>
 
 Commands:
-  read            Fetches JIRA issues and outputs them as JFM markdown or ADF JSON (mirrors the `jira_read` and `jira_read_many` MCP tools)
-  open            Opens a JIRA issue in the web browser, or prints its URL
-  write           Pushes content to a JIRA issue (mirrors the `jira_write` MCP tool)
-  patch           Edits one section of a JIRA issue's description or rich-text field in place (mirrors the `jira_patch` MCP tool)
-  edit            Interactive fetch-edit-push cycle for a JIRA issue
-  edit-meta       Shows the edit-screen fields and allowed values for a JIRA issue (mirrors the `jira_edit_meta` MCP tool)
-  search          Searches JIRA issues using JQL (mirrors the `jira_search` MCP tool)
-  pick            Suggests JIRA Cloud issues from partial text or a key (mirrors the `jira_pick` MCP tool)
-  jql             Checks JQL queries and looks up their fields, functions and values
-  create          Creates a new JIRA issue (mirrors the `jira_create` MCP tool)
-  clone           Clones a JIRA issue, optionally with its sub-tasks, links and attachments (mirrors the `jira_clone` MCP tool)
-  transition      Lists or executes workflow transitions on a JIRA issue
-  assign          Assigns a JIRA issue, unassigns it, or gives it the project's default assignee (mirrors the `jira_assign` MCP tool)
-  comment         Manages comments on a JIRA issue
-  notify          Emails people about a JIRA issue without adding a comment (mirrors the `jira_notify` MCP tool)
-  delete          Deletes a JIRA issue (mirrors the `jira_delete` MCP tool)
-  move            Moves issues to another project, issue type or parent (mirrors the `jira_move` MCP tool)
-  bulk            Applies one transition or field edit to many issues, and creates issues in bulk
-  dev             Shows development status (linked PRs, branches, repositories) for a JIRA issue (mirrors the `jira_dev` MCP tool)
-  project         Lists and manages JIRA projects, and shows one project's details, issue types, statuses and create screen
-  property        Manages JIRA entity properties on issues, projects, comments and users
-  form            Reads, answers, submits and reopens the forms on a JIRA issue (Jira Forms, formerly ProForma)
-  priority        Lists JIRA issue priorities
-  resolution      Lists JIRA issue resolutions
-  field           Manages JIRA fields, their contexts and options, field schemes and associations
-  workflow        Lists, searches, inspects and exports JIRA Cloud workflows, and lists the rules they may use
-  screen          Lists, searches and inspects JIRA Cloud screens (tabs and fields)
-  board           Manages JIRA agile boards
-  epic            Shows JIRA Cloud epic progress, hierarchy and cross-project dependencies
-  sprint          Manages JIRA agile sprints
-  backlog         Manages the JIRA Software backlog
-  rank            Ranks issues before or after another issue (mirrors the `jira_issue_rank` MCP tool)
-  link            Manages JIRA issue links
-  label           Lists site labels, and adds or removes labels on a JIRA issue incrementally
-  changelog       Shows change history for JIRA issues (mirrors the `jira_changelog` and `jira_changelog_many` MCP tools)
-  time-in-status  Computes time in status, cycle time and lead time from JIRA issue changelogs (mirrors the `jira_time_in_status` MCP tool)
-  attachment      Lists, uploads, downloads and deletes JIRA issue attachments
-  watcher         Manages watchers on a JIRA issue
-  vote            Reads, adds and withdraws your vote on a JIRA issue
-  worklog         Manages worklogs (time tracking) on JIRA issues and cross-issue timesheets
-  user            JIRA user operations (search by name or email)
-  group           Lists and searches JIRA Cloud groups and their members
-  version         Manages JIRA project versions (release versions)
-  component       Manages JIRA project components
-  filter          Manages saved JIRA filters
-  dashboard       Lists, searches and inspects JIRA Cloud dashboards and their gadgets
-  permissions     Checks the authenticated user's JIRA permissions globally, on a project, or on an issue (mirrors the `jira_permissions` MCP tool)
-  help            Print this message or the help of the given subcommand(s)
+  read                      Fetches JIRA issues and outputs them as JFM markdown or ADF JSON (mirrors the `jira_read` and `jira_read_many` MCP tools)
+  open                      Opens a JIRA issue in the web browser, or prints its URL
+  write                     Pushes content to a JIRA issue (mirrors the `jira_write` MCP tool)
+  patch                     Edits one section of a JIRA issue's description or rich-text field in place (mirrors the `jira_patch` MCP tool)
+  edit                      Interactive fetch-edit-push cycle for a JIRA issue
+  edit-meta                 Shows the edit-screen fields and allowed values for a JIRA issue (mirrors the `jira_edit_meta` MCP tool)
+  search                    Searches JIRA issues using JQL (mirrors the `jira_search` MCP tool)
+  pick                      Suggests JIRA Cloud issues from partial text or a key (mirrors the `jira_pick` MCP tool)
+  jql                       Checks JQL queries and looks up their fields, functions and values
+  create                    Creates a new JIRA issue (mirrors the `jira_create` MCP tool)
+  clone                     Clones a JIRA issue, optionally with its sub-tasks, links and attachments (mirrors the `jira_clone` MCP tool)
+  transition                Lists or executes workflow transitions on a JIRA issue
+  assign                    Assigns a JIRA issue, unassigns it, or gives it the project's default assignee (mirrors the `jira_assign` MCP tool)
+  comment                   Manages comments on a JIRA issue
+  notify                    Emails people about a JIRA issue without adding a comment (mirrors the `jira_notify` MCP tool)
+  delete                    Deletes a JIRA issue (mirrors the `jira_delete` MCP tool)
+  archive                   Archives issues, by key or by JQL (mirrors the `jira_archive` MCP tool)
+  unarchive                 Brings archived issues back, by key (mirrors the `jira_unarchive` MCP tool)
+  archive-status            Shows how an archiving or export task went (mirrors the `jira_archive_status` MCP tool)
+  export-archived           Has Jira email a CSV file of archived issues (mirrors the `jira_export_archived` MCP tool)
+  move                      Moves issues to another project, issue type or parent (mirrors the `jira_move` MCP tool)
+  bulk                      Applies one transition or field edit to many issues, and creates issues in bulk
+  dev                       Shows development status (linked PRs, branches, repositories) for a JIRA issue (mirrors the `jira_dev` MCP tool)
+  project                   Lists and manages JIRA projects, and shows one project's details, issue types, statuses, create screen and schemes
+  property                  Manages JIRA entity properties on issues, projects, comments and users
+  form                      Reads, answers, submits and reopens the forms on a JIRA issue (Jira Forms, formerly ProForma)
+  priority                  Lists JIRA issue priorities
+  resolution                Lists JIRA issue resolutions
+  field                     Manages JIRA fields, their contexts and options, field schemes and associations
+  workflow                  Lists, inspects, exports and writes JIRA Cloud workflows, and lists the rules they may use
+  workflow-scheme           Lists, shows, writes and assigns the workflow schemes of company-managed JIRA Cloud projects
+  screen                    Lists, inspects and changes JIRA Cloud screens (tabs and fields)
+  screen-scheme             Lists and manages the screen schemes of company-managed JIRA Cloud projects
+  issue-type-screen-scheme  Lists, manages and assigns the issue type screen schemes of company-managed JIRA Cloud projects
+  board                     Manages JIRA agile boards
+  epic                      Shows JIRA Cloud epic progress, hierarchy and cross-project dependencies
+  sprint                    Manages JIRA agile sprints
+  backlog                   Manages the JIRA Software backlog
+  rank                      Ranks issues before or after another issue (mirrors the `jira_issue_rank` MCP tool)
+  link                      Manages JIRA issue links
+  label                     Lists site labels, and adds or removes labels on a JIRA issue incrementally
+  changelog                 Shows change history for JIRA issues (mirrors the `jira_changelog` and `jira_changelog_many` MCP tools)
+  time-in-status            Computes time in status, cycle time and lead time from JIRA issue changelogs (mirrors the `jira_time_in_status` MCP tool)
+  attachment                Lists, uploads, downloads and deletes JIRA issue attachments
+  watcher                   Manages watchers on a JIRA issue
+  vote                      Reads, adds and withdraws your vote on a JIRA issue
+  worklog                   Manages worklogs (time tracking) on JIRA issues and cross-issue timesheets
+  user                      JIRA user operations (search by name or email)
+  group                     Lists and searches JIRA Cloud groups and their members
+  version                   Manages JIRA project versions (release versions)
+  component                 Manages JIRA project components
+  filter                    Manages saved JIRA filters
+  dashboard                 Lists, searches and inspects JIRA Cloud dashboards and their gadgets
+  permissions               Checks the authenticated user's JIRA permissions globally, on a project, or on an issue (mirrors the `jira_permissions` MCP tool)
+  help                      Print this message or the help of the given subcommand(s)
 
 Options:
       --instance <URL>  Overrides the Atlassian instance URL (e.g. `https://org.atlassian.net`) for this JIRA/Confluence command
   -h, --help            Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira archive - Archives issues, by key or by JQL (mirrors the `jira_archive` MCP tool)
+
+Archives issues, by key or by JQL (mirrors the `jira_archive` MCP tool)
+
+Usage: archive [OPTIONS] [KEY]...
+
+Arguments:
+  [KEY]...  Issue keys or IDs, at most 1,000. Each also takes the issue's URL
+
+Options:
+      --jql <JQL>  Archives the issues a JQL query matches, at most 100,000
+      --wait       With --jql, waits for Jira's task and prints its result
+      --force      Skips the confirmation prompt
+      --dry-run    Prints what would be sent without archiving anything. It still runs --jql
+  -h, --help       Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira archive-status - Shows how an archiving or export task went (mirrors the `jira_archive_status` MCP tool)
+
+Shows how an archiving or export task went (mirrors the `jira_archive_status` MCP tool)
+
+Usage: archive-status [OPTIONS] <TASK_ID>
+
+Arguments:
+  <TASK_ID>  The task ID that `jira archive --jql` or `jira export-archived` printed
+
+Options:
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help             Print help (see more with '--help')
 
 
 ================================================================================
@@ -3043,6 +3088,7 @@ Commands:
   issues         Lists issues on a board (mirrors the `jira_board_issues` MCP tool)
   backlog        Lists a board's backlog in rank order (mirrors the `jira_board_backlog` MCP tool)
   config         Shows a board's columns, filter, estimation and rank field (mirrors the `jira_board_config` MCP tool)
+  compare        Compares the settings of two boards (mirrors the `jira_board_compare` MCP tool)
   epics          Lists the epics on a board (mirrors the `jira_board_epics` MCP tool)
   add            Moves issues from a board's backlog onto the board (mirrors the `jira_board_add` MCP tool)
   create         Creates a board over a saved filter (mirrors the `jira_board_create` MCP tool)
@@ -3085,6 +3131,21 @@ Options:
       --board-id <BOARD_ID>  Board ID. Also takes the board's URL
       --jql <JQL>            JQL filter for issues. An ORDER BY replaces the rank order
       --limit <LIMIT>        Maximum number of results, 0 for unlimited (default: 50) [default: 50]
+  -o, --output <OUTPUT>      Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help                 Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira board compare - Compares the settings of two boards (mirrors the `jira_board_compare` MCP tool)
+
+Compares the settings of two boards (mirrors the `jira_board_compare` MCP tool)
+
+Usage: compare [OPTIONS] --board-id <BOARD_ID> --with <BOARD_ID>
+
+Options:
+      --board-id <BOARD_ID>  Board ID. Also takes the board's URL
+      --with <BOARD_ID>      The board to compare it with. Also takes the board's URL
   -o, --output <OUTPUT>      Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help                 Print help (see more with '--help')
 
@@ -3556,7 +3617,7 @@ Arguments:
 
 Options:
       --format <FORMAT>
-          Input format [default: jfm] [possible values: jfm, adf]
+          Input format. `wiki` sends the input as it is, as the body of a comment on Jira Server or Data Center [default: jfm] [possible values: jfm, adf, wiki]
       --visibility-type <VISIBILITY_TYPE>
           Restricts the comment to a group or project role. Pair with `--visibility-value` or `--visibility-id` [possible values: group, role]
       --visibility-value <VISIBILITY_VALUE>
@@ -3606,7 +3667,7 @@ Arguments:
 
 Options:
       --format <FORMAT>
-          Input format [default: jfm] [possible values: jfm, adf]
+          Input format. `wiki` sends the input as it is, as the body of a comment on Jira Server or Data Center [default: jfm] [possible values: jfm, adf, wiki]
       --visibility-type <VISIBILITY_TYPE>
           Restricts the comment to a group or project role. Pair with `--visibility-value` or `--visibility-id` [possible values: group, role]
       --visibility-value <VISIBILITY_VALUE>
@@ -3637,6 +3698,7 @@ Arguments:
 Options:
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
       --limit <LIMIT>    Maximum number of comments to return. Use 0 for unlimited [default: 0]
+      --format <FORMAT>  Reads the bodies as Jira Server and Data Center wiki markup, as they are (`body_wiki` in JSON and YAML). Needed there; Jira Cloud has none [possible values: wiki]
   -h, --help             Print help (see more with '--help')
 
 
@@ -3684,7 +3746,7 @@ Arguments:
 
 Options:
       --out-file <PATH>    Output file (writes to stdout if omitted)
-      --format <FORMAT>    Output format [default: jfm] [possible values: jfm, adf]
+      --format <FORMAT>    Output format. `wiki` gives the body as Jira Server and Data Center hold it, and works only there [default: jfm] [possible values: jfm, adf, wiki]
       --section <HEADING>  Outputs only the section under this heading, given as `read` shows it or as plain text; a leading `##` gives its level. The section is the heading and what follows it, up to the next heading of its level or higher in the same container, as for `patch --section`. The output is marked as one section: `edit` and `write` refuse it, and `patch --section` of the same heading takes it back, edited, as the section's new body. JFM only
       --level <LEVEL>      The level of the section's heading (1 to 6), to choose among headings of the same text
       --occurrence <N>     Which of the headings that match to take, counting from 1 in document order. Without it, more than one match is refused
@@ -3795,12 +3857,12 @@ Arguments:
   [FILE]  Input file containing JFM markdown or ADF JSON (reads from stdin if omitted or "-")
 
 Options:
-      --format <FORMAT>         Input format [default: jfm] [possible values: jfm, adf]
+      --format <FORMAT>         Input format. `wiki` sends the input as it is, as the description of an issue of Jira Server or Data Center; --project and --summary are then required [default: jfm] [possible values: jfm, adf, wiki]
       --project <PROJECT>       Project key (e.g., "PROJ"). Overrides frontmatter. Also takes the project's URL
       --type <TYPE>             Issue type (e.g., "Task", "Bug", "Story"). Overrides frontmatter
       --summary <SUMMARY>       Issue summary/title. Overrides frontmatter
       --set-field <NAME=VALUE>  Set a custom field inline, e.g. `--set-field "Story Points=5"`. Repeatable
-      --dry-run                 Shows what would be sent without creating. Reads the site to check the issue type, the parent and the fields the create screen requires, and an assignee, a priority or custom fields; without credentials only the input is checked
+      --dry-run                 Shows what would be sent without creating. Reads the site to check the issue type, the parent and the fields the create screen requires, and an assignee, a priority or custom fields; without credentials only the input is checked. With `--format wiki` only the input is checked: nothing is read from the site
   -h, --help                    Print help (see more with '--help')
 
 JFM FRONTMATTER (--format jfm):
@@ -4004,6 +4066,26 @@ Options:
       --limit <LIMIT>         Maximum number of epics for `--project` or `--board-id`, 0 for unlimited (default: 50) [default: 50]
   -o, --output <OUTPUT>       Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help                  Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira export-archived - Has Jira email a CSV file of archived issues (mirrors the `jira_export_archived` MCP tool)
+
+Has Jira email a CSV file of archived issues (mirrors the `jira_export_archived` MCP tool)
+
+Usage: export-archived [OPTIONS]
+
+Options:
+      --project <KEY>             Only issues of these projects, by key. Also takes a project's URL
+      --archived-by <ACCOUNT_ID>  Only issues archived by these users, by account ID
+      --reporter <ACCOUNT_ID>     Only issues reported by these users, by account ID
+      --issue-type <ID>           Only issues of these types, by issue type ID
+      --archived-after <DATE>     Only issues archived after this date (YYYY-MM-DD)
+      --archived-before <DATE>    Only issues archived before this date (YYYY-MM-DD)
+      --force                     Skips the confirmation prompt
+      --dry-run                   Prints the request without sending it
+  -h, --help                      Print help (see more with '--help')
 
 
 ================================================================================
@@ -4893,6 +4975,191 @@ Options:
 
 ================================================================================
 
+jiraiya jira issue-type-screen-scheme - Lists, manages and assigns the issue type screen schemes of company-managed JIRA Cloud projects
+
+Lists, manages and assigns the issue type screen schemes of company-managed JIRA Cloud projects
+
+Usage: issue-type-screen-scheme <COMMAND>
+
+Commands:
+  list         Lists the issue type screen schemes of company-managed projects (mirrors the `jira_issue_type_screen_scheme_list` MCP tool)
+  show         Shows one scheme's screen scheme for each issue type, and its projects (mirrors the `jira_issue_type_screen_scheme_get` MCP tool)
+  create       Creates an issue type screen scheme (mirrors the `jira_issue_type_screen_scheme_create` MCP tool)
+  update       Changes a scheme's name or description (mirrors the `jira_issue_type_screen_scheme_update` MCP tool)
+  set-default  Changes the screen scheme of the issue types not mapped (mirrors the `jira_issue_type_screen_scheme_set_default` MCP tool)
+  map          Gives issue types screen schemes of their own (mirrors the `jira_issue_type_screen_scheme_map` MCP tool)
+  unmap        Returns issue types to the default screen scheme (mirrors the `jira_issue_type_screen_scheme_unmap` MCP tool)
+  delete       Deletes a scheme no project uses (mirrors the `jira_issue_type_screen_scheme_delete` MCP tool)
+  assign       Gives a company-managed project an issue type screen scheme (mirrors the `jira_issue_type_screen_scheme_assign` MCP tool)
+  help         Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+
+
+================================================================================
+
+jiraiya jira issue-type-screen-scheme assign - Gives a company-managed project an issue type screen scheme (mirrors the `jira_issue_type_screen_scheme_assign` MCP tool)
+
+Gives a company-managed project an issue type screen scheme (mirrors the `jira_issue_type_screen_scheme_assign` MCP tool)
+
+Usage: assign [OPTIONS] <SCHEME_ID> <PROJECT>
+
+Arguments:
+  <SCHEME_ID>  Numeric scheme ID
+  <PROJECT>    Project key, numeric ID, or URL
+
+Options:
+      --force    Skips the confirmation prompt. What the change reaches is still printed
+      --dry-run  Reads what the change touches and prints the request without sending it
+  -h, --help     Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira issue-type-screen-scheme create - Creates an issue type screen scheme (mirrors the `jira_issue_type_screen_scheme_create` MCP tool)
+
+Creates an issue type screen scheme (mirrors the `jira_issue_type_screen_scheme_create` MCP tool)
+
+Usage: create [OPTIONS] --name <NAME> --default <SCREEN_SCHEME_ID>
+
+Options:
+      --name <NAME>
+          Name of the new scheme
+      --description <DESCRIPTION>
+          Scheme description
+      --default <SCREEN_SCHEME_ID>
+          Screen scheme ID for the issue types not mapped
+      --map <ISSUE_TYPE_ID=SCREEN_SCHEME_ID>
+          An issue type's own screen scheme; repeat for several
+      --dry-run
+          Reads what the change touches and prints the request without sending it
+  -h, --help
+          Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira issue-type-screen-scheme delete - Deletes a scheme no project uses (mirrors the `jira_issue_type_screen_scheme_delete` MCP tool)
+
+Deletes a scheme no project uses (mirrors the `jira_issue_type_screen_scheme_delete` MCP tool)
+
+Usage: delete [OPTIONS] <SCHEME_ID>
+
+Arguments:
+  <SCHEME_ID>  Numeric scheme ID
+
+Options:
+      --force    Skips the confirmation prompt. What the change reaches is still printed
+      --dry-run  Reads what the change touches and prints the request without sending it
+  -h, --help     Print help
+
+
+================================================================================
+
+jiraiya jira issue-type-screen-scheme list - Lists the issue type screen schemes of company-managed projects (mirrors the `jira_issue_type_screen_scheme_list` MCP tool)
+
+Lists the issue type screen schemes of company-managed projects (mirrors the `jira_issue_type_screen_scheme_list` MCP tool)
+
+Usage: list [OPTIONS]
+
+Options:
+      --query <TEXT>     Substring to match anywhere in a scheme name, ignoring case
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira issue-type-screen-scheme map - Gives issue types screen schemes of their own (mirrors the `jira_issue_type_screen_scheme_map` MCP tool)
+
+Gives issue types screen schemes of their own (mirrors the `jira_issue_type_screen_scheme_map` MCP tool)
+
+Usage: map [OPTIONS] <SCHEME_ID> <ISSUE_TYPE_ID=SCREEN_SCHEME_ID>...
+
+Arguments:
+  <SCHEME_ID>                          Numeric scheme ID
+  <ISSUE_TYPE_ID=SCREEN_SCHEME_ID>...  Each an issue type and its screen scheme
+
+Options:
+      --force    Skips the confirmation prompt. What the change reaches is still printed
+      --dry-run  Reads what the change touches and prints the request without sending it
+  -h, --help     Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira issue-type-screen-scheme set-default - Changes the screen scheme of the issue types not mapped (mirrors the `jira_issue_type_screen_scheme_set_default` MCP tool)
+
+Changes the screen scheme of the issue types not mapped (mirrors the `jira_issue_type_screen_scheme_set_default` MCP tool)
+
+Usage: set-default [OPTIONS] <SCHEME_ID> <SCREEN_SCHEME_ID>
+
+Arguments:
+  <SCHEME_ID>         Numeric scheme ID
+  <SCREEN_SCHEME_ID>  Screen scheme ID
+
+Options:
+      --force    Skips the confirmation prompt. What the change reaches is still printed
+      --dry-run  Reads what the change touches and prints the request without sending it
+  -h, --help     Print help
+
+
+================================================================================
+
+jiraiya jira issue-type-screen-scheme show - Shows one scheme's screen scheme for each issue type, and its projects (mirrors the `jira_issue_type_screen_scheme_get` MCP tool)
+
+Shows one scheme's screen scheme for each issue type, and its projects (mirrors the `jira_issue_type_screen_scheme_get` MCP tool)
+
+Usage: show [OPTIONS] <SCHEME_ID>
+
+Arguments:
+  <SCHEME_ID>  Numeric scheme ID (from `jira issue-type-screen-scheme list`)
+
+Options:
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira issue-type-screen-scheme unmap - Returns issue types to the default screen scheme (mirrors the `jira_issue_type_screen_scheme_unmap` MCP tool)
+
+Returns issue types to the default screen scheme (mirrors the `jira_issue_type_screen_scheme_unmap` MCP tool)
+
+Usage: unmap [OPTIONS] <SCHEME_ID> <ISSUE_TYPE_ID>...
+
+Arguments:
+  <SCHEME_ID>         Numeric scheme ID
+  <ISSUE_TYPE_ID>...  Issue type IDs
+
+Options:
+      --force    Skips the confirmation prompt. What the change reaches is still printed
+      --dry-run  Reads what the change touches and prints the request without sending it
+  -h, --help     Print help
+
+
+================================================================================
+
+jiraiya jira issue-type-screen-scheme update - Changes a scheme's name or description (mirrors the `jira_issue_type_screen_scheme_update` MCP tool)
+
+Changes a scheme's name or description (mirrors the `jira_issue_type_screen_scheme_update` MCP tool)
+
+Usage: update [OPTIONS] <--name <NAME>|--description <DESCRIPTION>> <SCHEME_ID>
+
+Arguments:
+  <SCHEME_ID>  Numeric scheme ID
+
+Options:
+      --name <NAME>                New name
+      --description <DESCRIPTION>  New description; "" clears it
+      --force                      Skips the confirmation prompt. What the change reaches is still printed
+      --dry-run                    Reads what the change touches and prints the request without sending it
+  -h, --help                       Print help
+
+
+================================================================================
+
 jiraiya jira jql - Checks JQL queries and looks up their fields, functions and values
 
 Checks JQL queries and looks up their fields, functions and values
@@ -5290,7 +5557,7 @@ Arguments:
 Options:
       --subject <SUBJECT>  The email's subject
       --to <TO>            The issue's people to notify, comma-separated [possible values: reporter, assignee, watchers, voters]
-      --user <ACCOUNT_ID>  A user to notify, by account ID (repeatable). Find one with `jira user search`
+      --user <ACCOUNT_ID>  A user to notify, by account ID, or on Server/Data Center by user name (repeatable). Find one with `jira user search`
       --group <NAME>       A group to notify, by name (repeatable)
       --dry-run            Shows the request without sending it
   -h, --help               Print help (see more with '--help')
@@ -5411,9 +5678,9 @@ Options:
 
 ================================================================================
 
-jiraiya jira project - Lists and manages JIRA projects, and shows one project's details, issue types, statuses and create screen
+jiraiya jira project - Lists and manages JIRA projects, and shows one project's details, issue types, statuses, create screen and schemes
 
-Lists and manages JIRA projects, and shows one project's details, issue types, statuses and create screen
+Lists and manages JIRA projects, and shows one project's details, issue types, statuses, create screen and schemes
 
 Usage: project <COMMAND>
 
@@ -5423,16 +5690,35 @@ Commands:
   issue-types  Lists the issue types you may create in a project (mirrors the `jira_project_issue_types` MCP tool)
   statuses     Lists a project's statuses by issue type (mirrors the `jira_project_statuses` MCP tool)
   create-meta  Shows the create-screen fields for a project + issue type (mirrors the `jira_project_create_meta` MCP tool)
+  schemes      Shows the schemes a company-managed project uses (mirrors the `jira_project_schemes` MCP tool)
   roles        Lists a project's roles or all global project roles (mirrors the `jira_project_roles` MCP tool)
   role         Shows a project role's details and actors (mirrors the `jira_project_role_get` MCP tool)
   create       Creates a project (mirrors the `jira_project_create` MCP tool)
   update       Updates a project's name, description, URL, lead or default assignee (mirrors the `jira_project_update` MCP tool)
   delete       Moves a project to the trash, or deletes it for good (mirrors the `jira_project_delete` MCP tool)
-  restore      Restores a project from the trash (mirrors the `jira_project_restore` MCP tool)
+  archive      Archives a project (mirrors the `jira_project_archive` MCP tool)
+  restore      Restores a project from the trash or the archive (mirrors the `jira_project_restore` MCP tool)
   help         Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help  Print help
+
+
+================================================================================
+
+jiraiya jira project archive - Archives a project (mirrors the `jira_project_archive` MCP tool)
+
+Archives a project (mirrors the `jira_project_archive` MCP tool)
+
+Usage: archive [OPTIONS] <PROJECT>
+
+Arguments:
+  <PROJECT>  Project key (e.g., "PROJ") or ID. Also takes the project's own URL, not one of something inside it
+
+Options:
+      --force    Skips the confirmation prompt
+      --dry-run  Reads the project and prints what would be archived without doing it
+  -h, --help     Print help (see more with '--help')
 
 
 ================================================================================
@@ -5446,12 +5732,20 @@ Usage: create [OPTIONS] --key <KEY> --name <NAME>
 Options:
       --key <KEY>                      Key of the new project, 2 to 10 characters: an uppercase letter, then uppercase letters or digits
       --name <NAME>                    Name of the new project
-      --type <PROJECT_TYPE>            Project type. May be left out when --template is given [possible values: business, software, service-desk, customer-service]
+      --type <PROJECT_TYPE>            Project type. May be left out when --template or --shared-with is given [possible values: business, software, service-desk, customer-service]
       --template <TEMPLATE_KEY>        Template key, such as `com.pyxis.greenhopper.jira:gh-simplified-agility-scrum`. Without one, Jira picks the default of the type
       --lead <USER>                    Project lead: an account ID or `me` (default: me)
       --description <DESCRIPTION>      Project description
       --url <URL>                      Link to information about the project
       --assignee-type <ASSIGNEE_TYPE>  Whom new issues are assigned by default [possible values: project-lead, unassigned]
+      --shared-with <PROJECT>          Uses the schemes of this company-managed project, so that the two share its workflows, screens and permissions: nothing is copied. A scheme flag given beside it wins. Also takes the project's URL
+      --workflow-scheme <ID>           Existing workflow scheme to use, by ID. Not with --template
+      --issue-type-scheme <ID>         Existing issue type scheme to use, by ID. Not with --template
+      --issue-type-screen-scheme <ID>  Existing issue type screen scheme to use, by ID. Not with --template
+      --field-scheme <ID>              Existing field scheme to use, by ID. Not with --template
+      --permission-scheme <ID>         Existing permission scheme to use, by ID
+      --notification-scheme <ID>       Existing notification scheme to use, by ID
+      --issue-security-scheme <ID>     Existing issue security scheme to use, by ID
       --dry-run                        Checks the key and name, and prints the request without sending it
   -h, --help                           Print help (see more with '--help')
 
@@ -5538,9 +5832,9 @@ Options:
 
 ================================================================================
 
-jiraiya jira project restore - Restores a project from the trash (mirrors the `jira_project_restore` MCP tool)
+jiraiya jira project restore - Restores a project from the trash or the archive (mirrors the `jira_project_restore` MCP tool)
 
-Restores a project from the trash (mirrors the `jira_project_restore` MCP tool)
+Restores a project from the trash or the archive (mirrors the `jira_project_restore` MCP tool)
 
 Usage: restore [OPTIONS] <PROJECT>
 
@@ -5548,6 +5842,7 @@ Arguments:
   <PROJECT>  Project key (e.g., "PROJ") or ID. Also takes the project's URL
 
 Options:
+      --force    Skips the confirmation prompt, which restoring an archived project asks
       --dry-run  Reads the project and prints what would be restored without doing it
   -h, --help     Print help (see more with '--help')
 
@@ -5583,6 +5878,22 @@ Arguments:
 
 Options:
       --global           List all global project roles instead of one project's roles (requires Administer Jira). Mutually exclusive with PROJECT
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira project schemes - Shows the schemes a company-managed project uses (mirrors the `jira_project_schemes` MCP tool)
+
+Shows the schemes a company-managed project uses (mirrors the `jira_project_schemes` MCP tool)
+
+Usage: schemes [OPTIONS] <PROJECT>
+
+Arguments:
+  <PROJECT>  Project key, numeric ID, or URL
+
+Options:
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')
 
@@ -5752,7 +6063,7 @@ Arguments:
 
 Options:
       --out-file <PATH>    Output file (writes to stdout if omitted)
-      --format <FORMAT>    Output format [default: jfm] [possible values: jfm, adf]
+      --format <FORMAT>    Output format. `wiki` gives one issue's description alone, as Jira Server and Data Center hold it, and works only there [default: jfm] [possible values: jfm, adf, wiki]
       --fields <FIELDS>    Custom fields to include (comma-separated). Each entry may be a field ID (e.g. `customfield_10088`) or a human name (e.g. `"Acceptance Criteria"`)
       --all-fields         Include every custom field populated on the issue
       --field <FIELD>      Rich-text field whose section `--section` reads instead of the description, by field ID (e.g. `customfield_10088`) or display name (e.g. `"Acceptance Criteria"`, `"Environment"`)
@@ -5795,19 +6106,153 @@ Options:
 
 ================================================================================
 
-jiraiya jira screen - Lists, searches and inspects JIRA Cloud screens (tabs and fields)
+jiraiya jira screen - Lists, inspects and changes JIRA Cloud screens (tabs and fields)
 
-Lists, searches and inspects JIRA Cloud screens (tabs and fields)
+Lists, inspects and changes JIRA Cloud screens (tabs and fields)
 
 Usage: screen <COMMAND>
 
 Commands:
-  list  Lists or searches JIRA Cloud screens (mirrors the `jira_screen_list` MCP tool)
-  show  Shows one JIRA Cloud screen with its tabs and fields (mirrors the `jira_screen_get` MCP tool)
-  help  Print this message or the help of the given subcommand(s)
+  list    Lists or searches JIRA Cloud screens (mirrors the `jira_screen_list` MCP tool)
+  show    Shows one JIRA Cloud screen with its tabs and fields (mirrors the `jira_screen_get` MCP tool)
+  create  Creates a screen, with one empty tab (mirrors the `jira_screen_create` MCP tool)
+  update  Changes a screen's name or description (mirrors the `jira_screen_update` MCP tool)
+  delete  Deletes a screen that no screen scheme or workflow uses (mirrors the `jira_screen_delete` MCP tool)
+  tab     Adds, renames, moves and deletes the tabs of a screen
+  field   Adds, removes and moves the fields on a screen, and lists those that can be added
+  help    Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help  Print help
+
+
+================================================================================
+
+jiraiya jira screen create - Creates a screen, with one empty tab (mirrors the `jira_screen_create` MCP tool)
+
+Creates a screen, with one empty tab (mirrors the `jira_screen_create` MCP tool)
+
+Usage: create [OPTIONS] --name <NAME>
+
+Options:
+      --name <NAME>                Name of the new screen
+      --description <DESCRIPTION>  Screen description
+      --dry-run                    Reads what the change touches and prints the request without sending it
+  -h, --help                       Print help
+
+
+================================================================================
+
+jiraiya jira screen delete - Deletes a screen that no screen scheme or workflow uses (mirrors the `jira_screen_delete` MCP tool)
+
+Deletes a screen that no screen scheme or workflow uses (mirrors the `jira_screen_delete` MCP tool)
+
+Usage: delete [OPTIONS] <SCREEN_ID>
+
+Arguments:
+  <SCREEN_ID>  Numeric screen ID (from `jira screen list`)
+
+Options:
+      --force    Skips the confirmation prompt. What the change reaches is still printed
+      --dry-run  Reads what the change touches and prints the request without sending it
+  -h, --help     Print help
+
+
+================================================================================
+
+jiraiya jira screen field - Adds, removes and moves the fields on a screen, and lists those that can be added
+
+Adds, removes and moves the fields on a screen, and lists those that can be added
+
+Usage: field <COMMAND>
+
+Commands:
+  available  Lists the fields that can still be added to a screen (mirrors the `jira_screen_available_fields` MCP tool)
+  add        Puts a field on a tab of a screen (mirrors the `jira_screen_field_add` MCP tool)
+  remove     Takes a field off a screen (mirrors the `jira_screen_field_remove` MCP tool)
+  move       Moves a field within its tab (mirrors the `jira_screen_field_move` MCP tool)
+  help       Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+
+
+================================================================================
+
+jiraiya jira screen field add - Puts a field on a tab of a screen (mirrors the `jira_screen_field_add` MCP tool)
+
+Puts a field on a tab of a screen (mirrors the `jira_screen_field_add` MCP tool)
+
+Usage: add [OPTIONS] <SCREEN_ID> <FIELD_ID>
+
+Arguments:
+  <SCREEN_ID>  Numeric screen ID (from `jira screen list`)
+  <FIELD_ID>   Field ID (e.g., "duedate" or "customfield_10001")
+
+Options:
+      --tab <TAB>  Tab ID or name; may be left out when the screen has one tab
+      --force      Skips the confirmation prompt. What the change reaches is still printed
+      --dry-run    Reads what the change touches and prints the request without sending it
+  -h, --help       Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira screen field available - Lists the fields that can still be added to a screen (mirrors the `jira_screen_available_fields` MCP tool)
+
+Lists the fields that can still be added to a screen (mirrors the `jira_screen_available_fields` MCP tool)
+
+Usage: available [OPTIONS] <SCREEN_ID>
+
+Arguments:
+  <SCREEN_ID>  Numeric screen ID (from `jira screen list`)
+
+Options:
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira screen field move - Moves a field within its tab (mirrors the `jira_screen_field_move` MCP tool)
+
+Moves a field within its tab (mirrors the `jira_screen_field_move` MCP tool)
+
+Usage: move [OPTIONS] <--first|--last|--earlier|--later|--after <FIELD_ID>> <SCREEN_ID> <FIELD_ID>
+
+Arguments:
+  <SCREEN_ID>  Numeric screen ID (from `jira screen list`)
+  <FIELD_ID>   Field ID (e.g., "duedate" or "customfield_10001")
+
+Options:
+      --first             To the top of the tab
+      --last              To the bottom of the tab
+      --earlier           One place up
+      --later             One place down
+      --after <FIELD_ID>  Directly after this field of the same tab
+      --tab <TAB>         Tab ID or name to look on (default: whichever holds the field)
+      --force             Skips the confirmation prompt. What the change reaches is still printed
+      --dry-run           Reads what the change touches and prints the request without sending it
+  -h, --help              Print help
+
+
+================================================================================
+
+jiraiya jira screen field remove - Takes a field off a screen (mirrors the `jira_screen_field_remove` MCP tool)
+
+Takes a field off a screen (mirrors the `jira_screen_field_remove` MCP tool)
+
+Usage: remove [OPTIONS] <SCREEN_ID> <FIELD_ID>
+
+Arguments:
+  <SCREEN_ID>  Numeric screen ID (from `jira screen list`)
+  <FIELD_ID>   Field ID (e.g., "duedate" or "customfield_10001")
+
+Options:
+      --tab <TAB>  Tab ID or name to look on (default: whichever holds the field)
+      --force      Skips the confirmation prompt. What the change reaches is still printed
+      --dry-run    Reads what the change touches and prints the request without sending it
+  -h, --help       Print help
 
 
 ================================================================================
@@ -5842,6 +6287,210 @@ Options:
       --tab <TAB>          Filter to a single tab by numeric ID or name (matched ignoring case)
   -o, --output <OUTPUT>    Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help               Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira screen tab - Adds, renames, moves and deletes the tabs of a screen
+
+Adds, renames, moves and deletes the tabs of a screen
+
+Usage: tab <COMMAND>
+
+Commands:
+  add     Adds a tab to a screen (mirrors the `jira_screen_tab_add` MCP tool)
+  rename  Renames a tab (mirrors the `jira_screen_tab_rename` MCP tool)
+  move    Moves a tab to another position (mirrors the `jira_screen_tab_move` MCP tool)
+  delete  Deletes a tab, taking its fields off the screen (mirrors the `jira_screen_tab_delete` MCP tool)
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+
+
+================================================================================
+
+jiraiya jira screen tab add - Adds a tab to a screen (mirrors the `jira_screen_tab_add` MCP tool)
+
+Adds a tab to a screen (mirrors the `jira_screen_tab_add` MCP tool)
+
+Usage: add [OPTIONS] --name <NAME> <SCREEN_ID>
+
+Arguments:
+  <SCREEN_ID>  Numeric screen ID (from `jira screen list`)
+
+Options:
+      --name <NAME>  Name of the new tab
+      --force        Skips the confirmation prompt. What the change reaches is still printed
+      --dry-run      Reads what the change touches and prints the request without sending it
+  -h, --help         Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira screen tab delete - Deletes a tab, taking its fields off the screen (mirrors the `jira_screen_tab_delete` MCP tool)
+
+Deletes a tab, taking its fields off the screen (mirrors the `jira_screen_tab_delete` MCP tool)
+
+Usage: delete [OPTIONS] <SCREEN_ID> <TAB>
+
+Arguments:
+  <SCREEN_ID>  Numeric screen ID (from `jira screen list`)
+  <TAB>        Tab ID or name (from `jira screen show`)
+
+Options:
+      --force    Skips the confirmation prompt. What the change reaches is still printed
+      --dry-run  Reads what the change touches and prints the request without sending it
+  -h, --help     Print help
+
+
+================================================================================
+
+jiraiya jira screen tab move - Moves a tab to another position (mirrors the `jira_screen_tab_move` MCP tool)
+
+Moves a tab to another position (mirrors the `jira_screen_tab_move` MCP tool)
+
+Usage: move [OPTIONS] --position <POSITION> <SCREEN_ID> <TAB>
+
+Arguments:
+  <SCREEN_ID>  Numeric screen ID (from `jira screen list`)
+  <TAB>        Tab ID or name (from `jira screen show`)
+
+Options:
+      --position <POSITION>  New position, 0 being the first
+      --force                Skips the confirmation prompt. What the change reaches is still printed
+      --dry-run              Reads what the change touches and prints the request without sending it
+  -h, --help                 Print help
+
+
+================================================================================
+
+jiraiya jira screen tab rename - Renames a tab (mirrors the `jira_screen_tab_rename` MCP tool)
+
+Renames a tab (mirrors the `jira_screen_tab_rename` MCP tool)
+
+Usage: rename [OPTIONS] --name <NAME> <SCREEN_ID> <TAB>
+
+Arguments:
+  <SCREEN_ID>  Numeric screen ID (from `jira screen list`)
+  <TAB>        Tab ID or name (from `jira screen show`)
+
+Options:
+      --name <NAME>  New name
+      --force        Skips the confirmation prompt. What the change reaches is still printed
+      --dry-run      Reads what the change touches and prints the request without sending it
+  -h, --help         Print help
+
+
+================================================================================
+
+jiraiya jira screen update - Changes a screen's name or description (mirrors the `jira_screen_update` MCP tool)
+
+Changes a screen's name or description (mirrors the `jira_screen_update` MCP tool)
+
+Usage: update [OPTIONS] <--name <NAME>|--description <DESCRIPTION>> <SCREEN_ID>
+
+Arguments:
+  <SCREEN_ID>  Numeric screen ID (from `jira screen list`)
+
+Options:
+      --name <NAME>                New name
+      --description <DESCRIPTION>  New description; "" clears it
+      --force                      Skips the confirmation prompt. What the change reaches is still printed
+      --dry-run                    Reads what the change touches and prints the request without sending it
+  -h, --help                       Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira screen-scheme - Lists and manages the screen schemes of company-managed JIRA Cloud projects
+
+Lists and manages the screen schemes of company-managed JIRA Cloud projects
+
+Usage: screen-scheme <COMMAND>
+
+Commands:
+  list    Lists the screen schemes of company-managed projects and their screens (mirrors the `jira_screen_scheme_list` MCP tool)
+  create  Creates a screen scheme (mirrors the `jira_screen_scheme_create` MCP tool)
+  update  Changes a screen scheme's name, description or screens (mirrors the `jira_screen_scheme_update` MCP tool)
+  delete  Deletes a screen scheme no issue type screen scheme maps (mirrors the `jira_screen_scheme_delete` MCP tool)
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+
+
+================================================================================
+
+jiraiya jira screen-scheme create - Creates a screen scheme (mirrors the `jira_screen_scheme_create` MCP tool)
+
+Creates a screen scheme (mirrors the `jira_screen_scheme_create` MCP tool)
+
+Usage: create [OPTIONS] --name <NAME> --default <SCREEN_ID>
+
+Options:
+      --name <NAME>                Name of the new screen scheme
+      --description <DESCRIPTION>  Scheme description
+      --default <SCREEN_ID>        Screen ID of the default screen
+      --create <SCREEN_ID>         Screen ID of the create screen (default: the default screen)
+      --edit <SCREEN_ID>           Screen ID of the edit screen (default: the default screen)
+      --view <SCREEN_ID>           Screen ID of the view screen (default: the default screen)
+      --dry-run                    Reads what the change touches and prints the request without sending it
+  -h, --help                       Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira screen-scheme delete - Deletes a screen scheme no issue type screen scheme maps (mirrors the `jira_screen_scheme_delete` MCP tool)
+
+Deletes a screen scheme no issue type screen scheme maps (mirrors the `jira_screen_scheme_delete` MCP tool)
+
+Usage: delete [OPTIONS] <SCHEME_ID>
+
+Arguments:
+  <SCHEME_ID>  Numeric screen scheme ID (from `jira screen-scheme list`)
+
+Options:
+      --force    Skips the confirmation prompt. What the change reaches is still printed
+      --dry-run  Reads what the change touches and prints the request without sending it
+  -h, --help     Print help
+
+
+================================================================================
+
+jiraiya jira screen-scheme list - Lists the screen schemes of company-managed projects and their screens (mirrors the `jira_screen_scheme_list` MCP tool)
+
+Lists the screen schemes of company-managed projects and their screens (mirrors the `jira_screen_scheme_list` MCP tool)
+
+Usage: list [OPTIONS]
+
+Options:
+      --query <TEXT>     Substring to match anywhere in a scheme name, ignoring case
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira screen-scheme update - Changes a screen scheme's name, description or screens (mirrors the `jira_screen_scheme_update` MCP tool)
+
+Changes a screen scheme's name, description or screens (mirrors the `jira_screen_scheme_update` MCP tool)
+
+Usage: update [OPTIONS] <--name <NAME>|--description <DESCRIPTION>|--default <SCREEN_ID>|--create <SCREEN_ID>|--edit <SCREEN_ID>|--view <SCREEN_ID>> <SCHEME_ID>
+
+Arguments:
+  <SCHEME_ID>  Numeric screen scheme ID (from `jira screen-scheme list`)
+
+Options:
+      --name <NAME>                New name
+      --description <DESCRIPTION>  New description; "" clears it
+      --default <SCREEN_ID>        Screen ID of the new default screen
+      --create <SCREEN_ID>         Screen ID of the create screen, or `none` to use the default screen
+      --edit <SCREEN_ID>           Screen ID of the edit screen, or `none` to use the default screen
+      --view <SCREEN_ID>           Screen ID of the view screen, or `none` to use the default screen
+      --force                      Skips the confirmation prompt. What the change reaches is still printed
+      --dry-run                    Reads what the change touches and prints the request without sending it
+  -h, --help                       Print help (see more with '--help')
 
 
 ================================================================================
@@ -6117,7 +6766,7 @@ Arguments:
 
 Options:
       --set-field <NAME=VALUE>
-          Set a transition-screen field inline: `--set-field "NAME=VALUE"`. Can be used multiple times. VALUE is text, read by the field's type (a number field takes a number, a user-valued custom field an account ID, a version picker a version's name or ID, time tracking `{originalEstimate: 2h, remainingEstimate: 1h}`, a cascading select a parent value or `{value: Parent, child: Child}`, a sprint a numeric sprint ID, and a team its ID, or its whole name unless Jira may have cut off its list of teams for it, which can miss one created minutes ago). Array fields accept comma-separated values (`Labels=a,b,c`) or a list (`Labels=[a, b]`); components and versions are named or given by ID. Names resolve against the transition's screen fields
+          Set a transition-screen field inline: `--set-field "NAME=VALUE"`. Can be used multiple times. VALUE is text, read by the field's type (a number field takes a number, a user-valued custom field an account ID, or on Server/Data Center a user name, a version picker a version's name or ID, time tracking `{originalEstimate: 2h, remainingEstimate: 1h}`, a cascading select a parent value or `{value: Parent, child: Child}`, a sprint a numeric sprint ID, and a team its ID, or its whole name unless Jira may have cut off its list of teams for it, which can miss one created minutes ago). Array fields accept comma-separated values (`Labels=a,b,c`) or a list (`Labels=[a, b]`); components and versions are named or given by ID. A user name holding a comma goes in a list, quoted (`Reviewers=["Doe, John"]`). Names resolve against the transition's screen fields
       --resolution <NAME>
           Set the resolution on the transition, e.g. `--resolution Fixed`. Sent as `{"name": "..."}`; the transition screen must accept a resolution
       --comment <JFM>
@@ -6149,6 +6798,23 @@ Options:
       --include-fields   Include each transition's screen fields, required flags, and allowed values (`expand=transitions.fields`)
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira unarchive - Brings archived issues back, by key (mirrors the `jira_unarchive` MCP tool)
+
+Brings archived issues back, by key (mirrors the `jira_unarchive` MCP tool)
+
+Usage: unarchive [OPTIONS] <KEY>...
+
+Arguments:
+  <KEY>...  Issue keys or IDs, at most 1,000. Each also takes the issue's URL
+
+Options:
+      --force    Skips the confirmation prompt
+      --dry-run  Prints what would be sent without unarchiving anything
+  -h, --help     Print help (see more with '--help')
 
 
 ================================================================================
@@ -6621,9 +7287,9 @@ Options:
 
 ================================================================================
 
-jiraiya jira workflow - Lists, searches, inspects and exports JIRA Cloud workflows, and lists the rules they may use
+jiraiya jira workflow - Lists, inspects, exports and writes JIRA Cloud workflows, and lists the rules they may use
 
-Lists, searches, inspects and exports JIRA Cloud workflows, and lists the rules they may use
+Lists, inspects, exports and writes JIRA Cloud workflows, and lists the rules they may use
 
 Usage: workflow <COMMAND>
 
@@ -6632,6 +7298,11 @@ Commands:
   show          Shows one JIRA Cloud workflow with its statuses and transitions (mirrors the `jira_workflow_get` MCP tool)
   export        Exports one JIRA Cloud workflow as JSON (mirrors the `jira_workflow_export` MCP tool)
   capabilities  Lists the rules a JIRA Cloud workflow may use (mirrors the `jira_workflow_capabilities` MCP tool)
+  copy          Copies a JIRA Cloud workflow (mirrors the `jira_workflow_copy` MCP tool)
+  create        Creates a JIRA Cloud workflow from a definition (mirrors the `jira_workflow_create` MCP tool)
+  update        Replaces a JIRA Cloud workflow with an edited export of it (mirrors the `jira_workflow_update` MCP tool)
+  validate      Validates a JIRA Cloud workflow definition without writing it (mirrors the `jira_workflow_validate` MCP tool)
+  delete        Deletes an inactive JIRA Cloud workflow (mirrors the `jira_workflow_delete` MCP tool)
   help          Print this message or the help of the given subcommand(s)
 
 Options:
@@ -6654,6 +7325,60 @@ Options:
       --issue-type <TYPE>  Issue type ID or name in `--project` (e.g. `Task`). Must be paired with `--project`
   -o, --output <OUTPUT>    Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help               Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira workflow copy - Copies a JIRA Cloud workflow (mirrors the `jira_workflow_copy` MCP tool)
+
+Copies a JIRA Cloud workflow (mirrors the `jira_workflow_copy` MCP tool)
+
+Usage: copy [OPTIONS] --name <NAME> <WORKFLOW|--project <PROJECT>>
+
+Arguments:
+  [WORKFLOW]  Workflow name or UUID (from `jira workflow list`). Mutually exclusive with `--project`
+
+Options:
+      --project <PROJECT>   Project key, numeric ID, or URL. Must be paired with `--issue-type`
+      --issue-type <TYPE>   Issue type ID or name in `--project` (e.g. `Task`). Must be paired with `--project`
+      --name <NAME>         Name of the new workflow
+      --description <TEXT>  Description of the new workflow (default: the source's)
+      --dry-run             Reads the source and prints the request without sending it
+  -h, --help                Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira workflow create - Creates a JIRA Cloud workflow from a definition (mirrors the `jira_workflow_create` MCP tool)
+
+Creates a JIRA Cloud workflow from a definition (mirrors the `jira_workflow_create` MCP tool)
+
+Usage: create [OPTIONS] <FILE>
+
+Arguments:
+  <FILE>  File holding the definition, as `jira workflow export` writes it (`-` for standard input)
+
+Options:
+      --name <NAME>  Name of the new workflow (default: the name in the file)
+      --dry-run      Has Jira validate the definition, and prints the request without sending it
+  -h, --help         Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira workflow delete - Deletes an inactive JIRA Cloud workflow (mirrors the `jira_workflow_delete` MCP tool)
+
+Deletes an inactive JIRA Cloud workflow (mirrors the `jira_workflow_delete` MCP tool)
+
+Usage: delete [OPTIONS] <WORKFLOW>
+
+Arguments:
+  <WORKFLOW>  Workflow name or UUID
+
+Options:
+      --dry-run  Reads the workflow and its uses, and prints what would be deleted without deleting it
+      --force    Skips the confirmation prompt
+  -h, --help     Print help (see more with '--help')
 
 
 ================================================================================
@@ -6710,6 +7435,181 @@ Options:
       --issue-type <TYPE>  Issue type ID or name in `--project` (e.g. `Task`). Must be paired with `--project`
   -o, --output <OUTPUT>    Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help               Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira workflow update - Replaces a JIRA Cloud workflow with an edited export of it (mirrors the `jira_workflow_update` MCP tool)
+
+Replaces a JIRA Cloud workflow with an edited export of it (mirrors the `jira_workflow_update` MCP tool)
+
+Usage: update [OPTIONS] <FILE>
+
+Arguments:
+  <FILE>  File holding the edited export of the workflow (`-` for standard input, with `--force`)
+
+Options:
+      --dry-run            Prints what would change, whom it reaches and what Jira's validation says, without updating
+      --force              Skips the confirmation prompt
+      --no-wait            Returns without waiting for Jira to move issues between statuses
+      --timeout <SECONDS>  Seconds to wait for Jira to move issues between statuses [default: 600]
+  -h, --help               Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira workflow validate - Validates a JIRA Cloud workflow definition without writing it (mirrors the `jira_workflow_validate` MCP tool)
+
+Validates a JIRA Cloud workflow definition without writing it (mirrors the `jira_workflow_validate` MCP tool)
+
+Usage: validate [OPTIONS] --for <WRITE> <FILE>
+
+Arguments:
+  <FILE>  File holding the definition (`-` for standard input)
+
+Options:
+      --for <WRITE>  The write to validate the definition for [possible values: create, update]
+      --name <NAME>  With `--for create`, the name of the new workflow
+  -h, --help         Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira workflow-scheme - Lists, shows, writes and assigns the workflow schemes of company-managed JIRA Cloud projects
+
+Lists, shows, writes and assigns the workflow schemes of company-managed JIRA Cloud projects
+
+Usage: workflow-scheme <COMMAND>
+
+Commands:
+  list    Lists the workflow schemes of company-managed projects (mirrors the `jira_workflow_scheme_list` MCP tool)
+  show    Shows one workflow scheme's default workflow and issue type mappings (mirrors the `jira_workflow_scheme_get` MCP tool)
+  create  Creates a workflow scheme (mirrors the `jira_workflow_scheme_create` MCP tool)
+  update  Changes a workflow scheme (mirrors the `jira_workflow_scheme_update` MCP tool)
+  delete  Deletes a workflow scheme no project uses (mirrors the `jira_workflow_scheme_delete` MCP tool)
+  assign  Gives a project a workflow scheme (mirrors the `jira_workflow_scheme_assign` MCP tool)
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+
+
+================================================================================
+
+jiraiya jira workflow-scheme assign - Gives a project a workflow scheme (mirrors the `jira_workflow_scheme_assign` MCP tool)
+
+Gives a project a workflow scheme (mirrors the `jira_workflow_scheme_assign` MCP tool)
+
+Usage: assign [OPTIONS] --scheme <ID> <PROJECT>
+
+Arguments:
+  <PROJECT>  Project key, numeric ID, or URL
+
+Options:
+      --scheme <ID>  Numeric ID of the workflow scheme to assign
+      --dry-run      Reads the project and the scheme, and prints the request without sending it
+      --force        Skips the confirmation prompt
+  -h, --help         Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira workflow-scheme create - Creates a workflow scheme (mirrors the `jira_workflow_scheme_create` MCP tool)
+
+Creates a workflow scheme (mirrors the `jira_workflow_scheme_create` MCP tool)
+
+Usage: create [OPTIONS] --name <NAME>
+
+Options:
+      --name <NAME>                  Name of the new scheme
+      --description <TEXT>           Description of the new scheme
+      --default-workflow <WORKFLOW>  Workflow (name or ID) of every issue type not mapped
+      --map <ISSUETYPE=WORKFLOW>     Gives an issue type (name or ID) a workflow (name or ID) of its own; repeat for more
+      --dry-run                      Looks the workflows and issue types up and prints the request without sending it
+  -h, --help                         Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira workflow-scheme delete - Deletes a workflow scheme no project uses (mirrors the `jira_workflow_scheme_delete` MCP tool)
+
+Deletes a workflow scheme no project uses (mirrors the `jira_workflow_scheme_delete` MCP tool)
+
+Usage: delete [OPTIONS] <ID>
+
+Arguments:
+  <ID>  Numeric workflow scheme ID
+
+Options:
+      --dry-run  Reads the scheme and its projects, and prints what would be deleted without deleting it
+      --force    Skips the confirmation prompt
+  -h, --help     Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira workflow-scheme list - Lists the workflow schemes of company-managed projects (mirrors the `jira_workflow_scheme_list` MCP tool)
+
+Lists the workflow schemes of company-managed projects (mirrors the `jira_workflow_scheme_list` MCP tool)
+
+Usage: list [OPTIONS]
+
+Options:
+      --limit <LIMIT>    Maximum number of results, 0 for unlimited (default: 50) [default: 50]
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira workflow-scheme show - Shows one workflow scheme's default workflow and issue type mappings (mirrors the `jira_workflow_scheme_get` MCP tool)
+
+Shows one workflow scheme's default workflow and issue type mappings (mirrors the `jira_workflow_scheme_get` MCP tool)
+
+Usage: show [OPTIONS] <ID>
+
+Arguments:
+  <ID>  Numeric workflow scheme ID (from `jira workflow-scheme list` or `jira project schemes`)
+
+Options:
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira workflow-scheme update - Changes a workflow scheme (mirrors the `jira_workflow_scheme_update` MCP tool)
+
+Changes a workflow scheme (mirrors the `jira_workflow_scheme_update` MCP tool)
+
+Usage: update [OPTIONS] <ID>
+
+Arguments:
+  <ID>  Numeric workflow scheme ID
+
+Options:
+      --name <NAME>
+          A new name
+      --description <TEXT>
+          A new description (`""` clears it)
+      --default-workflow <WORKFLOW>
+          A new workflow (name or ID) for every issue type not mapped
+      --map <ISSUETYPE=WORKFLOW>
+          Gives an issue type (name or ID) a workflow (name or ID) of its own; repeat for more
+      --unmap <ISSUETYPE>
+          Puts an issue type (name or ID) back on the default workflow; repeat for more
+      --move-status <[ISSUETYPE:]OLD=NEW>
+          Moves issues from a status their new workflow lacks to one it has (names or IDs), for every issue type or for one; repeat for more. A status whose name holds `:` or `=` is given by ID
+      --dry-run
+          Prints what would change, the projects it reaches and the request, without updating
+      --force
+          Skips the confirmation prompt
+      --no-wait
+          Returns without waiting for Jira to move issues between statuses
+      --timeout <SECONDS>
+          Seconds to wait for Jira to move issues between statuses [default: 600]
+  -h, --help
+          Print help (see more with '--help')
 
 
 ================================================================================
@@ -6884,13 +7784,13 @@ Arguments:
   [FILE]  Input file (reads from stdin if omitted or "-"). Pass `--no-content`, or omit when `--assignee`/`--reporter`/`--set-field` is supplied alone, to leave the description untouched
 
 Options:
-      --format <FORMAT>         Input format [default: jfm] [possible values: jfm, adf]
+      --format <FORMAT>         Input format. `wiki` sends the input as it is, as the description and nothing else, to Jira Server or Data Center: no frontmatter is read, no other field is written, and a blank input does not clear the description [default: jfm] [possible values: jfm, adf, wiki]
       --no-content              Skips reading the description and leaves it untouched. Use with `--assignee`, `--reporter`, or `--set-field` to update other fields without rewriting the body
       --assignee <ACCOUNT_ID>   Sets the assignee `accountId`. The empty string `""` clears the assignee; `-1` triggers JIRA automatic assignment. Use `jiraiya jira user assignable --issue KEY` (or `jira user search`) to resolve a name or email to an `accountId`
       --reporter <ACCOUNT_ID>   Sets the reporter `accountId`. The empty string `""` clears it where the project allows an issue without one; there is no automatic reporter
       --set-field <NAME=VALUE>  Set a custom field inline: `--set-field "NAME=VALUE"`. Can be used multiple times. VALUE is text, read by the field's type: a number field takes a number, rich-text fields take JFM markdown, and array fields (labels, components, versions) take comma-separated values (`Labels=a,b,c`) or a list (`Labels=[a, b]`), and a user-valued custom field takes an account ID (a list of them for a multi-user field), never a display name. A version picker takes a version's name or ID, and a components or versions list one for each value (sent as `{"id": ...}`); a name its edit screen does not list is refused, unless it is an archived version the issue holds in Fix versions or Affects versions. So is an unlisted numeric ID the project does not have, and an archived version added to either field (Jira keeps one the list leaves out, which is warned of). Time tracking takes a mapping (`{originalEstimate: 2h, remainingEstimate: 1h}`), cascading selects take a parent option or `{value: Parent, child: Child}` (or IDs), and the Sprint field takes a positive numeric sprint ID. The Team field takes a team's ID or whole name; a name is refused when Jira may have cut off its list of teams for it, and a team created minutes ago (a second of the same name included) may not be listed yet, so the ID is the sure form. An empty VALUE clears the field. Overrides values from the frontmatter `custom_fields:` map for the same name. Setting the description this way needs `--no-content` (or no FILE), since a document's body is the description; it is sent only when it differs from the issue's
       --force                   Skips the confirmation prompt
-      --dry-run                 Shows what would change without writing. With a document or a raw ADF body, reads the issue to compare it; with `--set-field`, reads its edit screen to check the values, a new parent is read and refused when it does not exist or cannot hold the issue, and the issue is read to compare a description set that way, or to check the archived versions of Fix versions or Affects versions. Otherwise no API calls are made. With `--upload-images` nothing is uploaded
+      --dry-run                 Shows what would change without writing. With a document or a raw ADF body, reads the issue to compare it; with `--set-field`, reads its edit screen to check the values, a new parent is read and refused when it does not exist or cannot hold the issue, and the issue is read to compare a description set that way, or to check the archived versions of Fix versions or Affects versions. Otherwise no API calls are made. With `--upload-images` nothing is uploaded. With `--format wiki`, reads the description to compare it
       --upload-images           Uploads the images a local path names in the JFM body (e.g. `![shot](img/shot.png)`, relative to the input file's directory) as attachments and embeds them, reusing an attachment of the same name and size. Only an image file (by extension) inside the input file's directory is uploaded: an absolute path, a symbolic link or a path leading out of it is refused. Without it local image paths are sent as they are; `![alt](attachment:<id or filename>)` is embedded either way
       --no-notify               Asks Jira not to email the issue's watchers about this edit (`notifyUsers=false`). Jira may email them all the same, or refuse the edit: for an issue edit Atlassian documents that withholding the email needs Jira or project administration. It does not cover the images `--upload-images` attaches, which are added first, by requests of their own that Jira may email watchers about
   -h, --help                    Print help (see more with '--help')

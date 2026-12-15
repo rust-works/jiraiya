@@ -5,7 +5,7 @@
 use std::io::{self, BufRead, Write};
 
 use anyhow::{bail, Context, Result};
-use clap::{ArgGroup, Args, Parser, Subcommand};
+use clap::{ArgGroup, Parser, Subcommand};
 
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::delete_target::capitalised;
@@ -17,35 +17,7 @@ use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::ask;
 use crate::utils::terminal::{self, safe_writeln};
 
-/// The `--dry-run` of a write that only adds.
-#[derive(Args, Clone, Copy, Debug, Default)]
-pub struct DryRunArg {
-    /// Reads what the change touches and prints the request without sending it.
-    #[arg(long)]
-    pub dry_run: bool,
-}
-
-/// The flags of a write that may replace or remove configuration.
-#[derive(Args, Clone, Copy, Debug, Default)]
-pub struct GuardArgs {
-    /// Skips the confirmation prompt. What the change reaches is still
-    /// printed.
-    #[arg(long)]
-    pub force: bool,
-
-    /// Reads what the change touches and prints the request without sending it.
-    #[arg(long)]
-    pub dry_run: bool,
-}
-
-impl From<DryRunArg> for GuardArgs {
-    fn from(arg: DryRunArg) -> Self {
-        Self {
-            force: false,
-            dry_run: arg.dry_run,
-        }
-    }
-}
+use super::screen_admin::{DryRunArg, GuardArgs};
 
 /// Plans `change`, then shows it (`--dry-run`), or asks where it is to be
 /// confirmed, plans it again, and sends it.

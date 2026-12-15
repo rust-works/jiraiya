@@ -319,43 +319,43 @@ searched for a misplaced MCP tool selection`.
 `jira` and `confluence` are umbrellas: each is every toolset of its family.
 Every tool is in at least one toolset.
 
-| Toolset                   | Tools | What they do                                                                                                           |
-|---------------------------|-------|------------------------------------------------------------------------------------------------------------------------|
-| `jira-core`               | 29    | Read, search, pick, create, write, edit, assign, transition, comment on, label, delete, compute time in status and check permissions on issues |
-| `jira-jql`                | 4     | Check JQL queries and look up their fields, functions and values                                                       |
-| `jira-properties`         | 4     | Entity properties on issues, projects, comments and users                                                              |
-| `jira-users`              | 5     | Find Jira users, groups and who can be assigned                                                                        |
-| `jira-agile`              | 24    | Boards, epics, sprints, the backlog and ranking                                                                        |
-| `jira-forms`              | 5     | Forms (Jira Forms, ProForma) on issues                                                                                 |
-| `jira-links`              | 9     | Issue links, remote links and parents                                                                                  |
-| `jira-attachments`        | 5     | Issue attachments                                                                                                      |
-| `jira-worklogs`           | 5     | Work logged on issues                                                                                                  |
-| `jira-watchers`           | 6     | Issue watchers and votes                                                                                               |
-| `jira-projects`           | 25    | Projects, roles, schemes, workflows, screens, issue types, statuses, fields, priorities and resolutions                |
-| `jira-admin`              | 55    | Project create, update, delete, archive, restore; issue archiving, export; versions; components; workflows; screens    |
-| `jira-filters`            | 10    | Saved filters and their sharing                                                                                        |
-| `jira-dashboards`         | 3     | Dashboards and their gadgets                                                                                           |
-| `jira-bulk`               | 10    | Create, move, transition, edit, watch and delete many issues at once                                                   |
-| `confluence-pages`        | 24    | Read, search, create, write, push, move, copy, publish, archive, restore and delete pages, their statuses and versions |
-| `confluence-blogs`        | 9     | Blog posts                                                                                                             |
-| `confluence-comments`     | 11    | Footer and inline comments                                                                                             |
-| `confluence-labels`       | 3     | Page and blog post labels                                                                                              |
-| `confluence-attachments`  | 6     | Page and blog post attachments                                                                                         |
-| `confluence-folders`      | 4     | Folders                                                                                                                |
-| `confluence-whiteboards`  | 3     | Whiteboards                                                                                                            |
-| `confluence-databases`    | 3     | Databases                                                                                                              |
-| `confluence-smart-links`  | 3     | Smart Links (embeds) in the content tree                                                                               |
-| `confluence-spaces`       | 6     | Spaces and their pages                                                                                                 |
-| `confluence-users`        | 3     | Find Confluence users and groups                                                                                       |
-| `confluence-tasks`        | 3     | Inline tasks                                                                                                           |
-| `confluence-watchers`     | 4     | Page and space watching                                                                                                |
-| `confluence-restrictions` | 8     | Page restrictions, general access, specific access and permitted operations                                            |
-| `confluence-bulk`         | 7     | One change to every page a CQL query matches                                                                           |
-| `confluence-analytics`    | 3     | Page view counts, likes, and finding stale pages                                                                       |
-| `confluence-templates`    | 5     | Page templates                                                                                                         |
-| `confluence-properties`   | 4     | Content and space properties on pages, blog posts, comments and spaces                                                 |
-| `atlassian`               | 4     | Cross-product search and activity reports, offline JFM and ADF conversion, and the credential status                   |
-| `log`                     | 1     | Search the local request log                                                                                           |
+| Toolset                   | Tools | What they do                                                                                                                                                            |
+|---------------------------|-------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `jira-core`               | 29    | Read, search, pick, create, write, edit, assign, transition, comment on, label, delete, compute time in status and check permissions on issues                          |
+| `jira-jql`                | 4     | Check JQL queries and look up their fields, functions and values                                                                                                        |
+| `jira-properties`         | 4     | Entity properties on issues, projects, comments and users                                                                                                               |
+| `jira-users`              | 5     | Find Jira users, groups and who can be assigned                                                                                                                         |
+| `jira-agile`              | 25    | Boards, epics, sprints, the backlog and ranking                                                                                                                         |
+| `jira-forms`              | 5     | Forms (Jira Forms, ProForma) on issues                                                                                                                                  |
+| `jira-links`              | 9     | Issue links, remote links and parents                                                                                                                                   |
+| `jira-attachments`        | 5     | Issue attachments                                                                                                                                                       |
+| `jira-worklogs`           | 5     | Work logged on issues                                                                                                                                                   |
+| `jira-watchers`           | 6     | Issue watchers and votes                                                                                                                                                |
+| `jira-projects`           | 28    | Projects, roles, schemes, workflows, screens, issue types, statuses, fields, field contexts and schemes, priorities and resolutions                                     |
+| `jira-admin`              | 77    | Project create, update, delete, archive, restore; issue archiving, export; versions; components; workflows; screens; custom fields, contexts, options and field schemes |
+| `jira-filters`            | 10    | Saved filters and their sharing                                                                                                                                         |
+| `jira-dashboards`         | 3     | Dashboards and their gadgets                                                                                                                                            |
+| `jira-bulk`               | 10    | Create, move, transition, edit, watch and delete many issues at once                                                                                                    |
+| `confluence-pages`        | 24    | Read, search, create, write, push, move, copy, publish, archive, restore and delete pages, their statuses and versions                                                  |
+| `confluence-blogs`        | 9     | Blog posts                                                                                                                                                              |
+| `confluence-comments`     | 11    | Footer and inline comments                                                                                                                                              |
+| `confluence-labels`       | 3     | Page and blog post labels                                                                                                                                               |
+| `confluence-attachments`  | 6     | Page and blog post attachments                                                                                                                                          |
+| `confluence-folders`      | 4     | Folders                                                                                                                                                                 |
+| `confluence-whiteboards`  | 3     | Whiteboards                                                                                                                                                             |
+| `confluence-databases`    | 3     | Databases                                                                                                                                                               |
+| `confluence-smart-links`  | 3     | Smart Links (embeds) in the content tree                                                                                                                                |
+| `confluence-spaces`       | 6     | Spaces and their pages                                                                                                                                                  |
+| `confluence-users`        | 3     | Find Confluence users and groups                                                                                                                                        |
+| `confluence-tasks`        | 3     | Inline tasks                                                                                                                                                            |
+| `confluence-watchers`     | 4     | Page and space watching                                                                                                                                                 |
+| `confluence-restrictions` | 8     | Page restrictions, general access, specific access and permitted operations                                                                                             |
+| `confluence-bulk`         | 7     | One change to every page a CQL query matches                                                                                                                            |
+| `confluence-analytics`    | 3     | Page view counts, likes, and finding stale pages                                                                                                                        |
+| `confluence-templates`    | 5     | Page templates                                                                                                                                                          |
+| `confluence-properties`   | 4     | Content and space properties on pages, blog posts, comments and spaces                                                                                                  |
+| `atlassian`               | 4     | Cross-product search and activity reports, offline JFM and ADF conversion, and the credential status                                                                    |
+| `log`                     | 1     | Search the local request log                                                                                                                                            |
 
 The member tools of each toolset are listed in
 [`src/mcp/toolsets.rs`](../src/mcp/toolsets.rs).
@@ -402,7 +402,7 @@ the query with Jira's JQL parser first, so a query that names an unknown field,
 project or value is an error with Jira's message (`Jira rejected the JQL query:
 ...`), not an empty result. See [Searching](user-guide.md#searching).
 
-### Jira: everything else (175 tools)
+### Jira: everything else (195 tools)
 
 | Family      | Tools                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 |-------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
