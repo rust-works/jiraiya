@@ -148,6 +148,87 @@ impl CreateCommand {
     }
 }
 
+/// Copies a screen, with its tabs and fields.
+#[derive(Parser)]
+pub struct CopyCommand {
+    /// Numeric ID of the screen to copy (from `jira screen list`).
+    #[arg(value_name = "SCREEN_ID")]
+    pub screen_id: u64,
+
+    /// Name of the new screen.
+    #[arg(long)]
+    pub name: String,
+
+    /// Description of the new screen (default: the source's).
+    #[arg(long)]
+    pub description: Option<String>,
+
+    #[command(flatten)]
+    pub guard: DryRunArg,
+}
+
+impl CopyCommand {
+    /// Copies the screen.
+    pub async fn execute(self) -> Result<()> {
+        let (client, _instance_url) = create_client()?;
+        let mut writer = io::stdout();
+        run_copy(&client, &self, &mut writer).await
+    }
+}
+
+/// Reads the source screen, then shows the copy (`--dry-run`) or makes it.
+pub(super) async fn run_copy(
+    client: &AtlassianClient,
+    command: &CopyCommand,
+    writer: &mut (dyn Write + Send),
+) -> Result<()> {
+    let plan = client
+        .plan_screen_copy(
+            command.screen_id,
+            &command.name,
+            command.description.as_deref(),
+        )
+        .await?;
+    if command.guard.dry_run {
+        safe_writeln!(writer, "Would {}.", terminal::line(&plan.action()))?;
+        for note in plan.notes() {
+            safe_writeln!(writer, "  {}", terminal::line(&note))?;
+        }
+        safe_writeln!(writer, "\n{} {}", plan.create.method, plan.create.path)?;
+        if let Some(body) = &plan.create.body {
+            safe_writeln!(
+                writer,
+                "{}",
+                terminal::json(&serde_json::to_string_pretty(body)?)
+            )?;
+        }
+        safe_writeln!(
+            writer,
+            "\nThen, with the new screen's ID for <new screen ID>:"
+        )?;
+        for step in plan.step_lines() {
+            safe_writeln!(writer, "  {}", terminal::line(&step))?;
+        }
+        return Ok(());
+    }
+    let copied = client.send_screen_copy(&plan).await?;
+    safe_writeln!(
+        writer,
+        "Copied screen {} {:?} to screen {} {:?} (id: {}): {} tab(s), {} field(s).",
+        plan.source,
+        terminal::line(&plan.source_name),
+        copied.id,
+        terminal::line(&copied.name),
+        copied.id,
+        copied.tabs,
+        copied.fields
+    )?;
+    for warning in &copied.warnings {
+        safe_writeln!(writer, "Warning: {}", terminal::line(warning))?;
+    }
+    Ok(())
+}
+
 /// Changes a screen's name or description.
 #[derive(Parser)]
 #[command(group(
@@ -683,6 +764,132 @@ mod tests {
         assert!(out.contains("(id: 102)"), "{out}");
     }
 
+    fn copy_command(line: &str) -> CopyCommand {
+        CopyCommand::try_parse_from(line.split_whitespace()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_copy_dry_run_shows_the_plan_and_sends_no_write() {
+        let server = site().await;
+        let mut out = Vec::new();
+        run_copy(
+            &client(&server),
+            &copy_command("copy 10 --name Copy --dry-run"),
+            &mut out,
+        )
+        .await
+        .unwrap();
+        let out = String::from_utf8(out).unwrap();
+        for expected in [
+            "Would copy screen 10 \"Bug screen\" to a new screen \"Copy\".",
+            "2 tab(s) and 3 field(s)",
+            "tab \"General\": Summary (summary), Due date (duedate)",
+            "POST /rest/api/3/screens\n",
+            "\"name\": \"Copy\"",
+            "\"description\": \"About it\"",
+            "POST /rest/api/3/screens/<new screen ID>/tabs {\"name\":\"Extra\"}",
+        ] {
+            assert!(out.contains(expected), "{expected}: {out}");
+        }
+        let sent = server.received_requests().await.unwrap();
+        assert!(sent.iter().all(|r| r.method.as_str() == "GET"));
+    }
+
+    #[tokio::test]
+    async fn a_copy_is_made_and_reported() {
+        let server = site().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/screens"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "id": 40 })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/screens/40/tabs"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!([{ "id": 400, "name": "Field Tab" }])),
+            )
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        for (at, body) in [
+            (
+                "/rest/api/3/screens/40/tabs",
+                json!([{ "id": 400, "name": "General" }, { "id": 401, "name": "Extra" }]),
+            ),
+            (
+                "/rest/api/3/screens/40/tabs/400/fields",
+                json!([{ "id": "summary", "name": "Summary" }, { "id": "duedate", "name": "Due date" }]),
+            ),
+            (
+                "/rest/api/3/screens/40/tabs/401/fields",
+                json!([{ "id": "labels", "name": "Labels" }]),
+            ),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(at))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/screens/40/tabs/400"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/screens/40/tabs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": 401 })))
+            .mount(&server)
+            .await;
+        for tab in [400, 401] {
+            Mock::given(method("POST"))
+                .and(path(format!("/rest/api/3/screens/40/tabs/{tab}/fields")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": "x" })))
+                .mount(&server)
+                .await;
+        }
+        let mut out = Vec::new();
+        run_copy(
+            &client(&server),
+            &copy_command("copy 10 --name Copy"),
+            &mut out,
+        )
+        .await
+        .unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(
+            out.contains(
+                "Copied screen 10 \"Bug screen\" to screen 40 \"Copy\" (id: 40): 2 tab(s), 3 \
+                 field(s)."
+            ),
+            "{out}"
+        );
+        assert!(!out.contains("Warning"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn a_copy_without_a_name_is_refused_before_any_write() {
+        let server = site().await;
+        let command = CopyCommand {
+            screen_id: 10,
+            name: "  ".to_string(),
+            description: None,
+            guard: DryRunArg::default(),
+        };
+        let mut out = Vec::new();
+        let error = run_copy(&client(&server), &command, &mut out)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("name must not be empty"),
+            "{error}"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
     fn parse(line: &str) -> ScreenCommand {
         ScreenCommand::try_parse_from(line.split_whitespace()).unwrap()
     }
@@ -693,6 +900,7 @@ mod tests {
         let _env = AtlassianEnvGuard::new(&server.uri(), "u@example.com", "tok");
         for line in [
             "screen create --name New --description d --dry-run",
+            "screen copy 10 --name New --description d --dry-run",
             "screen update 10 --name New --dry-run",
             "screen tab add 10 --name More --dry-run",
             "screen tab rename 10 Extra --name More --dry-run",

@@ -8,7 +8,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
 use super::screen_admin::{
-    CreateCommand, DeleteCommand, ScreenFieldCommand, TabCommand, UpdateCommand,
+    CopyCommand, CreateCommand, DeleteCommand, ScreenFieldCommand, TabCommand, UpdateCommand,
 };
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_workflow_screen::{
@@ -68,6 +68,16 @@ pub enum ScreenSubcommands {
     Show(ScreenShowCommand),
     /// Creates a screen, with one empty tab (mirrors the `jira_screen_create` MCP tool).
     Create(CreateCommand),
+    /// Copies a screen with its tabs and fields to a new screen (mirrors the `jira_screen_copy` MCP tool).
+    ///
+    /// Jira has no call that copies a screen, so this reads the source, then
+    /// makes the new screen, its tabs in order and the fields on each tab in
+    /// order, with the calls of `screen create`, `tab add` and `field add`. The
+    /// source is only read, and the new screen is used by nothing. If a request
+    /// fails part-way, the error names what was made and how to remove it
+    /// (`screen delete`); nothing is deleted for you. The description is the
+    /// source's unless `--description` is given.
+    Copy(CopyCommand),
     /// Changes a screen's name or description (mirrors the `jira_screen_update` MCP tool).
     ///
     /// The projects the screen reaches are named before it is asked about.
@@ -87,6 +97,7 @@ impl ScreenCommand {
             ScreenSubcommands::List(cmd) => cmd.execute().await,
             ScreenSubcommands::Show(cmd) => cmd.execute().await,
             ScreenSubcommands::Create(cmd) => cmd.execute().await,
+            ScreenSubcommands::Copy(cmd) => cmd.execute().await,
             ScreenSubcommands::Update(cmd) => cmd.execute().await,
             ScreenSubcommands::Delete(cmd) => cmd.execute().await,
             ScreenSubcommands::Tab(cmd) => cmd.execute().await,

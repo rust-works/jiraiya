@@ -6116,6 +6116,7 @@ Commands:
   list    Lists or searches JIRA Cloud screens (mirrors the `jira_screen_list` MCP tool)
   show    Shows one JIRA Cloud screen with its tabs and fields (mirrors the `jira_screen_get` MCP tool)
   create  Creates a screen, with one empty tab (mirrors the `jira_screen_create` MCP tool)
+  copy    Copies a screen with its tabs and fields to a new screen (mirrors the `jira_screen_copy` MCP tool)
   update  Changes a screen's name or description (mirrors the `jira_screen_update` MCP tool)
   delete  Deletes a screen that no screen scheme or workflow uses (mirrors the `jira_screen_delete` MCP tool)
   tab     Adds, renames, moves and deletes the tabs of a screen
@@ -6124,6 +6125,24 @@ Commands:
 
 Options:
   -h, --help  Print help
+
+
+================================================================================
+
+jiraiya jira screen copy - Copies a screen with its tabs and fields to a new screen (mirrors the `jira_screen_copy` MCP tool)
+
+Copies a screen with its tabs and fields to a new screen (mirrors the `jira_screen_copy` MCP tool)
+
+Usage: copy [OPTIONS] --name <NAME> <SCREEN_ID>
+
+Arguments:
+  <SCREEN_ID>  Numeric ID of the screen to copy (from `jira screen list`)
+
+Options:
+      --name <NAME>                Name of the new screen
+      --description <DESCRIPTION>  Description of the new screen (default: the source's)
+      --dry-run                    Reads what the change touches and prints the request without sending it
+  -h, --help                       Print help (see more with '--help')
 
 
 ================================================================================

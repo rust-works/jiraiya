@@ -524,6 +524,7 @@ async fn a_copy_names_the_transition_screens_it_shares_with_the_source() {
         .screens_summary()
         .contains("editing one of them changes both"));
     assert!(plan.screens_summary().contains("run workflow update"));
+    assert!(plan.screens_summary().contains("jira screen copy"));
     // The request is unchanged: Jira's copy keeps the screens whatever is sent.
     assert_eq!(
         plan.body,
@@ -542,7 +543,7 @@ async fn the_mcp_wording_names_the_tools_not_the_command_line() {
         .unwrap();
     let mcp = plan.screens_summary_mcp();
     assert!(mcp.contains("jira_workflow_export") && mcp.contains("jira_workflow_update"));
-    assert!(mcp.contains("jira_screen_create") && mcp.contains("jira_screen_field_add"));
+    assert!(mcp.contains("jira_screen_copy") && !mcp.contains("jira_screen_create"));
     assert!(!mcp.contains("user guide") && !mcp.contains("run workflow update"));
     assert!(plan.screens_summary().contains("run workflow update"));
     assert_eq!(

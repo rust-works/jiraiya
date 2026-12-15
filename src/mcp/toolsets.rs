@@ -276,6 +276,7 @@ pub const TOOLSETS: &[Toolset] = &[
             "jira_workflow_validate",
             "jira_workflow_delete",
             "jira_screen_create",
+            "jira_screen_copy",
             "jira_screen_update",
             "jira_screen_delete",
             "jira_screen_tab_add",

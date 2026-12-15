@@ -8,6 +8,9 @@
 //!   `POST …/fields/{id}/move`
 //! - `GET /screens/{screenId}/availableFields`
 //!
+//! A screen is copied by reading it and making the copy with these calls: Jira
+//! has no call that copies one (see `copy`, rust-works/jiraiya#987).
+//!
 //! Every write is a `ScreenChange`, which
 //! `AtlassianClient::plan_screen_change` reads the site for and turns into a
 //! `ScreenWrite`: the request, what it reaches, replaces or removes, and
@@ -38,6 +41,8 @@ use crate::atlassian::jira_screen_reach::{Reach, DEFAULT_ID};
 use crate::atlassian::jira_types::string_or_number;
 use crate::atlassian::request_url::path_segment;
 use crate::atlassian::unconfirmed_create::Create;
+
+mod copy;
 
 /// Where a field goes within its tab.
 #[derive(Debug, Clone, PartialEq, Eq)]

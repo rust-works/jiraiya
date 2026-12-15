@@ -47,6 +47,22 @@ pub struct ScreenCreateParams {
     pub dry_run: bool,
 }
 
+/// Parameters for the `jira_screen_copy` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ScreenCopyParams {
+    /// ID of the screen to copy, e.g. `10001` (from `jira_screen_list`).
+    pub screen_id: u64,
+    /// Name of the new screen, e.g. `PROJ bug screen`.
+    pub name: String,
+    /// Description of the new screen. Defaults to the source's.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Return the plan and the requests that would be sent, without creating
+    /// anything. Defaults to `false`.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
 /// Parameters for the `jira_screen_update` tool.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ScreenUpdateParams {
@@ -519,6 +535,41 @@ async fn screen_change_result(
     Ok(write_result(dry_run, yaml))
 }
 
+/// Copies a screen, or (`dry_run`) returns what the copy would do.
+async fn screen_copy_yaml(client: &AtlassianClient, params: &ScreenCopyParams) -> Result<String> {
+    let plan = client
+        .plan_screen_copy(
+            params.screen_id,
+            &params.name,
+            params.description.as_deref(),
+        )
+        .await?;
+    if params.dry_run {
+        let mut notes = plan.notes();
+        notes.push("Then, with the new screen's ID for <new screen ID>:".to_string());
+        notes.extend(plan.step_lines());
+        return dry_run_checked_yaml(
+            format!("Would {}.", plan.action()),
+            plan.create.method,
+            plan.create.path.clone(),
+            plan.create.body.clone(),
+            notes,
+            vec!["that Jira accepts the requests, and that you may make them".to_string()],
+        );
+    }
+    let copied = client.send_screen_copy(&plan).await?;
+    let done = format!(
+        "Copied screen {} {:?} to screen {} {:?}: {} tab(s), {} field(s)",
+        plan.source, plan.source_name, copied.id, copied.name, copied.tabs, copied.fields
+    );
+    Ok(serde_norway::to_string(&Written {
+        status: "ok",
+        done: &done,
+        id: Some(copied.id.to_string()),
+        notes: &copied.warnings,
+    })?)
+}
+
 /// The change `jira_screen_field_move` asks for.
 fn field_move(params: ScreenFieldMoveParams) -> Result<ScreenChange> {
     let to = match (params.to, params.after_field_id) {
@@ -643,6 +694,35 @@ impl JiraiyaServer {
             description: params.description,
         };
         screen_change_result(Ok(change), Consent::NotAsked, params.dry_run).await
+    }
+
+    /// Tool: copy a screen.
+    #[tool(
+        description = "Copy a JIRA screen (`screen_id`) with its tabs and fields, in order, to a \
+                       new screen `name` (`description` defaults to the source's). Jira has no \
+                       copy call, so it is made with several requests; the source is only read, \
+                       and the new screen is used by nothing. If one fails part-way, the error \
+                       names what was made and how to remove it (`jira_screen_delete`); nothing \
+                       is deleted for you. Use it to give a copied workflow's transition screens \
+                       of their own. Requires Administer Jira. `dry_run: true` returns the plan \
+                       and requests. Jira Cloud only. Mirrors `jiraiya jira screen copy`.",
+        annotations(
+            title = "Copy Jira screen",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    pub async fn jira_screen_copy(
+        &self,
+        Parameters(params): Parameters<ScreenCopyParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let (client, _) = create_client().map_err(tool_error)?;
+        let yaml = screen_copy_yaml(&client, &params)
+            .await
+            .map_err(tool_error)?;
+        Ok(write_result(params.dry_run, yaml))
     }
 
     /// Tool: change a screen's name or description.
@@ -1328,6 +1408,102 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_copy_is_previewed_refused_when_unnamed_and_then_made() {
+        let server = site().await;
+        let client = client(&server);
+        let params = |name: &str, dry_run| ScreenCopyParams {
+            screen_id: 10,
+            name: name.to_string(),
+            description: None,
+            dry_run,
+        };
+
+        let preview = screen_copy_yaml(&client, &params("Copy", true))
+            .await
+            .unwrap();
+        for expected in [
+            "dry_run: true",
+            "Would copy screen 10",
+            "POST",
+            "/rest/api/3/screens",
+            "2 tab(s) and 3 field(s)",
+            "<new screen ID>",
+            "name: Copy",
+        ] {
+            assert!(preview.contains(expected), "{expected}: {preview}");
+        }
+        let error = screen_copy_yaml(&client, &params(" ", false))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("name must not be empty"), "{error}");
+        // Only reads, so far.
+        let sent = server.received_requests().await.unwrap();
+        assert!(sent.iter().all(|r| r.method.as_str() == "GET"));
+
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/screens"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "id": 40 })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/screens/40/tabs"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!([{ "id": 400, "name": "Field Tab" }])),
+            )
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        // The new screen reads back as the source does.
+        for (at, body) in [
+            (
+                "/rest/api/3/screens/40/tabs",
+                json!([{ "id": 400, "name": "General" }, { "id": 401, "name": "Extra" }]),
+            ),
+            (
+                "/rest/api/3/screens/40/tabs/400/fields",
+                json!([{ "id": "summary", "name": "Summary" }, { "id": "duedate", "name": "Due date" }]),
+            ),
+            (
+                "/rest/api/3/screens/40/tabs/401/fields",
+                json!([{ "id": "labels", "name": "Labels" }]),
+            ),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(at))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/screens/40/tabs/400"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/screens/40/tabs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": 401 })))
+            .mount(&server)
+            .await;
+        for tab in [400, 401] {
+            Mock::given(method("POST"))
+                .and(path(format!("/rest/api/3/screens/40/tabs/{tab}/fields")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": "x" })))
+                .mount(&server)
+                .await;
+        }
+        let sent = screen_copy_yaml(&client, &params("Copy", false))
+            .await
+            .unwrap();
+        assert!(sent.contains("status: ok"), "{sent}");
+        assert!(sent.contains("id: '40'"), "{sent}");
+        assert!(sent.contains("2 tab(s), 3 field(s)"), "{sent}");
+    }
+
+    #[tokio::test]
     async fn a_creation_needs_no_confirmation_and_returns_the_id() {
         let server = site().await;
         Mock::given(method("POST"))
@@ -1418,6 +1594,7 @@ mod tests {
 
         ok!(jira_screen_available_fields, { "screen_id": 10 });
         ok!(jira_screen_create, { "name": "New", "dry_run": true });
+        ok!(jira_screen_copy, { "screen_id": 10, "name": "New", "dry_run": true });
         ok!(jira_screen_update, { "screen_id": 10, "name": "New", "dry_run": true });
         ok!(jira_screen_tab_add, { "screen_id": 10, "name": "More", "dry_run": true });
         ok!(jira_screen_tab_rename,
