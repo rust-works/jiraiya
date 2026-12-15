@@ -96,7 +96,8 @@ pub struct CreateCommand {
 
     /// Shows what would be sent without creating. Makes the create's checks:
     /// reads the space, looks up the title in it, and reads the parent (and
-    /// reads the template, with `--template`).
+    /// reads the template, with `--template`). With `--format storage` only
+    /// the input is checked: nothing is read from the site.
     #[arg(long)]
     pub dry_run: bool,
 }

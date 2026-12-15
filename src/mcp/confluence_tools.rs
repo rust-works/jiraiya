@@ -262,7 +262,9 @@ pub struct ConfluenceCreateParams {
     pub unlink_media: bool,
     /// When true, validate, make the create's checks against the site (the
     /// space, the title and the parent), and return the would-be request
-    /// (method, path, body) without creating the page. Defaults to `false`.
+    /// (method, path, body) without creating the page. With
+    /// `format: "storage"` only the input is checked: nothing is read from the
+    /// site. Defaults to `false`.
     #[serde(default)]
     pub dry_run: bool,
 }
@@ -947,8 +949,9 @@ pub struct ConfluenceCommentAddParams {
     /// Defaults to `false`.
     #[serde(default)]
     pub upload_images: bool,
-    /// `"storage"`, on Confluence Server and Data Center, sends `content` as it
-    /// is, as the comment's storage format. Otherwise leave it out.
+    /// `"jfm"` (the default) reads `content` as JFM markdown. `"storage"`, on
+    /// Confluence Server and Data Center, sends it as it is, as the comment's
+    /// storage format. Any other value is refused.
     #[serde(default)]
     pub format: Option<String>,
 }
@@ -1064,8 +1067,9 @@ pub struct ConfluenceCommentReplyParams {
     /// Defaults to `false`.
     #[serde(default)]
     pub upload_images: bool,
-    /// `"storage"`, on Confluence Server and Data Center, sends `content` as it
-    /// is, as the comment's storage format. Otherwise leave it out.
+    /// `"jfm"` (the default) reads `content` as JFM markdown. `"storage"`, on
+    /// Confluence Server and Data Center, sends it as it is, as the comment's
+    /// storage format. Any other value is refused.
     #[serde(default)]
     pub format: Option<String>,
 }
@@ -1156,8 +1160,9 @@ pub struct ConfluenceCommentEditParams {
     /// Defaults to `false`.
     #[serde(default)]
     pub upload_images: bool,
-    /// `"storage"`, on Confluence Server and Data Center, sends `content` as it
-    /// is, as the comment's storage format. Otherwise leave it out.
+    /// `"jfm"` (the default) reads `content` as JFM markdown. `"storage"`, on
+    /// Confluence Server and Data Center, sends it as it is, as the comment's
+    /// storage format. Any other value is refused.
     #[serde(default)]
     pub format: Option<String>,
 }
@@ -3929,7 +3934,9 @@ impl JiraiyaServer {
                        Returns the new page's ID. \
                        On Confluence Server and Data Center pass `format: \"storage\"` with `space_key`, `title` and `content`, which is sent as it is. \
                        Mirrors `jiraiya confluence create` (and its `--dry-run` and \
-                       `--template`).",
+                       `--template`). \
+                       With `format: \"storage\"` a dry run checks only the input and reads \
+                       nothing from the site.",
         annotations(
             title = "Create Confluence page",
             read_only_hint = false,
@@ -5081,7 +5088,7 @@ impl JiraiyaServer {
             .map_err(tool_error)?;
             return Ok(write_result(false, yaml));
         }
-        parse_format(params.format.as_deref()).map_err(tool_error)?;
+        confluence_storage::require_jfm(params.format.as_deref()).map_err(tool_error)?;
         let (client, _url) = create_client().map_err(tool_error)?;
         let api = ConfluenceApi::new(client);
         let content_type = ConfluenceContentType::from_blog_flag(params.blog);
@@ -5264,7 +5271,7 @@ impl JiraiyaServer {
             .map_err(tool_error)?;
             return Ok(write_result(false, yaml));
         }
-        parse_format(params.format.as_deref()).map_err(tool_error)?;
+        confluence_storage::require_jfm(params.format.as_deref()).map_err(tool_error)?;
         require_page_for_images(params.page_id.as_deref(), &content, params.upload_images)
             .map_err(tool_error)?;
         let (client, _url) = create_client().map_err(tool_error)?;
@@ -5464,7 +5471,7 @@ impl JiraiyaServer {
             .map_err(tool_error)?;
             return Ok(write_result(false, yaml));
         }
-        parse_format(params.format.as_deref()).map_err(tool_error)?;
+        confluence_storage::require_jfm(params.format.as_deref()).map_err(tool_error)?;
         require_page_for_images(params.page_id.as_deref(), &content, params.upload_images)
             .map_err(tool_error)?;
         let (client, _url) = create_client().map_err(tool_error)?;

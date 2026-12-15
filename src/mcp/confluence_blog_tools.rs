@@ -168,7 +168,8 @@ pub struct ConfluenceBlogCreateParams {
     #[serde(default)]
     pub unlink_media: bool,
     /// When true, validate and return the would-be request (method, path,
-    /// body) without creating the blog post. Defaults to `false`.
+    /// body) without creating the blog post. With `format: "storage"` only the
+    /// input is checked: nothing is read from the site. Defaults to `false`.
     #[serde(default)]
     pub dry_run: bool,
 }
@@ -575,7 +576,7 @@ impl JiraiyaServer {
                        result carries a warning. Set `dry_run: true` to validate, make the same \
                        checks and \
                        return the request that would be sent without creating it. \
-                       Returns the new blog post's ID. On Confluence Server and Data Center pass `format: \"storage\"` with `space_key`, `title` and `content`, which is sent as it is. \
+                       Returns the new blog post's ID. On Confluence Server and Data Center pass `format: \"storage\"` with `space_key`, `title` and `content`, which is sent as it is; a dry run then checks only the input and reads nothing from the site. \
                        Mirrors `jiraiya confluence blog create`.",
         annotations(
             title = "Create Confluence blog post",

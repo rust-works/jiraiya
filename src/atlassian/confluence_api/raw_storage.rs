@@ -378,6 +378,19 @@ fn storage_body(value: &str) -> Value {
     json!({"storage": {"value": value, "representation": "storage"}})
 }
 
+/// How to look for a comment on content `id` that may have been added.
+fn comment_list_hint(blog: bool, id: &str) -> String {
+    let (flag, param) = if blog {
+        (" --blog", ", `blog: true`")
+    } else {
+        ("", "")
+    };
+    format!(
+        "with `confluence comment list {id}{flag} --format storage --limit 0` (MCP: \
+         `confluence_comment_list` with `format: \"storage\"`{param} and `limit: 0`)"
+    )
+}
+
 /// Refuses content of another type than the command or tool reads.
 fn check_type(id: &str, found: &str, wanted: ConfluenceContentType) -> Result<()> {
     if found == wanted.as_str() {
@@ -658,15 +671,7 @@ impl ConfluenceApi {
                 "The comment may have been added to {} {id}",
                 content_type.noun()
             ),
-            format!(
-                "with `confluence comment list {id}{} --format storage --limit 0` (MCP: \
-                 `confluence_comment_list` with `format: \"storage\"` and `limit: 0`)",
-                if content_type == ConfluenceContentType::BlogPost {
-                    " --blog"
-                } else {
-                    ""
-                }
-            ),
+            comment_list_hint(content_type == ConfluenceContentType::BlogPost, id),
         );
         self.post_storage(&request, &create).await
     }
@@ -723,10 +728,9 @@ impl ConfluenceApi {
         });
         let create = Create::new(
             format!("The reply to comment {comment_id} may have been added"),
-            format!(
-                "with `confluence comment list {} --format storage --limit 0` (MCP: \
-                 `confluence_comment_list` with `format: \"storage\"` and `limit: 0`)",
-                container.id
+            comment_list_hint(
+                container.kind == ConfluenceContentType::BlogPost.as_str(),
+                &container.id,
             ),
         );
         self.post_storage(&request, &create).await
@@ -945,6 +949,33 @@ mod tests {
             format!("{error:#}").contains("Failed to read content 99"),
             "{error:#}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_may_have_been_added_says_where_to_look() {
+        for (kind, flag, param) in [("page", "", ""), ("blogpost", " --blog", ", `blog: true`")] {
+            let server = MockServer::start().await;
+            let mut parent = comment("7", None, &[]);
+            parent["container"] = json!({"id": "12", "type": kind});
+            Mock::given(method("GET"))
+                .and(path("/rest/api/content/7"))
+                .respond_with(ok(parent))
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(502))
+                .mount(&server)
+                .await;
+            let error = dc(&server)
+                .reply_storage_comment("7", CommentKind::Footer, "<p>r</p>")
+                .await
+                .unwrap_err();
+            let error = format!("{error:#}");
+            let command = format!("comment list 12{flag} --format storage");
+            let tool = format!("`format: \"storage\"`{param} and `limit: 0`");
+            assert!(error.contains(&command), "{error}");
+            assert!(error.contains(&tool), "{error}");
+        }
     }
 
     #[tokio::test]

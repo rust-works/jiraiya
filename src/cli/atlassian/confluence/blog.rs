@@ -603,7 +603,8 @@ pub struct CreateBlogCommand {
 
     /// Shows what would be sent without creating. Makes the create's checks:
     /// reads the space, and for a published blog post looks the title up
-    /// among the blog posts of the day.
+    /// among the blog posts of the day. With `--format storage` only the input
+    /// is checked: nothing is read from the site.
     #[arg(long)]
     pub dry_run: bool,
 }

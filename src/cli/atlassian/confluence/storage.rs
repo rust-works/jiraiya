@@ -230,11 +230,16 @@ pub(crate) async fn run_add_comment(
 ) -> Result<()> {
     let added = api.add_storage_comment(content_type, id, body).await?;
     let noun = content_type.noun();
+    let flag = if content_type == ConfluenceContentType::BlogPost {
+        " --blog"
+    } else {
+        ""
+    };
     match added {
         Some(comment) => safe_println!("Added comment {comment} to {noun} {id}."),
         None => safe_println!(
             "Added a comment to {noun} {id}. Confluence did not return its ID; `jiraiya \
-             confluence comment list` shows it."
+             confluence comment list {id}{flag} --format storage` shows it."
         ),
     }
     Ok(())
@@ -251,7 +256,7 @@ pub(crate) async fn run_reply(
         Some(reply) => safe_println!("Added reply {reply} to {kind} comment {comment_id}."),
         None => safe_println!(
             "Added a reply to {kind} comment {comment_id}. Confluence did not return its ID; \
-             `jiraiya confluence comment list` shows it."
+             `jiraiya confluence comment list --format storage` on its page or blog post shows it."
         ),
     }
     Ok(())

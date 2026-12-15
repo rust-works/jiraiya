@@ -124,7 +124,8 @@ pub struct WriteCommand {
     /// does not exist or cannot hold the issue, and the issue is read to
     /// compare a description set that way, or to check the archived versions
     /// of Fix versions or Affects versions. Otherwise no API calls are made.
-    /// With `--upload-images` nothing is uploaded.
+    /// With `--upload-images` nothing is uploaded. With `--format wiki`, reads
+    /// the description to compare it.
     #[arg(long)]
     pub dry_run: bool,
 
