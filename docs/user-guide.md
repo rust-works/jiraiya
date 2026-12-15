@@ -2510,7 +2510,7 @@ All of these need the *Administer Jira* global permission and only read.
 ### Writing workflows
 
 ```bash
-jiraiya jira workflow copy "Gate Workflow" --name "Gate Workflow 2"   # same statuses and rules
+jiraiya jira workflow copy "Gate Workflow" --name "Gate Workflow 2"   # shares the source's transition screens
 jiraiya jira workflow export "Gate Workflow 2" --out-file gate.json
 $EDITOR gate.json                                                     # change transitions and rules
 jiraiya jira workflow update gate.json --dry-run                      # changes, projects, Jira's errors

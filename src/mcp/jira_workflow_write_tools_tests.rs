@@ -249,6 +249,11 @@ async fn a_copy_says_which_transition_screens_it_shares_with_the_source() {
             "Shared with the source: Transition \"Done\" (ID 31): screen 10022"
         ])
     );
+    assert!(report["outcome"]
+        .as_str()
+        .unwrap()
+        .contains("jira_workflow_export"));
+    assert!(!report["outcome"].as_str().unwrap().contains("user guide"));
     assert_eq!(report["body"]["workflowId"], ID);
     assert!(writes(&server).await.is_empty());
 
@@ -262,10 +267,10 @@ async fn a_copy_says_which_transition_screens_it_shares_with_the_source() {
             {"transition_id": "31", "transition_name": "Done", "screen_id": "10022"}
         ])
     );
-    assert!(report["screens_note"]
-        .as_str()
-        .unwrap()
-        .contains("changes both workflows"));
+    let note = report["screens_note"].as_str().unwrap();
+    assert!(note.contains("changes both workflows"));
+    assert!(note.contains("jira_workflow_update") && !note.contains("user guide"));
+    assert!(report["warnings"].is_null());
 
     // With no screen the lists are empty, and the note says so.
     let server = site(&[]).await;

@@ -258,7 +258,7 @@ pub(crate) async fn workflow_copy_yaml(
                 "Would copy workflow \"{}\" to \"{}\". {}",
                 plan.source_name,
                 plan.name,
-                plan.screens_summary()
+                plan.screens_summary_mcp()
             ),
             "POST",
             WorkflowCopyPlan::PATH.to_string(),
@@ -274,7 +274,7 @@ pub(crate) async fn workflow_copy_yaml(
     yaml(&WorkflowCopied {
         status: "copied",
         workflow: client.send_workflow_copy(&plan).await?,
-        screens_note: plan.screens_summary(),
+        screens_note: plan.screens_summary_mcp(),
         shared_screens: plan.shared_screens,
     })
 }

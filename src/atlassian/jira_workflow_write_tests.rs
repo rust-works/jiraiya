@@ -523,10 +523,35 @@ async fn a_copy_names_the_transition_screens_it_shares_with_the_source() {
     assert!(plan
         .screens_summary()
         .contains("editing one of them changes both"));
+    assert!(plan.screens_summary().contains("run workflow update"));
     // The request is unchanged: Jira's copy keeps the screens whatever is sent.
     assert_eq!(
         plan.body,
         json!({"workflowId": ID, "workflowName": "Mine", "description": "Gated done"})
+    );
+}
+
+#[cfg(feature = "mcp")]
+#[tokio::test]
+async fn the_mcp_wording_names_the_tools_not_the_command_line() {
+    let server = screen_site().await;
+    let source = WorkflowSelector::NameOrId("Gate".into());
+    let plan = client(&server)
+        .plan_workflow_copy(&source, "Mine", None)
+        .await
+        .unwrap();
+    let mcp = plan.screens_summary_mcp();
+    assert!(mcp.contains("jira_workflow_export") && mcp.contains("jira_workflow_update"));
+    assert!(mcp.contains("jira_screen_create") && mcp.contains("jira_screen_field_add"));
+    assert!(!mcp.contains("user guide") && !mcp.contains("run workflow update"));
+    assert!(plan.screens_summary().contains("run workflow update"));
+    assert_eq!(
+        client(&site(&[]).await)
+            .plan_workflow_copy(&source, "Mine", None)
+            .await
+            .unwrap()
+            .screens_summary_mcp(),
+        "The copy shares no transition screens with the source."
     );
 }
 
@@ -552,12 +577,19 @@ fn only_a_rule_that_names_a_screen_counts_as_one() {
         {"id": "2", "name": "B", "transitionScreen": {"ruleKey": "r", "parameters": {"screenId": " "}}},
         {"id": "3", "name": "C", "transitionScreen": {"ruleKey": "r"}},
         {"id": "4", "name": "D", "transitionScreen": {"parameters": {"screen": "7"}}},
-        {"id": "5", "name": "E"}
+        {"id": "5", "name": "E"},
+        {"id": "6", "name": "F", "transitionScreen": {"parameters": {"screenId": null, "screen": "7"}}}
     ]});
+    // `screenId: null` falls back to `screen`; one screen on two transitions
+    // is listed for each of them.
     let screens = transition_screens(&workflow);
-    assert_eq!(screens.len(), 1);
-    assert_eq!(screens[0].transition_name, "D");
-    assert_eq!(screens[0].screen_id, "7");
+    assert_eq!(
+        screens
+            .iter()
+            .map(|s| (s.transition_name.as_str(), s.screen_id.as_str()))
+            .collect::<Vec<_>>(),
+        [("D", "7"), ("F", "7")]
+    );
     assert!(transition_screens(&json!({})).is_empty());
     let hostile = SharedScreen {
         transition_id: "1".into(),

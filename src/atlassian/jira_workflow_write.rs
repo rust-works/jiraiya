@@ -632,9 +632,26 @@ impl WorkflowCopyPlan {
     /// The request's path.
     pub const PATH: &'static str = "/rest/api/3/workflows/copy";
 
-    /// What to tell of the screens the copy shares with the source.
+    /// What to tell of the screens the copy shares with the source, in the
+    /// words of the command line.
     pub fn screens_summary(&self) -> String {
-        screens_summary(&self.shared_screens)
+        screens_summary(
+            &self.shared_screens,
+            "To separate them, build a new screen, export the copy, change the screen ID in its \
+             transitions and run workflow update (see \"Writing workflows\" in the user guide).",
+        )
+    }
+
+    /// [`Self::screens_summary`] in the words of the MCP tools.
+    #[cfg(feature = "mcp")]
+    pub fn screens_summary_mcp(&self) -> String {
+        screens_summary(
+            &self.shared_screens,
+            "To separate them, build a new screen (jira_screen_create, then jira_screen_field_add \
+             for each field; jira_screen_get on the source's screen lists them), export the copy \
+             with jira_workflow_export, change the screen ID in the `transitionScreen` rule of \
+             its transitions, and send it with jira_workflow_update.",
+        )
     }
 
     /// One line for each transition that shows a screen the copy shares.
@@ -668,15 +685,15 @@ impl SharedScreen {
 }
 
 /// What to tell of `screens`, the transition screens a copy shares with its
-/// source.
-pub fn screens_summary(screens: &[SharedScreen]) -> String {
+/// source, ending with `how` to separate them.
+fn screens_summary(screens: &[SharedScreen], how: &str) -> String {
     if screens.is_empty() {
         return "The copy shares no transition screens with the source.".to_string();
     }
-    "The copy keeps the source's transition screens, so editing one of them changes both \
-     workflows. To separate them, build a new screen, export the copy, change the screen ID in \
-     its transitions and run workflow update (see \"Writing workflows\" in the user guide)."
-        .to_string()
+    format!(
+        "The copy keeps the source's transition screens, so editing one of them changes both \
+         workflows. {how}"
+    )
 }
 
 /// The screens the transitions of `workflow`, as Jira exports it, show.
