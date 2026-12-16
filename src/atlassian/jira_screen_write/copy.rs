@@ -964,6 +964,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_copy_is_not_sent_to_server_or_data_center() {
+        let server = site().await;
+        let plan = client(&server)
+            .plan_screen_copy(10, "Copy", None)
+            .await
+            .unwrap();
+        let other = MockServer::start().await;
+        let pat = AtlassianClient::with_auth(
+            &other.uri(),
+            &crate::atlassian::auth::AtlassianAuth::Bearer {
+                token: "pat".into(),
+            },
+        )
+        .unwrap();
+        assert!(pat.send_screen_copy(&plan).await.is_err());
+        assert!(other.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn a_new_screen_with_several_tabs_stops_the_copy_before_it_changes_one() {
         let server = site().await;
         Mock::given(method("POST"))
