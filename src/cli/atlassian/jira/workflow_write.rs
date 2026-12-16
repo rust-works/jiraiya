@@ -212,6 +212,7 @@ impl WorkflowCopyCommand {
         let lines: Vec<String> = copied
             .shared_screens
             .iter()
+            .flatten()
             .map(SharedScreen::line)
             .collect();
         write_list(

@@ -109,7 +109,7 @@ async fn a_copy_gives_the_new_workflow_screens_of_its_own() {
             "Transition \"Reopen\" (ID 41): screen 40, copied from screen 10021",
         ]
     );
-    assert!(copied.shared_screens.is_empty());
+    assert_eq!(copied.shared_screens, Some(Vec::new()));
     assert!(copied.warnings.is_empty(), "{:?}", copied.warnings);
     assert!(copied
         .screens_summary()
@@ -170,6 +170,7 @@ async fn a_workflow_with_no_transition_screen_is_only_copied() {
         .await
         .unwrap();
     assert!(copied.screens.is_empty() && copied.warnings.is_empty());
+    assert_eq!(copied.shared_screens, Some(Vec::new()));
     assert_eq!(
         copied.screens_summary(),
         "The copy shares no transition screens with the source."
@@ -401,6 +402,47 @@ async fn a_screen_that_fails_names_what_was_made_and_deletes_nothing() {
 }
 
 #[tokio::test]
+async fn a_screen_that_may_exist_is_listed_with_how_to_find_it() {
+    // The answer of its create is a server error, or names no ID.
+    for response in [
+        ResponseTemplate::new(502),
+        ResponseTemplate::new(201).set_body_json(json!({})),
+    ] {
+        let server = copy_screens_site().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/screens"))
+            .and(body_json(json!({"name": "Done screen (Gate 2)"})))
+            .respond_with(response)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        let error = format!("{:#}", copy(&server).await.unwrap_err());
+        contains(
+            &error,
+            &[
+                "screen 40 \"Create screen (Gate 2)\"; and perhaps one more screen, \"Done screen \
+                 (Gate 2)\", whose ID is not known (find it with `jira screen list --query \"Done \
+                 screen (Gate 2)\"`).",
+                "`jira screen delete 40`, `jira screen delete` with that screen's ID, if it is \
+                 there",
+            ],
+        );
+    }
+
+    // A refusal leaves nothing to look for.
+    let server = copy_screens_site().await;
+    answer_first(
+        &server,
+        "POST",
+        "/rest/api/3/screens",
+        ResponseTemplate::new(400),
+    )
+    .await;
+    let error = format!("{:#}", copy(&server).await.unwrap_err());
+    assert!(!error.contains("one more screen"), "{error}");
+}
+
+#[tokio::test]
 async fn an_update_that_is_not_sent_or_refused_leaves_the_sources_screens() {
     let server = copy_screens_site().await;
     mount_validation(&server, json!([])).await;
@@ -439,6 +481,53 @@ async fn an_update_that_is_not_sent_or_refused_leaves_the_sources_screens() {
         &["still show the source's screens", "stopped part-way"],
     );
 
+    // It conflicts: the refusal is of the update, not of all that was done.
+    let server = copy_screens_site().await;
+    answer_first(&server, "POST", UPDATE, ResponseTemplate::new(409)).await;
+    let error = format!("{:#}", copy(&server).await.unwrap_err());
+    contains(
+        &error,
+        &[
+            "The update changed nothing: the workflow changed since it was read",
+            "This command made: workflow \"Gate 2\"",
+        ],
+    );
+    assert!(!error.contains("Nothing was changed"), "{error}");
+
+    // jiraiya finds a problem with the update itself, and asks Jira nothing.
+    let server = copy_screens_site().await;
+    let mut uneditable = copy_export("10021", "10022");
+    uneditable["workflows"][0]["isEditable"] = json!(false);
+    live(&server, COPY_ID, &uneditable).await;
+    let error = format!("{:#}", copy(&server).await.unwrap_err());
+    contains(
+        &error,
+        &[
+            "The update of the new workflow was not sent:\n  - Jira does not let this workflow be \
+             edited",
+            "screen 40 \"Create screen (Gate 2)\"; screen 41 \"Done screen (Gate 2)\".",
+        ],
+    );
+    let sent = server.received_requests().await.unwrap();
+    assert!(sent
+        .iter()
+        .all(|request| !request.url.path().starts_with(UPDATE)));
+
+    // The copy holds what an update cannot take.
+    let server = copy_screens_site().await;
+    let mut unknown = copy_export("10021", "10022");
+    unknown["workflows"][0]["surprise"] = json!(1);
+    live(&server, COPY_ID, &unknown).await;
+    let error = format!("{:#}", copy(&server).await.unwrap_err());
+    contains(
+        &error,
+        &[
+            "The update of the new workflow was not sent: ",
+            "jiraiya does not know: surprise",
+            "stopped part-way",
+        ],
+    );
+
     // The source changed while it was being copied.
     let server = copy_screens_site().await;
     live(&server, COPY_ID, &copy_export("10021", "77")).await;
@@ -456,6 +545,81 @@ async fn an_update_that_is_not_sent_or_refused_leaves_the_sources_screens() {
     live(&server, COPY_ID, &json!({"statuses": [], "workflows": []})).await;
     let error = format!("{:#}", copy(&server).await.unwrap_err());
     contains(&error, &["was not found", "stopped part-way"]);
+}
+
+#[tokio::test]
+async fn every_new_name_that_is_taken_is_listed() {
+    let server = copy_screens_site().await;
+    Mock::given(method("GET"))
+        .and(path("/rest/api/3/screens"))
+        .and(wiremock::matchers::query_param_is_missing("id"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"isLast": true, "values": [
+                {"id": 12, "name": "Create screen (Gate 2)"},
+                {"id": 13, "name": "Done screen (Gate 2)"}
+            ]})),
+        )
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    contains(
+        &refusal(&server).await,
+        &[
+            "new screen names are already in use: \"Create screen (Gate 2)\" (screen 12), \"Done \
+           screen (Gate 2)\" (screen 13)",
+        ],
+    );
+}
+
+#[tokio::test]
+async fn a_copy_that_does_not_show_the_screens_as_read_is_not_updated_or_is_warned_of() {
+    // Another workflow is answered for the copy's ID.
+    let server = copy_screens_site().await;
+    let mut other = copy_export("10021", "10022");
+    other["workflows"][0]["id"] = ID.into();
+    live(&server, COPY_ID, &other).await;
+    let error = format!("{:#}", copy(&server).await.unwrap_err());
+    contains(&error, &["was not found", "stopped part-way"]);
+
+    // The copy shows no screen: there is nothing to send.
+    let server = copy_screens_site().await;
+    let mut bare = copy_export("10021", "10022");
+    for transition in bare["workflows"][0]["transitions"].as_array_mut().unwrap() {
+        transition
+            .as_object_mut()
+            .unwrap()
+            .remove("transitionScreen");
+    }
+    live(&server, COPY_ID, &bare).await;
+    let copied = copy(&server).await.unwrap();
+    contains(
+        &copied.warnings.join("\n"),
+        &["transitions show these screens: [], not ["],
+    );
+    assert!(!writes(&server).await.iter().any(|w| w.ends_with("/update")));
+
+    // Read back, a transition shows a screen that is neither a copy nor the
+    // source's.
+    let server = copy_screens_site().await;
+    Mock::given(method("POST"))
+        .and(path("/rest/api/3/workflows"))
+        .and(body_partial_json(json!({"workflowIds": [COPY_ID]})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(copy_export("10021", "10022")))
+        .up_to_n_times(2)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rest/api/3/workflows"))
+        .and(body_partial_json(json!({"workflowIds": [COPY_ID]})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(copy_export("40", "77")))
+        .with_priority(2)
+        .mount(&server)
+        .await;
+    let copied = copy(&server).await.unwrap();
+    assert_eq!(copied.transitions.len(), 2);
+    assert_eq!(copied.shared_screens, Some(Vec::new()));
+    contains(&copied.warnings.join("\n"), &["\"Done\": 77"]);
 }
 
 #[tokio::test]
@@ -510,7 +674,7 @@ async fn jiras_warnings_and_a_task_of_the_update_are_reported() {
             "Read back, the new workflow's transitions show these screens",
         ],
     );
-    assert_eq!(copied.shared_screens.len(), 3);
+    assert_eq!(copied.shared_screens.as_ref().map(Vec::len), Some(3));
     assert!(copied.transitions.is_empty());
     assert!(copied.screens_summary().contains("could not be confirmed"));
 
@@ -551,6 +715,8 @@ async fn a_copy_that_cannot_be_read_back_is_warned_of() {
         &copied.warnings.join("\n"),
         &["could not be read back", "jira workflow export"],
     );
+    // Unknown, not none.
+    assert_eq!(copied.shared_screens, None);
     assert!(copied.screens_summary().contains("could not be confirmed"));
 }
 
@@ -569,7 +735,7 @@ async fn a_screen_that_reads_back_differently_is_warned_of() {
         &copied.warnings.join("\n"),
         &["Screen 40: Read back, tab \"Field Tab\""],
     );
-    assert!(copied.shared_screens.is_empty());
+    assert_eq!(copied.shared_screens, Some(Vec::new()));
 }
 
 #[tokio::test]
@@ -636,7 +802,7 @@ fn only_screen_ids_are_replaced_and_every_other_parameter_is_kept() {
             "parameters": {"screenId": 10, "other": "10"}}},
         {"name": "B", "transitionScreen": {"parameters": {"screen": " 11 "}}},
         {"name": "C", "transitionScreen": {"parameters": {"screenId": ""}}},
-        {"name": "D", "transitionScreen": null},
+        {"name": "D", "transitionScreen": {"parameters": {"screenId": true}}},
         {"name": "E", "validators": [{"parameters": {"screenId": "10"}}]}
     ]});
     let others = replace_screens(
@@ -651,6 +817,10 @@ fn only_screen_ids_are_replaced_and_every_other_parameter_is_kept() {
     assert_eq!(
         workflow["transitions"][1]["transitionScreen"]["parameters"],
         json!({"screen": "11"})
+    );
+    assert_eq!(
+        workflow["transitions"][3]["transitionScreen"]["parameters"]["screenId"],
+        true
     );
     assert_eq!(
         workflow["transitions"][4]["validators"][0]["parameters"]["screenId"],

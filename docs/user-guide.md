@@ -2598,15 +2598,16 @@ read.
   change, and sends no write.
 - It copies the workflow, then the screens, then sends the new workflow back
   with an update naming the new screen IDs (without asking, as no project uses
-  it yet), and reads it back.
+  it yet), and reads it back. If that read fails, a warning says so, and
+  `jira_workflow_copy` leaves `shared_screens` out: empty would say that none
+  is shared.
 - These are several requests with no transaction. If one fails after the
   workflow is made, the error names the workflow and the screens made and how to
   delete them: the workflow first, then the screens. jiraiya deletes nothing
   itself.
 - A workflow with no transition screen is only copied.
 
-To give a copy made without the flag screens of its own, or to finish one that
-stopped part-way:
+To give a copy made without the flag screens of its own:
 
 1. Copy each shared screen with `jira screen copy SCREEN_ID --name NAME` (the
    screen IDs are the ones `copy` listed; [Changing
@@ -2616,6 +2617,15 @@ stopped part-way:
    transitions' `transitionScreen` rule, to the new screen's.
 3. Run `update` with the file. It lists the change and the projects using the
    workflow before it asks; a copy that no project uses reaches none.
+
+A `--copy-screens` that stopped part-way has made some of the screens already,
+and its error names them: each is called `<source screen> (<new workflow
+name>)`. Follow the same steps, but in step 1 use those and copy only the ones
+still missing. One the error calls incomplete lacks tabs or fields: finish it
+with `tab add` and `field add`, or delete it and copy its source again. If the
+error says that one more screen may exist, look for it with `jira screen list
+--query` before copying that one: if it is there it is empty, so delete it or
+fill it.
 
 `copy` takes the source's description unless `--description` is given. `delete`
 refuses a workflow that a project or workflow scheme uses, and names them; a
