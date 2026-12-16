@@ -24,8 +24,9 @@ use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::interrupt::Cancelled;
 use crate::atlassian::jira_workflow_screen::WorkflowSelector;
 use crate::atlassian::jira_workflow_write::{
-    refuse, CreatedWorkflow, SharedScreen, UpdatedWorkflow, WorkflowCopyPlan, WorkflowDefinition,
-    WorkflowIssue, WorkflowProject, WorkflowTask, WorkflowWrite, TASK_INTERVAL, TASK_TIMEOUT,
+    refuse, CopiedScreen, CreatedWorkflow, RepointedTransition, SharedScreen, UpdatedWorkflow,
+    WorkflowCopyPlan, WorkflowDefinition, WorkflowIssue, WorkflowProject, WorkflowTask,
+    WorkflowWrite, TASK_INTERVAL, TASK_TIMEOUT,
 };
 use crate::cli::atlassian::helpers::create_client;
 
@@ -47,7 +48,11 @@ pub struct JiraWorkflowCopyParams {
     /// Description of the new workflow (default: the source's).
     #[serde(default)]
     pub description: Option<String>,
-    /// Read the source and return the request without sending it.
+    /// Also copy each transition screen, named `<source screen> (<name>)`, and
+    /// point the new workflow's transitions at the copies.
+    #[serde(default)]
+    pub copy_screens: bool,
+    /// Read the source and return what would be done without writing.
     #[serde(default)]
     pub dry_run: bool,
 }
@@ -179,6 +184,14 @@ struct WorkflowCopied {
     shared_screens: Vec<SharedScreen>,
     /// What sharing the screens means, and how to separate them.
     screens_note: String,
+    /// The screens made for the new workflow, with `copy_screens`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    copied_screens: Vec<CopiedScreen>,
+    /// The transitions of the new workflow that show them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    transitions: Vec<RepointedTransition>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
 }
 
 /// What an update did.
@@ -245,6 +258,9 @@ pub(crate) async fn workflow_copy_yaml(
         _ => bail!("Pass either `workflow` or both `project` and `issue_type`."),
     };
     let call = TaskCall::current();
+    if params.copy_screens {
+        return Box::pin(workflow_screens_copy_yaml(client, &call, &source, params)).await;
+    }
     let plan = call
         .read_before_submitting(client.plan_workflow_copy(
             &source,
@@ -276,6 +292,70 @@ pub(crate) async fn workflow_copy_yaml(
         workflow: client.send_workflow_copy(&plan).await?,
         screens_note: plan.screens_summary_mcp(),
         shared_screens: plan.shared_screens,
+        copied_screens: Vec::new(),
+        transitions: Vec::new(),
+        warnings: Vec::new(),
+    })
+}
+
+/// [`workflow_copy_yaml`] with `copy_screens`.
+async fn workflow_screens_copy_yaml(
+    client: &AtlassianClient,
+    call: &TaskCall,
+    source: &WorkflowSelector,
+    params: &JiraWorkflowCopyParams,
+) -> Result<String> {
+    let plan = call
+        .read_before_submitting(client.plan_workflow_screens_copy(
+            source,
+            &params.name,
+            params.description.as_deref(),
+        ))
+        .await?;
+    if params.dry_run {
+        let mut notes: Vec<String> = plan
+            .screen_lines()
+            .into_iter()
+            .map(|line| format!("Would copy {line}"))
+            .collect();
+        notes.extend(plan.transition_lines());
+        let screens = if plan.screens.is_empty() {
+            plan.copy.screens_summary_mcp()
+        } else {
+            format!(
+                "It would get copies of {} transition screen(s).",
+                plan.screens.len()
+            )
+        };
+        return dry_run_checked_yaml(
+            format!(
+                "Would copy workflow \"{}\" to \"{}\". {screens}",
+                plan.copy.source_name, plan.copy.name
+            ),
+            "POST",
+            WorkflowCopyPlan::PATH.to_string(),
+            Some(plan.copy.body.clone()),
+            notes,
+            vec!["that Jira accepts the screen copies and the workflow update".to_string()],
+        );
+    }
+    call.check_not_cancelled()?;
+    let copied = client.send_workflow_screens_copy(&plan).await?;
+    let screens_note = copied.screens_summary().to_string();
+    // A cancelled call's response is dropped, and the log records this of it.
+    call.record(format!(
+        "copied the workflow to {} with {} new screen(s)",
+        copied.workflow.id,
+        copied.screens.len()
+    ));
+    yaml(&WorkflowCopied {
+        status: "copied",
+        workflow: copied.workflow,
+        shared_screens: copied.shared_screens,
+        screens_note,
+        copied_screens: copied.screens,
+        transitions: copied.transitions,
+        warnings: copied.warnings,
     })
 }
 
@@ -509,10 +589,15 @@ impl JiraiyaServer {
                        `workflow` (name or UUID) OR `project` and `issue_type`; `description` \
                        defaults to the source's. The copy keeps the source's transition \
                        screens, so editing one changes both workflows: the answer lists them \
-                       as `shared_screens` (`dry_run` as `warnings`). Returns YAML `{status, \
-                       id, name, shared_screens, screens_note}`. Set \
-                       `dry_run: true` to read the source and return the request without \
-                       copying. Jira Cloud only. Mirrors `jiraiya jira workflow copy` (and \
+                       as `shared_screens` (`dry_run` as `warnings`). With `copy_screens: \
+                       true`, each is also copied once, named `<source screen> (<name>)`, and \
+                       the new workflow's transitions are pointed at the copies (several \
+                       requests: a failure names what was made, and nothing is deleted); a \
+                       name already in use is refused before any write. Returns YAML `{status, \
+                       id, name, shared_screens, screens_note}`, with `copy_screens` also \
+                       `copied_screens`, `transitions` and `warnings`. Set `dry_run: true` to \
+                       read the source and return what would be done without writing. Jira \
+                       Cloud only. Mirrors `jiraiya jira workflow copy` (and \
                        `--dry-run`).",
         annotations(
             title = "Copy Jira workflow",

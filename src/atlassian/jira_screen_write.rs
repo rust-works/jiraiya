@@ -43,6 +43,7 @@ use crate::atlassian::request_url::path_segment;
 use crate::atlassian::unconfirmed_create::Create;
 
 mod copy;
+pub(crate) use copy::{ScreenCopied, ScreenCopyPlan};
 
 /// Where a field goes within its tab.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -7,8 +7,8 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 use super::super::workflow::WorkflowCommand;
 use super::*;
 use crate::atlassian::jira_workflow_write::test_fixtures::{
-    client, export, mount, mount_statuses, mount_usages, mount_validation, mount_workflow,
-    screen_site, site, writes, ID,
+    client, copy_screens_site, export, mount, mount_statuses, mount_usages, mount_validation,
+    mount_workflow, screen_site, site, writes, ID,
 };
 
 fn parse<C: Parser>(args: &[&str]) -> C {
@@ -357,6 +357,88 @@ async fn copy_lists_the_transition_screens_it_shares_with_the_source() {
         )),
         "{out}"
     );
+    assert_eq!(writes(&server).await, ["POST /rest/api/3/workflows/copy"]);
+}
+
+#[tokio::test]
+async fn copy_screens_dry_run_lists_the_screens_and_transitions_and_writes_nothing() {
+    let server = copy_screens_site().await;
+    let command: WorkflowCopyCommand =
+        parse(&["Gate", "--name", "Gate 2", "--copy-screens", "--dry-run"]);
+    let mut out = Vec::new();
+    command.run(&client(&server), &mut out).await.unwrap();
+    let out = text(out);
+    assert!(
+        out.starts_with(
+            "Would copy workflow \"Gate\" to \"Gate 2\".\nWould then copy:\n  - screen 10021 \
+             \"Create screen\" to a new screen \"Create screen (Gate 2)\": 1 tab(s), 1 field(s)\n"
+        ),
+        "{out}"
+    );
+    for expected in [
+        "And point these transitions of the new workflow at the copies:\n  - Transition \
+         \"Create\" (ID 1): screen 10021 -> a new screen \"Create screen (Gate 2)\"\n",
+        "\nPOST /rest/api/3/workflows/copy\n{",
+        "POST /rest/api/3/workflows/update with the new workflow's transitions",
+    ] {
+        assert!(out.contains(expected), "{expected}: {out}");
+    }
+    assert!(writes(&server).await.is_empty());
+}
+
+#[tokio::test]
+async fn copy_screens_says_what_it_made() {
+    let server = copy_screens_site().await;
+    let command: WorkflowCopyCommand = parse(&["Gate", "--name", "Gate 2", "--copy-screens"]);
+    let mut out = Vec::new();
+    command.run(&client(&server), &mut out).await.unwrap();
+    assert_eq!(
+        text(out),
+        "Copied workflow \"Gate\" to \"Gate 2\" (ID: 99999999-2222-3333-4444-555555555555).\n\
+         Transition screens copied for it:\n  \
+         - screen 10021 \"Create screen\" to screen 40 \"Create screen (Gate 2)\": 1 tab(s), 1 \
+         field(s)\n  \
+         - screen 10022 \"Done screen\" to screen 41 \"Done screen (Gate 2)\": 1 tab(s), 1 \
+         field(s)\n\
+         Transitions of the new workflow that show the copies:\n  \
+         - Transition \"Create\" (ID 1): screen 40, copied from screen 10021\n  \
+         - Transition \"Done\" (ID 31): screen 41, copied from screen 10022\n  \
+         - Transition \"Reopen\" (ID 41): screen 40, copied from screen 10021\n\
+         The new workflow shows no transition screen of the source. The source workflow and its \
+         screens were only read.\n"
+    );
+}
+
+#[tokio::test]
+async fn copy_screens_of_a_workflow_with_none_says_it_shares_none() {
+    let server = site(&[]).await;
+    mount(
+        &server,
+        "POST",
+        "/rest/api/3/workflows/copy",
+        200,
+        json!({"workflows": [{"id": "copy-id", "name": "Mine"}]}),
+    )
+    .await;
+    for (args, expected) in [
+        (
+            &["Gate", "--name", "Mine", "--copy-screens", "--dry-run"][..],
+            "Would copy workflow \"Gate\" to \"Mine\".\nThe copy shares no transition screens \
+             with the source.\n\nPOST /rest/api/3/workflows/copy\n{",
+        ),
+        (
+            &["Gate", "--name", "Mine", "--copy-screens"][..],
+            "Copied workflow \"Gate\" to \"Mine\" (ID: copy-id).\nThe copy shares no transition \
+             screens with the source.\n",
+        ),
+    ] {
+        let command: WorkflowCopyCommand = parse(args);
+        let mut out = Vec::new();
+        command.run(&client(&server), &mut out).await.unwrap();
+        let out = text(out);
+        assert!(out.starts_with(expected), "{out}");
+        assert!(!out.contains("jira screen copy"), "{out}");
+    }
     assert_eq!(writes(&server).await, ["POST /rest/api/3/workflows/copy"]);
 }
 

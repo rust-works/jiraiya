@@ -7362,7 +7362,8 @@ Options:
       --issue-type <TYPE>   Issue type ID or name in `--project` (e.g. `Task`). Must be paired with `--project`
       --name <NAME>         Name of the new workflow
       --description <TEXT>  Description of the new workflow (default: the source's)
-      --dry-run             Reads the source and prints the request without sending it
+      --copy-screens        Also copies each transition screen, and points the new workflow's transitions at the copies instead of the source's screens
+      --dry-run             Reads the source and prints what would be done without writing
   -h, --help                Print help (see more with '--help')
 
 

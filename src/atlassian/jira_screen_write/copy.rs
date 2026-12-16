@@ -238,6 +238,36 @@ impl Made {
     }
 }
 
+/// Why a copy stopped.
+pub(crate) struct ScreenCopyStopped {
+    /// What the copy had made, once the screen existed.
+    made: Option<Made>,
+    /// What failed.
+    pub(crate) error: anyhow::Error,
+}
+
+impl ScreenCopyStopped {
+    /// The new screen's ID, when it was made and so is left incomplete.
+    pub(crate) fn screen(&self) -> Option<u64> {
+        self.made.as_ref().map(|made| made.screen)
+    }
+
+    /// What to tell of a copy that was all that was being done.
+    fn into_report(self) -> anyhow::Error {
+        match self.made {
+            Some(made) => made.failure(&self.error),
+            None => self.error,
+        }
+    }
+}
+
+impl From<anyhow::Error> for ScreenCopyStopped {
+    /// A failure from before the screen was made.
+    fn from(error: anyhow::Error) -> Self {
+        Self { made: None, error }
+    }
+}
+
 /// The ID Jira answered a create with, if it gave one.
 fn parsed_id(written: &ScreenWritten) -> Option<u64> {
     written.id.as_deref().and_then(|id| id.parse().ok())
@@ -302,6 +332,17 @@ impl AtlassianClient {
     /// When a request fails. After the screen has been made, the error names
     /// what was made, and how to remove it.
     pub(crate) async fn send_screen_copy(&self, plan: &ScreenCopyPlan) -> Result<ScreenCopied> {
+        self.try_screen_copy(plan)
+            .await
+            .map_err(ScreenCopyStopped::into_report)
+    }
+
+    /// [`Self::send_screen_copy`] for a copy that is one step of a larger
+    /// change, which reports a failure itself.
+    pub(crate) async fn try_screen_copy(
+        &self,
+        plan: &ScreenCopyPlan,
+    ) -> Result<ScreenCopied, ScreenCopyStopped> {
         self.require_screen_cloud()?;
         let created = self.send_screen_write(&plan.create).await?;
         let id = created
@@ -322,9 +363,11 @@ impl AtlassianClient {
             tabs: Vec::new(),
             fields: Vec::new(),
         };
-        match self.fill_screen_copy(plan, &mut made).await {
-            Ok(()) => {}
-            Err(error) => return Err(made.failure(&error)),
+        if let Err(error) = self.fill_screen_copy(plan, &mut made).await {
+            return Err(ScreenCopyStopped {
+                made: Some(made),
+                error,
+            });
         }
         let screen = Screen {
             id,

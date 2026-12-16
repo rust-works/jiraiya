@@ -5,8 +5,8 @@ use wiremock::MockServer;
 
 use super::*;
 use crate::atlassian::jira_workflow_write::test_fixtures::{
-    client, export, mount, mount_statuses, mount_usages, mount_validation, mount_workflow,
-    screen_site, site, writes, ID,
+    client, copy_screens_site, export, mount, mount_statuses, mount_usages, mount_validation,
+    mount_workflow, screen_site, site, writes, ID,
 };
 use crate::mcp::cancel::with_task_call;
 
@@ -227,6 +227,86 @@ async fn create_and_copy_dry_run_and_write() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn a_copy_with_copy_screens_previews_and_reports_the_new_screens() {
+    let copy = |dry_run: bool| {
+        params(json!({
+            "workflow": "Gate", "name": "Gate 2", "copy_screens": true, "dry_run": dry_run
+        }))
+    };
+    let server = copy_screens_site().await;
+    let client = client(&server);
+    let report = parsed(&workflow_copy_yaml(&client, &copy(true)).await.unwrap());
+    assert_eq!(report["dry_run"], true);
+    assert_eq!(
+        report["outcome"],
+        "Would copy workflow \"Gate\" to \"Gate 2\". It would get copies of 2 transition screen(s)."
+    );
+    assert_eq!(report["path"], "/rest/api/3/workflows/copy");
+    assert_eq!(
+        report["warnings"][0],
+        "Would copy screen 10021 \"Create screen\" to a new screen \"Create screen (Gate 2)\": 1 \
+         tab(s), 1 field(s)"
+    );
+    assert_eq!(report["warnings"].as_array().unwrap().len(), 5);
+    assert!(writes(&server).await.is_empty());
+
+    let report = parsed(&workflow_copy_yaml(&client, &copy(false)).await.unwrap());
+    assert_eq!(report["status"], "copied");
+    assert_eq!(report["shared_screens"], json!([]));
+    assert_eq!(report["copied_screens"][1]["id"], 41);
+    assert_eq!(report["copied_screens"][1]["source_screen_id"], 10022);
+    assert_eq!(
+        report["transitions"][2],
+        json!({"transition_id": "41", "transition_name": "Reopen",
+               "source_screen_id": "10021", "screen_id": "40"})
+    );
+    assert!(report["screens_note"]
+        .as_str()
+        .unwrap()
+        .starts_with("The new workflow shows no transition screen of the source."));
+    assert!(report.get("warnings").is_none());
+}
+
+#[tokio::test]
+async fn a_copy_with_copy_screens_of_a_workflow_with_none_says_so() {
+    let server = site(&[]).await;
+    let report = parsed(
+        &workflow_copy_yaml(
+            &client(&server),
+            &params(json!({
+                "workflow": "Gate", "name": "Mine", "copy_screens": true, "dry_run": true
+            })),
+        )
+        .await
+        .unwrap(),
+    );
+    assert!(report["outcome"]
+        .as_str()
+        .unwrap()
+        .ends_with("The copy shares no transition screens with the source."));
+    assert!(report.get("warnings").is_none());
+    assert!(writes(&server).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_cancelled_copy_with_copy_screens_writes_nothing() {
+    let server = copy_screens_site().await;
+    let token = CancellationToken::new();
+    token.cancel();
+    let error = with_task_call(
+        TaskCall::with_token(token),
+        workflow_copy_yaml(
+            &client(&server),
+            &params(json!({"workflow": "Gate", "name": "Gate 2", "copy_screens": true})),
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.is::<Cancelled>(), "{error:#}");
+    assert!(writes(&server).await.is_empty());
 }
 
 #[tokio::test]

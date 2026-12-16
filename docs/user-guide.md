@@ -2528,6 +2528,7 @@ All of these need the *Administer Jira* global permission and only read.
 
 ```bash
 jiraiya jira workflow copy "Gate Workflow" --name "Gate Workflow 2"   # shares the source's transition screens
+jiraiya jira workflow copy "Gate Workflow" --name "Gate Workflow 3" --copy-screens   # screens of its own
 jiraiya jira workflow export "Gate Workflow 2" --out-file gate.json
 $EDITOR gate.json                                                     # change transitions and rules
 jiraiya jira workflow update gate.json --dry-run                      # changes, projects, Jira's errors
@@ -2573,13 +2574,39 @@ To remove a status that issues are in, say where they go: add Jira's
 as a result, `update` waits for its task and reports how it ended (`--timeout`,
 `--no-wait`).
 
-A copy **shares the source's transition screens.** A transition's screen is
-named by ID in its `system:transition-screen` rule, and `copy` keeps that ID, so
-the copy and the source show the same screen: adding a field to it with
-`jira screen field add` changes the transition in both workflows. `copy` and
-`copy --dry-run` list each transition that shows a screen (or say there is none),
-and `jira_workflow_copy` gives the same list as `shared_screens`. To give the
-copy screens of its own:
+A copy **shares the source's transition screens**, unless you ask for
+`--copy-screens`. A transition's screen is named by ID in its
+`system:transition-screen` rule, and `copy` keeps that ID, so the copy and the
+source show the same screen: adding a field to it with `jira screen field add`
+changes the transition in both workflows. `copy` and `copy --dry-run` list each
+transition that shows a screen (or say there is none), and `jira_workflow_copy`
+gives the same list as `shared_screens`.
+
+`copy --copy-screens` (`copy_screens: true` for `jira_workflow_copy`) gives the
+new workflow screens of its own. The source workflow and its screens are only
+read.
+
+- Each screen the transitions show is copied once, as [`screen
+  copy`](#changing-screens-and-screen-schemes) does, so a screen several
+  transitions show stays one screen in the copy. A new screen is named
+  `<source screen> (<new workflow name>)` and takes the source's description.
+- Before anything is written, it reads the screens and refuses a new name that
+  a screen already has (whatever its case) or that is longer than 255
+  characters, a screen that cannot be copied, and a workflow whose export could
+  not be sent back in an update.
+- `--dry-run` lists the screens it would make and the transitions it would
+  change, and sends no write.
+- It copies the workflow, then the screens, then sends the new workflow back
+  with an update naming the new screen IDs (without asking, as no project uses
+  it yet), and reads it back.
+- These are several requests with no transaction. If one fails after the
+  workflow is made, the error names the workflow and the screens made and how to
+  delete them: the workflow first, then the screens. jiraiya deletes nothing
+  itself.
+- A workflow with no transition screen is only copied.
+
+To give a copy made without the flag screens of its own, or to finish one that
+stopped part-way:
 
 1. Copy each shared screen with `jira screen copy SCREEN_ID --name NAME` (the
    screen IDs are the ones `copy` listed; [Changing

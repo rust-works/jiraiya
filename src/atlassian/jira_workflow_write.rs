@@ -41,6 +41,9 @@ use crate::atlassian::request_url::{path_segment, query_value};
 use crate::atlassian::unconfirmed_create::Create;
 use crate::utils::terminal;
 
+mod screens;
+pub(crate) use screens::{CopiedScreen, RepointedTransition};
+
 /// How often an update's task is read while it is waited for.
 pub const TASK_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -1108,6 +1111,17 @@ impl AtlassianClient {
         name: &str,
         description: Option<&str>,
     ) -> Result<WorkflowCopyPlan> {
+        let (plan, _) = self.read_workflow_copy(source, name, description).await?;
+        Ok(plan)
+    }
+
+    /// [`Self::plan_workflow_copy`], with the export of the source it read.
+    async fn read_workflow_copy(
+        &self,
+        source: &WorkflowSelector,
+        name: &str,
+        description: Option<&str>,
+    ) -> Result<(WorkflowCopyPlan, Value)> {
         self.require_workflow_writes()?;
         if name.trim().is_empty() {
             bail!("The new workflow's name is blank, so nothing was copied");
@@ -1134,7 +1148,7 @@ impl AtlassianClient {
         let description = description
             .or_else(|| workflow["description"].as_str())
             .unwrap_or_default();
-        Ok(WorkflowCopyPlan {
+        let plan = WorkflowCopyPlan {
             source_name,
             name: name.to_string(),
             body: json!({
@@ -1143,7 +1157,8 @@ impl AtlassianClient {
                 "description": description,
             }),
             shared_screens: transition_screens(workflow),
-        })
+        };
+        Ok((plan, export))
     }
 
     /// Sends a write of workflow `name` to `path`.
