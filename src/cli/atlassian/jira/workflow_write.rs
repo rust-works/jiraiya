@@ -10,8 +10,8 @@ use clap::{Parser, ValueEnum};
 use super::workflow::WorkflowSelectorArgs;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_workflow_write::{
-    refuse, WorkflowCopyPlan, WorkflowDefinition, WorkflowIssue, WorkflowUpdatePlan, WorkflowWrite,
-    TASK_INTERVAL, TASK_TIMEOUT,
+    refuse, CopiedScreen, RepointedTransition, SharedScreen, WorkflowCopyPlan, WorkflowDefinition,
+    WorkflowIssue, WorkflowUpdatePlan, WorkflowWrite, TASK_INTERVAL, TASK_TIMEOUT,
 };
 use crate::cli::atlassian::helpers::{create_client, read_input};
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
@@ -103,7 +103,12 @@ pub struct WorkflowCopyCommand {
     #[arg(long, value_name = "TEXT")]
     pub description: Option<String>,
 
-    /// Reads the source and prints the request without sending it.
+    /// Also copies each transition screen, and points the new workflow's
+    /// transitions at the copies instead of the source's screens.
+    #[arg(long)]
+    pub copy_screens: bool,
+
+    /// Reads the source and prints what would be done without writing.
     #[arg(long)]
     pub dry_run: bool,
 }
@@ -117,6 +122,9 @@ impl WorkflowCopyCommand {
 
     /// Copies the workflow, or with `--dry-run` shows how.
     async fn run(&self, client: &AtlassianClient, out: &mut (dyn Write + Send)) -> Result<()> {
+        if self.copy_screens {
+            return self.run_copying_screens(client, out).await;
+        }
         let plan = client
             .plan_workflow_copy(
                 &self.source.selector()?,
@@ -141,6 +149,79 @@ impl WorkflowCopyCommand {
             terminal::line(&created.id)
         )?;
         write_screens(out, &plan)
+    }
+
+    /// [`Self::run`] with `--copy-screens`.
+    async fn run_copying_screens(
+        &self,
+        client: &AtlassianClient,
+        out: &mut (dyn Write + Send),
+    ) -> Result<()> {
+        let plan = client
+            .plan_workflow_screens_copy(
+                &self.source.selector()?,
+                &self.name,
+                self.description.as_deref(),
+            )
+            .await?;
+        let (source, name) = (
+            terminal::line(&plan.copy.source_name),
+            terminal::line(&plan.copy.name),
+        );
+        if self.dry_run {
+            safe_writeln!(out, "Would copy workflow \"{source}\" to \"{name}\".")?;
+            if plan.screens.is_empty() {
+                write_screens(out, &plan.copy)?;
+            }
+            write_list(out, "Would then copy:", &plan.screen_lines())?;
+            write_list(
+                out,
+                "And point these transitions of the new workflow at the copies:",
+                &plan.transition_lines(),
+            )?;
+            write_request(out, "POST", WorkflowCopyPlan::PATH, &plan.copy.body)?;
+            if !plan.screens.is_empty() {
+                safe_writeln!(
+                    out,
+                    "\nThen the requests of `jira screen copy` for each screen, and POST {} with \
+                     the new workflow's transitions naming the new screens.",
+                    WorkflowWrite::Update.path()
+                )?;
+            }
+            return Ok(());
+        }
+        let copied = client.send_workflow_screens_copy(&plan).await?;
+        safe_writeln!(
+            out,
+            "Copied workflow \"{source}\" to \"{}\" (ID: {}).",
+            terminal::line(&copied.workflow.name),
+            terminal::line(&copied.workflow.id)
+        )?;
+        let lines: Vec<String> = copied.screens.iter().map(CopiedScreen::line).collect();
+        write_list(out, "Transition screens copied for it:", &lines)?;
+        let lines: Vec<String> = copied
+            .transitions
+            .iter()
+            .map(RepointedTransition::line)
+            .collect();
+        write_list(
+            out,
+            "Transitions of the new workflow that show the copies:",
+            &lines,
+        )?;
+        let lines: Vec<String> = copied
+            .shared_screens
+            .iter()
+            .map(SharedScreen::line)
+            .collect();
+        write_list(
+            out,
+            "Transition screens the copy still shares with the source:",
+            &lines,
+        )?;
+        write_list(out, "Warnings:", &copied.warnings)?;
+        safe_writeln!(out, "{}", copied.screens_summary())?;
+        Ok(())
     }
 }
 
