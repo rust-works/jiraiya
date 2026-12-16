@@ -5,8 +5,8 @@ use wiremock::MockServer;
 
 use super::*;
 use crate::atlassian::jira_workflow_write::test_fixtures::{
-    client, copy_screens_site, export, mount, mount_statuses, mount_usages, mount_validation,
-    mount_workflow, screen_site, site, writes, ID,
+    client, copy_export, copy_screens_site, export, mount, mount_statuses, mount_usages,
+    mount_validation, mount_workflow, screen_site, site, writes, COPY_ID, ID,
 };
 use crate::mcp::cancel::with_task_call;
 
@@ -289,6 +289,48 @@ async fn a_copy_with_copy_screens_of_a_workflow_with_none_says_so() {
         .ends_with("The copy shares no transition screens with the source."));
     assert!(report.get("warnings").is_none());
     assert!(writes(&server).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_copy_with_copy_screens_that_cannot_be_read_back_leaves_out_shared_screens() {
+    let server = copy_screens_site().await;
+    // Two reads serve the update; the third is the read-back.
+    for (response, times, priority) in [
+        (
+            wiremock::ResponseTemplate::new(200).set_body_json(copy_export("10021", "10022")),
+            2,
+            1,
+        ),
+        (wiremock::ResponseTemplate::new(500), u64::MAX, 2),
+    ] {
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/workflows"))
+            .and(wiremock::matchers::body_partial_json(
+                json!({"workflowIds": [COPY_ID]}),
+            ))
+            .respond_with(response)
+            .up_to_n_times(times)
+            .with_priority(priority)
+            .mount(&server)
+            .await;
+    }
+    let report = parsed(
+        &workflow_copy_yaml(
+            &client(&server),
+            &params(json!({"workflow": "Gate", "name": "Gate 2", "copy_screens": true})),
+        )
+        .await
+        .unwrap(),
+    );
+    assert!(report.get("shared_screens").is_none(), "{report}");
+    assert!(report["warnings"][0]
+        .as_str()
+        .unwrap()
+        .contains("could not be read back"));
+    assert!(report["screens_note"]
+        .as_str()
+        .unwrap()
+        .contains("could not be confirmed"));
 }
 
 #[tokio::test]

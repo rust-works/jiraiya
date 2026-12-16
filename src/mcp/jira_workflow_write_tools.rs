@@ -180,8 +180,10 @@ struct WorkflowCopied {
     #[serde(flatten)]
     workflow: CreatedWorkflow,
     /// The transition screens the copy shares with the source; empty when it
-    /// shares none.
-    shared_screens: Vec<SharedScreen>,
+    /// shares none, and absent when `copy_screens` could not read the new
+    /// workflow back, which `warnings` says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shared_screens: Option<Vec<SharedScreen>>,
     /// What sharing the screens means, and how to separate them.
     screens_note: String,
     /// The screens made for the new workflow, with `copy_screens`.
@@ -291,7 +293,7 @@ pub(crate) async fn workflow_copy_yaml(
         status: "copied",
         workflow: client.send_workflow_copy(&plan).await?,
         screens_note: plan.screens_summary_mcp(),
-        shared_screens: plan.shared_screens,
+        shared_screens: Some(plan.shared_screens),
         copied_screens: Vec::new(),
         transitions: Vec::new(),
         warnings: Vec::new(),
@@ -595,7 +597,8 @@ impl JiraiyaServer {
                        requests: a failure names what was made, and nothing is deleted); a \
                        name already in use is refused before any write. Returns YAML `{status, \
                        id, name, shared_screens, screens_note}`, with `copy_screens` also \
-                       `copied_screens`, `transitions` and `warnings`. Set `dry_run: true` to \
+                       `copied_screens`, `transitions` and `warnings`; `shared_screens` is left \
+                       out if the new workflow could not be read back. Set `dry_run: true` to \
                        read the source and return what would be done without writing. Jira \
                        Cloud only. Mirrors `jiraiya jira workflow copy` (and \
                        `--dry-run`).",

@@ -29,6 +29,7 @@ use super::{
     Tab,
 };
 use crate::atlassian::client::AtlassianClient;
+use crate::atlassian::unconfirmed_create::is_unconfirmed;
 
 /// One tab of the source, with the fields on it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -242,6 +243,9 @@ impl Made {
 pub(crate) struct ScreenCopyStopped {
     /// What the copy had made, once the screen existed.
     made: Option<Made>,
+    /// Whether the screen may exist although its ID is not known: the answer
+    /// of its create was lost, or named no ID.
+    pub(crate) unidentified: bool,
     /// What failed.
     pub(crate) error: anyhow::Error,
 }
@@ -264,7 +268,11 @@ impl ScreenCopyStopped {
 impl From<anyhow::Error> for ScreenCopyStopped {
     /// A failure from before the screen was made.
     fn from(error: anyhow::Error) -> Self {
-        Self { made: None, error }
+        Self {
+            made: None,
+            unidentified: false,
+            error,
+        }
     }
 }
 
@@ -344,19 +352,26 @@ impl AtlassianClient {
         plan: &ScreenCopyPlan,
     ) -> Result<ScreenCopied, ScreenCopyStopped> {
         self.require_screen_cloud()?;
-        let created = self.send_screen_write(&plan.create).await?;
-        let id = created
-            .id
-            .as_deref()
-            .and_then(|id| id.parse::<u64>().ok())
-            .ok_or_else(|| {
-                anyhow!(
+        let created = self
+            .send_screen_write(&plan.create)
+            .await
+            .map_err(|error| ScreenCopyStopped {
+                made: None,
+                unidentified: is_unconfirmed(&error),
+                error,
+            })?;
+        let Some(id) = parsed_id(&created) else {
+            return Err(ScreenCopyStopped {
+                made: None,
+                unidentified: true,
+                error: anyhow!(
                     "The screen {:?} was created, but Jira did not answer with its ID, so nothing \
                      was copied into it. Find it with `jira screen list --query` and remove it \
                      with `jira screen delete`.",
                     plan.name
-                )
-            })?;
+                ),
+            });
+        };
         let mut made = Made {
             screen: id,
             name: plan.name.clone(),
@@ -366,6 +381,7 @@ impl AtlassianClient {
         if let Err(error) = self.fill_screen_copy(plan, &mut made).await {
             return Err(ScreenCopyStopped {
                 made: Some(made),
+                unidentified: false,
                 error,
             });
         }

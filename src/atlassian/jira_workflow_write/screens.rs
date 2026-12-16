@@ -143,8 +143,8 @@ pub(crate) struct WorkflowScreensCopied {
     /// The transitions of the new workflow that show them.
     pub transitions: Vec<RepointedTransition>,
     /// The transitions of the new workflow that, read back, still show a
-    /// screen of the source.
-    pub shared_screens: Vec<SharedScreen>,
+    /// screen of the source; `None` when it could not be read back.
+    pub shared_screens: Option<Vec<SharedScreen>>,
     /// What Jira warned of, and what reading the copies back found wrong.
     pub warnings: Vec<String>,
     /// Whether the new workflow was read back and shows its screens as planned.
@@ -172,11 +172,21 @@ enum Shows {
     Unknown,
 }
 
+/// What is left of the screen a copy was making when it stopped.
+#[derive(Debug, Clone, Copy)]
+enum Stray<'a> {
+    Nothing,
+    /// The screen of this ID and name, not filled.
+    Incomplete(u64, &'a str),
+    /// Perhaps a screen of this name, under an ID Jira did not give.
+    Unidentified(&'a str),
+}
+
 /// What a copy had made when it stopped, and what failed.
 fn stopped(
     workflow: &CreatedWorkflow,
     screens: &[CopiedScreen],
-    incomplete: Option<(u64, &str)>,
+    stray: Stray<'_>,
     shows: Shows,
     cause: &str,
 ) -> String {
@@ -202,9 +212,19 @@ fn stopped(
         made.push(format!("screen {} {:?}", screen.id, screen.name));
         removal.push(format!("`jira screen delete {}`", screen.id));
     }
-    if let Some((id, name)) = incomplete {
-        made.push(format!("screen {id} {name:?} (incomplete)"));
-        removal.push(format!("`jira screen delete {id}`"));
+    match stray {
+        Stray::Nothing => {}
+        Stray::Incomplete(id, name) => {
+            made.push(format!("screen {id} {name:?} (incomplete)"));
+            removal.push(format!("`jira screen delete {id}`"));
+        }
+        Stray::Unidentified(name) => {
+            made.push(format!(
+                "and perhaps one more screen, {name:?}, whose ID is not known (find it with `jira \
+                 screen list --query {name:?}`)"
+            ));
+            removal.push("`jira screen delete` with that screen's ID, if it is there".to_string());
+        }
     }
     format!(
         "{cause}\nThe copy stopped part-way. The source workflow and its screens were not \
@@ -418,7 +438,8 @@ impl AtlassianClient {
             workflow,
             screens: Vec::new(),
             transitions: Vec::new(),
-            shared_screens: Vec::new(),
+            // With no screen to copy there is none to share.
+            shared_screens: plan.screens.is_empty().then(Vec::new),
             warnings: Vec::new(),
             checked: true,
         };
@@ -429,7 +450,7 @@ impl AtlassianClient {
             bail!(stopped(
                 &copied.workflow,
                 &[],
-                None,
+                Stray::Nothing,
                 Shows::Source,
                 "Jira did not answer with the new workflow's ID, so no screen was copied for it.",
             ));
@@ -440,7 +461,7 @@ impl AtlassianClient {
                 return Err(Cancelled(stopped(
                     &copied.workflow,
                     &copied.screens,
-                    None,
+                    Stray::Nothing,
                     Shows::Source,
                     "The request was cancelled.",
                 ))
@@ -449,11 +470,15 @@ impl AtlassianClient {
             match self.try_screen_copy(screen).await {
                 Ok(made) => copied.add_screen(screen, made),
                 Err(failure) => {
-                    let incomplete = failure.screen().map(|id| (id, screen.name.as_str()));
+                    let stray = match failure.screen() {
+                        Some(id) => Stray::Incomplete(id, &screen.name),
+                        None if failure.unidentified => Stray::Unidentified(&screen.name),
+                        None => Stray::Nothing,
+                    };
                     bail!(stopped(
                         &copied.workflow,
                         &copied.screens,
-                        incomplete,
+                        stray,
                         Shows::Source,
                         &format!("{:#}", failure.error),
                     ));
@@ -476,7 +501,7 @@ impl AtlassianClient {
             let report = stopped(
                 &copied.workflow,
                 &copied.screens,
-                None,
+                Stray::Nothing,
                 shows,
                 &format!("{error:#}"),
             );
@@ -514,7 +539,8 @@ impl AtlassianClient {
                 terminal::line(&others.into_iter().collect::<Vec<_>>().join(", "))
             );
         }
-        let definition = WorkflowDefinition::from_value(&export)?;
+        let definition = WorkflowDefinition::from_value(&export)
+            .context("The update of the new workflow was not sent")?;
         let update = self.plan_workflow_update(&definition).await?;
         if update.changes.is_empty() {
             return Ok(());
@@ -551,7 +577,9 @@ impl AtlassianClient {
         if interrupt::requested() {
             return Err(Cancelled("The request was cancelled.".to_string()).into());
         }
-        let updated = self.send_workflow_update(&update).await?;
+        let updated = self
+            .send_workflow_update_saying(&update, "The update changed nothing")
+            .await?;
         // No status changes, so Jira has nothing to move; a task it starts all
         // the same is waited for before the workflow is read back.
         if let Some(task_id) = updated.task_id {
@@ -599,6 +627,7 @@ impl AtlassianClient {
             }
         };
 
+        let mut shared = Vec::new();
         for transition in &shown {
             if let Some((source, _)) = new_ids
                 .iter()
@@ -611,9 +640,10 @@ impl AtlassianClient {
                     screen_id: transition.screen_id.clone(),
                 });
             } else if new_ids.contains_key(&transition.screen_id) {
-                copied.shared_screens.push(transition.clone());
+                shared.push(transition.clone());
             }
         }
+        copied.shared_screens = Some(shared);
 
         let planned = shown_by(plan.copy.shared_screens.iter().map(|planned| {
             let new = new_ids.get(&planned.screen_id);

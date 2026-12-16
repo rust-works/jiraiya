@@ -990,13 +990,17 @@ struct WrittenStatusWire {
     name: String,
 }
 
-/// Says why Jira refused a workflow write with `409`.
-fn explain_conflict(error: anyhow::Error) -> anyhow::Error {
+/// What a refused write that was the whole command left alone.
+const NOTHING_CHANGED: &str = "Nothing was changed";
+
+/// Says why Jira refused a workflow write with `409`, opening with
+/// `unchanged`: what the refused write left alone.
+fn explain_conflict(error: anyhow::Error, unchanged: &str) -> anyhow::Error {
     match error.downcast_ref::<AtlassianError>() {
-        Some(AtlassianError::ApiRequestFailed { status: 409, .. }) => error.context(
-            "Nothing was changed: the workflow changed since it was read, or another workflow \
-             update is still running",
-        ),
+        Some(AtlassianError::ApiRequestFailed { status: 409, .. }) => error.context(format!(
+            "{unchanged}: the workflow changed since it was read, or another workflow update is \
+             still running"
+        )),
         _ => error,
     }
 }
@@ -1161,18 +1165,20 @@ impl AtlassianClient {
         Ok((plan, export))
     }
 
-    /// Sends a write of workflow `name` to `path`.
+    /// Sends a write of workflow `name` to `path`; a `409` is explained with
+    /// `unchanged`.
     async fn write_workflow(
         &self,
         path: &str,
         body: &Value,
         create: &Create,
+        unchanged: &str,
     ) -> Result<WrittenWire> {
         let url = format!("{}{path}", self.instance_url());
         let response = self.post_create(&url, body, create).await?;
         let response = Self::ensure_created(response, create)
             .await
-            .map_err(explain_conflict)?;
+            .map_err(|error| explain_conflict(error, unchanged))?;
         Self::parse_created(response, "Failed to parse Jira workflow response", create).await
     }
 
@@ -1183,7 +1189,7 @@ impl AtlassianClient {
     ) -> Result<CreatedWorkflow> {
         let create = created_workflow(&plan.name);
         let written = self
-            .write_workflow(WorkflowCopyPlan::PATH, &plan.body, &create)
+            .write_workflow(WorkflowCopyPlan::PATH, &plan.body, &create, NOTHING_CHANGED)
             .await?;
         let workflow = written
             .workflows
@@ -1226,7 +1232,12 @@ impl AtlassianClient {
     ) -> Result<CreatedWorkflow> {
         let create = created_workflow(&plan.name);
         let written = self
-            .write_workflow(WorkflowWrite::Create.path(), &plan.body, &create)
+            .write_workflow(
+                WorkflowWrite::Create.path(),
+                &plan.body,
+                &create,
+                NOTHING_CHANGED,
+            )
             .await?;
         let workflow = written
             .workflows
@@ -1334,12 +1345,23 @@ impl AtlassianClient {
         &self,
         plan: &WorkflowUpdatePlan,
     ) -> Result<UpdatedWorkflow> {
+        self.send_workflow_update_saying(plan, NOTHING_CHANGED)
+            .await
+    }
+
+    /// [`Self::send_workflow_update`] for a command that has made other things,
+    /// and so says itself what a refused update left alone.
+    async fn send_workflow_update_saying(
+        &self,
+        plan: &WorkflowUpdatePlan,
+        unchanged: &str,
+    ) -> Result<UpdatedWorkflow> {
         let create = Create::new(
             format!("The {} may have been updated", plan.named()),
             "its version with `jira workflow show` before updating it again",
         );
         let written = self
-            .write_workflow(WorkflowWrite::Update.path(), &plan.body, &create)
+            .write_workflow(WorkflowWrite::Update.path(), &plan.body, &create, unchanged)
             .await?;
         let workflow = written.workflows.into_iter().next();
         let task_id = written
