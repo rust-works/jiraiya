@@ -1,1 +1,0 @@
-- **Round-trip check for real ADF bodies**: `tests/jfm_corpus_round_trip_test.rs` round-trips a directory of saved bodies (`JIRAIYA_ROUND_TRIP_CORPUS`, ignored without it) and fails on any content change; `docs/why-jfm.md` reports the result for the test site.
