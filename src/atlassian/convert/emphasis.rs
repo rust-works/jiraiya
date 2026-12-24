@@ -1124,6 +1124,9 @@ mod tests {
             ("x ~~~a~~~", r#""x ~~~a~~~"[]"#),
             ("x ~~~~~a~~~~~", r#""x ~~~~~a~~~~~"[]"#),
             ("~~a~~~~b~~", r#""a"[strike] "b"[strike]"#),
+            // The two nested examples of the specification.
+            ("~~a ~~b~~ c~~", r#""a b c"[strike]"#),
+            ("~~a ~~b~~~~", r#""~~a ~~b~~~~"[]"#),
             ("~~a.~~~~(b~~", r#""a."[strike] "(b"[strike]"#),
             (r"~~a\ ~~~~b~~", r#""a "[strike] "b"[strike]"#),
             (r"~~a~~~~\ b~~", r#""a"[strike] " b"[strike]"#),

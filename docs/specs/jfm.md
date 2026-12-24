@@ -1863,7 +1863,8 @@ ADF v1.
 > **Repeated marks.** Emphasis inside emphasis of the same kind adds nothing:
 > `_*text*_` is italic and `**__text__**` bold, each carrying its mark once.
 > Written back, they are `*text*` and `**text**`. Strikethrough is the same:
-> `~~a ~~b~~~~` is `a b`, struck once.
+> `~~a ~~b~~ c~~` is `a b c`, struck once. Unlike `**`, a closing run of four
+> tildes does not end two strikethroughs: `~~a ~~b~~~~` is text.
 
 > **Mark combinations.** ADF models inline text marks as two
 > mutually-exclusive groups: a *monospace* run (`code`, optionally with
@@ -3340,6 +3341,11 @@ Simple cell
 :::
 ::::
 ```
+
+A table's caption is a `:::caption` after its rows. It converts to ADF and
+back, but Atlassian's published schema has no table caption and Confluence
+Cloud refuses a page that has one, so validation rejects the document and it
+cannot be written to a page.
 
 Table-level attributes are `layout`, `width`, `numbered`/`numbered=false` (the
 `isNumberColumnEnabled` attribute), `displayMode` and `localId`, and a

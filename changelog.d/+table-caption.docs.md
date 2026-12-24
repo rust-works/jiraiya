@@ -1,0 +1,1 @@
+- **The JFM specification says a table caption cannot be written to a page**: it converts to ADF and back, but Confluence Cloud refuses a page that has one.

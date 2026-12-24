@@ -1,0 +1,1 @@
+- **A table header cell with no content no longer gains an empty paragraph** when converted to JFM and back.

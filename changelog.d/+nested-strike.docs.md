@@ -1,0 +1,1 @@
+- **The JFM specification's nested strikethrough example is corrected**: `~~a ~~b~~~~` is text; `~~a ~~b~~ c~~` is struck once.

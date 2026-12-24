@@ -5671,8 +5671,10 @@ fn table_qualifies_for_pipe_syntax(rows: &[AdfNode], opts: &RenderOptions) -> bo
             }
             first_row_has_header |= row_idx == 0;
             // Check cell has exactly one paragraph with only inline content
+            // A cell with no content is not an empty paragraph, which is
+            // what an empty pipe cell reads as.
             let Some(ref content) = cell.content else {
-                continue;
+                return false;
             };
             if content.len() != 1 || content[0].node_type != "paragraph" {
                 return false;
@@ -25065,6 +25067,20 @@ C
         assert_eq!(children[1].node_type, "caption");
         let caption_content = children[1].content.as_ref().unwrap();
         assert_eq!(caption_content[0].text.as_deref(), Some("Table caption"));
+    }
+
+    /// An empty pipe cell reads as an empty paragraph, so a header cell with
+    /// no content takes the directive form, as a body cell does.
+    #[test]
+    fn header_cell_without_content_gains_no_paragraph() {
+        let adf_json = r#"{"version":1,"type":"doc","content":[{"type":"table","content":[
+          {"type":"tableRow","content":[{"type":"tableHeader"}]}]}]}"#;
+        let doc: AdfDocument = serde_json::from_str(adf_json).unwrap();
+        let back = markdown_to_adf(&adf_to_markdown(&doc).unwrap()).unwrap();
+        let row = &back.content[0].content.as_ref().unwrap()[0];
+        let cell = &row.content.as_ref().unwrap()[0];
+        assert_eq!(cell.node_type, "tableHeader");
+        assert!(cell.content.as_ref().is_none_or(Vec::is_empty), "{cell:?}");
     }
 
     #[test]
