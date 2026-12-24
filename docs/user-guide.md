@@ -545,7 +545,9 @@ jiraiya auth logout
 - **`status`** calls the current-user endpoint of the chosen service with the
   credentials in effect, and fails if they are not accepted. For an OAuth login
   it first shows the site, the scopes, when the access token expires and whether
-  it is refreshed automatically, never a token.
+  it is refreshed automatically, never a token. It ends with the names of the
+  [profiles](configuration.md#profiles) in `settings.json`, marking the selected
+  one, also when the credentials are missing or refused.
 - **`logout`** removes `ATLASSIAN_INSTANCE_URL`, `ATLASSIAN_EMAIL`,
   `ATLASSIAN_API_TOKEN` and `ATLASSIAN_PAT`, with the `_FILE`, `_COMMAND` and
   `_ENV` companions of those two secrets, from the active profile's `env` map (the
