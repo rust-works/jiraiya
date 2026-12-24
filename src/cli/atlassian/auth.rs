@@ -542,21 +542,25 @@ impl StatusCommand {
     /// not the verification succeeds.
     pub async fn execute(self) -> Result<()> {
         self.instance.apply();
-        let verified = self.verify().await;
+        let mut printed = false;
+        let verified = self.verify(&mut printed).await;
         // A file that does not load has been warned about and lists nothing.
-        describe_profiles(
+        list_profiles_after(
+            verified,
             &Settings::load_or_warn_default(),
             active_profile_from(&SystemEnv).as_deref(),
+            printed,
             &mut io::stdout().lock(),
-        )?;
-        verified
+        )
     }
 
-    /// Verifies credentials by calling the current-user endpoint.
-    async fn verify(&self) -> Result<()> {
+    /// Verifies credentials by calling the current-user endpoint, setting
+    /// `printed` once something is on standard output.
+    async fn verify(&self, printed: &mut bool) -> Result<()> {
         let credentials = auth::load_credentials()?;
         let client = AtlassianClient::from_credentials(&credentials)?;
         safe_println!("Authentication: {:?}", credentials.auth.mode());
+        *printed = true;
         if let AtlassianAuth::OAuth(login) = &credentials.auth {
             describe_oauth(login, &credentials.instance_url, &mut io::stdout().lock())?;
         }
@@ -564,21 +568,48 @@ impl StatusCommand {
     }
 }
 
+/// Lists the profiles after a verification that ended with `verified`, whose
+/// error wins over one writing the list. A reader that has gone away by then,
+/// as `grep -q` does on its match, does not fail a successful verification.
+fn list_profiles_after(
+    verified: Result<()>,
+    settings: &Settings,
+    selected: Option<&str>,
+    separate: bool,
+    out: &mut dyn Write,
+) -> Result<()> {
+    let listed = describe_profiles(settings, selected, separate, out);
+    verified?;
+    match listed {
+        Err(e)
+            if e.downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe) =>
+        {
+            Ok(())
+        }
+        other => other,
+    }
+}
+
 /// The names of the profiles in `settings`, marking the `selected` one, and
-/// how to select one; nothing when there are none. Never a value from a
-/// profile's `env` map.
+/// how to select one, after a blank line when `separate`; nothing when there
+/// are none. Never a value from a profile's `env` map.
 fn describe_profiles(
     settings: &Settings,
     selected: Option<&str>,
+    separate: bool,
     out: &mut dyn Write,
 ) -> Result<()> {
     let names = settings.profile_names();
     if names.is_empty() {
         return Ok(());
     }
+    if separate {
+        writeln!(out)?;
+    }
     safe_writeln!(
         out,
-        "\nProfiles in settings.json (select one with --profile <NAME> or JIRAIYA_PROFILE):"
+        "Profiles in settings.json (select one with --profile <NAME> or JIRAIYA_PROFILE):"
     )?;
     for name in names {
         let mark = if selected == Some(name) {
@@ -1109,7 +1140,7 @@ mod tests {
     fn described_profiles(json: &str, selected: Option<&str>) -> String {
         let settings: Settings = serde_json::from_str(json).unwrap();
         let mut out = Vec::new();
-        describe_profiles(&settings, selected, &mut out).unwrap();
+        describe_profiles(&settings, selected, false, &mut out).unwrap();
         String::from_utf8(out).unwrap()
     }
 
@@ -1120,7 +1151,7 @@ mod tests {
                              "ATLASSIAN_PAT_COMMAND": "never-print"}},
             "oss": {}
         }}"#;
-        let header = "\nProfiles in settings.json \
+        let header = "Profiles in settings.json \
                       (select one with --profile <NAME> or JIRAIYA_PROFILE):\n";
         assert_eq!(
             described_profiles(json, Some("work")),
@@ -1141,6 +1172,38 @@ mod tests {
     fn a_profile_name_cannot_control_the_terminal_or_add_lines() {
         let out = described_profiles(r#"{"profiles": {"a\u001b[2J\n\u202eb": {}}}"#, None);
         assert!(out.ends_with(":\n  a[2J b\n"), "{out:?}");
+    }
+
+    /// Standard output that fails every write with the given kind of error.
+    struct Failing(io::ErrorKind);
+
+    impl Write for Failing {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(self.0.into())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn list_into_failing(verified: Result<()>, kind: io::ErrorKind) -> Result<()> {
+        let settings: Settings = serde_json::from_str(r#"{"profiles": {"a": {}}}"#).unwrap();
+        list_profiles_after(verified, &settings, None, true, &mut Failing(kind))
+    }
+
+    #[test]
+    fn a_failed_verification_wins_over_a_failed_listing() {
+        for kind in [io::ErrorKind::BrokenPipe, io::ErrorKind::StorageFull] {
+            let err = list_into_failing(Err(anyhow::anyhow!("HTTP 401")), kind).unwrap_err();
+            assert_eq!(err.to_string(), "HTTP 401");
+        }
+    }
+
+    #[test]
+    fn only_a_closed_pipe_is_ignored_after_a_successful_verification() {
+        assert!(list_into_failing(Ok(()), io::ErrorKind::BrokenPipe).is_ok());
+        assert!(list_into_failing(Ok(()), io::ErrorKind::StorageFull).is_err());
     }
 
     // ── run_auth_status ────────────────────────────────────────────
