@@ -36,11 +36,23 @@ Over MCP:
   they anchor inline comments, and a write that would detach an open comment is
   refused.
 - A document that says what the site already holds is not rewritten. A
-  Confluence version message (`--message`, `version_message`) still sends it.
+  Confluence version message (`--message`, `version_message`) still sends it,
+  except to a draft.
 - A Confluence write is refused if the page has a newer `version` than the
   document: read again and redo the edit. A Jira write has no such check, and
   every writable field that differs from the issue is applied, so read just
-  before editing.
+  before editing. Then check that the dry run of a document lists only the
+  changes you meant. Over MCP its `changes` follow the request body, so a long
+  reply can be cut before them: use the command line then.
+
+## Refusals
+
+`--force` only skips the question before a write; a refusal stands. A refusal
+can name a flag or parameter that overrides it, such as `ignore_version`,
+`detach_comments`, `overwrite_editor_draft`, `unlink_media`, `allow_mismatch`
+or `overwrite_changed_section`. Do not add one without asking the user, since it
+can discard other people's work. For example, a Confluence write is refused
+while the page's draft in the editor may hold unpublished changes.
 
 ## Confirmation
 
@@ -50,17 +62,24 @@ run first; MCP deletes need `confirm: true`.
 
 ## Before implementing a ticket
 
-A default read leaves out custom fields, such as acceptance criteria, and the
-issue's history. Read both. The history is oldest first and stops at 50 entries
-unless the limit is `0`, so the default can miss the latest changes.
+A default read leaves out custom fields, such as acceptance criteria, comments
+and the issue's history. Read all three. The history is oldest first and stops
+at 50 entries unless the limit is `0`, so the default can miss the latest
+changes.
 
 ```sh
 jiraiya jira read PROJ-123 --all-fields
+jiraiya jira comment list PROJ-123
 jiraiya jira changelog PROJ-123 --limit 0
 ```
 
-Over MCP: `jira_read` with `all_fields: true`, and `jira_changelog` with
-`limit: 0`.
+Over MCP: `jira_read` with `all_fields: true`, `jira_comment` with
+`action: "list"`, and `jira_changelog` with `limit: 0`.
+
+Over MCP a long list of comments or changes is cut, at 100 KB by default, and
+keeps the start, so what is missing is the newest, even with `limit: 0`. When a
+reply says it was truncated, use the command line, which does not cut, or ask
+the user to raise `mcp.max_response_bytes` in `~/.jiraiya/settings.json`.
 
 ## Large pages and issues
 
@@ -86,11 +105,14 @@ A profile in `~/.jiraiya/settings.json` selects other credentials and another
 site.
 
 ```sh
-jiraiya jira read PROJ-123 --profile work
+jiraiya jira read PROJ-123 --profile work --out-file issue.md
+jiraiya jira write PROJ-123 issue.md --profile work --dry-run
+jiraiya jira write PROJ-123 issue.md --profile work --force
 ```
 
 Over MCP, pass `profile` to the tool call. `atlassian_auth_status` lists the
-profiles.
+profiles. Either way, give the profile on the read, the dry run and the write
+alike.
 
 ## When a tool is missing
 

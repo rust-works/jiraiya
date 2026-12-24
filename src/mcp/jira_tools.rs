@@ -5720,7 +5720,9 @@ impl JiraiyaServer {
                        which have no account IDs and give the author's user name as \
                        `author_name`). \
                        Entries are oldest first and at most `limit` (default 50): pass `0` \
-                       to be sure of the latest changes. \
+                       to be sure of the latest changes. A truncated reply keeps the start, so it \
+                       lacks the newest entries: then use `jiraiya jira changelog`, which \
+                       does not cut, or have the user raise `mcp.max_response_bytes`. \
                        Reads one issue; `jira_changelog_many` reads several in one call. \
                        Mirrors `jiraiya jira changelog`.",
         annotations(
