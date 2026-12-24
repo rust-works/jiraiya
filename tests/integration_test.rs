@@ -2210,6 +2210,21 @@ async fn binary_reports_the_outcome_of_a_page_write() {
         "{stdout}"
     );
 
+    let (ok, stdout, stderr) = write(Some(&uri), SAME, &["--dry-run", "--message", "why"]);
+    assert!(ok, "{stderr}");
+    assert_eq!(
+        first_line(&stdout),
+        "would update v6 -> v7 (title and body unchanged: Confluence may make no new version)"
+    );
+
+    let (ok, stdout, _) = write(None, invalid, &["--dry-run", "--format", "adf"]);
+    assert!(!ok);
+    assert_eq!(
+        first_line(&stdout),
+        "would fail: the document is not valid ADF",
+        "{stdout}"
+    );
+
     let (ok, stdout, stderr) = write(None, NEW, &["--dry-run"]);
     assert!(ok, "{stderr}");
     assert_eq!(
@@ -2229,6 +2244,21 @@ async fn binary_reports_the_outcome_of_a_page_write() {
     let (ok, stdout, stderr) = write(Some(&silent.uri()), NEW, &["--force"]);
     assert!(ok, "{stderr}");
     assert_eq!(stdout, "Updated 12345 successfully.\n");
+
+    let patched = jiraiya_unlogged()
+        .args(["confluence", "patch", "12345"])
+        .args(["--find", "Body", "--replace", "New", "--force"])
+        .env("ATLASSIAN_EMAIL", "user@example.com")
+        .env("ATLASSIAN_API_TOKEN", "token")
+        .env("ATLASSIAN_INSTANCE_URL", &uri)
+        .output()
+        .expect("failed to run binary");
+    let stdout = String::from_utf8_lossy(&patched.stdout);
+    assert!(
+        stdout.ends_with("Updated page 12345 (version 7).\n"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&patched.stderr)
+    );
 
     let draft = page("draft", 1, serde_json::json!({"version": {"number": 1}})).await;
     let (ok, stdout, stderr) = write(Some(&draft.uri()), NEW, &["--dry-run"]);
@@ -2294,5 +2324,95 @@ async fn binary_reports_the_outcome_of_a_storage_write() {
     assert_eq!(
         write("<p>new</p>", &["--force"]),
         "Updated 12 successfully (version 8).\n"
+    );
+}
+
+/// A blog post's dry run starts with the same verdict, and `edit` reports the
+/// version it made (rust-works/jiraiya#999 and #1000).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn binary_reports_the_outcome_of_a_blog_dry_run_and_an_edit() {
+    use std::io::Write;
+    use std::process::Stdio;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let body = serde_json::json!({"version": 1, "type": "doc", "content": [
+        {"type": "paragraph", "content": [{"type": "text", "text": "Body"}]}
+    ]});
+    let server = MockServer::start().await;
+    for collection in ["pages", "blogposts"] {
+        Mock::given(method("GET"))
+            .and(path(format!("/wiki/api/v2/{collection}/12345")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "12345", "title": "Plan", "status": "current", "spaceId": "98765",
+                "version": {"number": 6},
+                "body": {"atlas_doc_format": {"value": body.to_string()}}
+            })))
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/wiki/api/v2/spaces/98765"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"key": "ENG"})))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/wiki/api/v2/pages/12345"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"version": {"number": 7}})),
+        )
+        .mount(&server)
+        .await;
+
+    let dir = TempDir::new().unwrap();
+    let command = || {
+        let mut command = jiraiya_unlogged();
+        command
+            .env("ATLASSIAN_EMAIL", "user@example.com")
+            .env("ATLASSIAN_API_TOKEN", "token")
+            .env("ATLASSIAN_INSTANCE_URL", server.uri());
+        command
+    };
+
+    let file = dir.path().join("post.md");
+    fs::write(
+        &file,
+        "---\ntype: confluence\ncontent_type: blogpost\n---\n\nNew\n",
+    )
+    .unwrap();
+    let output = command()
+        .args(["confluence", "blog", "write", "12345", "--dry-run"])
+        .arg(&file)
+        .output()
+        .expect("failed to run binary");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.starts_with("would update v6 -> v7\n"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let editor = dir.path().join("editor.sh");
+    fs::write(
+        &editor,
+        "sed 's/^Body$/New/' \"$1\" > \"$1.new\" && mv \"$1.new\" \"$1\"\n",
+    )
+    .unwrap();
+    let mut child = command()
+        .args(["confluence", "edit", "12345"])
+        .env("JIRAIYA_EDITOR", format!("sh {}", editor.display()))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to run binary");
+    child.stdin.take().unwrap().write_all(b"e\na\n").unwrap();
+    let output = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("Updated 12345 successfully (version 7)."),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
     );
 }

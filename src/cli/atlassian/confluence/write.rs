@@ -108,8 +108,9 @@ pub struct WriteCommand {
     /// with the document. With `--upload-images` nothing is uploaded.
     ///
     /// The first line says the outcome: `would update v6 -> v7`, `no changes`,
-    /// `unknown` when the page could not be read, or `would fail` for a
-    /// document that is not valid ADF.
+    /// `would fail` for a document that is not valid ADF, or `unknown` when
+    /// there are no credentials to read the page with. A read that fails is an
+    /// error, and `--format storage` never says `unknown`.
     #[arg(long)]
     pub dry_run: bool,
 

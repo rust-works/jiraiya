@@ -1278,6 +1278,38 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn a_patch_of_a_draft_keeps_its_version() {
+        let server = wiremock::MockServer::start().await;
+        mount_sectioned_content(&server, ConfluenceContentType::Page, "12345").await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "12345", "title": "Plan", "status": "draft", "spaceId": "1",
+                    "version": {"number": 1},
+                    "body": {"atlas_doc_format":
+                        {"value": crate::test_support::sectioned_body().to_string()}}
+                })),
+            )
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        crate::test_support::mount_kept_version(&server, "pages", "12345", 1).await;
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        let params = ConfluencePatchParams {
+            id: "12345".to_string(),
+            edit: find("Call", "Use"),
+            ..ConfluencePatchParams::default()
+        };
+        let reply = patch_confluence(ConfluenceContentType::Page, &params)
+            .await
+            .unwrap();
+        let (yaml, _) = parse_with_warnings(&reply);
+        assert_eq!(yaml["updated"], true, "{reply}");
+        assert_eq!(yaml["version"], 1, "{reply}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn a_patch_confluence_makes_no_version_for_says_so() {
         // Issue rust-works/jiraiya#596.
         for content_type in [ConfluenceContentType::Page, ConfluenceContentType::BlogPost] {

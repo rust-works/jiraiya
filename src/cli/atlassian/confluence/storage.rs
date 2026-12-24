@@ -9,7 +9,7 @@ use crate::atlassian::confluence_api::{
 };
 use crate::atlassian::confluence_types::{CommentKind, ConfluenceContentType};
 use crate::atlassian::confluence_write::{
-    would_update_verdict, written_message, NO_CHANGES_VERDICT,
+    unrecorded_message_note, would_update_verdict, written_message, NO_CHANGES_VERDICT,
 };
 use crate::cli::atlassian::confluence::comment::CommentKindFilter;
 use crate::cli::atlassian::format::{print_listing, Cell, Listing, OutputFormat, Table};
@@ -118,7 +118,11 @@ where
         }
     }
     let outcome = api.send_storage_write(&plan).await?;
-    safe_println!("{}", written_message(write.content_type, id, outcome));
+    let mut report = written_message(write.content_type, id, outcome);
+    if outcome.kept().is_some() {
+        report.push_str(unrecorded_message_note(write.message));
+    }
+    safe_println!("{report}");
     Ok(())
 }
 
