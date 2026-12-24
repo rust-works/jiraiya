@@ -339,7 +339,8 @@ impl ServerHandler for JiraiyaServer {
              URI-addressable content via `jira://`, `confluence://`, and \
              `jiraiya://` (e.g. `jiraiya://specs/jfm` for the \
              JIRA-Flavoured Markdown reference — fetch before writing JIRA or \
-             Confluence content).",
+             Confluence content). Read `jiraiya://specs/ai-workflow` before \
+             the first change.",
         );
         if let Some(selection) = self.tool_access.instructions() {
             instructions.push(' ');
@@ -1256,6 +1257,61 @@ mod tests {
             assert!(
                 server.tool_router.has_route(name),
                 "expected router to register {name}"
+            );
+        }
+    }
+
+    /// Keeps the embedded AI workflow guide from naming a tool or a parameter
+    /// that no longer exists (rust-works/jiraiya#998).
+    #[test]
+    fn ai_workflow_guide_names_real_tools_and_parameters() {
+        let guide = crate::resources::SPEC_AI_WORKFLOW;
+        let tools = JiraiyaServer::new().tool_router.list_all();
+        let tool = |name: &str| tools.iter().find(|tool| tool.name == name);
+
+        let named: Vec<&str> = guide
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .filter(|span| {
+                ["jira_", "confluence_", "atlassian_"]
+                    .iter()
+                    .any(|prefix| span.starts_with(prefix))
+            })
+            .collect();
+        assert!(named.contains(&"confluence_write"), "{named:?}");
+        for name in named {
+            assert!(tool(name).is_some(), "the guide names no such tool: {name}");
+        }
+
+        for (name, parameter) in [
+            ("jira_read", "all_fields"),
+            ("jira_read", "section"),
+            ("jira_read", "profile"),
+            ("jira_read_to_file", "output_file"),
+            ("jira_write", "content"),
+            ("jira_write", "content_path"),
+            ("jira_write", "dry_run"),
+            ("jira_patch", "content"),
+            ("jira_patch", "section"),
+            ("jira_changelog", "limit"),
+            ("confluence_read", "section"),
+            ("confluence_read_to_file", "output_file"),
+            ("confluence_write", "content"),
+            ("confluence_write", "content_path"),
+            ("confluence_write", "dry_run"),
+            ("confluence_write", "version_message"),
+            ("confluence_patch", "content"),
+            ("confluence_patch", "section"),
+            ("confluence_delete", "confirm"),
+        ] {
+            let Some(found) = tool(name) else {
+                panic!("no such tool: {name}");
+            };
+            let schema = &found.input_schema;
+            assert!(
+                schema["properties"].get(parameter).is_some(),
+                "{name} has no parameter {parameter}"
             );
         }
     }

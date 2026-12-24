@@ -291,6 +291,7 @@ fn binary_resources_list_includes_specs_jfm() {
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.lines().any(|l| l == "specs/jfm"));
+    assert!(stdout.lines().any(|l| l == "specs/ai-workflow"));
 }
 
 #[test]

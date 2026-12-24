@@ -142,6 +142,27 @@ mod tests {
         }
     }
 
+    /// Keeps the commands of the embedded AI workflow guide parsing as the CLI
+    /// changes (rust-works/jiraiya#998). Only the arguments are checked: no
+    /// command runs.
+    #[test]
+    fn ai_workflow_guide_commands_parse() {
+        let mut commands = 0;
+        let mut in_block = false;
+        for line in resources::SPEC_AI_WORKFLOW.lines() {
+            if line.starts_with("```") {
+                in_block = line == "```sh";
+            } else if in_block {
+                assert!(line.starts_with("jiraiya "), "not a command: {line}");
+                if let Err(err) = Cli::try_parse_from(line.split_whitespace()) {
+                    panic!("`{line}` does not parse: {err}");
+                }
+                commands += 1;
+            }
+        }
+        assert!(commands >= 10, "found only {commands} commands");
+    }
+
     #[test]
     fn clap_parses_list_command() {
         let cli = Cli::try_parse_from(["jiraiya", "resources", "list"]).unwrap();

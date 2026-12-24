@@ -2134,8 +2134,8 @@ async fn list_resources_returns_concrete_resources_only() -> Result<()> {
     let (client, server_handle) = spawn_server().await;
     let listing = client.list_resources(Option::default()).await?;
     let uris: Vec<&str> = listing.resources.iter().map(|r| r.uri.as_str()).collect();
-    assert_eq!(uris, ["jiraiya://specs/jfm"]);
-    let jfm = &listing.resources[0];
+    assert_eq!(uris, ["jiraiya://specs/ai-workflow", "jiraiya://specs/jfm"]);
+    let jfm = &listing.resources[1];
     assert_eq!(jfm.mime_type.as_deref(), Some("text/markdown"));
     assert!(jfm.description.is_some());
     // Every listed resource reads as it is listed.

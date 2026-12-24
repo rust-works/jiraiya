@@ -5719,6 +5719,8 @@ impl JiraiyaServer {
                        display name and account ID (null on Jira Server and Data Center, \
                        which have no account IDs and give the author's user name as \
                        `author_name`). \
+                       Entries are oldest first and at most `limit` (default 50): pass `0` \
+                       to be sure of the latest changes. \
                        Reads one issue; `jira_changelog_many` reads several in one call. \
                        Mirrors `jiraiya jira changelog`.",
         annotations(
