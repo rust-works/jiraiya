@@ -71,12 +71,132 @@ fn auth_status_lists_the_profiles_when_it_cannot_sign_in() {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success(), "{stdout}{stderr}");
+        assert!(stdout.starts_with("Profiles in settings.json"), "{stdout}");
         assert!(stdout.ends_with(listed), "{stdout}");
         assert!(
             !format!("{stdout}{stderr}").contains("never"),
             "{stdout}{stderr}"
         );
     }
+}
+
+/// A temporary `HOME` whose `settings.json` holds `contents`.
+#[cfg(any(unix, debug_assertions))]
+fn home_with_settings(contents: &str) -> TempDir {
+    let home = TempDir::new().unwrap();
+    let dir = home.path().join(".jiraiya");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("settings.json"), contents).unwrap();
+    home
+}
+
+/// A site that answers the current-user request with `response`, and settings
+/// with the profile `work` for it beside an empty one, `oss`.
+#[cfg(any(unix, debug_assertions))]
+async fn signed_in_site(response: wiremock::ResponseTemplate) -> (wiremock::MockServer, TempDir) {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/rest/api/3/myself"))
+        .respond_with(response)
+        .mount(&server)
+        .await;
+    let settings = serde_json::json!({"profiles": {
+        "oss": {},
+        "work": {"env": {
+            "ATLASSIAN_INSTANCE_URL": server.uri(),
+            "ATLASSIAN_EMAIL": "never@example.com",
+            "ATLASSIAN_API_TOKEN": "never-print"
+        }}
+    }});
+    let home = home_with_settings(&settings.to_string());
+    (server, home)
+}
+
+/// rust-works/jiraiya#1001: the list follows both a successful sign-in and a
+/// refused one, and `JIRAIYA_PROFILE` marks the profile as `--profile` does.
+#[cfg(any(unix, debug_assertions))]
+#[tokio::test(flavor = "multi_thread")]
+async fn auth_status_lists_the_profiles_after_signing_in_or_being_refused() {
+    let user = serde_json::json!({"accountId": "abc123", "displayName": "Alice"});
+    for (response, code) in [
+        (wiremock::ResponseTemplate::new(200).set_body_json(user), 0),
+        (wiremock::ResponseTemplate::new(401), 1),
+    ] {
+        let (_server, home) = signed_in_site(response).await;
+        let output = jiraiya_unlogged()
+            .env("HOME", home.path())
+            .env("JIRAIYA_PROFILE", "work")
+            .args(["auth", "status"])
+            .output()
+            .expect("failed to run binary");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(code), "{stdout}{stderr}");
+        assert!(
+            stdout.ends_with(
+                "\n\nProfiles in settings.json (select one with --profile <NAME> or \
+                 JIRAIYA_PROFILE):\n  oss\n  work (selected)\n"
+            ),
+            "{stdout}"
+        );
+        assert_eq!(stderr.contains("401"), code == 1, "{stderr}");
+        assert!(
+            !format!("{stdout}{stderr}").contains("never"),
+            "{stdout}{stderr}"
+        );
+    }
+}
+
+/// A reader that leaves before the list is written does not hide why the
+/// sign-in failed.
+#[cfg(any(unix, debug_assertions))]
+#[tokio::test(flavor = "multi_thread")]
+async fn auth_status_reports_a_refusal_when_its_output_has_closed() {
+    use std::io::BufRead as _;
+
+    // Late enough for the reader to close first.
+    let refusal = wiremock::ResponseTemplate::new(401).set_delay(std::time::Duration::from_secs(3));
+    let (_server, home) = signed_in_site(refusal).await;
+    let (reader, writer) = std::io::pipe().unwrap();
+    let child = jiraiya_unlogged()
+        .env("HOME", home.path())
+        .args(["--profile", "work", "auth", "status"])
+        .stdout(writer)
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut reader = std::io::BufReader::new(reader);
+    let mut line = String::new();
+    while !line.starts_with("Checking") {
+        line.clear();
+        assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+    }
+    drop(reader);
+
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("401"), "{stderr}");
+}
+
+/// A `settings.json` that does not load is warned about, and lists nothing.
+#[cfg(any(unix, debug_assertions))]
+#[test]
+fn auth_status_lists_nothing_from_settings_that_do_not_load() {
+    let home = home_with_settings("{bad");
+    let output = jiraiya_unlogged()
+        .env("HOME", home.path())
+        .args(["auth", "status"])
+        .output()
+        .expect("failed to run binary");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stdout}{stderr}");
+    assert_eq!(stdout, "");
+    assert!(stderr.contains("Failed to parse settings file"), "{stderr}");
 }
 
 /// The positive control for every test that runs the binary with no settings
