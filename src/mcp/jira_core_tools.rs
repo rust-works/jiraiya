@@ -2800,7 +2800,8 @@ impl JiraiyaServer {
                        an image, and `upload_images: true` uploads and embeds images given by a \
                        local path (relative to `content_path`'s directory; not in a dry run), as \
                        for `jira_comment`. JFM is GitHub-style markdown — \
-                       see resource `jiraiya://specs/jfm` for syntax, never wiki markup. To edit, \
+                       see resource `jiraiya://specs/jfm` for syntax. Put no wiki markup in it: that \
+                       is for `format = \"wiki\"`, on Server and Data Center. To edit, \
                        change what `jira_read` returns, keeping its `localId`s, just before \
                        writing: there is no version check. Whatever its form, `content` is \
                        compared with the issue's description and sent only when it differs in \
