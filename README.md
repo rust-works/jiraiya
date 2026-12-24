@@ -159,6 +159,8 @@ pass `--instance <URL>` (or set `JIRAIYA_INSTANCE`). It is accepted by
 profile alone: exported `ATLASSIAN_*` variables and `JIRAIYA_INSTANCE` are
 ignored, and `--instance` must be a site of the profile's credentials.
 
+`jiraiya auth status` lists the configured profile names.
+
 See [docs/configuration.md](docs/configuration.md) for the full resolution
 rules.
 

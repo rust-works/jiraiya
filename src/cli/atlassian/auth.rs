@@ -36,6 +36,10 @@ pub enum AuthSubcommands {
     /// Removes Atlassian credentials from settings.json, revoking an OAuth login.
     Logout(LogoutCommand),
     /// Shows the current authentication status (mirrors the `atlassian_auth_status` MCP tool).
+    ///
+    /// Also lists the names of the profiles configured in settings.json, marking
+    /// the one that `--profile` or `JIRAIYA_PROFILE` selects. The list is shown
+    /// when the credentials are missing or refused too.
     Status(StatusCommand),
 }
 
@@ -534,9 +538,22 @@ pub struct StatusCommand {
 }
 
 impl StatusCommand {
-    /// Verifies credentials by calling the JIRA API.
+    /// Verifies the credentials and lists the configured profiles, whether or
+    /// not the verification succeeds.
     pub async fn execute(self) -> Result<()> {
         self.instance.apply();
+        let verified = self.verify().await;
+        // A file that does not load has been warned about and lists nothing.
+        describe_profiles(
+            &Settings::load_or_warn_default(),
+            active_profile_from(&SystemEnv).as_deref(),
+            &mut io::stdout().lock(),
+        )?;
+        verified
+    }
+
+    /// Verifies credentials by calling the current-user endpoint.
+    async fn verify(&self) -> Result<()> {
         let credentials = auth::load_credentials()?;
         let client = AtlassianClient::from_credentials(&credentials)?;
         safe_println!("Authentication: {:?}", credentials.auth.mode());
@@ -545,6 +562,33 @@ impl StatusCommand {
         }
         run_auth_status(&client, &credentials.instance_url, self.service).await
     }
+}
+
+/// The names of the profiles in `settings`, marking the `selected` one, and
+/// how to select one; nothing when there are none. Never a value from a
+/// profile's `env` map.
+fn describe_profiles(
+    settings: &Settings,
+    selected: Option<&str>,
+    out: &mut dyn Write,
+) -> Result<()> {
+    let names = settings.profile_names();
+    if names.is_empty() {
+        return Ok(());
+    }
+    safe_writeln!(
+        out,
+        "\nProfiles in settings.json (select one with --profile <NAME> or JIRAIYA_PROFILE):"
+    )?;
+    for name in names {
+        let mark = if selected == Some(name) {
+            " (selected)"
+        } else {
+            ""
+        };
+        safe_writeln!(out, "  {}{mark}", terminal::line(name))?;
+    }
+    Ok(())
 }
 
 /// What an OAuth login is: its site, scopes and expiry, and whether it can be
@@ -1058,6 +1102,45 @@ mod tests {
         let val: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
         assert!(val["env"].get(ATLASSIAN_EMAIL).is_none());
+    }
+
+    // ── describe_profiles ──────────────────────────────────────────
+
+    fn described_profiles(json: &str, selected: Option<&str>) -> String {
+        let settings: Settings = serde_json::from_str(json).unwrap();
+        let mut out = Vec::new();
+        describe_profiles(&settings, selected, &mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn profiles_are_listed_by_name_with_the_selected_one_marked() {
+        let json = r#"{"profiles": {
+            "work": {"env": {"ATLASSIAN_API_TOKEN": "never-print",
+                             "ATLASSIAN_PAT_COMMAND": "never-print"}},
+            "oss": {}
+        }}"#;
+        let header = "\nProfiles in settings.json \
+                      (select one with --profile <NAME> or JIRAIYA_PROFILE):\n";
+        assert_eq!(
+            described_profiles(json, Some("work")),
+            format!("{header}  oss\n  work (selected)\n")
+        );
+        assert_eq!(
+            described_profiles(json, None),
+            format!("{header}  oss\n  work\n")
+        );
+    }
+
+    #[test]
+    fn no_profiles_print_nothing() {
+        assert_eq!(described_profiles("{}", None), "");
+    }
+
+    #[test]
+    fn a_profile_name_cannot_control_the_terminal_or_add_lines() {
+        let out = described_profiles(r#"{"profiles": {"a\u001b[2J\n\u202eb": {}}}"#, None);
+        assert!(out.ends_with(":\n  a[2J b\n"), "{out:?}");
     }
 
     // ── run_auth_status ────────────────────────────────────────────

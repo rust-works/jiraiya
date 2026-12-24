@@ -176,6 +176,9 @@ JIRAIYA_PROFILE=work jiraiya confluence search --space ENG
   profile.
 - **Unknown profile is an error.** A typo fails before any request:
   `unknown profile 'wrok'; known profiles: personal, work`.
+- **Listing.** `jiraiya auth status` ends with the profile names and marks the
+  selected one, also when the credentials are missing or refused. The MCP
+  `atlassian_auth_status` tool lists them under `profiles`.
 - **Populating.** `jiraiya --profile work auth login` writes to
   `profiles.work.env`, exactly where a later `--profile work` looks. An
   exported token does not block it, as a selected profile does not read one.

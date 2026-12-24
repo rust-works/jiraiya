@@ -36,6 +36,49 @@ fn jiraiya_logging_to(log: &std::path::Path) -> std::process::Command {
     common::logged_binary(env!("CARGO_BIN_EXE_jiraiya"), log)
 }
 
+/// rust-works/jiraiya#1001: `auth status` lists the profiles, and none of
+/// their values, when there are no credentials to verify and when the selected
+/// profile's are incomplete.
+// Not in a Windows release build, which does not read the planted `HOME`.
+#[cfg(any(unix, debug_assertions))]
+#[test]
+fn auth_status_lists_the_profiles_when_it_cannot_sign_in() {
+    let home = TempDir::new().unwrap();
+    let dir = home.path().join(".jiraiya");
+    fs::create_dir(&dir).unwrap();
+    fs::write(
+        dir.join("settings.json"),
+        r#"{"profiles": {
+            "work": {"env": {"ATLASSIAN_EMAIL": "never@example.com",
+                             "ATLASSIAN_API_TOKEN": "never-print"}},
+            "oss": {"env": {"ATLASSIAN_PAT_COMMAND": "never-print"}}
+        }}"#,
+    )
+    .unwrap();
+
+    for (args, listed) in [
+        (&["auth", "status"][..], "  oss\n  work\n"),
+        (
+            &["--profile", "work", "auth", "status"][..],
+            "  oss\n  work (selected)\n",
+        ),
+    ] {
+        let output = jiraiya_unlogged()
+            .env("HOME", home.path())
+            .args(args)
+            .output()
+            .expect("failed to run binary");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{stdout}{stderr}");
+        assert!(stdout.ends_with(listed), "{stdout}");
+        assert!(
+            !format!("{stdout}{stderr}").contains("never"),
+            "{stdout}{stderr}"
+        );
+    }
+}
+
 /// The positive control for every test that runs the binary with no settings
 /// (rust-works/jiraiya#604): the settings it reads are those under `HOME`, on
 /// Windows too, so pointing `HOME` elsewhere does keep it from the
