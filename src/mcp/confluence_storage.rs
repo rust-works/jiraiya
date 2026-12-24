@@ -12,7 +12,7 @@ use crate::atlassian::confluence_api::{
 };
 use crate::atlassian::confluence_types::{CommentKind, ConfluenceContentType};
 use crate::atlassian::confluence_write::check_version_message;
-use crate::atlassian::confluence_write::no_new_version_message;
+use crate::atlassian::confluence_write::{no_new_version_message, unrecorded_message_note};
 use crate::cli::atlassian::confluence::comment::CommentKindFilter;
 use crate::cli::atlassian::confluence::storage;
 use crate::data::yaml::to_yaml;
@@ -124,7 +124,11 @@ pub(super) async fn write(api: &ConfluenceApi, write: &Write<'_>) -> Result<Stri
     Ok(match api.send_storage_write(&plan).await? {
         UpdateOutcome::NewVersion(version) => format!("Updated {noun} {id} (version {version}).\n"),
         UpdateOutcome::KeptVersion(version) => {
-            format!("{}.\n", no_new_version_message(noun, id, version))
+            format!(
+                "{}.{}\n",
+                no_new_version_message(noun, id, version),
+                unrecorded_message_note(write.message)
+            )
         }
         UpdateOutcome::Unreported => format!("Updated {noun} {id}.\n"),
     })
@@ -303,6 +307,34 @@ mod tests {
         // Without the format the refusal stays, and names it.
         let refused = texts(tools.confluence_read(params(json!({"id": "12"}))).await).unwrap_err();
         assert!(refused.contains("`format: \"storage\"`"), "{refused}");
+    }
+
+    #[tokio::test]
+    async fn a_write_that_made_no_version_says_the_message_was_not_recorded() {
+        let server = MockServer::start().await;
+        mount_content(&server, "12", "page", 7, "<p>old</p>").await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/content/12"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"version": {"number": 7}})),
+            )
+            .mount(&server)
+            .await;
+        let _env = PatEnv::set(&server.uri());
+        let done = texts(
+            JiraiyaServer::new()
+                .confluence_write(params(json!({
+                    "id": "12", "format": "storage", "content": STORAGE_BODY,
+                    "expected_version": 7, "version_message": "why"
+                })))
+                .await,
+        )
+        .unwrap();
+        assert!(
+            done[0].contains("still at version 7. The version message was not recorded."),
+            "{}",
+            done[0]
+        );
     }
 
     #[tokio::test]

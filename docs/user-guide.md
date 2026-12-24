@@ -3872,10 +3872,12 @@ The first line of a page or blog post write's `--dry-run` says the outcome:
 | `would update v6 -> v7`     | The write would be sent over version 6 as version 7        |
 | `would update draft (...)`  | The write would be sent, and a draft stays at version 1    |
 | `no changes`                | The write would be skipped                                 |
-| `unknown (...)`             | The page could not be read, so only the document was checked |
+| `unknown (...)`             | No credentials to read with, so only the document was checked |
 | `would fail: ...`           | The document is not valid ADF                              |
 
-A write that would be refused for any other reason fails without a verdict.
+A write that would be refused for any other reason fails without a verdict, and
+so does one whose page cannot be read with the credentials given.
+`--format storage` needs the read, so it never says `unknown`.
 
 A write applies the body and title, and checks the rest of the document against
 the page first:

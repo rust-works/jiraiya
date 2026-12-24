@@ -670,8 +670,10 @@ pub fn written_message(
 /// version.
 pub fn would_update_verdict(base: Option<u32>, next: Option<u32>, unchanged: bool) -> String {
     let versions = match (base, next) {
-        // A draft's write makes no version.
-        (Some(base), Some(next)) if base == next => " draft (no new version)".to_string(),
+        // A draft's write makes no version, whatever it sends.
+        (Some(base), Some(next)) if base == next => {
+            return "would update draft (no new version)".to_string()
+        }
         (Some(base), Some(next)) => format!(" v{base} -> v{next}"),
         _ => String::new(),
     };
@@ -1905,6 +1907,10 @@ mod tests {
         );
         assert_eq!(
             would_update_verdict(Some(1), Some(1), false),
+            "would update draft (no new version)"
+        );
+        assert_eq!(
+            would_update_verdict(Some(1), Some(1), true),
             "would update draft (no new version)"
         );
         assert_eq!(would_update_verdict(None, None, false), "would update");
