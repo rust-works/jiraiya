@@ -5070,8 +5070,8 @@ fn render_block_node_separated(
             }
         }
     }
-    // Skip localId for node types that already include it in their directive attrs.
-    // For paragraphs, localId is included in the ::paragraph directive when the
+    // Skip localId for node types that already include it in their directive attrs
+    // or, for a table, write their own attributes line. For paragraphs, localId is included in the ::paragraph directive when the
     // paragraph uses directive form (empty or whitespace-only content).
     let para_used_directive = node.node_type == "paragraph" && {
         let is_empty = node.content.as_ref().is_none_or(Vec::is_empty);
@@ -5083,7 +5083,11 @@ fn render_block_node_separated(
             paragraph_needs_directive_form(&buf)
         }
     };
-    if !matches!(node.node_type.as_str(), "expand" | "nestedExpand") && !para_used_directive {
+    let wrote_local_id = matches!(
+        node.node_type.as_str(),
+        "expand" | "nestedExpand" | "table" | "extension" | "bodiedExtension"
+    );
+    if !wrote_local_id && !para_used_directive {
         if let Some(ref attrs) = node.attrs {
             maybe_push_local_id(attrs, &mut parts, opts);
         }
@@ -23900,6 +23904,38 @@ x
     }
 
     // ── Issue #579: pipes in pipe-table cells ─────────────────────
+
+    #[test]
+    fn local_id_is_written_once_for_nodes_that_write_their_own_attributes() {
+        let cell = |ty: &str| {
+            serde_json::json!({"type": "tableRow", "content": [{"type": ty, "content": [
+                {"type": "paragraph", "content": [{"type": "text", "text": "x"}]}
+            ]}]})
+        };
+        let extension = serde_json::json!(
+            {"extensionType": "a", "extensionKey": "b", "localId": "L1"}
+        );
+        for node in [
+            serde_json::json!({"type": "table", "attrs": {"localId": "L1"},
+                "content": [cell("tableHeader")]}),
+            serde_json::json!({"type": "table", "attrs": {"localId": "L1"},
+                "content": [cell("tableCell")]}),
+            serde_json::json!({"type": "extension", "attrs": extension}),
+            serde_json::json!({"type": "bodiedExtension", "attrs": extension,
+                "content": [{"type": "paragraph",
+                    "content": [{"type": "text", "text": "x"}]}]}),
+        ] {
+            let doc: AdfDocument = serde_json::from_value(
+                serde_json::json!({"version": 1, "type": "doc", "content": [node]}),
+            )
+            .unwrap();
+            let jfm = adf_to_markdown(&doc).unwrap();
+            assert_eq!(jfm.matches("localId=L1").count(), 1, "{jfm}");
+            let back = markdown_to_adf(&jfm).unwrap();
+            assert_eq!(back.content.len(), 1, "{jfm}");
+            assert_eq!(back.content[0].attrs.as_ref().unwrap()["localId"], "L1");
+        }
+    }
 
     #[test]
     fn render_pipe_table_escapes_pipe_in_code_span_cell() {
