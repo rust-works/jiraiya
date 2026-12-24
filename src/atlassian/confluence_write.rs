@@ -17,7 +17,7 @@ use anyhow::{bail, Result};
 
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_compare::{held_digest, same_body};
-use crate::atlassian::api::{ContentItem, ContentMetadata};
+use crate::atlassian::api::{ContentItem, ContentMetadata, UpdateOutcome};
 use crate::atlassian::confluence_api::{ConfluenceApi, ContentTypeHint};
 use crate::atlassian::confluence_links::{body_warnings, check_attributes, LinkWrite};
 use crate::atlassian::confluence_media::borrowed_media_warning;
@@ -644,19 +644,53 @@ pub fn unrecorded_message_note(message: Option<&str>) -> &'static str {
 }
 
 /// Says what became of an accepted write of the `content_type` `id`: that it
-/// was updated, or, with the version it was `kept` at, that Confluence made no
-/// new one.
-pub fn written_message(content_type: ConfluenceContentType, id: &str, kept: Option<u32>) -> String {
-    kept.map_or_else(
-        || format!("Updated {id} successfully."),
-        |version| {
-            format!(
-                "{}.",
-                no_new_version_message(content_type.noun(), id, version)
-            )
-        },
-    )
+/// was updated, with the version made when Confluence said it, or that
+/// Confluence made no new one.
+pub fn written_message(
+    content_type: ConfluenceContentType,
+    id: &str,
+    outcome: UpdateOutcome,
+) -> String {
+    match outcome {
+        UpdateOutcome::NewVersion(version) => {
+            format!("Updated {id} successfully (version {version}).")
+        }
+        UpdateOutcome::KeptVersion(version) => format!(
+            "{}.",
+            no_new_version_message(content_type.noun(), id, version)
+        ),
+        UpdateOutcome::Unreported => format!("Updated {id} successfully."),
+    }
 }
+
+/// The first line of the dry run of a write that would be sent.
+///
+/// It is `would update`, with the versions when they are known. `unchanged` says
+/// that the title and body are sent as they are, of which Confluence may make no
+/// version.
+pub fn would_update_verdict(base: Option<u32>, next: Option<u32>, unchanged: bool) -> String {
+    let versions = match (base, next) {
+        // A draft's write makes no version.
+        (Some(base), Some(next)) if base == next => " draft (no new version)".to_string(),
+        (Some(base), Some(next)) => format!(" v{base} -> v{next}"),
+        _ => String::new(),
+    };
+    let note = if unchanged {
+        " (title and body unchanged: Confluence may make no new version)"
+    } else {
+        ""
+    };
+    format!("would update{versions}{note}")
+}
+
+/// The first line of the dry run of a write that would be skipped.
+pub const NO_CHANGES_VERDICT: &str = "no changes";
+
+/// The first line of a dry run that could not read the content to compare.
+pub const UNKNOWN_VERDICT: &str = "unknown (not read: cannot say what would change)";
+
+/// The first line of the dry run of a document that a write would refuse.
+pub const INVALID_VERDICT: &str = "would fail: the document is not valid ADF";
 
 /// Says that an interactive edit of the `content_type` `id` was not written.
 ///
@@ -1820,14 +1854,62 @@ mod tests {
     #[test]
     fn a_write_that_made_no_version_is_not_called_an_update() {
         assert_eq!(
-            written_message(ConfluenceContentType::Page, "7", None),
+            written_message(ConfluenceContentType::Page, "7", UpdateOutcome::Unreported),
             "Updated 7 successfully."
         );
         assert_eq!(
-            written_message(ConfluenceContentType::BlogPost, "7", Some(2)),
+            written_message(
+                ConfluenceContentType::Page,
+                "7",
+                UpdateOutcome::NewVersion(3)
+            ),
+            "Updated 7 successfully (version 3)."
+        );
+        assert_eq!(
+            written_message(
+                ConfluenceContentType::BlogPost,
+                "7",
+                UpdateOutcome::KeptVersion(2)
+            ),
             "Confluence accepted the update of blog post 7 but made no new version: it is still \
              at version 2."
         );
+    }
+
+    #[test]
+    fn a_version_is_reported_only_when_the_answer_names_it() {
+        use UpdateOutcome::{KeptVersion, NewVersion, Unreported};
+        for (held, before, sent, outcome) in [
+            (Some(7), 6, 7, NewVersion(7)),
+            (Some(6), 6, 7, KeptVersion(6)),
+            // No version in the answer.
+            (None, 6, 7, Unreported),
+            // A version that was neither sent nor there before.
+            (Some(9), 6, 7, Unreported),
+            // A draft stays at version 1.
+            (Some(1), 1, 1, Unreported),
+        ] {
+            assert_eq!(
+                UpdateOutcome::from_answer(held, before, sent),
+                outcome,
+                "{held:?} {before} {sent}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_dry_run_verdict_names_the_versions_it_knows() {
+        assert_eq!(
+            would_update_verdict(Some(6), Some(7), false),
+            "would update v6 -> v7"
+        );
+        assert_eq!(
+            would_update_verdict(Some(1), Some(1), false),
+            "would update draft (no new version)"
+        );
+        assert_eq!(would_update_verdict(None, None, false), "would update");
+        assert!(would_update_verdict(Some(6), Some(7), true)
+            .starts_with("would update v6 -> v7 (title and body unchanged"));
     }
 
     #[test]

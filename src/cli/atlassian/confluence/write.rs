@@ -16,8 +16,8 @@ use crate::atlassian::confluence_types::{ConfluenceContentType, PageStatus};
 use crate::atlassian::confluence_write::{
     borrowed_reference_warnings, check_target, check_version_message, describes_other_target,
     draft_message_warning, name_refused_target, plan_page_write, unchanged_message,
-    unrecorded_message_note, written_message, OnMismatch, OnStaleVersion, PageContent,
-    PageWritePlan,
+    unrecorded_message_note, would_update_verdict, written_message, OnMismatch, OnStaleVersion,
+    PageContent, PageWritePlan, INVALID_VERDICT, NO_CHANGES_VERDICT, UNKNOWN_VERDICT,
 };
 use crate::atlassian::editor_draft::{check_write_draft, OnEditorDraft};
 use crate::atlassian::inline_comment::{check_write_anchors, OnDetach};
@@ -106,6 +106,10 @@ pub struct WriteCommand {
 
     /// Shows what would change without writing. Reads the page to compare it
     /// with the document. With `--upload-images` nothing is uploaded.
+    ///
+    /// The first line says the outcome: `would update v6 -> v7`, `no changes`,
+    /// `unknown` when the page could not be read, or `would fail` for a
+    /// document that is not valid ADF.
     #[arg(long)]
     pub dry_run: bool,
 
@@ -273,7 +277,8 @@ impl WriteCommand {
         if let Some(warning) = draft_message_warning(api.version_message(), &current) {
             plan.push_warning(warning);
         }
-        if self.skips_unchanged(&plan, content_type) {
+        if self.skips(&plan) {
+            self.report_skipped(&plan, content_type);
             return Ok(None);
         }
         // Shown with the write's other warnings, once there is a write to
@@ -498,7 +503,9 @@ impl WriteCommand {
     where
         F: FnOnce() -> Result<(AtlassianClient, String)>,
     {
-        let (title, status) = match make_client() {
+        // A write refuses such a document whatever the page holds.
+        let invalid = schema_checked(content).is_err();
+        let (verdict, title, status) = match make_client() {
             Ok((client, instance_url)) => {
                 let confluence = ConfluenceApi::new(client);
                 let api = confluence
@@ -535,7 +542,9 @@ impl WriteCommand {
                 if let Some(warning) = draft_message_warning(api.version_message(), &current) {
                     plan.push_warning(warning);
                 }
-                if self.skips_unchanged(&plan, content_type) {
+                if !invalid && self.skips(&plan) {
+                    safe_println!("{NO_CHANGES_VERDICT}");
+                    self.report_skipped(&plan, content_type);
                     return Ok(());
                 }
                 plan.warnings.extend(media_warnings);
@@ -550,7 +559,9 @@ impl WriteCommand {
                 print_write_warnings(
                     &check_write_draft(&api, &self.id, &current, checks.on_editor_draft).await?,
                 );
-                (plan.describe_title(), Some(plan.status))
+                let verdict =
+                    would_update_verdict(plan.base_version, plan.next_version(), plan.unchanged);
+                (verdict, plan.describe_title(), Some(plan.status))
             }
             // A dry run stays usable as an offline check of the document; it
             // just cannot say how the page would change.
@@ -581,9 +592,14 @@ impl WriteCommand {
                 let title = content
                     .title()
                     .map_or_else(|| "<current title kept>".to_string(), ToString::to_string);
-                (title, None)
+                (UNKNOWN_VERDICT.to_string(), title, None)
             }
         };
+        if invalid {
+            safe_println!("{INVALID_VERDICT}");
+        } else {
+            safe_println!("{verdict}");
+        }
         print_dry_run(
             &self.id,
             &content.adf,
@@ -596,14 +612,18 @@ impl WriteCommand {
 }
 
 impl WriteCommand {
-    /// Reports, and returns `true`, when `plan` changes nothing and neither
-    /// `--allow-unchanged` nor a `--message` that needs a version asks for it
-    /// anyway, so the write is to be skipped.
-    fn skips_unchanged(&self, plan: &PageWritePlan, content_type: ConfluenceContentType) -> bool {
+    /// Whether `plan` changes nothing and neither `--allow-unchanged` nor a
+    /// `--message` that needs a version asks for it anyway, so the write is to
+    /// be skipped.
+    fn skips(&self, plan: &PageWritePlan) -> bool {
+        plan.unchanged
+            && !self.allow_unchanged
+            && !plan.message_asks_for_a_version(self.message.as_deref())
+    }
+
+    /// Says that the write of `plan` was skipped as [`Self::skips`] it.
+    fn report_skipped(&self, plan: &PageWritePlan, content_type: ConfluenceContentType) {
         let message = self.message.as_deref();
-        if !plan.unchanged || self.allow_unchanged || plan.message_asks_for_a_version(message) {
-            return false;
-        }
         print_write_warnings(&plan.skipped_warnings);
         let mut report = unchanged_message(content_type, &self.id, "pass --allow-unchanged");
         let unrecorded = unrecorded_message_note(message);
@@ -612,7 +632,6 @@ impl WriteCommand {
             report.push_str(unrecorded);
         }
         safe_println!("{report}");
-        true
     }
 }
 
@@ -665,7 +684,7 @@ async fn run_write(
         rebuilt = refreshed;
     }
 
-    let kept = match &rebuilt {
+    let outcome = match &rebuilt {
         Some(rebuilt) => {
             api.update_rebuilt_content(id, adf, rebuilt, plan.title.as_deref(), plan.base_version)
                 .await?
@@ -675,8 +694,8 @@ async fn run_write(
                 .await?
         }
     };
-    let mut report = written_message(content_type, id, kept);
-    if kept.is_some() {
+    let mut report = written_message(content_type, id, outcome);
+    if outcome.kept().is_some() {
         report.push_str(unrecorded_message_note(api.version_message()));
     }
     safe_println!("{report}");

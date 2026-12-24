@@ -17,6 +17,44 @@ use crate::atlassian::confluence_types::{
 use crate::atlassian::editor_draft::EditorDraft;
 use crate::atlassian::section_view::JiraSectionTarget;
 
+/// What an accepted update says became of the content's version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateOutcome {
+    /// The backend says it made this version.
+    NewVersion(u32),
+    /// The backend says it made no version, and that the content is still at
+    /// this one (rust-works/jiraiya#596).
+    KeptVersion(u32),
+    /// Neither is known: the backend has no versions (JIRA), the content is a
+    /// draft, or the answer did not say.
+    Unreported,
+}
+
+impl UpdateOutcome {
+    /// Reads the version `held` that the answer to an update names, of content
+    /// that was at version `before` and was sent as version `sent`.
+    ///
+    /// Only a version the answer names is reported: a new one only when it is
+    /// the one sent and is past the one before, which a draft's is not.
+    #[must_use]
+    pub fn from_answer(held: Option<u32>, before: u32, sent: u32) -> Self {
+        match held {
+            Some(held) if held == sent && sent > before => Self::NewVersion(held),
+            Some(held) if held == before && held != sent => Self::KeptVersion(held),
+            _ => Self::Unreported,
+        }
+    }
+
+    /// The version the content was kept at, when no version was made.
+    #[must_use]
+    pub fn kept(self) -> Option<u32> {
+        match self {
+            Self::KeptVersion(version) => Some(version),
+            Self::NewVersion(_) | Self::Unreported => None,
+        }
+    }
+}
+
 /// A content item fetched from an Atlassian Cloud API.
 #[derive(Debug, Clone)]
 pub struct ContentItem {
@@ -114,17 +152,16 @@ pub trait AtlassianApi: Send + Sync {
     /// changing nothing, when the item has moved on since; `None` accepts
     /// whatever is current. JIRA does not version issues and ignores it.
     ///
-    /// A backend can accept an update without making a version of it, as
+    /// The result says which version the update made, or that it made none, as
     /// Confluence may when nothing it stores differs
-    /// (rust-works/jiraiya#596). The result is then the version the item is
-    /// still at; otherwise, and for a backend that cannot say, `None`.
+    /// (rust-works/jiraiya#596). See [`UpdateOutcome`].
     fn update_content<'a>(
         &'a self,
         id: &'a str,
         body_adf: &'a ValidatedAdfDocument,
         title: Option<&'a str>,
         base_version: Option<u32>,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<u32>>> + Send + 'a>>;
+    ) -> Pin<Box<dyn Future<Output = Result<UpdateOutcome>> + Send + 'a>>;
 
     /// The message each update through this backend stores with the version
     /// it makes, as [`ConfluenceContent::with_version_message`] gave it. A
@@ -189,7 +226,7 @@ pub trait AtlassianApi: Send + Sync {
         _rebuilt: &'a RebuiltMedia,
         title: Option<&'a str>,
         base_version: Option<u32>,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<u32>>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<UpdateOutcome>> + Send + 'a>> {
         self.update_content(id, body_adf, title, base_version)
     }
 }
@@ -303,8 +340,10 @@ mod tests {
                 _body_adf: &'a ValidatedAdfDocument,
                 _title: Option<&'a str>,
                 base_version: Option<u32>,
-            ) -> Pin<Box<dyn Future<Output = Result<Option<u32>>> + Send + 'a>> {
-                Box::pin(async move { Ok(base_version) })
+            ) -> Pin<Box<dyn Future<Output = Result<UpdateOutcome>> + Send + 'a>> {
+                Box::pin(async move {
+                    Ok(base_version.map_or(UpdateOutcome::Unreported, UpdateOutcome::KeptVersion))
+                })
             }
 
             fn verify_auth<'a>(
@@ -344,6 +383,6 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(kept, Some(7));
+        assert_eq!(kept, UpdateOutcome::KeptVersion(7));
     }
 }

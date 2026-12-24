@@ -8,6 +8,9 @@ use crate::atlassian::confluence_api::{
     ConfluenceApi, NewStorageContent, StorageComment, StorageCommentEdit, StorageVersionCheck,
 };
 use crate::atlassian::confluence_types::{CommentKind, ConfluenceContentType};
+use crate::atlassian::confluence_write::{
+    would_update_verdict, written_message, NO_CHANGES_VERDICT,
+};
 use crate::cli::atlassian::confluence::comment::CommentKindFilter;
 use crate::cli::atlassian::format::{print_listing, Cell, Listing, OutputFormat, Table};
 use crate::cli::atlassian::helpers::output_text;
@@ -82,10 +85,21 @@ where
         .await?;
     let (noun, id) = (write.content_type.noun(), write.id);
     if plan.unchanged && !write.allow_unchanged {
+        if write.dry_run {
+            safe_println!("{NO_CHANGES_VERDICT}");
+        }
         safe_println!("No changes to {noun} {id}; nothing was sent.");
         return Ok(());
     }
     if write.dry_run {
+        safe_println!(
+            "{}",
+            would_update_verdict(
+                Some(plan.based_on),
+                Some(plan.next_version()),
+                plan.unchanged
+            )
+        );
         safe_println!(
             "Dry run for {noun} {id}, which is at version {}:",
             plan.based_on
@@ -103,8 +117,8 @@ where
             return Ok(());
         }
     }
-    api.send_storage_write(&plan).await?;
-    safe_println!("Updated {noun} {id} successfully.");
+    let outcome = api.send_storage_write(&plan).await?;
+    safe_println!("{}", written_message(write.content_type, id, outcome));
     Ok(())
 }
 

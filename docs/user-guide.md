@@ -3861,6 +3861,22 @@ jiraiya confluence write 12345678 page.md             # asks first
 jiraiya confluence edit 12345678
 ```
 
+A write reports the version it made, as in
+`Updated 12345678 successfully (version 7).` The version is left out when
+Confluence's answer does not name it, and for a draft, which stays at version 1.
+
+The first line of a page or blog post write's `--dry-run` says the outcome:
+
+| First line                  | Meaning                                                    |
+|-----------------------------|------------------------------------------------------------|
+| `would update v6 -> v7`     | The write would be sent over version 6 as version 7        |
+| `would update draft (...)`  | The write would be sent, and a draft stays at version 1    |
+| `no changes`                | The write would be skipped                                 |
+| `unknown (...)`             | The page could not be read, so only the document was checked |
+| `would fail: ...`           | The document is not valid ADF                              |
+
+A write that would be refused for any other reason fails without a verdict.
+
 A write applies the body and title, and checks the rest of the document against
 the page first:
 

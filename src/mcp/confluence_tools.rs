@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_patch::SectionSelector;
 use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocument};
+use crate::atlassian::api::UpdateOutcome;
 use crate::atlassian::api::{AtlassianApi, ContentItem};
 use crate::atlassian::attachment_refs::AttachmentRefs;
 use crate::atlassian::client::AtlassianClient;
@@ -7342,7 +7343,7 @@ async fn write_content(
 
     let mut report = warning_lines(&plan.warnings);
 
-    let kept = match &rebuilt {
+    let outcome = match &rebuilt {
         Some(rebuilt) => {
             api.update_rebuilt_content(id, &adf, rebuilt, plan.title.as_deref(), plan.base_version)
                 .await?
@@ -7352,7 +7353,7 @@ async fn write_content(
                 .await?
         }
     };
-    if let Some(version) = kept {
+    if let Some(version) = outcome.kept() {
         report.push_str(&no_new_version_message(content_type.noun(), id, version));
         let unrecorded = unrecorded_message_note(api.version_message());
         if !unrecorded.is_empty() {
@@ -7362,6 +7363,9 @@ async fn write_content(
         return Ok(report);
     }
     report.push_str(&format!("Updated {id}"));
+    if let UpdateOutcome::NewVersion(version) = outcome {
+        report.push_str(&format!(" (version {version})"));
+    }
     if plan.title.is_some() {
         report.push_str(&format!("\nTitle: {}", plan.describe_title()));
     }
@@ -12296,7 +12300,7 @@ mod tests {
             .confluence_write(Parameters(media_write(&edited, false, false)))
             .await
             .unwrap();
-        assert_eq!(result_text(&written), "Updated 12345");
+        assert_eq!(result_text(&written), "Updated 12345 (version 4)");
         let puts: Vec<serde_json::Value> = srv
             .received_requests()
             .await
@@ -12479,6 +12483,19 @@ mod tests {
             "Confluence accepted the update of page 12345 but made no new version: it is still \
              at version 3"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_write_reports_the_version_confluence_made() {
+        // Issue rust-works/jiraiya#999: sent as version 4, over version 3.
+        let _lock = env_lock();
+        let (srv, _env) = mock_unchanged_page().await;
+        crate::test_support::mount_kept_version(&srv, "pages", "12345", 4).await;
+        let result = make_server()
+            .confluence_write(Parameters(unchanged_write(true, false)))
+            .await
+            .unwrap();
+        assert_eq!(result_text(&result), "Updated 12345 (version 4)");
     }
 
     #[tokio::test(flavor = "current_thread")]

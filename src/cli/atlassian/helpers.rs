@@ -24,7 +24,7 @@ use crate::atlassian::confluence_media::{
 use crate::atlassian::confluence_types::{ConfluenceContentType, PageStatus};
 use crate::atlassian::confluence_write::{
     draft_message_warning, no_new_version_message, plan_page_write, unchanged_edit_message,
-    unrecorded_message_note, OnMismatch, OnStaleVersion, PageContent,
+    unrecorded_message_note, written_message, OnMismatch, OnStaleVersion, PageContent,
 };
 use crate::atlassian::convert::markdown_to_adf;
 use crate::atlassian::custom_fields::ids_to_key_by;
@@ -1114,7 +1114,7 @@ async fn page_edit(
     plan.warnings
         .extend(draft_message_warning(api.version_message(), &current));
     print_write_warnings(&plan.warnings);
-    let kept = match &rebuilt {
+    let outcome = match &rebuilt {
         Some(rebuilt) => {
             api.update_rebuilt_content(
                 id,
@@ -1132,7 +1132,7 @@ async fn page_edit(
     };
     // The edit said something the content did not, and Confluence stored no
     // change: the document is the only copy of it.
-    if let Some(version) = kept {
+    if let Some(version) = outcome.kept() {
         let mut refusal = no_new_version_message(content_type.noun(), id, version);
         let unrecorded = unrecorded_message_note(api.version_message());
         if !unrecorded.is_empty() {
@@ -1141,7 +1141,7 @@ async fn page_edit(
         }
         bail!("{refusal}");
     }
-    safe_println!("Updated {id} successfully.");
+    safe_println!("{}", written_message(content_type, id, outcome));
     Ok(Applied::without(lost))
 }
 
@@ -1603,6 +1603,7 @@ fn open_editor(file: &std::path::Path) -> Result<()> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::atlassian::api::UpdateOutcome;
     use crate::atlassian::api::{ContentItem, ContentMetadata};
     use crate::atlassian::confluence_types::{CommentKind, ConfluenceComment};
     use crate::atlassian::editor_draft::EditorDraft;
@@ -1768,12 +1769,16 @@ mod tests {
             body_adf: &'a ValidatedAdfDocument,
             _title: Option<&'a str>,
             base_version: Option<u32>,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<u32>>> + Send + 'a>>
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<UpdateOutcome>> + Send + 'a>>
         {
             *self.update_body.lock().unwrap() = serde_json::to_value(body_adf).ok();
             *self.update_called.lock().unwrap() = true;
             *self.update_base_version.lock().unwrap() = base_version;
-            Box::pin(async { Ok(self.kept_version) })
+            Box::pin(async {
+                Ok(self
+                    .kept_version
+                    .map_or(UpdateOutcome::Unreported, UpdateOutcome::KeptVersion))
+            })
         }
 
         fn verify_auth<'a>(
@@ -1820,13 +1825,17 @@ mod tests {
             rebuilt: &'a crate::atlassian::confluence_media::RebuiltMedia,
             _title: Option<&'a str>,
             base_version: Option<u32>,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<u32>>> + Send + 'a>>
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<UpdateOutcome>> + Send + 'a>>
         {
             *self.update_body.lock().unwrap() = serde_json::to_value(body_adf).ok();
             *self.update_called.lock().unwrap() = true;
             *self.update_base_version.lock().unwrap() = base_version;
             *self.rebuilt_attachments.lock().unwrap() = Some(rebuilt.attachments().to_vec());
-            Box::pin(async { Ok(self.kept_version) })
+            Box::pin(async {
+                Ok(self
+                    .kept_version
+                    .map_or(UpdateOutcome::Unreported, UpdateOutcome::KeptVersion))
+            })
         }
     }
 

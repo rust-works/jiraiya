@@ -16,6 +16,7 @@ use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_hints;
 use crate::atlassian::adf_schema;
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
+use crate::atlassian::api::UpdateOutcome;
 use crate::atlassian::api::{AtlassianApi, ContentItem, ContentMetadata};
 use crate::atlassian::blog_date;
 use crate::atlassian::client::{AtlassianClient, AuthService, UploadSource};
@@ -1936,7 +1937,7 @@ impl AtlassianApi for ConfluenceContent<'_> {
         body_adf: &'a ValidatedAdfDocument,
         title: Option<&'a str>,
         base_version: Option<u32>,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<u32>>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<UpdateOutcome>> + Send + 'a>> {
         Box::pin(self.api.update_content_of(
             self.content_type,
             id,
@@ -1995,7 +1996,7 @@ impl AtlassianApi for ConfluenceContent<'_> {
         rebuilt: &'a RebuiltMedia,
         title: Option<&'a str>,
         base_version: Option<u32>,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<u32>>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<UpdateOutcome>> + Send + 'a>> {
         Box::pin(self.api.update_rebuilt_content_of(
             self.content_type,
             id,
@@ -2022,7 +2023,7 @@ impl AtlassianApi for ConfluenceApi {
         body_adf: &'a ValidatedAdfDocument,
         title: Option<&'a str>,
         base_version: Option<u32>,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<u32>>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<UpdateOutcome>> + Send + 'a>> {
         Box::pin(self.update_content_of(
             ConfluenceContentType::Page,
             id,
@@ -2078,7 +2079,7 @@ impl AtlassianApi for ConfluenceApi {
         rebuilt: &'a RebuiltMedia,
         title: Option<&'a str>,
         base_version: Option<u32>,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<u32>>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<UpdateOutcome>> + Send + 'a>> {
         Box::pin(self.update_rebuilt_content_of(
             ConfluenceContentType::Page,
             id,
@@ -2174,7 +2175,7 @@ impl ConfluenceApi {
         title: Option<&str>,
         base_version: Option<u32>,
         message: Option<&str>,
-    ) -> Result<Option<u32>> {
+    ) -> Result<UpdateOutcome> {
         let (current_version, status, current_title) = self
             .prepare_content_update(content_type, id, title, base_version)
             .await?;
@@ -2215,7 +2216,7 @@ impl ConfluenceApi {
         title: Option<&str>,
         base_version: Option<u32>,
         message: Option<&str>,
-    ) -> Result<Option<u32>> {
+    ) -> Result<UpdateOutcome> {
         let (current_version, status, current_title) = self
             .prepare_content_update(content_type, id, title, base_version)
             .await?;
@@ -2271,7 +2272,7 @@ impl ConfluenceApi {
     }
 
     /// Sends `PUT /wiki/api/v2/{pages|blogposts}/{id}` with `body` and returns
-    /// the version Confluence kept when it made no new one.
+    /// what the answer says became of the version.
     #[allow(clippy::too_many_arguments)]
     async fn put_content_update(
         &self,
@@ -2283,7 +2284,7 @@ impl ConfluenceApi {
         status: PageStatus,
         current_version: u32,
         message: Option<&str>,
-    ) -> Result<Option<u32>> {
+    ) -> Result<UpdateOutcome> {
         let version = status.next_version(current_version);
         debug!(
             id,
@@ -2335,7 +2336,7 @@ impl ConfluenceApi {
             .ok()
             .and_then(|answer| answer.version)
             .map(|held| held.number);
-        Ok(held.filter(|&held| held == current_version && held != version))
+        Ok(UpdateOutcome::from_answer(held, current_version, version))
     }
 }
 
@@ -10782,7 +10783,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(ver, None);
+        assert_eq!(ver, UpdateOutcome::NewVersion(3));
     }
 
     #[tokio::test]
@@ -11599,7 +11600,7 @@ mod tests {
     async fn update_based_on(
         base_version: Option<u32>,
         response: wiremock::ResponseTemplate,
-    ) -> (Result<Option<u32>>, Vec<serde_json::Value>) {
+    ) -> (Result<UpdateOutcome>, Vec<serde_json::Value>) {
         use crate::atlassian::api::AtlassianApi;
 
         let (server, api) = setup_confluence_mock().await;
@@ -11639,20 +11640,33 @@ mod tests {
             wiremock::ResponseTemplate::new(200)
                 .set_body_json(serde_json::json!({"version": {"number": number}}))
         };
-        for (response, kept) in [
-            (held(3), Some(3)),
-            (held(4), None),
+        for (response, outcome) in [
+            (held(3), UpdateOutcome::KeptVersion(3)),
+            (held(4), UpdateOutcome::NewVersion(4)),
+            // Neither the version sent nor the one before.
+            (held(9), UpdateOutcome::Unreported),
             // An answer that does not say leaves the update done.
             (
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({})),
-                None,
+                UpdateOutcome::Unreported,
             ),
-            (wiremock::ResponseTemplate::new(200), None),
+            (
+                wiremock::ResponseTemplate::new(200),
+                UpdateOutcome::Unreported,
+            ),
         ] {
             let (result, sent) = update_based_on(Some(3), response).await;
-            assert_eq!(result.unwrap(), kept);
+            assert_eq!(result.unwrap(), outcome);
             assert_eq!(sent.len(), 1);
         }
+    }
+
+    #[tokio::test]
+    async fn update_content_without_a_base_version_reports_the_version_made() {
+        let held = wiremock::ResponseTemplate::new(200)
+            .set_body_json(serde_json::json!({"version": {"number": 4}}));
+        let (result, _) = update_based_on(None, held).await;
+        assert_eq!(result.unwrap(), UpdateOutcome::NewVersion(4));
     }
 
     #[tokio::test]
@@ -11712,7 +11726,7 @@ mod tests {
     }
 
     /// Updates a page in `status` at version 1, based on that version.
-    async fn update_page_in(status: &str) -> (Result<Option<u32>>, Vec<serde_json::Value>) {
+    async fn update_page_in(status: &str) -> (Result<UpdateOutcome>, Vec<serde_json::Value>) {
         use crate::atlassian::api::AtlassianApi;
 
         let server = wiremock::MockServer::start().await;
