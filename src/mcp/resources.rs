@@ -235,7 +235,7 @@ fn split_suffix(rest: &str) -> (&str, ResourceFormat) {
 /// MCP `unknown spec` errors.
 ///
 /// Why: keeps the long-standing MCP error wording (`unknown spec `nope`;
-/// known: jfm`) stable. The CLI uses [`resources::known_ids_csv`] (full ids)
+/// known: ai-workflow, jfm`) stable. The CLI uses [`resources::known_ids_csv`] (full ids)
 /// because its namespace is wider than just specs.
 fn specs_only_csv() -> String {
     resources::ids()
@@ -279,9 +279,10 @@ pub fn resource_templates() -> Vec<ResourceTemplate> {
 
     let jiraiya_spec = ResourceTemplate::new("jiraiya://specs/{name}", "jiraiya_spec")
         .with_description(
-            "Reference specs maintained by jiraiya. Currently supports `jfm` \
-             (JIRA-Flavoured Markdown) — fetch before writing JIRA or Confluence \
-             content via `jira_write`, `jira_create`, or `confluence_write`.",
+            "Reference specs maintained by jiraiya: `jfm` (JIRA-Flavoured \
+             Markdown), to fetch before writing JIRA or Confluence content via \
+             `jira_write`, `jira_create`, or `confluence_write`, and \
+             `ai-workflow`, how to make a change safely.",
         )
         .with_mime_type("text/markdown");
 
@@ -887,7 +888,7 @@ mod tests {
         assert_eq!(mcp.code, ErrorCode::RESOURCE_NOT_FOUND);
         assert_eq!(
             mcp.message,
-            "resource_not_found: unknown spec `nope`; known: jfm"
+            "resource_not_found: unknown spec `nope`; known: ai-workflow, jfm"
         );
         assert_uri_data(&mcp, "jiraiya://specs/nope");
     }

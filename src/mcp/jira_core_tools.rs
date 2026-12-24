@@ -2559,6 +2559,8 @@ impl JiraiyaServer {
                        as `content` (keep its frontmatter, whose `digest` has it refused if the \
                        section has changed since), and `jira_write` refuses it, since it is not \
                        the whole body. \
+                       Before implementing a ticket, pass `all_fields: true` (custom fields are \
+                       not in a default read) and check `jira_changelog`. \
                        To read several issues in one call, use `jira_read_many`. \
                        Mirrors `jiraiya jira read`. \
                        On Jira Server and Data Center (a personal access token) only \
@@ -2798,7 +2800,9 @@ impl JiraiyaServer {
                        an image, and `upload_images: true` uploads and embeds images given by a \
                        local path (relative to `content_path`'s directory; not in a dry run), as \
                        for `jira_comment`. JFM is GitHub-style markdown — \
-                       see resource `jiraiya://specs/jfm` for syntax. Whatever its form, `content` is \
+                       see resource `jiraiya://specs/jfm` for syntax, never wiki markup. To edit, \
+                       change what `jira_read` returns, keeping its `localId`s, just before \
+                       writing: there is no version check. Whatever its form, `content` is \
                        compared with the issue's description and sent only when it differs in \
                        content, as is a `description` in `fields`; when that leaves nothing to \
                        send, nothing is. A description that is not a document is sent anyway, \

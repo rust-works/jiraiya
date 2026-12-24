@@ -6422,4 +6422,7 @@ jiraiya convert from-adf page.json > page.md
   Do not write such output back: the IDs identify task items and other stateful
   nodes. It keeps the `annotation-id` spans of inline comments.
 
-`jiraiya resources show specs/jfm` prints the JFM specification.
+`jiraiya resources show specs/jfm` prints the JFM specification, and
+`jiraiya resources show specs/ai-workflow` a short
+[guide](specs/ai-workflow.md) to changing an issue or page, to give an
+assistant.

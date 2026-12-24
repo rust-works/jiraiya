@@ -7,6 +7,10 @@
 //! Content is embedded into the binary at compile time so installed builds
 //! (`cargo install jiraiya`) serve it without reading from disk.
 
+/// Short read, edit, dry run, write guide for an assistant, embedded from
+/// `docs/specs/ai-workflow.md`.
+pub const SPEC_AI_WORKFLOW: &str = include_str!("../docs/specs/ai-workflow.md");
+
 /// JFM (JIRA-Flavoured Markdown) specification, embedded from
 /// `docs/specs/jfm.md`.
 pub const SPEC_JFM: &str = include_str!("../docs/specs/jfm.md");
@@ -28,15 +32,25 @@ pub struct Resource {
 
 /// The complete static registry. Kept lexicographically sorted by `id` so
 /// `list` output stays deterministic as entries are added.
-pub const REGISTRY: &[Resource] = &[Resource {
-    id: "specs/jfm",
-    content: SPEC_JFM,
-    mime_type: "text/markdown",
-    title: "JFM (JIRA-Flavoured Markdown) specification",
-    description: "The JFM syntax jiraiya reads and writes for Jira and Confluence content. \
+pub const REGISTRY: &[Resource] = &[
+    Resource {
+        id: "specs/ai-workflow",
+        content: SPEC_AI_WORKFLOW,
+        mime_type: "text/markdown",
+        title: "AI workflow guide",
+        description: "How to read, edit, dry run and write a Jira issue or Confluence page \
+                      with jiraiya. Read it before the first change.",
+    },
+    Resource {
+        id: "specs/jfm",
+        content: SPEC_JFM,
+        mime_type: "text/markdown",
+        title: "JFM (JIRA-Flavoured Markdown) specification",
+        description: "The JFM syntax jiraiya reads and writes for Jira and Confluence content. \
                   Read it before writing content with `jira_write`, `jira_create`, \
                   `confluence_write` or `confluence_create`.",
-}];
+    },
+];
 
 /// Returns the resource with the given canonical id, or `None`.
 ///
@@ -78,6 +92,18 @@ mod tests {
         assert_eq!(r.id, "specs/jfm");
         assert_eq!(r.mime_type, "text/markdown");
         assert_eq!(r.content, SPEC_JFM);
+    }
+
+    #[test]
+    fn get_specs_ai_workflow_returns_resource() {
+        let r = get("specs/ai-workflow").expect("specs/ai-workflow must be registered");
+        assert_eq!(r.content, SPEC_AI_WORKFLOW);
+        assert!(SPEC_AI_WORKFLOW.starts_with("# AI workflow guide"));
+    }
+
+    #[test]
+    fn registry_is_sorted_by_id() {
+        assert!(ids().is_sorted());
     }
 
     #[test]

@@ -808,7 +808,8 @@ destructive call.
 ## Resources
 
 `resources/list` lists the concrete resources, which a client can read as
-listed: the specs embedded in the binary (`jiraiya://specs/jfm`).
+listed: the documents embedded in the binary (`jiraiya://specs/ai-workflow`
+and `jiraiya://specs/jfm`).
 `resources/templates/list` lists the URI templates below; fill in an issue key,
 page ID or blog post ID to read one.
 
@@ -832,7 +833,9 @@ client on protocol `2026-07-28` or later). Every other failure is `-32603`
 with no Atlassian API, and Confluence's bare `Not Found`, which it also gives
 for credentials it does not accept.
 
-The one spec shipped today is `jiraiya://specs/jfm`, the
+`jiraiya://specs/ai-workflow` is a short
+[guide](specs/ai-workflow.md) to changing an issue or page safely: read, edit,
+dry run, write. `jiraiya://specs/jfm` is the
 [JFM specification](specs/jfm.md). Clients should read it before writing
 content with `jira_write`, `jira_edit`, `jira_create`, `jira_comment`,
 `confluence_write` or `confluence_create`. The `comment` of `jira_transition`,

@@ -330,8 +330,8 @@ same `mcpServers` block.
 The server exposes `jira_*` and `confluence_*` tools, `atlassian_search`,
 `atlassian_activity`, `atlassian_auth_status`, `atlassian_convert` and
 `log_search`, plus the resources
-`jira://issue/{key}`, `confluence://page/{id}`, `confluence://blogpost/{id}` and
-`jiraiya://specs/jfm`.
+`jira://issue/{key}`, `confluence://page/{id}`, `confluence://blogpost/{id}`,
+`jiraiya://specs/ai-workflow` and `jiraiya://specs/jfm`.
 Destructive tools require `confirm: true`. See [docs/mcp.md](docs/mcp.md) for
 the tool catalogue, resources, settings and troubleshooting.
 
@@ -343,6 +343,8 @@ ADF JSON.
 
 - [JFM specification](docs/specs/jfm.md), also available offline as
   `jiraiya resources show specs/jfm` and over MCP as `jiraiya://specs/jfm`.
+- [AI workflow guide](docs/specs/ai-workflow.md): read, edit, dry run, write,
+  for an assistant; also `jiraiya resources show specs/ai-workflow`.
 - [Why JFM?](docs/why-jfm.md): why jiraiya edits Atlassian content as Markdown
   instead of raw ADF.
 
