@@ -5,12 +5,16 @@ use std::io::{self, Read};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use serde::Serialize;
 
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::validate_with_source;
-use crate::atlassian::convert::{adf_to_markdown_with_options, markdown_to_adf, RenderOptions};
+use crate::atlassian::convert::{
+    adf_to_markdown_with_options, markdown_to_adf, markdown_to_adf_spanned, RenderOptions,
+};
 use crate::atlassian::document::markdown_body;
-use crate::utils::terminal::{print_document, Document};
+use crate::atlassian::splice::splice;
+use crate::utils::terminal::{print_document, safe_eprintln, Document};
 
 /// Converts between JFM markdown and ADF JSON.
 #[derive(Parser)]
@@ -29,6 +33,16 @@ pub enum ConvertSubcommands {
     /// Converts ADF JSON to JFM markdown (mirrors the `atlassian_convert` MCP tool).
     #[command(name = "from-adf")]
     FromAdf(FromAdfCommand),
+    /// Writes edited ADF back into its JFM source, changing only what differs.
+    ///
+    /// Every block that the edit leaves alone keeps its source byte for byte,
+    /// as does the frontmatter. A changed block is rewritten as narrowly as
+    /// possible. The new document goes to standard output, and one line saying
+    /// what was rewritten goes to standard error: `splice: merged=N rendered=N
+    /// added_or_removed=N full_rewrite=BOOL lossy=BOOL`. `lossy=true` means
+    /// JFM cannot say the edited ADF exactly.
+    #[command(name = "splice")]
+    Splice(SpliceCommand),
 }
 
 impl ConvertCommand {
@@ -37,6 +51,7 @@ impl ConvertCommand {
         match self.command {
             ConvertSubcommands::ToAdf(cmd) => cmd.execute(),
             ConvertSubcommands::FromAdf(cmd) => cmd.execute(),
+            ConvertSubcommands::Splice(cmd) => cmd.execute(),
         }
     }
 }
@@ -57,13 +72,25 @@ pub struct ToAdfCommand {
     /// invalid ADF anyway, for inspection or debugging.
     #[arg(long)]
     pub no_validate: bool,
+
+    /// Prints `{"adf": …, "sourceMap": […]}`: the document, and for each of
+    /// its top-level blocks, in order, the `startLine` and `endLine` in the
+    /// input it was read from. Lines count from 1, frontmatter included, and
+    /// `endLine` is the block's last line.
+    #[arg(long)]
+    pub source_map: bool,
 }
 
 impl ToAdfCommand {
     /// Reads markdown input and outputs ADF JSON.
     pub fn execute(self) -> Result<()> {
         let input = read_input(self.file.as_deref())?;
-        let json = jfm_to_adf_json(&input, self.compact, !self.no_validate)?;
+        let convert = if self.source_map {
+            jfm_to_mapped_adf_json
+        } else {
+            jfm_to_adf_json
+        };
+        let json = convert(&input, self.compact, !self.no_validate)?;
         print_document(&format!("{json}\n"), Document::Json);
         Ok(())
     }
@@ -89,10 +116,52 @@ pub fn jfm_to_adf_json(input: &str, compact: bool, validate: bool) -> Result<Str
         validate_with_source(&doc, Some(&body))?;
     }
 
+    to_json(&doc, compact)
+}
+
+/// The lines of the input, counted from 1, that one top-level block was read
+/// from.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SourceLines {
+    start_line: usize,
+    end_line: usize,
+}
+
+/// [`jfm_to_adf_json`], with the source lines of each top-level block: what
+/// `convert to-adf --source-map` prints.
+fn jfm_to_mapped_adf_json(input: &str, compact: bool, validate: bool) -> Result<String> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Mapped {
+        adf: AdfDocument,
+        source_map: Vec<SourceLines>,
+    }
+
+    let body = markdown_body(input)?;
+    let (adf, spans) = markdown_to_adf_spanned(&body)?;
+
+    if validate {
+        validate_with_source(&adf, Some(&body))?;
+    }
+
+    // What `body` leaves out comes before it.
+    let skipped = input[..input.len() - body.len()].matches('\n').count();
+    let source_map = spans
+        .into_iter()
+        .map(|span| SourceLines {
+            start_line: skipped + span.start + 1,
+            end_line: skipped + span.end,
+        })
+        .collect();
+    to_json(&Mapped { adf, source_map }, compact)
+}
+
+fn to_json(value: &impl Serialize, compact: bool) -> Result<String> {
     if compact {
-        serde_json::to_string(&doc).context("Failed to serialize ADF JSON")
+        serde_json::to_string(value).context("Failed to serialize ADF JSON")
     } else {
-        serde_json::to_string_pretty(&doc).context("Failed to serialize ADF JSON")
+        serde_json::to_string_pretty(value).context("Failed to serialize ADF JSON")
     }
 }
 
@@ -130,6 +199,28 @@ pub fn adf_json_to_jfm(input: &str, strip_local_ids: bool) -> Result<String> {
     let doc = AdfDocument::from_json_str(input)?;
     let opts = RenderOptions { strip_local_ids };
     adf_to_markdown_with_options(&doc, &opts)
+}
+
+/// Writes edited ADF back into its JFM source.
+#[derive(Parser)]
+pub struct SpliceCommand {
+    /// The JFM file the ADF was read from.
+    pub original: String,
+
+    /// The edited ADF JSON (reads from stdin if omitted or "-").
+    pub edited: Option<String>,
+}
+
+impl SpliceCommand {
+    /// Prints the new JFM, and on stderr how much had to be rewritten.
+    pub fn execute(self) -> Result<()> {
+        let original = read_input(Some(&self.original))?;
+        let edited = AdfDocument::from_json_str(&read_input(self.edited.as_deref())?)?;
+        let spliced = splice(&original, &edited)?;
+        safe_eprintln!("splice: {}", spliced.report());
+        print_document(&spliced.jfm, Document::Text);
+        Ok(())
+    }
 }
 
 /// Reads input from a file path or stdin.
@@ -170,6 +261,61 @@ mod tests {
     }
 
     #[test]
+    fn source_map_counts_the_lines_of_the_whole_input() {
+        let input = "---\ntype: confluence\n---\n\n# T\n{localId=a}\n\nwrapped\ntext\n\n- a\n\n- b\n\n\n```\nx\n\ny\n```\n";
+        let json: serde_json::Value =
+            serde_json::from_str(&jfm_to_mapped_adf_json(input, true, true).unwrap()).unwrap();
+        let ranges: Vec<(u64, u64)> = json["sourceMap"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                (
+                    r["startLine"].as_u64().unwrap(),
+                    r["endLine"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(ranges, [(5, 6), (8, 9), (11, 13), (16, 20)]);
+        let plain: serde_json::Value =
+            serde_json::from_str(&jfm_to_adf_json(input, true, true).unwrap()).unwrap();
+        assert_eq!(json["adf"], plain);
+    }
+
+    #[test]
+    fn source_map_of_nothing_is_empty() {
+        let json = jfm_to_mapped_adf_json("", true, true).unwrap();
+        assert!(json.contains("\"sourceMap\":[]"), "{json}");
+    }
+
+    #[test]
+    fn splice_and_source_map_run_from_files() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let original = temp_dir.path().join("page.md");
+        let edited = temp_dir.path().join("page.json");
+        fs::write(&original, "one\n").unwrap();
+        fs::write(&edited, jfm_to_adf_json("two\n", true, true).unwrap()).unwrap();
+        let path = |p: &std::path::Path| p.to_str().unwrap().to_string();
+
+        let splice = SpliceCommand {
+            original: path(&original),
+            edited: Some(path(&edited)),
+        };
+        assert!(ConvertCommand {
+            command: ConvertSubcommands::Splice(splice),
+        }
+        .execute()
+        .is_ok());
+        let to_adf = ToAdfCommand {
+            file: Some(path(&original)),
+            compact: true,
+            no_validate: false,
+            source_map: true,
+        };
+        assert!(to_adf.execute().is_ok());
+    }
+
+    #[test]
     fn to_adf_from_file() {
         let temp_dir = tempfile::tempdir().unwrap();
         let file_path = temp_dir.path().join("input.md");
@@ -179,6 +325,7 @@ mod tests {
             file: Some(file_path.to_str().unwrap().to_string()),
             compact: false,
             no_validate: false,
+            source_map: false,
         };
         assert!(cmd.execute().is_ok());
     }
@@ -193,6 +340,7 @@ mod tests {
             file: Some(file_path.to_str().unwrap().to_string()),
             compact: true,
             no_validate: false,
+            source_map: false,
         };
         assert!(cmd.execute().is_ok());
     }
@@ -212,6 +360,7 @@ mod tests {
             file: Some(file_path.to_str().unwrap().to_string()),
             compact: true,
             no_validate: false,
+            source_map: false,
         };
         let err = cmd.execute().unwrap_err();
         let msg = err.to_string();
@@ -233,6 +382,7 @@ mod tests {
             file: Some(file_path.to_str().unwrap().to_string()),
             compact: true,
             no_validate: true,
+            source_map: false,
         };
         assert!(cmd.execute().is_ok());
     }
@@ -334,6 +484,7 @@ mod tests {
                 file: Some(file_path.to_str().unwrap().to_string()),
                 compact: false,
                 no_validate: false,
+                source_map: false,
             }),
         };
         assert!(cmd.execute().is_ok());

@@ -6432,6 +6432,8 @@ jiraiya convert to-adf page.md > page.json
 jiraiya convert to-adf page.md --compact
 cat issue.md | jiraiya convert to-adf
 jiraiya convert from-adf page.json > page.md
+jiraiya convert to-adf page.md --source-map
+jiraiya convert splice page.md edited.json > new.md
 ```
 
 - `to-adf` drops the frontmatter of a whole document and checks the result
@@ -6441,6 +6443,49 @@ jiraiya convert from-adf page.json > page.md
 - `from-adf --strip-local-ids` omits `localId` attributes, for easier reading.
   Do not write such output back: the IDs identify task items and other stateful
   nodes. It keeps the `annotation-id` spans of inline comments.
+
+### Source lines of each block
+
+`to-adf --source-map` tells an editor or a preview which lines each top-level
+block came from, so that it can show or edit the source of one block:
+
+```json
+{
+  "adf": { "version": 1, "type": "doc", "content": [] },
+  "sourceMap": [{ "startLine": 5, "endLine": 6 }]
+}
+```
+
+`sourceMap[i]` belongs to `adf.content[i]`. Lines count from 1 in the input as
+given, frontmatter included, and `endLine` is the block's last line: its
+`{…}` attributes line if it has one, never a blank line after it.
+
+### Writing edited ADF back into JFM
+
+`from-adf` writes a whole new document, in its own style. `splice` instead takes
+the JFM the ADF was read from and the edited ADF (a file, or standard input),
+and changes only what differs:
+
+```bash
+jiraiya convert to-adf page.md > page.json
+# … edit page.json …
+jiraiya convert splice page.md page.json > new.md
+```
+
+- The frontmatter, and every block the edit leaves alone, keep their source byte
+  for byte. With no edit, the output is the input.
+- A changed block is rewritten as narrowly as it can be while reading back as
+  the edited ADF: where that fails, the block is rendered anew, then its
+  neighbours, and at worst the whole body.
+- A rewritten part may lose your style there, such as line wrapping, the padding
+  of a pipe table, or the spelling of a bare link.
+- One line on standard error says what happened:
+  `splice: merged=1 rendered=0 added_or_removed=0 full_rewrite=false lossy=false`.
+  The counts are of blocks, `full_rewrite=true` says the whole body was written
+  anew, and `lossy=true` says the result does not read back as exactly the
+  edited ADF, because JFM cannot say it. Check the result before writing it to
+  Jira or Confluence when it does.
+- `splice` does not check the content model; run `to-adf` on the result to check it.
 
 `jiraiya resources show specs/jfm` prints the JFM specification, and
 `jiraiya resources show specs/ai-workflow` a short

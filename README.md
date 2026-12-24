@@ -297,10 +297,14 @@ as a shell reports a process ended by `SIGPIPE`.
 ```bash
 jiraiya convert to-adf page.md > page.json
 jiraiya convert from-adf page.json > page.md
+jiraiya convert splice page.md edited.json > new.md
 ```
 
 `to-adf` validates the result against the Confluence content model (for
 example, `expand` cannot appear inside `panel`); `--no-validate` skips that.
+`splice` writes edited ADF back into its JFM source, changing only what differs,
+and `to-adf --source-map` gives the lines of each block
+([user guide](docs/user-guide.md#offline-conversion)).
 
 ## MCP server
 
