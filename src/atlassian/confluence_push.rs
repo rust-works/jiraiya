@@ -3375,7 +3375,7 @@ where
                 .update_content(&page_id, &validated, title_arg, base_version)
                 .await
             {
-                Ok(kept) => kept,
+                Ok(outcome) => outcome.kept(),
                 Err(err) => {
                     return Err(stop_push(
                         err.context(format!(

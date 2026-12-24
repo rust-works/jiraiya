@@ -6,11 +6,13 @@ use anyhow::{bail, Result};
 use rmcp::model::{CallToolResult, ContentBlock as Content};
 use serde_json::json;
 
+use crate::atlassian::api::UpdateOutcome;
 use crate::atlassian::confluence_api::{
     ConfluenceApi, NewStorageContent, StorageCommentEdit, StorageVersionCheck,
 };
 use crate::atlassian::confluence_types::{CommentKind, ConfluenceContentType};
 use crate::atlassian::confluence_write::check_version_message;
+use crate::atlassian::confluence_write::no_new_version_message;
 use crate::cli::atlassian::confluence::comment::CommentKindFilter;
 use crate::cli::atlassian::confluence::storage;
 use crate::data::yaml::to_yaml;
@@ -119,8 +121,13 @@ pub(super) async fn write(api: &ConfluenceApi, write: &Write<'_>) -> Result<Stri
     if write.dry_run {
         return dry_run_request_yaml("PUT", plan.path(), Some(plan.request));
     }
-    api.send_storage_write(&plan).await?;
-    Ok(format!("Updated {noun} {id}.\n"))
+    Ok(match api.send_storage_write(&plan).await? {
+        UpdateOutcome::NewVersion(version) => format!("Updated {noun} {id} (version {version}).\n"),
+        UpdateOutcome::KeptVersion(version) => {
+            format!("{}.\n", no_new_version_message(noun, id, version))
+        }
+        UpdateOutcome::Unreported => format!("Updated {noun} {id}.\n"),
+    })
 }
 
 /// Creates a page or blog post and gives its ID, or with `dry_run` the
@@ -303,7 +310,10 @@ mod tests {
         let server = MockServer::start().await;
         mount_content(&server, "12", "page", 7, "<p>old</p>").await;
         mount_content(&server, "13", "blogpost", 7, "<p>old</p>").await;
-        for (id, kind) in [("12", "page"), ("13", "blogpost")] {
+        for (id, kind, answer) in [
+            ("12", "page", json!({})),
+            ("13", "blogpost", json!({"version": {"number": 8}})),
+        ] {
             Mock::given(method("PUT"))
                 .and(path(format!("/rest/api/content/{id}")))
                 .and(body_json(json!({
@@ -313,7 +323,7 @@ mod tests {
                     "version": {"number": 8},
                     "body": storage_value(),
                 })))
-                .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+                .respond_with(ResponseTemplate::new(200).set_body_json(answer))
                 .expect(1)
                 .mount(&server)
                 .await;
@@ -363,7 +373,7 @@ mod tests {
         )
         .unwrap();
         assert!(done[0].contains("Updated page 12"), "{}", done[0]);
-        texts(
+        let done = texts(
             tools
                 .confluence_blog_write(params(json!({
                     "id": "13", "format": "storage", "content": STORAGE_BODY,
@@ -372,6 +382,11 @@ mod tests {
                 .await,
         )
         .unwrap();
+        assert!(
+            done[0].contains("Updated blog post 13 (version 8)."),
+            "{}",
+            done[0]
+        );
         let unchanged = texts(
             tools
                 .confluence_write(params(page(

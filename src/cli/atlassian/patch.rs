@@ -8,6 +8,7 @@ use anyhow::{bail, Result};
 use clap::Args;
 
 use crate::atlassian::adf_patch::{Matches, PatchEdit, SectionSelector};
+use crate::atlassian::api::UpdateOutcome;
 use crate::atlassian::api::{AtlassianApi, ContentItem};
 use crate::atlassian::confluence_write::{no_new_version_message, unrecorded_message_note};
 use crate::atlassian::content_patch::{
@@ -235,11 +236,13 @@ pub(crate) async fn run_patch(
         let warnings = recheck_patch(api, &plan, checks_after_asking(checks)).await?;
         print_new_warnings(&warnings, &plan.warnings);
     }
-    let kept = send_patch(api, &plan).await?;
-    let unrecorded = kept.map_or("", |_| unrecorded_message_note(api.version_message()));
+    let outcome = send_patch(api, &plan).await?;
+    let unrecorded = outcome
+        .kept()
+        .map_or("", |_| unrecorded_message_note(api.version_message()));
     safe_println!(
         "{}{unrecorded}",
-        sent_patch_message_for(api, noun, &plan.id, kept)
+        sent_patch_message_for(api, noun, &plan.id, outcome)
     );
     Ok(())
 }
@@ -268,26 +271,32 @@ fn cli_subject_of(api: &dyn AtlassianApi, noun: &str, id: &str) -> String {
     }
 }
 
-/// Says what became of the sent edit of `api` (`id`): that it was updated, or,
-/// with the version it was `kept` at, that Confluence made no new one.
+/// Says what became of the sent edit of `api` (`id`): that it was updated,
+/// with the version made when Confluence said it, or that Confluence made no
+/// new one.
 fn sent_patch_message_for(
     api: &dyn AtlassianApi,
     noun: &str,
     id: &str,
-    kept: Option<u32>,
+    outcome: UpdateOutcome,
 ) -> String {
-    kept.map_or_else(
-        || format!("Updated {}.", cli_subject_of(api, noun, id)),
-        |version| format!("{}.", no_new_version_message(noun, id, version)),
-    )
+    sent_message(&cli_subject_of(api, noun, id), noun, id, outcome)
+}
+
+/// [`sent_patch_message_for`], naming what was edited `subject`.
+fn sent_message(subject: &str, noun: &str, id: &str, outcome: UpdateOutcome) -> String {
+    match outcome {
+        UpdateOutcome::NewVersion(version) => format!("Updated {subject} (version {version})."),
+        UpdateOutcome::KeptVersion(version) => {
+            format!("{}.", no_new_version_message(noun, id, version))
+        }
+        UpdateOutcome::Unreported => format!("Updated {subject}."),
+    }
 }
 
 #[cfg(test)]
-fn sent_patch_message(noun: &str, id: &str, kept: Option<u32>) -> String {
-    kept.map_or_else(
-        || format!("Updated {noun} {id}."),
-        |version| format!("{}.", no_new_version_message(noun, id, version)),
-    )
+fn sent_patch_message(noun: &str, id: &str, outcome: UpdateOutcome) -> String {
+    sent_message(&format!("{noun} {id}"), noun, id, outcome)
 }
 
 /// Says that the edit of the `noun` `id` was not sent, as it changes nothing.
@@ -463,7 +472,7 @@ mod tests {
              of issue PROJ-1 as it is, so nothing was sent."
         );
         assert_eq!(
-            sent_patch_message_for(&field_api, "issue", "PROJ-1", None),
+            sent_patch_message_for(&field_api, "issue", "PROJ-1", UpdateOutcome::Unreported),
             "Updated field 'Acceptance Criteria' (customfield_10088) on issue PROJ-1."
         );
         let comment_api =
@@ -474,7 +483,7 @@ mod tests {
              so nothing was sent."
         );
         assert_eq!(
-            sent_patch_message_for(&comment_api, "comment", "PROJ-1", None),
+            sent_patch_message_for(&comment_api, "comment", "PROJ-1", UpdateOutcome::Unreported),
             "Updated comment 10010 on PROJ-1."
         );
     }
@@ -489,9 +498,16 @@ mod tests {
             version_line(3, 4, true),
             "  Version: 3 (the update would be sent as 4)"
         );
-        assert_eq!(sent_patch_message("page", "7", None), "Updated page 7.");
         assert_eq!(
-            sent_patch_message("page", "7", Some(3)),
+            sent_patch_message("page", "7", UpdateOutcome::Unreported),
+            "Updated page 7."
+        );
+        assert_eq!(
+            sent_patch_message("page", "7", UpdateOutcome::NewVersion(4)),
+            "Updated page 7 (version 4)."
+        );
+        assert_eq!(
+            sent_patch_message("page", "7", UpdateOutcome::KeptVersion(3)),
             "Confluence accepted the update of page 7 but made no new version: it is still at \
              version 3."
         );

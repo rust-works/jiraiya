@@ -17,6 +17,7 @@ use crate::atlassian::adf_patch::{
     apply_patch, jfm_diff, names_heading_read, read_section, starts_with_heading, PatchEdit,
 };
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
+use crate::atlassian::api::UpdateOutcome;
 use crate::atlassian::api::{AtlassianApi, ContentItem, ContentMetadata};
 use crate::atlassian::attachment_refs::AttachmentRefs;
 use crate::atlassian::comment_body::check_comment_body;
@@ -724,12 +725,11 @@ pub async fn recheck_patch(
 /// a change made between that read and the update is still overwritten.
 /// Only the description of an issue is sent.
 ///
-/// Returns the version a page or blog post is still at when Confluence
-/// accepted the update but made no new one (see
-/// [`AtlassianApi::update_content`]).
-pub async fn send_patch(api: &dyn AtlassianApi, plan: &PatchPlan) -> Result<Option<u32>> {
+/// Returns what became of the version (see [`AtlassianApi::update_content`]);
+/// [`UpdateOutcome::Unreported`] when nothing was sent.
+pub async fn send_patch(api: &dyn AtlassianApi, plan: &PatchPlan) -> Result<UpdateOutcome> {
     if plan.unchanged {
-        return Ok(None);
+        return Ok(UpdateOutcome::Unreported);
     }
     if api.backend_name() == "jira" {
         let now = api.get_content(&plan.id).await?;
@@ -1699,7 +1699,10 @@ mod tests {
         let plan = plan_patch(&api, &current, &replace("Install", "Build it."), REFUSE)
             .await
             .unwrap();
-        assert_eq!(send_patch(&api, &plan).await.unwrap(), Some(3));
+        assert_eq!(
+            send_patch(&api, &plan).await.unwrap(),
+            UpdateOutcome::KeptVersion(3)
+        );
     }
 
     // ── Fragments ───────────────────────────────────────────────────

@@ -13,6 +13,7 @@ use rmcp::{
 use serde::{Deserialize, Serialize};
 
 use crate::atlassian::adf_patch::{Matches, PatchEdit, SectionSelector};
+use crate::atlassian::api::UpdateOutcome;
 use crate::atlassian::api::{AtlassianApi, ContentItem, ContentMetadata};
 use crate::atlassian::confluence_api::{ConfluenceApi, PATCH_MCP};
 use crate::atlassian::confluence_media::OnUnknownMedia;
@@ -390,9 +391,10 @@ fn report(
     noun: &str,
     jira_target: &JiraSectionTarget,
     dry_run: bool,
-    kept: Option<u32>,
+    outcome: UpdateOutcome,
     message: Option<&str>,
 ) -> Result<String> {
+    let kept = outcome.kept();
     let (id, key, field) = match jira_target {
         JiraSectionTarget::Comment { comment_id } => {
             (comment_id.as_str(), Some(plan.id.as_str()), None)
@@ -411,8 +413,18 @@ fn report(
         unchanged: plan.unchanged,
         version: if plan.unchanged {
             plan.base_version
+        } else if dry_run {
+            plan.next_version
         } else {
-            kept.or(plan.next_version)
+            match outcome {
+                UpdateOutcome::NewVersion(version) | UpdateOutcome::KeptVersion(version) => {
+                    Some(version)
+                }
+                // A draft's write makes no version, so it stays where it was.
+                UpdateOutcome::Unreported => plan
+                    .next_version
+                    .filter(|next| Some(*next) == plan.base_version),
+            }
         },
         edit: &plan.summary,
         target: &plan.target,
@@ -487,8 +499,8 @@ async fn run<S: AttachmentStore>(
         ..
     } = embed_patch_images(api, store, current, asked.edit, hold, images).await?;
     let plan = plan_patch(api, &current, &edit, checks).await?;
-    let kept = if dry_run {
-        None
+    let outcome = if dry_run {
+        UpdateOutcome::Unreported
     } else {
         send_patch(api, &plan).await?
     };
@@ -502,7 +514,7 @@ async fn run<S: AttachmentStore>(
         noun,
         &jira_target,
         dry_run,
-        kept,
+        outcome,
         api.version_message(),
     )
 }
@@ -689,7 +701,8 @@ impl JiraiyaServer {
                        images given by a path relative to the `content_path` file, checking \
                        the edit first. \
                        Returns YAML: the edit, its `target` (heading, level, container and \
-                       blocks, or the matches), `matches`, the new `version` and a JFM `diff`. \
+                       blocks, or the matches), `matches`, the new `version` (left out when \
+                       Confluence does not name it) and a JFM `diff`. \
                        An edit that leaves the body as it is sends nothing, and returns \
                        `updated: false`, `unchanged: true` and the current `version`. When \
                        Confluence accepts an edit but makes no new version, the reply has \
@@ -1234,6 +1247,34 @@ mod tests {
         assert_eq!(yaml["unchanged"], true, "{reply}");
         assert!(yaml.get("version").is_none(), "{reply}");
         assert!(put_bodies(&server).await.is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_patch_reports_only_the_version_confluence_names() {
+        // Issue rust-works/jiraiya#999: sent as version 4, over version 3.
+        for answered in [Some(4), None] {
+            let server = wiremock::MockServer::start().await;
+            mount_sectioned_content(&server, ConfluenceContentType::Page, "12345").await;
+            if let Some(version) = answered {
+                crate::test_support::mount_kept_version(&server, "pages", "12345", version).await;
+            }
+            let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+            let params = ConfluencePatchParams {
+                id: "12345".to_string(),
+                edit: find("Call", "Use"),
+                ..ConfluencePatchParams::default()
+            };
+            let reply = patch_confluence(ConfluenceContentType::Page, &params)
+                .await
+                .unwrap();
+            let (yaml, _) = parse_with_warnings(&reply);
+            assert_eq!(yaml["updated"], true, "{reply}");
+            assert_eq!(
+                yaml.get("version").and_then(serde_norway::Value::as_u64),
+                answered.map(u64::from),
+                "{reply}"
+            );
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -7,6 +7,7 @@ use std::pin::Pin;
 use anyhow::{Context, Result};
 
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
+use crate::atlassian::api::UpdateOutcome;
 use crate::atlassian::api::{AtlassianApi, ContentItem, ContentMetadata};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::section_view::JiraSectionTarget;
@@ -65,13 +66,13 @@ impl AtlassianApi for JiraApi {
         body_adf: &'a ValidatedAdfDocument,
         title: Option<&'a str>,
         _base_version: Option<u32>,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<u32>>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<UpdateOutcome>> + Send + 'a>> {
         Box::pin(async move {
             self.client
                 .update_issue(id, body_adf, title)
                 .await
                 .context("Failed to update JIRA issue")?;
-            Ok(None)
+            Ok(UpdateOutcome::Unreported)
         })
     }
 
@@ -155,7 +156,7 @@ impl AtlassianApi for JiraFieldApi {
         body_adf: &'a ValidatedAdfDocument,
         _title: Option<&'a str>,
         _base_version: Option<u32>,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<u32>>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<UpdateOutcome>> + Send + 'a>> {
         Box::pin(async move {
             let payload =
                 serde_json::to_value(body_adf).context("Failed to serialize ADF document")?;
@@ -169,7 +170,7 @@ impl AtlassianApi for JiraFieldApi {
                         self.field_name, self.field_id
                     )
                 })?;
-            Ok(None)
+            Ok(UpdateOutcome::Unreported)
         })
     }
 
@@ -224,13 +225,13 @@ impl AtlassianApi for JiraCommentApi {
         body_adf: &'a ValidatedAdfDocument,
         _title: Option<&'a str>,
         _base_version: Option<u32>,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<u32>>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<UpdateOutcome>> + Send + 'a>> {
         Box::pin(async move {
             self.client
                 .update_comment(id, &self.comment_id, body_adf, None)
                 .await
                 .with_context(|| format!("Failed to update comment {} on {id}", self.comment_id))?;
-            Ok(None)
+            Ok(UpdateOutcome::Unreported)
         })
     }
 
@@ -486,7 +487,7 @@ mod tests {
                 .update_content("PROJ-42", &adf, None, None)
                 .await
                 .unwrap(),
-            None
+            UpdateOutcome::Unreported
         );
 
         let comment_api = JiraCommentApi::new(client(), "10010".to_string());
@@ -506,7 +507,7 @@ mod tests {
                 .update_content("PROJ-42", &adf, None, None)
                 .await
                 .unwrap(),
-            None
+            UpdateOutcome::Unreported
         );
     }
 }

@@ -597,8 +597,9 @@ async fn binary_warns_of_unlinked_media_only_when_it_writes() {
         for flags in [&[][..], &["--dry-run"]] {
             let (stdout, stderr) = write(flags);
             assert_eq!(stderr, "", "{command:?} {flags:?}");
+            let verdict = if flags.is_empty() { "" } else { "no changes\n" };
             assert!(
-                stdout.starts_with(&format!("No changes detected: {noun} 12345 ")),
+                stdout.starts_with(&format!("{verdict}No changes detected: {noun} 12345 ")),
                 "{stdout}"
             );
         }
@@ -883,8 +884,9 @@ async fn binary_omits_write_only_warnings_when_skipped_as_unchanged() {
             for extra in [&[][..], &["--dry-run"]] {
                 let (stdout, stderr) = run(extra);
                 assert_eq!(stderr, "", "{command:?} {flag} {extra:?}");
+                let verdict = if extra.is_empty() { "" } else { "no changes\n" };
                 assert!(
-                    stdout.starts_with(&format!("No changes detected: {noun} 12345 ")),
+                    stdout.starts_with(&format!("{verdict}No changes detected: {noun} 12345 ")),
                     "{stdout}"
                 );
             }
@@ -2113,4 +2115,184 @@ async fn jira_write_upload_images_reports_a_note_and_checks_before_uploading() {
     assert!(stderr.contains("frontmatter"), "{stderr}");
     assert!(!stdout.contains("Upload them?"), "{stdout}");
     assert!(writes.is_empty(), "{writes:?}");
+}
+
+/// A page write dry run starts with a one-line verdict, and a write reports
+/// the version it made only when Confluence names it (rust-works/jiraiya#999
+/// and #1000).
+#[tokio::test(flavor = "multi_thread")]
+async fn binary_reports_the_outcome_of_a_page_write() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    // Page 12345 at `version` in `status`, holding "Body", whose update is
+    // answered with `answer`.
+    async fn page(status: &str, version: u32, answer: serde_json::Value) -> MockServer {
+        let body = serde_json::json!({"version": 1, "type": "doc", "content": [
+            {"type": "paragraph", "content": [{"type": "text", "text": "Body"}]}
+        ]});
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/12345"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "12345", "title": "Plan", "status": status, "spaceId": "98765",
+                "version": {"number": version},
+                "body": {"atlas_doc_format": {"value": body.to_string()}}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/spaces/98765"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"key": "ENG"})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/wiki/api/v2/pages/12345"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    const NEW: &str = "---\ntype: confluence\n---\n\nNew\n";
+    const SAME: &str = "---\ntype: confluence\n---\n\nBody\n";
+
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("page.md");
+    let write = |site: Option<&str>, text: &str, args: &[&str]| {
+        fs::write(&file, text).unwrap();
+        let mut command = jiraiya_unlogged();
+        command
+            .args(["confluence", "write", "12345"])
+            .arg(&file)
+            .args(args);
+        if let Some(site) = site {
+            command
+                .env("ATLASSIAN_EMAIL", "user@example.com")
+                .env("ATLASSIAN_API_TOKEN", "token")
+                .env("ATLASSIAN_INSTANCE_URL", site);
+        }
+        let output = command.output().expect("failed to run binary");
+        (
+            output.status.success(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+    let first_line = |stdout: &str| stdout.lines().next().unwrap_or_default().to_string();
+
+    let current = page("current", 6, serde_json::json!({"version": {"number": 7}})).await;
+    let uri = current.uri();
+    let (ok, stdout, stderr) = write(Some(&uri), NEW, &["--dry-run"]);
+    assert!(ok, "{stderr}");
+    assert_eq!(first_line(&stdout), "would update v6 -> v7", "{stdout}");
+
+    let (ok, stdout, stderr) = write(Some(&uri), SAME, &["--dry-run"]);
+    assert!(ok, "{stderr}");
+    assert_eq!(first_line(&stdout), "no changes", "{stdout}");
+    assert!(stdout.contains("No changes detected"), "{stdout}");
+
+    let (ok, stdout, stderr) = write(Some(&uri), SAME, &["--dry-run", "--allow-unchanged"]);
+    assert!(ok, "{stderr}");
+    assert_eq!(
+        first_line(&stdout),
+        "would update v6 -> v7 (title and body unchanged: Confluence may make no new version)"
+    );
+
+    let invalid = r#"{"version":1,"type":"doc","content":[{"type":"text","text":"a"}]}"#;
+    let (ok, stdout, _) = write(Some(&uri), invalid, &["--dry-run", "--format", "adf"]);
+    assert!(!ok);
+    assert_eq!(
+        first_line(&stdout),
+        "would fail: the document is not valid ADF",
+        "{stdout}"
+    );
+
+    let (ok, stdout, stderr) = write(None, NEW, &["--dry-run"]);
+    assert!(ok, "{stderr}");
+    assert_eq!(
+        first_line(&stdout),
+        "unknown (not read: cannot say what would change)",
+        "{stdout}"
+    );
+
+    for extra in [&["--force"][..], &["--force", "--ignore-version"]] {
+        let (ok, stdout, stderr) = write(Some(&uri), NEW, extra);
+        assert!(ok, "{stderr}");
+        assert_eq!(stdout, "Updated 12345 successfully (version 7).\n");
+    }
+
+    // An answer that names no version is not guessed at.
+    let silent = page("current", 6, serde_json::json!({})).await;
+    let (ok, stdout, stderr) = write(Some(&silent.uri()), NEW, &["--force"]);
+    assert!(ok, "{stderr}");
+    assert_eq!(stdout, "Updated 12345 successfully.\n");
+
+    let draft = page("draft", 1, serde_json::json!({"version": {"number": 1}})).await;
+    let (ok, stdout, stderr) = write(Some(&draft.uri()), NEW, &["--dry-run"]);
+    assert!(ok, "{stderr}");
+    assert_eq!(
+        first_line(&stdout),
+        "would update draft (no new version)",
+        "{stdout}"
+    );
+    let (ok, stdout, stderr) = write(Some(&draft.uri()), NEW, &["--force"]);
+    assert!(ok, "{stderr}");
+    assert_eq!(stdout, "Updated 12345 successfully.\n");
+}
+
+/// The dry run of a storage-format write starts with the same verdict, and the
+/// write reports the version the server names (rust-works/jiraiya#999 and
+/// #1000).
+#[tokio::test(flavor = "multi_thread")]
+async fn binary_reports_the_outcome_of_a_storage_write() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/rest/api/content/12"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "12", "type": "page", "title": "Title",
+            "version": {"number": 7, "when": "2026-01-02T03:04:05.000Z"},
+            "body": {"storage": {"value": "<p>old</p>", "representation": "storage"}}
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/rest/api/content/12"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"version": {"number": 8}})),
+        )
+        .mount(&server)
+        .await;
+
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("body.xml");
+    let write = |body: &str, args: &[&str]| {
+        fs::write(&file, body).unwrap();
+        let output = jiraiya_unlogged()
+            .args(["confluence", "write", "12", "--format", "storage"])
+            .args(["--expected-version", "7"])
+            .arg(&file)
+            .args(args)
+            .env("ATLASSIAN_PAT", "pat")
+            .env("ATLASSIAN_INSTANCE_URL", server.uri())
+            .output()
+            .expect("failed to run binary");
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(output.status.success(), "{stderr}");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+
+    let stdout = write("<p>new</p>", &["--dry-run"]);
+    assert!(stdout.starts_with("would update v7 -> v8\n"), "{stdout}");
+    let stdout = write("<p>old</p>", &["--dry-run"]);
+    assert!(stdout.starts_with("no changes\n"), "{stdout}");
+    assert_eq!(
+        write("<p>new</p>", &["--force"]),
+        "Updated 12 successfully (version 8).\n"
+    );
 }

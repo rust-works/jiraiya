@@ -17,6 +17,7 @@ use serde_json::{json, Value};
 use tracing::debug;
 
 use super::{is_version_conflict, ConfluenceApi};
+use crate::atlassian::api::UpdateOutcome;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_types::{check_page_title, CommentKind, ConfluenceContentType};
 use crate::atlassian::error::AtlassianError;
@@ -105,6 +106,11 @@ pub struct StorageWrite {
 }
 
 impl StorageWrite {
+    /// The version the write is sent as.
+    pub(crate) fn next_version(&self) -> u32 {
+        self.based_on.saturating_add(1)
+    }
+
     /// The path of the `PUT`, for a dry run.
     pub(crate) fn path(&self) -> String {
         format!("/rest/api/content/{}", self.id)
@@ -518,7 +524,7 @@ impl ConfluenceApi {
                  nothing was sent"
             );
         }
-        let mut version = json!({"number": current.version + 1});
+        let mut version = json!({"number": current.version.saturating_add(1)});
         if let Some(message) = message {
             version["message"] = json!(message);
         }
@@ -537,15 +543,29 @@ impl ConfluenceApi {
         })
     }
 
-    /// Sends a planned write.
-    pub async fn send_storage_write(&self, write: &StorageWrite) -> Result<()> {
-        self.put_storage(
-            write.content_type,
-            &write.id,
+    /// Sends a planned write, and gives what the answer says became of the
+    /// version.
+    pub async fn send_storage_write(&self, write: &StorageWrite) -> Result<UpdateOutcome> {
+        let response = self
+            .put_storage(
+                write.content_type,
+                &write.id,
+                write.based_on,
+                &write.request,
+            )
+            .await?;
+        // An answer that cannot be read does not undo the update.
+        let held = response
+            .json::<Value>()
+            .await
+            .ok()
+            .and_then(|answer| answer["version"]["number"].as_u64())
+            .and_then(|number| u32::try_from(number).ok());
+        Ok(UpdateOutcome::from_answer(
+            held,
             write.based_on,
-            &write.request,
-        )
-        .await
+            write.next_version(),
+        ))
     }
 
     async fn put_storage(
@@ -554,7 +574,7 @@ impl ConfluenceApi {
         id: &str,
         based_on: u32,
         request: &Value,
-    ) -> Result<()> {
+    ) -> Result<reqwest::Response> {
         let url = self.content_url(id)?;
         let response = self
             .client
@@ -575,8 +595,7 @@ impl ConfluenceApi {
             }
             return Err(AtlassianError::ApiRequestFailed { status: 409, body }.into());
         }
-        AtlassianClient::ensure_success(response).await?;
-        Ok(())
+        AtlassianClient::ensure_success(response).await
     }
 
     /// Sends `request`, a `POST` of new content, and gives the new ID, `None`
@@ -993,6 +1012,45 @@ mod tests {
             .to_string();
         assert!(error.contains("nothing was sent"), "{error}");
         assert_eq!(writes(&server).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_write_reports_only_the_version_the_answer_names() {
+        for (answer, outcome) in [
+            (
+                json!({"version": {"number": 8}}),
+                UpdateOutcome::NewVersion(8),
+            ),
+            (
+                json!({"version": {"number": 7}}),
+                UpdateOutcome::KeptVersion(7),
+            ),
+            (
+                json!({"version": {"number": 12}}),
+                UpdateOutcome::Unreported,
+            ),
+            (json!({}), UpdateOutcome::Unreported),
+        ] {
+            let server = MockServer::start().await;
+            mount_content(&server, "12", "page", 7, "<p>old</p>").await;
+            Mock::given(method("PUT"))
+                .and(path("/rest/api/content/12"))
+                .respond_with(ok(answer))
+                .mount(&server)
+                .await;
+            let api = dc(&server);
+            let plan = api
+                .plan_storage_write(
+                    Page,
+                    "12",
+                    STORAGE_BODY,
+                    StorageVersionCheck::Expected(7),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(api.send_storage_write(&plan).await.unwrap(), outcome);
+        }
     }
 
     #[tokio::test]
