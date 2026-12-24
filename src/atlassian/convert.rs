@@ -5,6 +5,7 @@
 //! blocks, blockquotes, horizontal rules, and tables.
 
 use std::borrow::Cow;
+use std::ops::Range;
 
 use anyhow::{bail, Context, Result};
 use tracing::debug;
@@ -216,6 +217,28 @@ fn split_item_ids(text: &str) -> (Cow<'_, str>, Option<String>, Option<String>) 
 /// read-only view of Confluence content or a read of one section (see
 /// [`crate::atlassian::section_view`]).
 pub fn markdown_to_adf(markdown: &str) -> Result<AdfDocument> {
+    parse_document(markdown).map(|(doc, _)| doc)
+}
+
+/// [`markdown_to_adf`], with the range of lines (0-based, as `str::lines`
+/// counts them) that each top-level node was read from. A range includes the
+/// block's `{attrs}` line and leaves out the blank lines after it.
+///
+/// # Errors
+///
+/// As [`markdown_to_adf`].
+pub(crate) fn markdown_to_adf_spanned(markdown: &str) -> Result<(AdfDocument, Vec<Range<usize>>)> {
+    let (doc, mut spans) = parse_document(markdown)?;
+    let lines: Vec<&str> = markdown.lines().collect();
+    for span in &mut spans {
+        while span.end > span.start + 1 && lines[span.end - 1].trim().is_empty() {
+            span.end -= 1;
+        }
+    }
+    Ok((doc, spans))
+}
+
+fn parse_document(markdown: &str) -> Result<(AdfDocument, Vec<Range<usize>>)> {
     refuse_view(markdown)?;
     debug!(
         "markdown_to_adf: input {} bytes, {} lines",
@@ -225,9 +248,10 @@ pub fn markdown_to_adf(markdown: &str) -> Result<AdfDocument> {
     let mut doc = AdfDocument::new();
     let mut parser = MarkdownParser::new(markdown);
     INLINE_ERROR.with(|slot| slot.borrow_mut().take());
-    let parsed = parser.parse_blocks();
+    let parsed = parser.parse_blocks_spanned();
     let inline_error = INLINE_ERROR.with(|slot| slot.borrow_mut().take());
-    doc.content = parsed?;
+    let (spans, content): (Vec<_>, Vec<_>) = parsed?.into_iter().unzip();
+    doc.content = content;
     if let Some(error) = inline_error {
         return Err(inline_error_at(markdown, error));
     }
@@ -242,7 +266,7 @@ pub fn markdown_to_adf(markdown: &str) -> Result<AdfDocument> {
         "markdown_to_adf: produced {} top-level ADF nodes",
         doc.content.len()
     );
-    Ok(doc)
+    Ok((doc, spans))
 }
 
 /// Returns the 1-based start number of an `orderedList`, defaulting to 1 when
@@ -278,7 +302,11 @@ fn is_sibling_marker(line: &str, content_indent: usize) -> bool {
 ///
 /// Nested containers are counted, and lines of code are skipped: a `:::`
 /// inside a code block neither opens nor closes anything.
-fn find_container_end(lines: &[&str], start: usize, colon_count: usize) -> Option<usize> {
+pub(crate) fn find_container_end(
+    lines: &[&str],
+    start: usize,
+    colon_count: usize,
+) -> Option<usize> {
     let mut fences = FenceScanner::default();
     let mut depth: usize = 0;
     let mut i = start;
@@ -593,6 +621,16 @@ impl<'a> MarkdownParser<'a> {
     }
 
     fn parse_blocks(&mut self) -> Result<Vec<AdfNode>> {
+        Ok(self
+            .parse_blocks_spanned()?
+            .into_iter()
+            .map(|(_, node)| node)
+            .collect())
+    }
+
+    /// [`Self::parse_blocks`], with the lines each block was read from,
+    /// including a trailing block `{attrs}` line.
+    fn parse_blocks_spanned(&mut self) -> Result<Vec<(Range<usize>, AdfNode)>> {
         if self.depth > MAX_NESTING_DEPTH {
             bail!(
                 "Markdown nesting exceeds the maximum depth of {MAX_NESTING_DEPTH} \
@@ -611,6 +649,7 @@ impl<'a> MarkdownParser<'a> {
                 continue;
             }
 
+            let start = self.pos;
             let mut node = if let Some(node) = self.try_heading() {
                 node
             } else if let Some(node) = self.try_horizontal_rule() {
@@ -635,7 +674,7 @@ impl<'a> MarkdownParser<'a> {
 
             // Check for trailing block-level {attrs} (align, indent, breakout)
             self.try_apply_block_attrs(&mut node);
-            blocks.push(node);
+            blocks.push((start..self.pos, node));
         }
 
         Ok(blocks)

@@ -2764,6 +2764,7 @@ Usage: convert <COMMAND>
 Commands:
   to-adf    Converts JFM markdown to ADF JSON (mirrors the `atlassian_convert` MCP tool)
   from-adf  Converts ADF JSON to JFM markdown (mirrors the `atlassian_convert` MCP tool)
+  splice    Writes edited ADF back into its JFM source, changing only what differs
   help      Print this message or the help of the given subcommand(s)
 
 Options:
@@ -2788,6 +2789,22 @@ Options:
 
 ================================================================================
 
+jiraiya convert splice - Writes edited ADF back into its JFM source, changing only what differs
+
+Writes edited ADF back into its JFM source, changing only what differs
+
+Usage: splice <ORIGINAL> [EDITED]
+
+Arguments:
+  <ORIGINAL>  The JFM file the ADF was read from
+  [EDITED]    The edited ADF JSON (reads from stdin if omitted or "-")
+
+Options:
+  -h, --help  Print help (see more with '--help')
+
+
+================================================================================
+
 jiraiya convert to-adf - Converts JFM markdown to ADF JSON (mirrors the `atlassian_convert` MCP tool)
 
 Converts JFM markdown to ADF JSON (mirrors the `atlassian_convert` MCP tool)
@@ -2800,6 +2817,7 @@ Arguments:
 Options:
       --compact      Outputs compact JSON instead of pretty-printed
       --no-validate  Skips Confluence ADF nesting validation. By default, the converted document is checked against the known Confluence content-model rules (e.g., `expand` cannot appear inside `panel`); pass this flag to print invalid ADF anyway, for inspection or debugging
+      --source-map   Prints `{"adf": …, "sourceMap": […]}`: the document, and for each of its top-level blocks, in order, the `startLine` and `endLine` in the input it was read from. Lines count from 1, frontmatter included, and `endLine` is the block's last line
   -h, --help         Print help
 
 
