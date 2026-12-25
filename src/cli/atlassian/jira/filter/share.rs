@@ -257,7 +257,7 @@ impl ShareRemoveCommand {
     /// default stdin/stdout for the confirmation prompt.
     async fn execute_with(self, client: Result<(AtlassianClient, String)>) -> Result<()> {
         let (client, _instance_url) = client?;
-        let mut reader = std::io::BufReader::new(std::io::stdin());
+        let mut reader = crate::cli::confirm::stdin_reader();
         let mut writer = std::io::stdout();
         self.execute_with_io(&client, &mut reader, &mut writer)
             .await

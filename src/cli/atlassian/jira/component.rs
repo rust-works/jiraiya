@@ -251,7 +251,7 @@ impl DeleteCommand {
     /// Executes the delete command.
     pub async fn execute(self) -> Result<()> {
         let (client, _instance_url) = create_client()?;
-        let mut reader = std::io::BufReader::new(std::io::stdin());
+        let mut reader = crate::cli::confirm::stdin_reader();
         let mut writer = std::io::stdout();
         self.execute_with_io(&client, &mut reader, &mut writer)
             .await

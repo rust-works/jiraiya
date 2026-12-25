@@ -57,7 +57,7 @@ impl WhiteboardCommand {
     pub async fn execute(self) -> Result<()> {
         let (client, instance_url) = create_client()?;
         let api = ConfluenceApi::new(client);
-        let mut reader = io::BufReader::new(io::stdin());
+        let mut reader = crate::cli::confirm::stdin_reader();
         let mut writer = io::stdout();
         match self.command {
             WhiteboardSubcommands::Create(cmd) => cmd.run(&api, &mut writer).await,
@@ -223,7 +223,7 @@ impl DatabaseCommand {
     pub async fn execute(self) -> Result<()> {
         let (client, instance_url) = create_client()?;
         let api = ConfluenceApi::new(client);
-        let mut reader = io::BufReader::new(io::stdin());
+        let mut reader = crate::cli::confirm::stdin_reader();
         let mut writer = io::stdout();
         match self.command {
             DatabaseSubcommands::Create(cmd) => cmd.run(&api, &mut writer).await,
@@ -379,7 +379,7 @@ impl SmartLinkCommand {
     pub async fn execute(self) -> Result<()> {
         let (client, instance_url) = create_client()?;
         let api = ConfluenceApi::new(client);
-        let mut reader = io::BufReader::new(io::stdin());
+        let mut reader = crate::cli::confirm::stdin_reader();
         let mut writer = io::stdout();
         match self.command {
             SmartLinkSubcommands::Create(cmd) => cmd.run(&api, &mut writer).await,

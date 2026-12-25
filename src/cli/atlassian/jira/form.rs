@@ -167,7 +167,7 @@ impl AnswerCommand {
     pub async fn execute(self) -> Result<()> {
         let inputs = parse_answers(&self.answer, &self.other)?;
         let (client, _instance_url) = create_client()?;
-        let mut reader = std::io::BufReader::new(std::io::stdin());
+        let mut reader = crate::cli::confirm::stdin_reader();
         let mut writer = std::io::stdout();
         run_answer_form(
             &client,
@@ -206,7 +206,7 @@ impl TransitionCommand {
     /// Submits or reopens (or previews doing so).
     pub async fn run(self, action: JiraFormAction) -> Result<()> {
         let (client, _instance_url) = create_client()?;
-        let mut reader = std::io::BufReader::new(std::io::stdin());
+        let mut reader = crate::cli::confirm::stdin_reader();
         let mut writer = std::io::stdout();
         run_transition_form(
             &client,

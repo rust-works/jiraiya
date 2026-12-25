@@ -6,11 +6,21 @@
 //! which this code was taken from, promoted it there for a command outside
 //! Atlassian (omni-dev issue #1465).
 
-use std::io::{BufRead, Write};
+use std::io::{self, BufRead, BufReader, Stdin, Write};
 
 use anyhow::{bail, Result};
 
 use crate::utils::terminal::{self, safe_write, safe_writeln};
+
+/// Standard input, as the reader a command's prompts are answered from.
+///
+/// Clippy suggests `io::stdin().lock()`, but a `StdinLock` is not `Send`,
+/// which the seams that take the reader require of it.
+// `unknown_lints` is for toolchains from before the lint.
+#[allow(unknown_lints, clippy::bufreader_stdin)]
+pub(crate) fn stdin_reader() -> BufReader<Stdin> {
+    BufReader::new(io::stdin())
+}
 
 /// Outcome of a destructive-action guard.
 #[derive(Debug, PartialEq, Eq)]
@@ -45,7 +55,7 @@ pub struct GuardOptions<'a> {
 /// even when `--force` is also set. This lets users sanity-check a scripted
 /// `--force` invocation by adding `--dry-run` without removing the force flag.
 ///
-/// In production, callers pass `BufReader::new(io::stdin())` and `io::stdout()`;
+/// In production, callers pass [`stdin_reader`] and `io::stdout()`;
 /// tests pass `Cursor` and `Vec<u8>` to drive and observe the interaction.
 pub fn guard_destructive_with_io(
     opts: &GuardOptions<'_>,

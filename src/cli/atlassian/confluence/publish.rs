@@ -41,7 +41,7 @@ impl PublishCommand {
     pub(crate) async fn execute_as(self, content_type: ConfluenceContentType) -> Result<()> {
         let (client, _instance_url) = create_client()?;
         let api = ConfluenceApi::new(client);
-        let mut reader = io::BufReader::new(io::stdin());
+        let mut reader = crate::cli::confirm::stdin_reader();
         let mut writer = io::stdout();
         self.execute_with_io(content_type, &api, &mut reader, &mut writer)
             .await

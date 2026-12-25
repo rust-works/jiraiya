@@ -110,7 +110,7 @@ impl LoginCommand {
             display: web::has_display(Os::current(), &SystemEnv),
         };
         // Unlocked handles: a lock is held by a thread and cannot cross an await.
-        let mut stdin = io::BufReader::new(io::stdin());
+        let mut stdin = crate::cli::confirm::stdin_reader();
         let input: Option<&mut (dyn BufRead + Send)> = if io::stdin().is_terminal() {
             Some(&mut stdin)
         } else {

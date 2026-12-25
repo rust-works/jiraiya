@@ -82,7 +82,7 @@ impl StatusCommand {
             StatusSubcommands::List(cmd) => cmd.run_with_io(&api, &mut writer).await,
             StatusSubcommands::Set(cmd) => cmd.run_with_io(&api, &mut writer).await,
             StatusSubcommands::Clear(cmd) => {
-                let mut reader = io::BufReader::new(io::stdin());
+                let mut reader = crate::cli::confirm::stdin_reader();
                 cmd.run_with_io(&api, &mut reader, &mut writer).await
             }
         }

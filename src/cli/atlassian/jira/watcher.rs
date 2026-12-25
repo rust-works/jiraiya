@@ -135,7 +135,7 @@ impl RemoveCommand {
     /// Removes the user from watchers.
     pub async fn execute(self) -> Result<()> {
         let (client, _instance_url) = create_client()?;
-        let mut reader = io::BufReader::new(io::stdin());
+        let mut reader = crate::cli::confirm::stdin_reader();
         let mut writer = io::stdout();
         self.execute_with_io(&client, &mut reader, &mut writer)
             .await
