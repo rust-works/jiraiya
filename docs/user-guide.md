@@ -6800,6 +6800,23 @@ block came from, so that it can show or edit the source of one block:
 given, frontmatter included, and `endLine` is the block's last line: its
 `{…}` attributes line if it has one, never a blank line after it.
 
+Adding `--text-map` also prints `textMap`, which says where the text itself is, so that an editor can carry a cursor
+between the source and the document. Each entry is a stretch of one text node
+that stands character for character on one source line:
+
+```json
+{ "path": [0, 1, 0, 0], "offset": 0, "line": 7, "column": 3, "length": 5 }
+```
+
+`path` is the `content` indices that lead from the document to the text node,
+`offset` where the stretch starts in that node's text, and `line` and `column`
+where it starts in the input, both counted from 1. `column`, `offset` and
+`length` are in UTF-16 code units, as JavaScript counts. Each entry is checked
+by parsing its block again with a marker at that place, and one that does not
+hold is left out: text written some other way than it reads, such as an escaped
+or generated character, and nodes without text, such as mentions and statuses,
+have no entry.
+
 ### Writing edited ADF back into JFM
 
 `from-adf` writes a whole new document, in its own style. `splice` instead takes
