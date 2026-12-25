@@ -22,8 +22,8 @@ pub struct ChangelogCommand {
     #[arg(value_parser = pasted_url::issue_keys)]
     pub keys: String,
 
-    /// Maximum number of changelog entries per issue, 0 for unlimited
-    /// (default: 50).
+    /// Maximum number of changelog entries per issue, the newest kept, 0 for
+    /// unlimited (default: 50).
     #[arg(long, default_value_t = 50)]
     pub limit: u32,
 

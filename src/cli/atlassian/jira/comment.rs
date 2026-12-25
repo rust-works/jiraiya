@@ -132,7 +132,8 @@ pub struct ListCommand {
     #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table)]
     pub output: OutputFormat,
 
-    /// Maximum number of comments to return. Use 0 for unlimited.
+    /// Maximum number of comments to return, the newest kept. Use 0 for
+    /// unlimited.
     #[arg(long, default_value_t = 0)]
     pub limit: u32,
 

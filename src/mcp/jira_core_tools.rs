@@ -9,8 +9,8 @@
 use std::collections::BTreeSet;
 
 use super::truncate::{
-    build_truncated_result, confirmation_result, opening_record_result, shorten_reason,
-    warned_write_result, whole_document_result, write_result,
+    build_truncated_result, confirmation_result, newest_entries_result, opening_record_result,
+    shorten_reason, warned_write_result, whole_document_result, write_result,
 };
 use anyhow::{Context, Result};
 use rmcp::{
@@ -562,7 +562,8 @@ pub struct JiraCommentParams {
     /// and a leading `~` against the home directory.
     #[serde(default)]
     pub body_path: Option<String>,
-    /// Maximum number of comments to return. `0` means unlimited.
+    /// Maximum number of comments to return, the newest kept and listed oldest
+    /// first. `0` means unlimited.
     #[serde(default)]
     pub limit: Option<u32>,
     /// Restricts the new comment to a group or project role (`action = "add"`
@@ -3176,7 +3177,9 @@ impl JiraiyaServer {
                        `jsd_public` where Jira gives it: `false` on an internal comment, but \
                        `true` does not mean that a customer can see it (Jira also gives `true` \
                        for a restricted comment, for an issue that is not a customer request \
-                       and in other kinds of project). To read one comment or a `section` of it \
+                       and in other kinds of project). Comments are listed oldest first; a \
+                       `limit`, or a reply over the response cap, keeps the newest and says \
+                       that older ones are left out. To read one comment or a `section` of it \
                        use `jira_comment_read`; to edit one section in place use \
                        `jira_comment_patch`, or `jira_comment_edit` to replace the whole comment. \
                        On Jira Server and Data Center pass `format = \"wiki\"` to `list` or \
@@ -3255,11 +3258,11 @@ impl JiraiyaServer {
         .await
         .map_err(|err| name_blank_comment_file(err, params.body_path.as_deref(), "body"))
         .map_err(tool_error)?;
-        // A listing and a dry run are reads.
-        Ok(write_result(
-            params.action == "list" || params.dry_run,
-            text,
-        ))
+        // Comments are listed oldest first, and the newest are kept.
+        if params.action == "list" {
+            return Ok(newest_entries_result(text));
+        }
+        Ok(write_result(params.dry_run, text))
     }
 
     /// Tool: read one JIRA comment (or one section of it) as JFM or ADF.
@@ -13192,6 +13195,40 @@ mod tests {
             .await
             .unwrap();
         assert!(!cut_answer(&result).contains("author"), "a listing is cut");
+    }
+
+    /// Issue rust-works/jiraiya#1006: a capped comment listing keeps the
+    /// newest comments, oldest first.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_capped_comment_listing_keeps_the_newest() {
+        use crate::mcp::truncate::capping::{cap_responses_at, cut_answer};
+        let _lock = env_lock();
+        let server = MockServer::start().await;
+        let comments: Vec<_> = (100..130)
+            .map(|n| serde_json::json!({"id": n.to_string(), "author": {"displayName": "A"}}))
+            .collect();
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/comment"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "comments": comments, "total": 30, "startAt": 0, "maxResults": 100
+            })))
+            .mount(&server)
+            .await;
+        let _env = EnvGuard::set(&server.uri());
+        let _cap = cap_responses_at(600);
+
+        let result = JiraiyaServer::new()
+            .jira_comment(Parameters(
+                serde_json::from_value(serde_json::json!({"key": "PROJ-1", "action": "list"}))
+                    .unwrap(),
+            ))
+            .await
+            .unwrap();
+        let answer = cut_answer(&result);
+        assert!(answer.len() <= 600, "{answer}");
+        assert!(!answer.contains("id: '100'"), "{answer}");
+        let newest = answer.find("id: '129'").unwrap();
+        assert!(answer.find("id: '128'").unwrap() < newest, "{answer}");
     }
 
     /// Issue rust-works/jiraiya#636: the report of a bulk create is whole under

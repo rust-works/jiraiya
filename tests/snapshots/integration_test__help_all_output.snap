@@ -3534,7 +3534,7 @@ Arguments:
   <KEYS>  Issue keys, comma-separated (e.g., PROJ-1 or PROJ-1,PROJ-2). Each may be an issue URL
 
 Options:
-      --limit <LIMIT>    Maximum number of changelog entries per issue, 0 for unlimited (default: 50) [default: 50]
+      --limit <LIMIT>    Maximum number of changelog entries per issue, the newest kept, 0 for unlimited (default: 50) [default: 50]
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')
 
@@ -3715,7 +3715,7 @@ Arguments:
 
 Options:
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
-      --limit <LIMIT>    Maximum number of comments to return. Use 0 for unlimited [default: 0]
+      --limit <LIMIT>    Maximum number of comments to return, the newest kept. Use 0 for unlimited [default: 0]
       --format <FORMAT>  Reads the bodies as Jira Server and Data Center wiki markup, as they are (`body_wiki` in JSON and YAML). Needed there; Jira Cloud has none [possible values: wiki]
   -h, --help             Print help (see more with '--help')
 

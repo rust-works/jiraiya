@@ -10,7 +10,10 @@
 //! filesystem; the `*_yaml` helpers accept an [`AtlassianClient`] directly so
 //! tests can wire one to a `wiremock::MockServer`.
 
-use super::truncate::{build_truncated_result, opening_record_result, write_result};
+use super::truncate::{
+    build_truncated_result, newest_entries_per_issue_result, newest_entries_result,
+    opening_record_result, write_result,
+};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -3122,7 +3125,8 @@ pub(crate) async fn project_create_meta_yaml(
 pub struct ChangelogParams {
     /// JIRA issue key (e.g., `PROJ-123`).
     pub key: String,
-    /// Maximum number of entries to return. `0` means unlimited (default 50).
+    /// Maximum number of entries to return, the newest kept. `0` means
+    /// unlimited (default 50).
     #[serde(default = "default_limit_50")]
     pub limit: u32,
 }
@@ -3133,7 +3137,7 @@ pub struct ChangelogManyParams {
     /// JIRA issue keys or IDs (e.g. `["PROJ-1", "PROJ-2"]`). Repeats are read
     /// once.
     pub keys: Vec<String>,
-    /// Maximum number of entries per issue, the oldest kept. `0` means
+    /// Maximum number of entries per issue, the newest kept. `0` means
     /// unlimited (default 50).
     #[serde(default = "default_limit_50")]
     pub limit: u32,
@@ -5719,10 +5723,11 @@ impl JiraiyaServer {
                        display name and account ID (null on Jira Server and Data Center, \
                        which have no account IDs and give the author's user name as \
                        `author_name`). \
-                       Entries are oldest first and at most `limit` (default 50): pass `0` \
-                       to be sure of the latest changes. A truncated reply keeps the start, so it \
-                       lacks the newest entries: then use `jiraiya jira changelog`, which \
-                       does not cut, or have the user raise `mcp.max_response_bytes`. \
+                       Entries are oldest first. `limit` (default 50, `0` for all) keeps the \
+                       newest, and a warning says how many older ones it left out. A reply \
+                       over the response cap also drops the oldest, and says so: then use \
+                       `jiraiya jira changelog --limit 0`, which does not cut, or have the \
+                       user raise `mcp.max_response_bytes`. \
                        Reads one issue; `jira_changelog_many` reads several in one call. \
                        Mirrors `jiraiya jira changelog`.",
         annotations(
@@ -5743,7 +5748,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(build_truncated_result(yaml))
+        Ok(newest_entries_result(yaml))
     }
 
     /// Tool: get the change history of several issues.
@@ -5752,8 +5757,11 @@ impl JiraiyaServer {
                        YAML list in the order asked: `{key, entries}` per key (two keys for \
                        one issue, such as its old and current one, each get it), each entry \
                        a change as `jira_changelog` gives it (author, author_account_id, \
-                       `author_name` on Server and Data Center, timestamp, items), oldest first and at most `limit` per issue \
-                       (default 50, `0` for all), and `{key, error}` for a key that does not \
+                       `author_name` on Server and Data Center, timestamp, items), oldest first. \
+                       `limit` (default 50, `0` for all) keeps each issue's newest, and a \
+                       warning says how many older ones it left out; a reply over the response \
+                       cap drops the oldest too, and says how many under `older_left_out`. \
+                       There is `{key, error}` for a key that does not \
                        exist or that you cannot see, which does not fail the others. On Jira \
                        Cloud the issues are read together with Jira's bulk changelog \
                        endpoint, and times are in UTC; on Server and Data Center each issue \
@@ -5776,7 +5784,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(build_truncated_result(yaml))
+        Ok(newest_entries_per_issue_result(yaml))
     }
 
     // ── delete (destructive) ───────────────────────────────────────
@@ -11587,6 +11595,51 @@ mod tests {
             result.content[0].as_text().unwrap().text,
             "- key: PROJ-1\n  entries: []\n"
         );
+    }
+
+    /// Issue rust-works/jiraiya#1006: a capped changelog keeps the newest
+    /// entries, oldest first, one issue or several.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_capped_changelog_keeps_the_newest_entries() {
+        use crate::mcp::truncate::capping::{cap_responses_at, cut_answer};
+        let guard = crate::atlassian::auth::test_util::EnvGuard::take();
+        let server = MockServer::start().await;
+        let values: Vec<_> = (100..130)
+            .map(|n| serde_json::json!({"id": n.to_string(), "items": []}))
+            .collect();
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/changelog"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "values": values, "total": 30, "isLast": true
+            })))
+            .mount(&server)
+            .await;
+        let _home = guard.set_credentials(&server.uri());
+        let _cap = cap_responses_at(500);
+        let tools = JiraiyaServer::new();
+
+        let one = tools
+            .jira_changelog(Parameters(ChangelogParams {
+                key: "PROJ-1".to_string(),
+                limit: 0,
+            }))
+            .await
+            .unwrap();
+        let many = tools
+            .jira_changelog_many(Parameters(ChangelogManyParams {
+                keys: vec!["PROJ-1".to_string()],
+                limit: 0,
+            }))
+            .await
+            .unwrap();
+        for answer in [cut_answer(&one), cut_answer(&many)] {
+            assert!(answer.len() <= 500, "{answer}");
+            assert!(answer.starts_with("# [output truncated]"), "{answer}");
+            assert!(!answer.contains("id: '100'"), "{answer}");
+            let newest = answer.find("id: '129'").unwrap();
+            assert!(answer.find("id: '128'").unwrap() < newest, "{answer}");
+        }
+        assert!(cut_answer(&many).contains("older_left_out: "));
     }
 
     #[tokio::test]

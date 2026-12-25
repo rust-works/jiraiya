@@ -10,6 +10,7 @@ use std::ops::Range;
 
 use rmcp::model::{CallToolResult, ContentBlock as Content};
 use serde_json::json;
+use serde_norway::{Mapping, Value};
 
 use super::warnings_yaml::warnings_key_len;
 
@@ -64,6 +65,137 @@ pub fn truncate_response(text: String, limit: usize) -> (String, bool) {
 /// [`build_record_result`], so that the cap cannot cut what it did.
 pub(crate) fn build_truncated_result(text: String) -> CallToolResult {
     build_record_result(text, 0..0)
+}
+
+/// Wraps a YAML list whose entries are oldest first, such as an issue's
+/// comments or changes. Over the cap it leaves out whole entries from the
+/// oldest end, so the newest are what is returned, still oldest first: a YAML
+/// comment on the first line says how many are left out, as does the
+/// `older_entries_left_out` of the truncation payload. A newest entry that is
+/// too big on its own is cut as [`build_truncated_result`] cuts.
+pub(crate) fn newest_entries_result(yaml: String) -> CallToolResult {
+    newest_entries_result_with(yaml, response_cap())
+}
+
+/// [`newest_entries_result`] for the list of `{key, entries}` that several
+/// issues' changelogs are: every issue keeps the same number of its newest
+/// changes, the most that fits, and each one cut says how many older changes
+/// it lost in `older_left_out`.
+pub(crate) fn newest_entries_per_issue_result(yaml: String) -> CallToolResult {
+    newest_entries_per_issue_result_with(yaml, response_cap())
+}
+
+fn newest_entries_result_with(yaml: String, limit: usize) -> CallToolResult {
+    if limit == 0 || yaml.len() <= limit {
+        return CallToolResult::success(vec![Content::text(yaml)]);
+    }
+    let Some(items) = yaml_list(&yaml) else {
+        return build_record_result_with(yaml, 0..0, limit);
+    };
+    let render = |dropped: usize| -> Option<String> {
+        let header = match dropped {
+            0 => "# [output truncated] The newest entry is too long for the response cap.\n"
+                .to_string(),
+            _ => format!(
+                "# [output truncated] The {dropped} oldest entries are left out to fit the \
+                 response cap; the newest follow.\n"
+            ),
+        };
+        let kept = serde_norway::to_string(&items[dropped..]).ok()?;
+        Some(header + &kept)
+    };
+    // The fewest dropped that fits, short of dropping the newest.
+    let (mut low, mut high) = (0, items.len() - 1);
+    while low < high {
+        let middle = low + (high - low) / 2;
+        if render(middle).is_some_and(|text| text.len() <= limit) {
+            high = middle;
+        } else {
+            low = middle + 1;
+        }
+    }
+    match render(low) {
+        Some(text) => cut_from_the_oldest(text, yaml.len(), limit, low),
+        None => build_record_result_with(yaml, 0..0, limit),
+    }
+}
+
+fn newest_entries_per_issue_result_with(yaml: String, limit: usize) -> CallToolResult {
+    if limit == 0 || yaml.len() <= limit {
+        return CallToolResult::success(vec![Content::text(yaml)]);
+    }
+    let Some(issues) = yaml_list(&yaml) else {
+        return build_record_result_with(yaml, 0..0, limit);
+    };
+    let entries_of = |issue: &Value| issue.get("entries").and_then(Value::as_sequence).cloned();
+    let most = issues
+        .iter()
+        .filter_map(|issue| entries_of(issue).map(|entries| entries.len()))
+        .max()
+        .unwrap_or(0);
+    // The listing with at most `keep` entries per issue, and how many that
+    // leaves out.
+    let render = |keep: usize| -> Option<(String, usize)> {
+        let mut left_out = 0;
+        let cut: Vec<Value> = issues
+            .iter()
+            .map(|issue| match (issue.get("key"), entries_of(issue)) {
+                (Some(key), Some(entries)) if entries.len() > keep => {
+                    let older = entries.len() - keep;
+                    left_out += older;
+                    let mut cut = Mapping::new();
+                    cut.insert("key".into(), key.clone());
+                    cut.insert("older_left_out".into(), older.into());
+                    cut.insert("entries".into(), Value::Sequence(entries[older..].to_vec()));
+                    Value::Mapping(cut)
+                }
+                _ => issue.clone(),
+            })
+            .collect();
+        let header = "# [output truncated] Older entries are left out to fit the response cap; \
+                      `older_left_out` says how many for each issue cut.\n";
+        let kept = serde_norway::to_string(&cut).ok()?;
+        Some((format!("{header}{kept}"), left_out))
+    };
+    // The most entries per issue that fits, and at least the newest.
+    let (mut low, mut high) = (1, most.max(1));
+    while low < high {
+        let middle = high - (high - low) / 2;
+        if render(middle).is_some_and(|(text, _)| text.len() <= limit) {
+            low = middle;
+        } else {
+            high = middle - 1;
+        }
+    }
+    match render(low) {
+        Some((text, left_out)) => cut_from_the_oldest(text, yaml.len(), limit, left_out),
+        None => build_record_result_with(yaml, 0..0, limit),
+    }
+}
+
+/// The items of `yaml`, when it is a list that has any.
+fn yaml_list(yaml: &str) -> Option<Vec<Value>> {
+    serde_norway::from_str::<Vec<Value>>(yaml)
+        .ok()
+        .filter(|items| !items.is_empty())
+}
+
+/// The answer `text`, a listing without `older` of its older entries, cut
+/// further should it still not fit, with the truncation payload.
+fn cut_from_the_oldest(
+    text: String,
+    original_bytes: usize,
+    limit: usize,
+    older: usize,
+) -> CallToolResult {
+    let (body, _) = truncate_response(text, limit);
+    let marker = json!({
+        "truncated": true,
+        "original_bytes": original_bytes,
+        "limit_bytes": limit,
+        "older_entries_left_out": older,
+    });
+    CallToolResult::success(vec![Content::text(body), Content::text(marker.to_string())])
 }
 
 /// Wraps the answer of a call that wrote to the site. The bytes of `text` in
@@ -343,6 +475,146 @@ mod tests {
     /// [`build_record_result`] or one of the functions over it for the record
     /// of a write, or by [`whole_document_result`] for a document the caller
     /// may write back.
+    /// The entries `#1` to `#count`, oldest first, as a YAML list.
+    fn entries(count: usize) -> String {
+        let entries: Vec<_> = (1..=count)
+            .map(|n| json!({"id": n.to_string(), "body": "x".repeat(40)}))
+            .collect();
+        serde_norway::to_string(&entries).unwrap()
+    }
+
+    /// The IDs in a cut listing, which must still be YAML.
+    fn ids(text: &str) -> Vec<String> {
+        yaml_list(text)
+            .unwrap()
+            .iter()
+            .map(|entry| entry.get("id").unwrap().as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn a_long_list_keeps_its_newest_entries_oldest_first() {
+        let yaml = entries(50);
+        let bytes = yaml.len();
+        let result = newest_entries_result_with(yaml, 600);
+        let answer = texts(&result);
+        assert!(answer[0].len() <= 600, "{}", answer[0].len());
+        let kept = ids(&answer[0]);
+        let dropped = 50 - kept.len();
+        assert!(kept.len() > 1, "{kept:?}");
+        let newest: Vec<String> = (dropped + 1..=50).map(|n| n.to_string()).collect();
+        assert_eq!(kept, newest);
+        assert!(
+            answer[0].starts_with(&format!(
+                "# [output truncated] The {dropped} oldest entries are left out"
+            )),
+            "{}",
+            answer[0]
+        );
+        let marker: serde_json::Value = serde_json::from_str(&answer[1]).unwrap();
+        assert_eq!(
+            marker,
+            json!({
+                "truncated": true,
+                "original_bytes": bytes,
+                "limit_bytes": 600,
+                "older_entries_left_out": dropped,
+            })
+        );
+    }
+
+    #[test]
+    fn a_list_that_fits_or_is_not_capped_is_left_alone() {
+        let yaml = entries(3);
+        for limit in [0, yaml.len()] {
+            let result = newest_entries_result_with(yaml.clone(), limit);
+            assert_eq!(texts(&result), std::slice::from_ref(&yaml));
+            let result = newest_entries_per_issue_result_with(yaml.clone(), limit);
+            assert_eq!(texts(&result), std::slice::from_ref(&yaml));
+        }
+    }
+
+    #[test]
+    fn a_newest_entry_too_long_by_itself_is_cut_and_said_to_be() {
+        for count in [1, 3] {
+            let entries: Vec<_> = (1..=count)
+                .map(|n| json!({"body": format!("entry {n} {}", "x".repeat(500))}))
+                .collect();
+            let yaml = serde_norway::to_string(&entries).unwrap();
+            let result = newest_entries_result_with(yaml, 200);
+            let answer = texts(&result);
+            assert!(answer[0].ends_with(TRUNCATION_MARKER), "{}", answer[0]);
+            assert!(
+                answer[0].contains(&format!("entry {count} x")),
+                "{}",
+                answer[0]
+            );
+            assert!(answer[1].contains(r#""truncated":true"#), "{}", answer[1]);
+        }
+    }
+
+    #[test]
+    fn every_issue_keeps_its_newest_entries() {
+        let entry = |n: usize| json!({"id": n.to_string(), "body": "x".repeat(40)});
+        let yaml = serde_norway::to_string(&json!([
+            {"key": "A-1", "entries": (1..=30).map(entry).collect::<Vec<_>>()},
+            {"key": "A-2", "error": "no such issue"},
+            {"key": "A-3", "entries": [entry(100)]},
+            {"key": "A-4", "entries": (200..=230).map(entry).collect::<Vec<_>>()},
+        ]))
+        .unwrap();
+        let result = newest_entries_per_issue_result_with(yaml, 900);
+        let answer = texts(&result);
+        assert!(answer[0].len() <= 900, "{}", answer[0].len());
+        let issues = yaml_list(&answer[0]).unwrap();
+        let kept = |index: usize| {
+            issues[index]
+                .get("entries")
+                .and_then(Value::as_sequence)
+                .unwrap()
+                .iter()
+                .map(|e| e.get("id").unwrap().as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        let each = kept(0).len();
+        assert!(each > 1, "{}", answer[0]);
+        assert_eq!(kept(0).last().unwrap(), "30");
+        assert_eq!(kept(3).last().unwrap(), "230");
+        assert_eq!(kept(3).len(), each);
+        assert_eq!(kept(2), ["100"]);
+        assert!(issues[1].get("error").is_some());
+        assert!(issues[2].get("older_left_out").is_none());
+        assert_eq!(
+            issues[0].get("older_left_out").and_then(Value::as_u64),
+            Some(30 - each as u64)
+        );
+        assert!(
+            answer[1].contains(&format!(
+                r#""older_entries_left_out":{}"#,
+                30 - each + 31 - each
+            )),
+            "{}",
+            answer[1]
+        );
+    }
+
+    #[test]
+    fn text_that_is_no_list_is_cut_at_its_end() {
+        for text in [
+            "not: a list\n".repeat(20),
+            "[]".to_string() + &" ".repeat(200),
+        ] {
+            for result in [
+                newest_entries_result_with(text.clone(), 50),
+                newest_entries_per_issue_result_with(text.clone(), 50),
+            ] {
+                let answer = texts(&result);
+                assert!(answer[0].starts_with(&text[..2]), "{}", answer[0]);
+                assert!(answer[0].ends_with(TRUNCATION_MARKER), "{}", answer[0]);
+            }
+        }
+    }
+
     #[test]
     fn every_tool_answer_is_capped() {
         for source in mcp_sources() {

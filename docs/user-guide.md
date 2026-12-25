@@ -3610,6 +3610,10 @@ jiraiya jira dev PROJ-123 --type pullrequest --app GitHub
 jiraiya jira dev PROJ-123 --summary                     # counts only
 ```
 
+`jira changelog` lists each issue's changes oldest first. `--limit` (default 50,
+`0` for all) keeps the newest, and a warning on stderr says how many older ones
+were left out; `jira comment list --limit` does the same for comments.
+
 `jira changelog` reads every key it is given, once each. If some cannot be read,
 the others are still output, each failed key is named with its reason in the
 error, and in JSON or YAML output it has an `error` entry in place of `entries`.
@@ -3618,7 +3622,7 @@ The command then exits non-zero.
 On Jira Cloud, two or more keys are read together with Jira's bulk changelog
 endpoint: one request maps up to 100 keys to issue IDs (and more where
 [moved or missing keys](#reading-issues) call for them), then the changelogs of
-up to 1000 issues are read page by page. `--limit` still keeps each issue's oldest
+up to 1000 issues are read page by page. `--limit` still keeps each issue's newest
 changes. Times from the bulk endpoint are in UTC (`2026-04-01T10:00:00.000Z`),
 whereas a single issue's changelog uses the time zone of your Jira profile. An
 error from a bulk request (rejected credentials, an unreachable site, a server

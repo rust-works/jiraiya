@@ -1000,6 +1000,29 @@ fn comment_from_entry(entry: JiraCommentEntry) -> JiraComment {
     }
 }
 
+/// Cuts `entries`, oldest first, to its newest `limit` (`0` for all), and
+/// returns how many it left out.
+pub(crate) fn keep_newest<T>(entries: &mut Vec<T>, limit: usize) -> usize {
+    if limit == 0 {
+        return 0;
+    }
+    let omitted = entries.len().saturating_sub(limit);
+    entries.drain(..omitted);
+    omitted
+}
+
+/// Warns that a limit left the older of `key`'s entries out, when it did:
+/// `shown` of `total` `what` are kept.
+pub(crate) fn report_older_left_out(key: &str, what: &str, shown: usize, total: usize) {
+    if total > shown {
+        crate::atlassian::warnings::report(format!(
+            "{key}: showing the newest {shown} of {total} {what}; older ones left out: {} \
+             (a limit of 0 shows all)",
+            total - shown
+        ));
+    }
+}
+
 /// A changelog entry as the CLI and MCP report it, from Jira's history entry.
 pub(crate) fn changelog_entry(entry: JiraChangelogEntryResponse) -> JiraChangelogEntry {
     // Only where there is no account ID, which is Server and Data Center.
@@ -4568,6 +4591,83 @@ mod tests {
         let comments = client.get_comments("PROJ-1", 2).await.unwrap();
 
         assert_eq!(comments.len(), 2);
+    }
+
+    /// A limited read asks Jira for the newest first, turns them round, and
+    /// says how many older ones it left.
+    #[tokio::test]
+    async fn get_comments_keeps_the_newest_up_to_the_limit() {
+        use wiremock::matchers::{method, path, query_param};
+        let server = wiremock::MockServer::start().await;
+        let page = |start: u32, ids: &[&str]| {
+            let comments: Vec<_> = ids.iter().map(|id| serde_json::json!({"id": id})).collect();
+            wiremock::Mock::given(method("GET"))
+                .and(path("/rest/api/3/issue/PROJ-1/comment"))
+                .and(query_param("orderBy", "-created"))
+                .and(query_param("startAt", start.to_string()))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"startAt": start, "total": 5, "comments": comments}),
+                ))
+                .expect(1)
+        };
+        // A comment added between the requests repeats one on the next page.
+        page(0, &["5", "4"]).mount(&server).await;
+        page(2, &["4", "3"]).mount(&server).await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let (comments, warned) =
+            crate::atlassian::warnings::collect(client.get_comments("PROJ-1", 3)).await;
+        let ids: Vec<String> = comments.unwrap().into_iter().map(|c| c.id).collect();
+        assert_eq!(ids, ["3", "4", "5"]);
+        assert_eq!(
+            warned,
+            [
+                "PROJ-1: showing the newest 3 of 5 comments; older ones left out: 2 \
+              (a limit of 0 shows all)"
+            ]
+        );
+    }
+
+    /// A history longer than a page is skipped to its last `limit` entries;
+    /// one that fits in the first page is cut without another request.
+    #[tokio::test]
+    async fn get_changelog_skips_to_the_newest_entries() {
+        use wiremock::matchers::{method, path, query_param};
+        for (total, limit, requests) in [
+            (250_usize, 3_u32, vec![0_usize, 247]),
+            (250, 120, vec![0, 130, 230]),
+            (250, 200, vec![0, 100, 200]),
+            (250, 0, vec![0, 100, 200]),
+            (40, 3, vec![0]),
+        ] {
+            let server = wiremock::MockServer::start().await;
+            for start in &requests {
+                let end = (start + 100).min(total);
+                let values: Vec<_> = (*start..end)
+                    .map(|n| serde_json::json!({"id": n.to_string()}))
+                    .collect();
+                wiremock::Mock::given(method("GET"))
+                    .and(path("/rest/api/3/issue/PROJ-1/changelog"))
+                    .and(query_param("startAt", start.to_string()))
+                    .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                        serde_json::json!({
+                            "values": values, "total": total, "isLast": end == total
+                        }),
+                    ))
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+            }
+
+            let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+            let (entries, warned) =
+                crate::atlassian::warnings::collect(client.get_changelog("PROJ-1", limit)).await;
+            let ids: Vec<String> = entries.unwrap().into_iter().map(|e| e.id).collect();
+            let kept = if limit == 0 { total } else { limit as usize };
+            let expected: Vec<String> = (total - kept..total).map(|n| n.to_string()).collect();
+            assert_eq!(ids, expected, "{total} {limit}");
+            assert_eq!(warned.len(), usize::from(kept < total), "{warned:?}");
+        }
     }
 
     #[tokio::test]
@@ -18069,7 +18169,9 @@ impl AtlassianClient {
 
     /// Lists comments on a JIRA issue with auto-pagination.
     ///
-    /// `limit` caps the total number of comments returned. Pass `0` for unlimited.
+    /// `limit` caps the total number of comments returned, keeping the newest,
+    /// and a warning says how many older ones are left out. Pass `0` for
+    /// unlimited. The comments come oldest first either way.
     pub async fn get_comments(&self, key: &str, limit: u32) -> Result<Vec<JiraComment>> {
         self.require_jira_cloud("Reading Jira comments", ServerDcGap::RichText)?;
         let entries = self.comment_entries(key, limit).await?;
@@ -18078,16 +18180,20 @@ impl AtlassianClient {
 
     /// The comments of `key` as Jira answers them, oldest first, their bodies
     /// ADF on Cloud and wiki markup on Server and Data Center. `limit` 0 is
-    /// all of them.
+    /// all of them; any other keeps the newest `limit`, reporting a warning
+    /// when older ones are left out.
     pub(crate) async fn comment_entries(
         &self,
         key: &str,
         limit: u32,
     ) -> Result<Vec<JiraCommentEntry>> {
         let effective_limit = if limit == 0 { u32::MAX } else { limit };
-        let mut all_comments = Vec::new();
+        let mut all_comments: Vec<JiraCommentEntry> = Vec::new();
         let mut start_at: u32 = 0;
+        let mut total: u32 = 0;
         let issue_url = self.issue_url(key)?;
+        // A limited read pages from the newest end, and is turned round below.
+        let order = if limit == 0 { "created" } else { "-created" };
 
         loop {
             let remaining = effective_limit.saturating_sub(all_comments.len() as u32);
@@ -18097,7 +18203,7 @@ impl AtlassianClient {
             let page_size = remaining.min(PAGE_SIZE);
 
             let url = format!(
-                "{issue_url}/comment?orderBy=created&maxResults={page_size}&startAt={start_at}"
+                "{issue_url}/comment?orderBy={order}&maxResults={page_size}&startAt={start_at}"
             );
 
             let response = self.get_json(&url).await?;
@@ -18109,7 +18215,14 @@ impl AtlassianClient {
             .await?;
 
             let page_count = resp.comments.len() as u32;
-            all_comments.extend(resp.comments);
+            total = resp.total;
+            for comment in resp.comments {
+                // Newest first, a comment added between two requests moves one
+                // already read onto the next page.
+                if limit == 0 || all_comments.iter().all(|read| read.id != comment.id) {
+                    all_comments.push(comment);
+                }
+            }
 
             if page_count == 0 {
                 break;
@@ -18123,6 +18236,12 @@ impl AtlassianClient {
             start_at += page_count;
         }
 
+        if limit != 0 {
+            all_comments.reverse();
+            if all_comments.len() >= limit as usize {
+                report_older_left_out(key, "comments", all_comments.len(), total as usize);
+            }
+        }
         Ok(all_comments)
     }
 
@@ -22243,14 +22362,15 @@ impl AtlassianClient {
     }
 
     /// Gets the changelog of a JIRA issue, oldest first, at most `limit`
-    /// entries (`0` for all).
+    /// entries (`0` for all). A limit keeps the newest entries, and a warning
+    /// says how many older ones are left out.
     ///
     /// On Jira Cloud this pages `GET /rest/api/3/issue/{key}/changelog`.
     /// Server and Data Center have no changelog endpoint: they read the whole
     /// history from `GET /rest/api/2/issue/{key}?expand=changelog` and cut it
     /// to `limit`. Their authors have no account ID.
     pub async fn get_changelog(&self, key: &str, limit: u32) -> Result<Vec<JiraChangelogEntry>> {
-        let effective_limit = if limit == 0 { u32::MAX } else { limit };
+        let limit = limit as usize;
         let issue_url = self.issue_url(key)?;
         if self.auth_mode == AuthMode::Bearer {
             let url = format!("{issue_url}?fields=summary&expand=changelog");
@@ -22265,31 +22385,29 @@ impl AtlassianClient {
             };
             let returned = changelog.histories.len();
             if let Some(total) = changelog.total {
-                if total as usize > returned && effective_limit as usize > returned {
-                    tracing::warn!(
+                if total as usize > returned {
+                    crate::atlassian::warnings::report(format!(
                         "Jira returned {returned} of the {total} changelog entries of {key}, and \
-                         Server and Data Center cannot page them; the rest are not shown"
-                    );
+                         Server and Data Center cannot page them; the rest are not shown, and may \
+                         include the newest"
+                    ));
                 }
             }
-            return Ok(changelog
+            let mut entries: Vec<_> = changelog
                 .histories
                 .into_iter()
-                .take(effective_limit as usize)
                 .map(changelog_entry)
-                .collect());
+                .collect();
+            if keep_newest(&mut entries, limit) > 0 {
+                report_older_left_out(key, "changelog entries", entries.len(), returned);
+            }
+            return Ok(entries);
         }
         let mut all_entries = Vec::new();
-        let mut start_at: u32 = 0;
+        let mut start_at: usize = 0;
 
         loop {
-            let remaining = effective_limit.saturating_sub(all_entries.len() as u32);
-            if remaining == 0 {
-                break;
-            }
-            let page_size = remaining.min(PAGE_SIZE);
-
-            let url = format!("{issue_url}/changelog?maxResults={page_size}&startAt={start_at}");
+            let url = format!("{issue_url}/changelog?maxResults={PAGE_SIZE}&startAt={start_at}");
 
             let response = self.get_json(&url).await?;
 
@@ -22299,15 +22417,31 @@ impl AtlassianClient {
             )
             .await?;
 
-            let page_count = resp.values.len() as u32;
+            let page_count = resp.values.len();
             all_entries.extend(resp.values.into_iter().map(changelog_entry));
 
+            // The pages run oldest first and take no other order, so a limited
+            // read of a longer history skips to its last `limit` entries.
+            if start_at == 0 && limit > 0 && !resp.is_last {
+                let tail = (resp.total as usize).saturating_sub(limit);
+                if tail > page_count {
+                    all_entries.clear();
+                    start_at = tail;
+                    continue;
+                }
+            }
+            start_at += page_count;
             if resp.is_last || page_count == 0 {
                 break;
             }
-            start_at += page_count;
         }
 
+        // `start_at` is now how far into the history the reading came.
+        keep_newest(&mut all_entries, limit);
+        let skipped = start_at.saturating_sub(all_entries.len());
+        if skipped > 0 {
+            report_older_left_out(key, "changelog entries", all_entries.len(), start_at);
+        }
         Ok(all_entries)
     }
 
@@ -23874,7 +24008,7 @@ mod server_dc_tests {
     }
 
     #[tokio::test]
-    async fn changelog_keeps_the_oldest_entries_up_to_the_limit() {
+    async fn changelog_keeps_the_newest_entries_up_to_the_limit() {
         let server = MockServer::start().await;
         // Without a total there is nothing to warn about.
         let mut issue = changelog_issue();
@@ -23885,9 +24019,18 @@ mod server_dc_tests {
             .mount(&server)
             .await;
 
-        let entries = pat(&server).get_changelog("PROJ-1", 2).await.unwrap();
+        let (entries, warned) =
+            crate::atlassian::warnings::collect(pat(&server).get_changelog("PROJ-1", 2)).await;
+        let entries = entries.unwrap();
         let ids: Vec<&str> = entries.iter().map(|e| e.id.as_str()).collect();
-        assert_eq!(ids, ["10000", "10001"]);
+        assert_eq!(ids, ["10001", "10002"]);
+        assert_eq!(
+            warned,
+            [
+                "PROJ-1: showing the newest 2 of 3 changelog entries; older ones left out: 1 \
+              (a limit of 0 shows all)"
+            ]
+        );
     }
 
     /// A history cut short by the site is shown with a warning. The test is
@@ -23930,10 +24073,10 @@ mod server_dc_tests {
         let (count, logs) = read(4);
         assert_eq!(count, 3);
         assert!(logs.contains("3 of the 5"), "{logs}");
-        // A limit the returned entries already meet loses nothing.
+        // The newest may be among the missing whatever the limit.
         let (count, logs) = read(3);
         assert_eq!(count, 3);
-        assert!(logs.is_empty(), "{logs}");
+        assert!(logs.contains("may include the newest"), "{logs}");
     }
 
     #[tokio::test]
