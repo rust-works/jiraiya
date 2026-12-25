@@ -24,6 +24,7 @@ use serde::Deserialize;
 
 use crate::utils::env::{EnvSource, SecretKeys, SecretSources, SystemEnv};
 use crate::utils::secret_env;
+use crate::utils::terminal;
 
 /// Where a resolved environment value came from, for provenance reporting
 /// (issue #1143).
@@ -54,7 +55,8 @@ impl fmt::Display for EnvValueSource {
             Self::SettingsProfile(name) => {
                 write!(
                     f,
-                    "the profile '{name}' env map in $HOME/.jiraiya/settings.json"
+                    "the profile '{}' env map in $HOME/.jiraiya/settings.json",
+                    terminal::line(name)
                 )
             }
         }
@@ -238,7 +240,9 @@ pub fn active_profile_from<E: EnvSource>(raw: &E) -> Option<String> {
 /// names the env map it actually wrote to (issue #1116).
 #[must_use]
 pub fn profile_suffix(profile: Option<&str>) -> String {
-    profile.map_or_else(String::new, |name| format!(" (profile '{name}')"))
+    profile.map_or_else(String::new, |name| {
+        format!(" (profile '{}')", terminal::line(name))
+    })
 }
 
 /// An [`EnvSource`] with the settings/profile
@@ -717,7 +721,7 @@ fn refuse_secret_commands<'a>(
             .is_some_and(|v| !v.is_empty());
         if set {
             let map = match profile {
-                Some(name) => format!("profiles.{name}.env"),
+                Some(name) => format!("profiles.{}.env", terminal::line(name)),
                 None => "env".to_string(),
             };
             anyhow::bail!(
@@ -1320,10 +1324,12 @@ impl Settings {
         let known = if self.profiles.is_empty() {
             "(none)".to_string()
         } else {
-            self.profile_names().join(", ")
+            let names = self.profile_names().into_iter().map(terminal::line);
+            names.collect::<Vec<_>>().join(", ")
         };
         Err(anyhow::anyhow!(
-            "unknown profile '{name}'; known profiles: {known}"
+            "unknown profile '{}'; known profiles: {known}",
+            terminal::line(name)
         ))
     }
 }
@@ -2553,6 +2559,26 @@ mod tests {
         let settings = Settings::default();
         let err = settings.validate_profile("work").unwrap_err().to_string();
         assert_eq!(err, "unknown profile 'work'; known profiles: (none)");
+    }
+
+    /// A profile name from settings.json or a `--profile` value cannot add
+    /// lines or escape sequences to a message (rust-works/jiraiya#1009).
+    #[test]
+    fn messages_keep_a_profile_name_on_one_line() {
+        const NAME: &str = "a\u{1b}[2J\n\u{202e}b";
+        let mut settings = Settings::default();
+        settings
+            .profiles
+            .insert(NAME.to_string(), Profile::default());
+        assert_eq!(
+            settings.validate_profile("x\r\ny").unwrap_err().to_string(),
+            "unknown profile 'x y'; known profiles: a[2J b"
+        );
+        assert_eq!(profile_suffix(Some(NAME)), " (profile 'a[2J b')");
+        assert_eq!(
+            EnvValueSource::SettingsProfile(NAME.to_string()).to_string(),
+            "the profile 'a[2J b' env map in $HOME/.jiraiya/settings.json"
+        );
     }
 
     #[test]
