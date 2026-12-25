@@ -1,0 +1,1 @@
+- `convert to-adf --source-map --text-map` also prints the source line and column of the document's text, so that an editor can carry a cursor between the two.

@@ -3078,6 +3078,7 @@ Options:
       --compact      Outputs compact JSON instead of pretty-printed
       --no-validate  Skips Confluence ADF nesting validation. By default, the converted document is checked against the known Confluence content-model rules (e.g., `expand` cannot appear inside `panel`); pass this flag to print invalid ADF anyway, for inspection or debugging
       --source-map   Prints `{"adf": …, "sourceMap": […]}`: the document, and for each of its top-level blocks, in order, the `startLine` and `endLine` in the input it was read from. Lines count from 1, frontmatter included, and `endLine` is the block's last line
+      --text-map     Adds `"textMap": […]` to what `--source-map` prints: for stretches of the document's text, the `line` and `column` in the input where each stands, so that an editor can carry a cursor between the two. Takes longer on a large document
   -h, --help         Print help
 
 

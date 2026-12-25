@@ -14,6 +14,7 @@ use crate::atlassian::convert::{
 };
 use crate::atlassian::document::markdown_body;
 use crate::atlassian::splice::splice;
+use crate::atlassian::text_map::{text_runs, TextRun};
 use crate::utils::terminal::{print_document, safe_eprintln, Document};
 
 /// Converts between JFM markdown and ADF JSON.
@@ -79,18 +80,25 @@ pub struct ToAdfCommand {
     /// `endLine` is the block's last line.
     #[arg(long)]
     pub source_map: bool,
+
+    /// Adds `"textMap": […]` to what `--source-map` prints: for stretches of the
+    /// document's text, the `line` and `column` in the input where each stands,
+    /// so that an editor can carry a cursor between the two. Takes longer on a
+    /// large document.
+    #[arg(long, requires = "source_map")]
+    pub text_map: bool,
 }
 
 impl ToAdfCommand {
     /// Reads markdown input and outputs ADF JSON.
     pub fn execute(self) -> Result<()> {
         let input = read_input(self.file.as_deref())?;
-        let convert = if self.source_map {
-            jfm_to_mapped_adf_json
+        let validate = !self.no_validate;
+        let json = if self.source_map {
+            jfm_to_mapped_adf_json(&input, self.compact, validate, self.text_map)?
         } else {
-            jfm_to_adf_json
+            jfm_to_adf_json(&input, self.compact, validate)?
         };
-        let json = convert(&input, self.compact, !self.no_validate)?;
         print_document(&format!("{json}\n"), Document::Json);
         Ok(())
     }
@@ -128,14 +136,22 @@ struct SourceLines {
     end_line: usize,
 }
 
-/// [`jfm_to_adf_json`], with the source lines of each top-level block: what
+/// [`jfm_to_adf_json`], with the source lines of each top-level block and, with
+/// `with_text`, the source positions of the text: what
 /// `convert to-adf --source-map` prints.
-fn jfm_to_mapped_adf_json(input: &str, compact: bool, validate: bool) -> Result<String> {
+fn jfm_to_mapped_adf_json(
+    input: &str,
+    compact: bool,
+    validate: bool,
+    with_text: bool,
+) -> Result<String> {
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
     struct Mapped {
         adf: AdfDocument,
         source_map: Vec<SourceLines>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        text_map: Option<Vec<TextRun>>,
     }
 
     let body = markdown_body(input)?;
@@ -144,6 +160,8 @@ fn jfm_to_mapped_adf_json(input: &str, compact: bool, validate: bool) -> Result<
     if validate {
         validate_with_source(&adf, Some(&body))?;
     }
+
+    let mut text_map = with_text.then(|| text_runs(&body, &adf.content, &spans));
 
     // What `body` leaves out comes before it.
     let skipped = input[..input.len() - body.len()].matches('\n').count();
@@ -154,7 +172,17 @@ fn jfm_to_mapped_adf_json(input: &str, compact: bool, validate: bool) -> Result<
             end_line: skipped + span.end,
         })
         .collect();
-    to_json(&Mapped { adf, source_map }, compact)
+    for run in text_map.iter_mut().flatten() {
+        run.line += skipped;
+    }
+    to_json(
+        &Mapped {
+            adf,
+            source_map,
+            text_map,
+        },
+        compact,
+    )
 }
 
 fn to_json(value: &impl Serialize, compact: bool) -> Result<String> {
@@ -264,7 +292,8 @@ mod tests {
     fn source_map_counts_the_lines_of_the_whole_input() {
         let input = "---\ntype: confluence\n---\n\n# T\n{localId=a}\n\nwrapped\ntext\n\n- a\n\n- b\n\n\n```\nx\n\ny\n```\n";
         let json: serde_json::Value =
-            serde_json::from_str(&jfm_to_mapped_adf_json(input, true, true).unwrap()).unwrap();
+            serde_json::from_str(&jfm_to_mapped_adf_json(input, true, true, false).unwrap())
+                .unwrap();
         let ranges: Vec<(u64, u64)> = json["sourceMap"]
             .as_array()
             .unwrap()
@@ -283,8 +312,22 @@ mod tests {
     }
 
     #[test]
+    fn text_map_counts_the_lines_of_the_whole_input() {
+        let input = "---\ntype: confluence\n---\n\n- **hi**\n";
+        let json: serde_json::Value =
+            serde_json::from_str(&jfm_to_mapped_adf_json(input, true, true, true).unwrap())
+                .unwrap();
+        assert_eq!(
+            json["textMap"],
+            serde_json::json!([
+                { "path": [0, 0, 0, 0], "offset": 0, "line": 5, "column": 5, "length": 2 }
+            ])
+        );
+    }
+
+    #[test]
     fn source_map_of_nothing_is_empty() {
-        let json = jfm_to_mapped_adf_json("", true, true).unwrap();
+        let json = jfm_to_mapped_adf_json("", true, true, false).unwrap();
         assert!(json.contains("\"sourceMap\":[]"), "{json}");
     }
 
@@ -311,6 +354,7 @@ mod tests {
             compact: true,
             no_validate: false,
             source_map: true,
+            text_map: false,
         };
         assert!(to_adf.execute().is_ok());
     }
@@ -326,6 +370,7 @@ mod tests {
             compact: false,
             no_validate: false,
             source_map: false,
+            text_map: false,
         };
         assert!(cmd.execute().is_ok());
     }
@@ -341,6 +386,7 @@ mod tests {
             compact: true,
             no_validate: false,
             source_map: false,
+            text_map: false,
         };
         assert!(cmd.execute().is_ok());
     }
@@ -361,6 +407,7 @@ mod tests {
             compact: true,
             no_validate: false,
             source_map: false,
+            text_map: false,
         };
         let err = cmd.execute().unwrap_err();
         let msg = err.to_string();
@@ -383,6 +430,7 @@ mod tests {
             compact: true,
             no_validate: true,
             source_map: false,
+            text_map: false,
         };
         assert!(cmd.execute().is_ok());
     }
@@ -485,6 +533,7 @@ mod tests {
                 compact: false,
                 no_validate: false,
                 source_map: false,
+                text_map: false,
             }),
         };
         assert!(cmd.execute().is_ok());

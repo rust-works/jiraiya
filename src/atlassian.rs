@@ -121,6 +121,7 @@ pub(crate) mod request_url;
 pub mod search;
 pub mod section_view;
 pub mod splice;
+pub(crate) mod text_map;
 pub mod transition_fields;
 pub(crate) mod unconfirmed_create;
 pub mod warnings;
