@@ -23,7 +23,7 @@ use crate::atlassian::adf_compare::{held_digest, same_body};
 use crate::atlassian::adf_patch::jfm_diff;
 use crate::atlassian::adf_schema::drift::hex_encode;
 use crate::atlassian::adf_validated::{fill_missing_local_ids, ValidatedAdfDocument};
-use crate::atlassian::api::{AtlassianApi, ContentItem, ContentMetadata};
+use crate::atlassian::api::{AtlassianApi, ContentItem, ContentMetadata, UpdateOutcome};
 use crate::atlassian::attachment_refs::AttachmentRefs;
 use crate::atlassian::attrs::Attrs;
 use crate::atlassian::confluence_api::{
@@ -328,7 +328,10 @@ pub struct AppliedPage {
     pub title: String,
     /// Outcome: `"created"`, `"updated"`, or `"unchanged"`.
     pub outcome: &'static str,
-    /// Resulting Confluence page version, when known.
+    /// Resulting Confluence page version, only when Confluence named it: in
+    /// the answer to the write, or, for a page this push did not write, when
+    /// it was read. Left out for an updated draft, which stays at version 1,
+    /// and when the answer did not say.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<u32>,
     /// Attachment filenames uploaded as new attachments on this page.
@@ -2993,6 +2996,8 @@ where
         .collect();
     let mut resolved_parents: Vec<Option<String>> = vec![None; plan.internal.len()];
     let mut deferred_new: BTreeSet<usize> = BTreeSet::new();
+    // The version each create's answer named, to report.
+    let mut created_versions: Vec<Option<u32>> = vec![None; plan.internal.len()];
     let mut created_ids: Vec<String> = Vec::new();
     let mut updated_ids: Vec<String> = Vec::new();
     let mut counts = PushCounts {
@@ -3064,7 +3069,7 @@ where
             }
         };
 
-        let new_id = match api
+        let (new_id, created_version) = match api
             .post_new_content(
                 ConfluenceContentType::Page,
                 &space_key,
@@ -3077,7 +3082,7 @@ where
             )
             .await
         {
-            Ok(id) => id,
+            Ok(created) => created,
             Err(err) => {
                 return Err(stop_push(
                     err.context(format!("creating {}", page.parsed.discovered.rel_path)),
@@ -3091,6 +3096,7 @@ where
         };
 
         mutated = true;
+        created_versions[idx] = created_version;
         resolved_ids[idx] = Some(new_id.clone());
         created_ids.push(new_id.clone());
         live_manifest.insert(
@@ -3133,7 +3139,7 @@ where
                 page_id,
                 title: page.parsed.title.clone(),
                 outcome: "created",
-                version: Some(1),
+                version: created_versions[idx],
                 attachments_uploaded: Vec::new(),
                 attachments_updated: Vec::new(),
             };
@@ -3358,8 +3364,16 @@ where
                     same_body(&final_adf, &normalized)
                 });
 
-        let final_version = if skip_body_put {
-            page.base_version
+        // What the manifest records, and what is reported: only the latter
+        // has to be a version Confluence named.
+        let (final_version, reported_version) = if skip_body_put {
+            // The page's body was not written, so it is where it was.
+            let reported = if is_new {
+                created_versions[idx]
+            } else {
+                page.base_version
+            };
+            (page.base_version, reported)
         } else {
             let msg = if is_new {
                 None
@@ -3371,11 +3385,11 @@ where
                 .with_version_message(msg);
             let base_version = if is_new { Some(1) } else { page.base_version };
             let title_arg = (!is_new && page.title_changed).then_some(page.parsed.title.as_str());
-            let kept = match content_api
+            let outcome = match content_api
                 .update_content(&page_id, &validated, title_arg, base_version)
                 .await
             {
-                Ok(outcome) => outcome.kept(),
+                Ok(outcome) => outcome,
                 Err(err) => {
                     return Err(stop_push(
                         err.context(format!(
@@ -3391,6 +3405,7 @@ where
                 }
             };
             mutated = true;
+            let kept = outcome.kept();
             if let (false, Some(v)) = (is_new, kept) {
                 warnings.push(format!(
                     "{}: Confluence accepted the update of page {page_id} without creating a new \
@@ -3398,7 +3413,17 @@ where
                     page.parsed.discovered.rel_path
                 ));
             }
-            kept.or_else(|| base_version.map(|v| page.parsed.status.next_version(v)))
+            let reported = match outcome {
+                UpdateOutcome::NewVersion(v) | UpdateOutcome::KeptVersion(v) => Some(v),
+                // A new draft is still at the version its create named.
+                UpdateOutcome::Unreported if page.parsed.status == PageStatus::Draft => {
+                    created_versions[idx]
+                }
+                UpdateOutcome::Unreported => None,
+            };
+            let recorded =
+                kept.or_else(|| base_version.map(|v| page.parsed.status.next_version(v)));
+            (recorded, reported)
         };
 
         let prev = live_manifest.get(&page_id).cloned();
@@ -3431,7 +3456,7 @@ where
             page_id,
             title: page.parsed.title.clone(),
             outcome,
-            version: final_version,
+            version: reported_version,
             attachments_uploaded: uploaded_names,
             attachments_updated: updated_att_names,
         };
@@ -3711,6 +3736,118 @@ mod tests {
                 "spaceId": self.space_id,
                 "version": { "number": 1 }
             }))
+        }
+    }
+
+    /// A report gives only the versions Confluence named
+    /// (rust-works/jiraiya#1010), while the manifest still records the one the
+    /// write was sent as.
+    #[tokio::test]
+    async fn push_reports_only_the_versions_confluence_named() {
+        for (status, answer, reported) in [
+            ("current", json!({"version": {"number": 4}}), Some(4)),
+            ("current", json!({"version": {"number": 3}}), Some(3)),
+            ("current", json!({}), None),
+            ("draft", json!({"version": {"number": 1}}), None),
+        ] {
+            let server = MockServer::start().await;
+            mount_space(&server, "ENG", "100").await;
+            mount_free_titles(&server, "100").await;
+            let version = if status == "draft" { 1 } else { 3 };
+            let stored = markdown_to_adf("Old.\n").unwrap();
+            mount_existing_page(
+                &server,
+                "700",
+                "100",
+                "Page",
+                status,
+                version,
+                None,
+                serde_json::to_value(&stored).unwrap(),
+            )
+            .await;
+            Mock::given(method("PUT"))
+                .and(path("/wiki/api/v2/pages/700"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(answer.clone()))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let dir = TempDir::new().unwrap();
+            write_file_in(
+                dir.path(),
+                "index.md",
+                format!(
+                    "---\ntype: confluence\npage_id: '700'\ntitle: Page\nspace_key: ENG\n\
+                     status: {status}\nversion: {version}\n---\nNew.\n"
+                ),
+            );
+            write_manifest(
+                dir.path(),
+                &BTreeMap::from([(
+                    "700".to_string(),
+                    PushManifestEntry {
+                        title: "Page".to_string(),
+                        path: "index.md".to_string(),
+                        parent_id: None,
+                        root: None,
+                        space_key: Some("ENG".to_string()),
+                        version: Some(version),
+                        attachments: BTreeMap::new(),
+                    },
+                )]),
+            )
+            .unwrap();
+            let api = test_api(&server);
+            let mut options = default_options(dir.path());
+            options.overwrite_editor_draft = true;
+            let plan = plan_push(Some(&api), options).await.unwrap();
+            let report = apply_push(&api, plan, |_| {}).await.unwrap();
+
+            assert_eq!(report.pages[0].outcome, "updated");
+            assert_eq!(report.pages[0].version, reported, "{status} {answer}");
+            let recorded = if status == "draft" {
+                1
+            } else if reported == Some(3) {
+                3
+            } else {
+                4
+            };
+            assert_eq!(
+                read_manifest(dir.path()).unwrap()["700"].version,
+                Some(recorded)
+            );
+        }
+    }
+
+    /// A created page is at the version its create's answer named, if any.
+    #[tokio::test]
+    async fn push_reports_a_created_pages_version_only_when_answered() {
+        for (answer, reported) in [
+            (json!({"id": "800", "version": {"number": 1}}), Some(1)),
+            (json!({"id": "800"}), None),
+            (json!({"id": "800", "version": "odd"}), None),
+        ] {
+            let server = MockServer::start().await;
+            mount_space(&server, "ENG", "100").await;
+            mount_free_titles(&server, "100").await;
+            Mock::given(method("POST"))
+                .and(path("/wiki/api/v2/pages"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(answer.clone()))
+                .mount(&server)
+                .await;
+
+            let dir = TempDir::new().unwrap();
+            write_file_in(dir.path(), "index.md", "# Page\n\nNew.\n");
+            let api = test_api(&server);
+            let plan = plan_push(Some(&api), default_options(dir.path()))
+                .await
+                .unwrap();
+            let report = apply_push(&api, plan, |_| {}).await.unwrap();
+
+            assert_eq!(report.pages[0].outcome, "created");
+            assert_eq!(report.pages[0].version, reported, "{answer}");
+            assert_eq!(read_manifest(dir.path()).unwrap()["800"].version, Some(1));
         }
     }
 

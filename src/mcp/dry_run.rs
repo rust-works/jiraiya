@@ -179,6 +179,25 @@ pub fn dry_run_sequence_yaml(
     .context("Failed to serialize dry-run preview as YAML")
 }
 
+/// [`dry_run_no_change_yaml`] with the outcome as a short verdict and a
+/// `detail` saying more.
+pub fn dry_run_skipped_yaml(outcome: &str, detail: String) -> Result<String> {
+    #[derive(Serialize)]
+    struct Skipped<'a> {
+        dry_run: bool,
+        outcome: &'a str,
+        changed: bool,
+        detail: String,
+    }
+    serde_norway::to_string(&Skipped {
+        dry_run: true,
+        outcome,
+        changed: false,
+        detail,
+    })
+    .context("Failed to serialize dry-run preview as YAML")
+}
+
 /// A dry run that read its target and found nothing to change, so it would
 /// send no request: `dry_run: true`, an `outcome` saying why, and
 /// `changed: false`.

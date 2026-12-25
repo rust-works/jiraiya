@@ -1638,8 +1638,12 @@ sub-tasks moving or staying.
 
 A dry run does all local resolution and ADF validation (so malformed JFM or
 ADF still errors) but changes nothing, returning the request it would have sent
-as YAML: `dry_run: true`, the `method` and `path`, and the request `body`. A dry
-run never needs `confirm`, so the dry run of a delete, a removal, a revoke or a
+as YAML: `dry_run: true`, the `method` and `path`, and the request `body`. The dry
+runs of `confluence_write` and `confluence_blog_write` also give an `outcome`,
+the [verdict of the CLI's dry run](user-guide.md): `would update v6 -> v7`,
+`would update draft (no new version)`, `no changes` (with `changed: false`, a
+`detail` and no request) or `unknown (...)` without credentials. A
+dry run never needs `confirm`, so the dry run of a delete, a removal, a revoke or a
 bulk change can leave it out.
 
 The dry run of `jira_filter_create` also reads Jira to check what the create

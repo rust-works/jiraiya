@@ -12,12 +12,14 @@ use crate::atlassian::confluence_api::{
 };
 use crate::atlassian::confluence_types::{CommentKind, ConfluenceContentType};
 use crate::atlassian::confluence_write::check_version_message;
-use crate::atlassian::confluence_write::{no_new_version_message, unrecorded_message_note};
+use crate::atlassian::confluence_write::{
+    no_new_version_message, unrecorded_message_note, would_update_verdict, NO_CHANGES_VERDICT,
+};
 use crate::cli::atlassian::confluence::comment::CommentKindFilter;
 use crate::cli::atlassian::confluence::storage;
 use crate::data::yaml::to_yaml;
 
-use super::dry_run::dry_run_request_yaml;
+use super::dry_run::{dry_run_outcome_yaml, dry_run_request_yaml, dry_run_skipped_yaml};
 use super::truncate::whole_document_result;
 
 /// Whether a `format` argument asks for storage format.
@@ -113,13 +115,19 @@ pub(super) async fn write(api: &ConfluenceApi, write: &Write<'_>) -> Result<Stri
         .await?;
     let (noun, id) = (write.content_type.noun(), write.id);
     if plan.unchanged && !write.allow_unchanged {
-        let would = if write.dry_run { "would be" } else { "was" };
-        return Ok(format!(
-            "No changes to {noun} {id}; nothing {would} sent.\n"
-        ));
+        if write.dry_run {
+            let detail = format!("No changes to {noun} {id}; nothing would be sent.");
+            return dry_run_skipped_yaml(NO_CHANGES_VERDICT, detail);
+        }
+        return Ok(format!("No changes to {noun} {id}; nothing was sent.\n"));
     }
     if write.dry_run {
-        return dry_run_request_yaml("PUT", plan.path(), Some(plan.request));
+        let outcome = would_update_verdict(
+            Some(plan.based_on),
+            Some(plan.next_version()),
+            plan.unchanged,
+        );
+        return dry_run_outcome_yaml(outcome, "PUT", plan.path(), Some(plan.request));
     }
     Ok(match api.send_storage_write(&plan).await? {
         UpdateOutcome::NewVersion(version) => format!("Updated {noun} {id} (version {version}).\n"),
@@ -396,6 +404,19 @@ mod tests {
             "{}",
             preview[0]
         );
+        let preview: Value = serde_norway::from_str(&preview[0]).unwrap();
+        assert_eq!(preview["outcome"], "would update v7 -> v8");
+        let skipped = texts(
+            tools
+                .confluence_write(params(page(
+                    json!({"expected_version": 7, "content": "<p>old</p>", "dry_run": true}),
+                )))
+                .await,
+        )
+        .unwrap();
+        let skipped: Value = serde_norway::from_str(&skipped[0]).unwrap();
+        assert_eq!(skipped["outcome"], "no changes");
+        assert_eq!(skipped["changed"], false);
         assert_eq!(writes(&server).await, 0);
 
         let done = texts(
