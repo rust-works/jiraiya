@@ -66,6 +66,7 @@ pub mod jira_component;
 pub mod jira_create_check;
 pub mod jira_dashboard;
 pub mod jira_deployment;
+pub mod jira_digest;
 pub mod jira_epic;
 pub mod jira_field_scheme;
 pub mod jira_field_write;

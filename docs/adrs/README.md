@@ -45,6 +45,7 @@ by Michael Nygard.
 | [ADR-0010](adr-0010.md)                                 | ✅ Accepted                              | 2026-09-30 | Fetch Secrets On Demand with `<NAME>_COMMAND`                                               |
 | [ADR-0011](adr-0011.md)                                 | ✅ Accepted                              | 2026-11-30 | Hide the Windows Secret Prompt Through `windows-sys`                                        |
 | [ADR-0012](adr-0012.md)                                 | ✅ Accepted                              | 2026-12-15 | Pass Server and Data Center Rich Text Through as It Is                                      |
+| [ADR-0013](adr-0013.md)                                 | ✅ Accepted                              | 2026-12-26 | Refuse a Jira Write That Would Revert a Change Made Since the Read                          |
 
 ## Renumbering
 

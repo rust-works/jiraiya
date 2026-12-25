@@ -61,6 +61,16 @@ pub(crate) fn content_digest(blocks: &[AdfNode]) -> serde_json::Result<String> {
     Ok(digest_of(&normalize_document(Some(&doc)).to_string()))
 }
 
+/// `doc`, an ADF document, without its `localId`s and all else that carries no
+/// content: equal for documents that say the same.
+pub(crate) fn normalized_without_local_ids(doc: &Value) -> Value {
+    let mut doc = doc.clone();
+    if let Some(content) = doc.get_mut("content").and_then(Value::as_array_mut) {
+        remove_local_ids(content);
+    }
+    normalize_document(Some(&doc))
+}
+
 /// A digest of `body`, ADF of the live doc `content_id`, and of its `title`
 /// where one is given, as `sha256:` and 64 hex digits: the same for content
 /// that [`same_draft_body`] takes to say the same under the same title.

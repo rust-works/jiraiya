@@ -14,6 +14,7 @@ use crate::atlassian::custom_fields::{
     apply_user_field_overrides, check_user_overrides, on_edit_screen, parse_set_fields,
 };
 use crate::atlassian::jira_deployment::ServerDcGap;
+use crate::atlassian::jira_digest::check_read_digest;
 use crate::atlassian::jira_hierarchy::{
     check_changed_parent, check_explicit_parent, check_parent_input,
 };
@@ -117,6 +118,17 @@ pub struct WriteCommand {
     /// Skips the confirmation prompt.
     #[arg(long)]
     pub force: bool,
+
+    /// Writes a document's fields over changes made in the issue since it was
+    /// read. Without it, a write that would replace such a change is refused,
+    /// as is its dry run: the document's `digest:` says what each field held
+    /// when read. Only the fields the write would send are compared, so a
+    /// comment or a status change never stops it. A document with no `digest`
+    /// cannot be checked and is written with a warning. Jira has no
+    /// conditional update, so a change made while the write is being sent is
+    /// still not seen.
+    #[arg(long, conflicts_with = "no_content")]
+    pub overwrite_changed_fields: bool,
 
     /// Shows what would change without writing. With a document or a raw ADF
     /// body, reads the issue to compare it; with `--set-field`, reads its edit
@@ -313,10 +325,12 @@ impl WriteCommand {
             || self.assignee.is_some()
             || self.reporter.is_some()
             || self.upload_images
+            || self.overwrite_changed_fields
         {
             anyhow::bail!(
                 "--format wiki writes the description and nothing else: leave out --no-content, \
-                 --set-field, --assignee, --reporter and --upload-images"
+                 --set-field, --assignee, --reporter, --upload-images and \
+                 --overwrite-changed-fields"
             );
         }
         let text = read_input(self.file.as_deref())?;
@@ -522,6 +536,14 @@ impl WriteCommand {
         // Issue #486: an unchanged body is not sent, so the issue's history
         // records no description change, and a `null` one stays `null`.
         plan.set_description(DescriptionEffect::of(&current, adf)?, &current);
+        check_read_digest(
+            document,
+            &current,
+            client.instance_url(),
+            &mut plan,
+            &explicit,
+            self.overwrite_changed_fields,
+        )?;
         Ok((current, plan))
     }
 
@@ -600,9 +622,17 @@ impl WriteCommand {
         let validated = ValidatedAdfDocument::try_new_over(adf, Some(&document.body), &stored)?;
         let description = plan.description.sends().then_some(&validated);
         let prompt = apply_prompt(uploaded, &self.key);
-        run_write_jira_document_asking(&self.key, description, &plan, self.force, &client, || {
-            confirm(&prompt)
-        })
+        // A change made while the question was open is seen by reading again.
+        let seen = (!self.overwrite_changed_fields).then_some(&current);
+        run_write_jira_document_asking(
+            &self.key,
+            description,
+            &plan,
+            self.force,
+            &client,
+            seen,
+            || confirm(&prompt),
+        )
         .await
     }
 
@@ -675,6 +705,7 @@ mod tests {
             dry_run: false,
             upload_images: false,
             no_notify: false,
+            overwrite_changed_fields: false,
         }
     }
 
@@ -3356,5 +3387,186 @@ mod tests {
         let err = written.result.unwrap_err();
         assert!(format!("{err:#}").contains("`attachment:a.png`"), "{err:#}");
         assert!(written.writes.is_empty(), "{:?}", written.writes);
+    }
+
+    // ── changes made since the read (issue rust-works/jiraiya#1008) ───
+
+    /// The issue as [`mount_issue_state`] answers it.
+    fn issue_state(summary: &str, labels: &[&str], status: &str) -> serde_json::Value {
+        serde_json::json!({
+            "key": "PROJ-1",
+            "fields": {
+                "summary": summary,
+                "status": {"name": status},
+                "priority": {"name": "Medium"},
+                "labels": labels,
+            }
+        })
+    }
+
+    async fn mount_issue_state(server: &wiremock::MockServer, state: serde_json::Value) {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(state))
+            .mount(server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1"))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .mount(server)
+            .await;
+    }
+
+    /// The document `jira read` writes of `state`.
+    async fn read_document(state: serde_json::Value) -> String {
+        let server = wiremock::MockServer::start().await;
+        mount_issue_state(&server, state).await;
+        let client = mock_client(&server.uri());
+        let issue = client.get_issue("PROJ-1").await.unwrap();
+        crate::atlassian::document::issue_to_jfm_document(&issue, &server.uri())
+            .unwrap()
+            .render()
+            .unwrap()
+    }
+
+    /// Writes the document read of `read`, with `from` replaced by `to`, to an
+    /// issue that is by then `now`. Returns the fields of each PUT.
+    async fn write_read_document(
+        now: serde_json::Value,
+        (from, to): (&str, &str),
+        change: impl FnOnce(&mut WriteCommand),
+    ) -> (Result<()>, Vec<serde_json::Value>) {
+        let document = read_document(issue_state("Title", &["old"], "To Do")).await;
+        assert!(document.contains(from), "{document}");
+        let server = wiremock::MockServer::start().await;
+        mount_issue_state(&server, now).await;
+        // The read was of another mock server.
+        let site = document
+            .lines()
+            .find_map(|line| line.strip_prefix("instance: "))
+            .unwrap()
+            .to_string();
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_jfm_text(
+            &dir,
+            &document.replace(&site, &server.uri()).replace(from, to),
+        );
+        let mut c = cmd("PROJ-1");
+        c.file = Some(path);
+        change(&mut c);
+        let result = c.execute_with_client(mock_client(&server.uri())).await;
+        (result, puts(&server).await)
+    }
+
+    fn write_jfm_text(dir: &tempfile::TempDir, content: &str) -> String {
+        let p = dir.path().join("read.md");
+        fs::write(&p, content).unwrap();
+        p.to_str().unwrap().to_string()
+    }
+
+    async fn puts(server: &wiremock::MockServer) -> Vec<serde_json::Value> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method == wiremock::http::Method::PUT)
+            .map(|r| r.body_json::<serde_json::Value>().unwrap()["fields"].clone())
+            .collect()
+    }
+
+    const RETITLE: (&str, &str) = ("summary: Title", "summary: Mine");
+
+    #[tokio::test]
+    async fn a_write_that_would_revert_another_edit_is_refused_and_so_is_its_dry_run() {
+        for dry_run in [false, true] {
+            // Someone else added a label after the read.
+            let now = issue_state("Title", &["old", "theirs"], "To Do");
+            let (result, sent) = write_read_document(now, RETITLE, |c| c.dry_run = dry_run).await;
+            let message = format!("{:#}", result.unwrap_err());
+            assert!(
+                message.contains("has changed since it was read"),
+                "{message}"
+            );
+            assert!(message.contains("  labels: "), "{message}");
+            assert!(!message.contains("  summary: "), "{message}");
+            assert!(message.contains("--overwrite-changed-fields"), "{message}");
+            assert!(sent.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_field_both_edited_is_refused_unless_overwritten() {
+        let now = || issue_state("Theirs", &["old"], "To Do");
+        let (result, sent) = write_read_document(now(), RETITLE, |_| {}).await;
+        assert!(result.is_err());
+        assert!(sent.is_empty());
+
+        let (result, sent) =
+            write_read_document(now(), RETITLE, |c| c.overwrite_changed_fields = true).await;
+        result.unwrap();
+        assert_eq!(sent, [serde_json::json!({"summary": "Mine"})]);
+    }
+
+    #[tokio::test]
+    async fn a_change_the_write_does_not_touch_does_not_stop_it() {
+        // A transition, and the very title the document asks for.
+        let now = issue_state("Title", &["old"], "Done");
+        let (result, sent) = write_read_document(now, RETITLE, |_| {}).await;
+        result.unwrap();
+        assert_eq!(sent, [serde_json::json!({"summary": "Mine"})]);
+
+        let now = issue_state("Mine", &["old"], "To Do");
+        let (result, sent) = write_read_document(now, RETITLE, |_| {}).await;
+        result.unwrap();
+        assert!(sent.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_document_without_a_digest_is_written_as_before() {
+        let server = wiremock::MockServer::start().await;
+        mount_issue_state(&server, issue_state("Theirs", &["old"], "To Do")).await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = cmd("PROJ-1");
+        c.file = Some(write_document(&dir, "key: PROJ-1\nsummary: Mine\n"));
+        c.execute_with_client(mock_client(&server.uri()))
+            .await
+            .unwrap();
+        assert_eq!(puts(&server).await[0]["summary"], "Mine");
+    }
+
+    #[tokio::test]
+    async fn a_change_made_while_the_question_is_open_is_refused() {
+        for overwrite in [false, true] {
+            let server = wiremock::MockServer::start().await;
+            // The first read plans the write; the one after the answer finds
+            // the title changed.
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200).set_body_json(issue_state(
+                        "Old",
+                        &["old"],
+                        "To Do",
+                    )),
+                )
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+            mount_issue_state(&server, issue_state("Theirs", &["old"], "To Do")).await;
+            let dir = tempfile::tempdir().unwrap();
+            let mut c = cmd("PROJ-1");
+            c.file = Some(write_document(&dir, "key: PROJ-1\nsummary: Mine\n"));
+            c.force = false;
+            c.overwrite_changed_fields = overwrite;
+            let result = c
+                .dispatch_asking(
+                    || Ok(mock_client(&server.uri())),
+                    &confirm_uploads,
+                    |_| Ok(true),
+                )
+                .await;
+            assert_eq!(result.is_ok(), overwrite);
+            assert_eq!(puts(&server).await.len(), usize::from(overwrite));
+        }
     }
 }

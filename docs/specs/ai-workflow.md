@@ -39,18 +39,20 @@ Over MCP:
   Confluence version message (`--message`, `version_message`) still sends it,
   except to a draft.
 - A Confluence write is refused if the page has a newer `version` than the
-  document: read again and redo the edit. A Jira write has no such check, and
-  every writable field that differs from the issue is applied, so read just
-  before editing. Then check that the dry run of a document lists only the
-  changes you meant. Over MCP its `changes` follow the request body, so a long
+  document: read again and redo the edit. A Jira write is refused likewise when
+  a field it would send has changed since the read (keep the `digest:` lines,
+  which say what was read); comments and transitions do not count. A document
+  without them is not checked. Every writable field that differs from the issue
+  is applied, so check that the dry run of a document lists only the changes
+  you meant. Over MCP its `changes` follow the request body, so a long
   reply can be cut before them: use the command line then.
 
 ## Refusals
 
 `--force` only skips the question before a write; a refusal stands. A refusal
 can name a flag or parameter that overrides it, such as `ignore_version`,
-`detach_comments`, `overwrite_editor_draft`, `unlink_media`, `allow_mismatch`
-or `overwrite_changed_section`. Do not add one without asking the user, since it
+`detach_comments`, `overwrite_editor_draft`, `unlink_media`, `allow_mismatch`,
+`overwrite_changed_fields` or `overwrite_changed_section`. Do not add one without asking the user, since it
 can discard other people's work. For example, a Confluence write is refused
 while the page's draft in the editor may hold unpublished changes.
 
