@@ -630,7 +630,10 @@ impl JiraiyaServer {
                        message. \
                        When Confluence accepts a write but makes no new version, the result says \
                        which version the blog post is still at. Set `dry_run: true` to validate, \
-                       read the blog post and return the request that would be sent. On Confluence Server and Data Center pass `format: \"storage\"` with `expected_version` (or `ignore_version: true`): the body is sent as it is. \
+                       read the blog post and return the request that would be sent, under \
+                       an `outcome` of `would update v6 -> v7`, `would update draft (no new \
+                       version)`, `no changes` (with no request) or `unknown` (no \
+                       credentials to read with). On Confluence Server and Data Center pass `format: \"storage\"` with `expected_version` (or `ignore_version: true`): the body is sent as it is. \
                        Mirrors \
                        `jiraiya confluence blog write --force`.",
         annotations(

@@ -3367,12 +3367,11 @@ where
         // What the manifest records, and what is reported: only the latter
         // has to be a version Confluence named.
         let (final_version, reported_version) = if skip_body_put {
-            // The page's body was not written, so it is where it was.
-            let reported = if is_new {
-                created_versions[idx]
-            } else {
-                page.base_version
-            };
+            // The page's body was not written, so it is where it was. No
+            // version is given for an updated draft.
+            let reported = page
+                .base_version
+                .filter(|_| page.parsed.status != PageStatus::Draft);
             (page.base_version, reported)
         } else {
             let msg = if is_new {

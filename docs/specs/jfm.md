@@ -553,7 +553,9 @@ version, and tell the page's watchers about it. So a write of a document with
 the page's (or blog post's) current title and body sends no update: `confluence
 write` and `confluence blog write` print `No changes detected` and exit
 successfully, and the `confluence_write` and `confluence_blog_write` MCP tools
-return the same message. A dry run reports it in place of the request.
+return the same message. A dry run reports it in place of the request; over MCP
+that is YAML with `outcome: no changes`, `changed: false` and the message under
+`detail`.
 `--allow-unchanged` (`allow_unchanged: true` over MCP) sends the update anyway,
 and so does a version message (`--message`, `version_message`), which needs a
 version to go in, except on a draft. A skipped write omits warnings about
