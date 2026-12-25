@@ -33,7 +33,7 @@ use crate::cli::atlassian::format::{ContentFormat, JiraContentFormat};
 use crate::cli::atlassian::helpers::{
     apply_prompt, ask_on_terminal, confirm_uploads, create_client, prepare_write,
     print_jira_document_dry_run, print_jira_fields_dry_run, print_jira_offline_dry_run, read_input,
-    run_write_jira_document_asking, run_write_jira_with_resolved_fields, FieldPreview,
+    run_write_jira_document_asking, run_write_jira_with_resolved_fields, FieldPreview, Recheck,
     NO_NOTIFY_LINE, NO_NOTIFY_UPLOAD_HELP, UPLOAD_IMAGES_HELP,
 };
 use crate::cli::atlassian::jira::wiki;
@@ -42,6 +42,9 @@ use crate::utils::terminal::{safe_eprintln, safe_println};
 
 /// `--set-field` values keyed by the field name or ID they were given for.
 type Scalars = std::collections::BTreeMap<String, serde_norway::Value>;
+
+/// Values in API shape, keyed by field ID.
+type ApiFields = std::collections::BTreeMap<String, serde_json::Value>;
 
 /// Why a document cannot be written with a `--set-field` for the description.
 const DESCRIPTION_TWICE: &str = "--set-field sets the description, which the document body \
@@ -496,7 +499,7 @@ impl WriteCommand {
         let refs = AttachmentRefs::of_doc(&adf);
         ValidatedAdfDocument::try_new_over(adf.clone(), Some(&document.body), &refs)?;
         client.require_jira_cloud("Editing a Jira issue", ServerDcGap::RichText)?;
-        let (current, plan) = self.plan_document(client, &document, scalars, &adf).await?;
+        let (current, plan, _) = self.plan_document(client, &document, scalars, &adf).await?;
         refs.check(&AttachmentRefs::of_stored(current.description_adf.as_ref()))?;
         check_new_parent(client, &current.key, &plan.fields).await
     }
@@ -509,7 +512,7 @@ impl WriteCommand {
         document: &JiraDocument,
         scalars: &Scalars,
         adf: &AdfDocument,
-    ) -> Result<(JiraIssue, FieldPlan)> {
+    ) -> Result<(JiraIssue, FieldPlan, ApiFields)> {
         let mut editmeta = None;
         let explicit = self.explicit_fields(client, scalars, &mut editmeta).await?;
         // Issue #187: one of the two would be silently lost.
@@ -544,7 +547,7 @@ impl WriteCommand {
             &explicit,
             self.overwrite_changed_fields,
         )?;
-        Ok((current, plan))
+        Ok((current, plan, explicit))
     }
 
     /// Writes a JFM document: its body as the description, plus every writable
@@ -605,7 +608,8 @@ impl WriteCommand {
             make_client()?
         };
 
-        let (current, plan) = self.plan_document(&client, document, scalars, &adf).await?;
+        let (current, plan, explicit) =
+            self.plan_document(&client, document, scalars, &adf).await?;
         let stored = AttachmentRefs::of_stored(current.description_adf.as_ref());
         refs.check(&stored)?;
 
@@ -623,14 +627,18 @@ impl WriteCommand {
         let description = plan.description.sends().then_some(&validated);
         let prompt = apply_prompt(uploaded, &self.key);
         // A change made while the question was open is seen by reading again.
-        let seen = (!self.overwrite_changed_fields).then_some(&current);
+        let recheck = Recheck {
+            seen: &current,
+            explicit: &explicit,
+            overwrite: self.overwrite_changed_fields,
+        };
         run_write_jira_document_asking(
             &self.key,
             description,
             &plan,
             self.force,
             &client,
-            seen,
+            Some(recheck),
             || confirm(&prompt),
         )
         .await
@@ -3568,5 +3576,112 @@ mod tests {
             assert_eq!(result.is_ok(), overwrite);
             assert_eq!(puts(&server).await.len(), usize::from(overwrite));
         }
+    }
+
+    // ── custom fields, warnings and explicit values ──────────────────
+
+    const NOTES: &str = "customfield_10088";
+
+    fn rich(text: &str) -> serde_json::Value {
+        serde_json::json!({"type": "doc", "version": 1, "content": [
+            {"type": "paragraph", "content": [{"type": "text", "text": text}]}
+        ]})
+    }
+
+    fn with_notes(notes: serde_json::Value) -> serde_json::Value {
+        let mut state = issue_state("Title", &["old"], "To Do");
+        state["fields"][NOTES] = notes;
+        state["names"] = serde_json::json!({ NOTES: "Acceptance Criteria" });
+        state
+    }
+
+    /// Writes the document a read of every field gave when the issue's note was
+    /// `read`, with that note now saying `mine`, to an issue whose note is
+    /// `now`. Returns the PUTs.
+    async fn write_note(
+        read: serde_json::Value,
+        now: serde_json::Value,
+    ) -> (Result<()>, Vec<serde_json::Value>) {
+        let server = wiremock::MockServer::start().await;
+        mount_issue_state(&server, with_notes(read.clone())).await;
+        let issue = mock_client(&server.uri())
+            .get_issue_with_fields("PROJ-1", FieldSelection::All)
+            .await
+            .unwrap();
+        let document = crate::atlassian::document::issue_to_jfm_document_keyed(
+            &issue,
+            &server.uri(),
+            &std::collections::BTreeSet::new(),
+            true,
+        )
+        .unwrap()
+        .render()
+        .unwrap();
+
+        let later = wiremock::MockServer::start().await;
+        mount_issue_state(&later, with_notes(now)).await;
+        mount_textarea_editmeta(&later, "PROJ-1").await;
+        let mut document = document.replace(&server.uri(), &later.uri());
+        if read.is_null() {
+            document.push_str(&format!(
+                "\n---\n<!-- field: Acceptance Criteria ({NOTES}) -->\n\nmine\n"
+            ));
+        } else {
+            document = document.replace("\nread\n", "\nmine\n");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = cmd("PROJ-1");
+        c.file = Some(write_jfm_text(&dir, &document));
+        let result = c.execute_with_client(mock_client(&later.uri())).await;
+        (result, puts(&later).await)
+    }
+
+    #[tokio::test]
+    async fn a_rich_text_field_is_written_back_unless_someone_else_changed_it() {
+        let (result, sent) = write_note(rich("read"), rich("read")).await;
+        result.unwrap();
+        assert_eq!(sent, [serde_json::json!({ NOTES: rich("mine") })]);
+
+        // Changed by someone else, and set where it was empty when read.
+        for read in [rich("read"), serde_json::Value::Null] {
+            let (result, sent) = write_note(read, rich("theirs")).await;
+            let message = format!("{:#}", result.unwrap_err());
+            assert!(message.contains("Acceptance Criteria"), "{message}");
+            assert!(sent.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_value_given_by_a_flag_is_not_compared_after_the_question_either() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(issue_state(
+                    "Old",
+                    &["old"],
+                    "To Do",
+                )),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        // Someone else assigns the issue while the question is open.
+        let mut after = issue_state("Old", &["old"], "To Do");
+        after["fields"]["assignee"] =
+            serde_json::json!({"accountId": "5".repeat(24), "displayName": "Them"});
+        mount_issue_state(&server, after).await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = cmd("PROJ-1");
+        c.file = Some(write_document(&dir, "key: PROJ-1\nsummary: Old\n"));
+        c.assignee = Some("6".repeat(24));
+        c.force = false;
+        c.dispatch_asking(
+            || Ok(mock_client(&server.uri())),
+            &confirm_uploads,
+            |_| Ok(true),
+        )
+        .await
+        .unwrap();
+        assert_eq!(puts(&server).await.len(), 1);
     }
 }

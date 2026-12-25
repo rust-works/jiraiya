@@ -35,7 +35,9 @@ use crate::atlassian::document::{
 use crate::atlassian::editor_draft::OnEditorDraft;
 use crate::atlassian::inline_comment::OnDetach;
 use crate::atlassian::jira_deployment::ServerDcGap;
-use crate::atlassian::jira_digest::check_still_as_seen;
+use crate::atlassian::jira_digest::{
+    check_still_as_seen, custom_sent, warn_unchecked, IssueChangedSinceRead,
+};
 use crate::atlassian::jira_marks::check_marks;
 use crate::atlassian::jira_types::{FieldSelection, JiraIssue};
 use crate::atlassian::jira_write::unwritten_sections;
@@ -120,6 +122,7 @@ pub async fn run_read_jira_with_fields(
     client: &AtlassianClient,
     instance_url: &str,
 ) -> Result<()> {
+    let all_fields = matches!(selection, FieldSelection::All);
     let issue = client.get_issue_with_fields(key, selection).await?;
 
     match format {
@@ -128,7 +131,7 @@ pub async fn run_read_jira_with_fields(
         }
         ContentFormat::Jfm => {
             let by_id = ids_to_key_by(client, [&issue]).await;
-            let doc = issue_to_jfm_document_keyed(&issue, instance_url, &by_id)?;
+            let doc = issue_to_jfm_document_keyed(&issue, instance_url, &by_id, all_fields)?;
             let rendered = doc.render()?;
             output_text(&rendered, Document::Text, output)?;
 
@@ -640,16 +643,41 @@ pub async fn run_write_jira_document(
     .await
 }
 
+/// What a write reads again after its question.
+pub(crate) struct Recheck<'a> {
+    /// The issue the plan was made against.
+    pub seen: &'a JiraIssue,
+    /// The values the caller asked for by name, which are not compared.
+    pub explicit: &'a std::collections::BTreeMap<String, serde_json::Value>,
+    /// Warn of a change rather than refuse it.
+    pub overwrite: bool,
+}
+
+impl Recheck<'_> {
+    async fn run(&self, client: &AtlassianClient, key: &str, plan: &FieldPlan) -> Result<()> {
+        let remedy = "run the write again";
+        match check_still_as_seen(client, key, self.seen, plan, self.explicit, remedy).await {
+            Err(err) if self.overwrite && err.is::<IssueChangedSinceRead>() => {
+                safe_eprintln!(
+                    "warning: writing over what changed in {key} while the question was open"
+                );
+                Ok(())
+            }
+            checked => checked,
+        }
+    }
+}
+
 /// [`run_write_jira_document`], putting the question before the write to
-/// `confirm`. After a yes, a field the write sends that is no longer as in
-/// `seen`, the issue the plan was made against, has it refused.
+/// `confirm`. After a yes, the fields the write sends are read again, and one
+/// that is no longer as `recheck` saw it has the write refused, or warned of.
 pub(crate) async fn run_write_jira_document_asking(
     key: &str,
     description_adf: Option<&ValidatedAdfDocument>,
     plan: &FieldPlan,
     force: bool,
     client: &AtlassianClient,
-    seen: Option<&JiraIssue>,
+    recheck: Option<Recheck<'_>>,
     confirm: impl FnOnce() -> Result<bool>,
 ) -> Result<()> {
     print_write_warnings(&plan.warnings);
@@ -665,9 +693,8 @@ pub(crate) async fn run_write_jira_document_asking(
         if !confirm()? {
             return Ok(());
         }
-        if let Some(seen) = seen {
-            let remedy = "run the write again";
-            check_still_as_seen(client, key, seen, plan, remedy).await?;
+        if let Some(recheck) = recheck {
+            recheck.run(client, key, plan).await?;
         }
     }
 
@@ -1441,11 +1468,17 @@ async fn jira_edit(
         );
     }
 
+    // The editor showed the standard fields alone.
+    let unseen = custom_sent(&plan);
+    let why = "the editor did not show it";
+    warn_unchecked(&mut plan, &unseen, why);
+
     // The plan is against the issue as the editor showed it, so what it sends
     // must still be as it was then.
     if !overwrite_changed_fields {
         let remedy = "run `jira edit --overwrite-changed-fields` to write over it";
-        check_still_as_seen(client, key, &baseline, &plan, remedy).await?;
+        let none = std::collections::BTreeMap::new();
+        check_still_as_seen(client, key, &baseline, &plan, &none, remedy).await?;
     }
 
     if mode == JiraEdit::Check {

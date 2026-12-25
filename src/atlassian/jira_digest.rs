@@ -10,6 +10,7 @@
 //! Jira offers no update conditional on a version or a value, so a change made
 //! between the read that is compared and the update is still not seen.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use anyhow::Result;
@@ -21,7 +22,7 @@ use crate::atlassian::adf_compare::normalized_without_local_ids;
 use crate::atlassian::adf_schema::drift::hex_encode;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_write::same_site;
-use crate::atlassian::document::{is_adf_document, JiraFrontmatter};
+use crate::atlassian::document::is_adf_document;
 use crate::atlassian::jira_types::{FieldSelection, JiraIssue};
 use crate::atlassian::jira_write::{FieldPlan, JiraDocument};
 
@@ -82,20 +83,41 @@ pub struct ReadDigest {
 
     /// A fingerprint of each writable field's value, keyed by field ID.
     pub fields: BTreeMap<String, String>,
+
+    /// Whether every field was read (the `scope=all` entry), so that one with
+    /// no fingerprint was empty.
+    pub all_fields: bool,
+
+    /// Entries that could not be read, as written.
+    pub unreadable: Vec<String>,
 }
 
 /// The name of the entry that says which issue was read. No field has it.
 const ISSUE_ENTRY: &str = "issue";
 
+/// The entry of a read of every field. No field has its name either.
+const ALL_FIELDS_ENTRY: &str = "scope=all";
+
+/// Whether `value` is spelled as [`fingerprint`] spells one.
+fn is_fingerprint(value: &str) -> bool {
+    value.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 2 * DIGEST_BYTES && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+    })
+}
+
 impl From<Vec<String>> for ReadDigest {
-    /// An entry that is not `name=value` says nothing.
+    /// An entry that is neither of the above nor a field's fingerprint is kept
+    /// as unreadable.
     fn from(entries: Vec<String>) -> Self {
         let mut digest = Self::default();
-        for (name, value) in entries.iter().filter_map(|entry| entry.split_once('=')) {
-            if name == ISSUE_ENTRY {
-                digest.issue = value.to_string();
-            } else {
-                digest.fields.insert(name.to_string(), value.to_string());
+        for entry in entries {
+            match entry.split_once('=') {
+                _ if entry == ALL_FIELDS_ENTRY => digest.all_fields = true,
+                Some((ISSUE_ENTRY, url)) => digest.issue = url.to_string(),
+                Some((name, value)) if !name.is_empty() && is_fingerprint(value) => {
+                    digest.fields.insert(name.to_string(), value.to_string());
+                }
+                _ => digest.unreadable.push(entry),
             }
         }
         digest
@@ -105,12 +127,14 @@ impl From<Vec<String>> for ReadDigest {
 impl From<ReadDigest> for Vec<String> {
     fn from(digest: ReadDigest) -> Self {
         std::iter::once(format!("{ISSUE_ENTRY}={}", digest.issue))
+            .chain(digest.all_fields.then(|| ALL_FIELDS_ENTRY.to_string()))
             .chain(
                 digest
                     .fields
                     .iter()
                     .map(|(name, value)| format!("{name}={value}")),
             )
+            .chain(digest.unreadable)
             .collect()
     }
 }
@@ -146,6 +170,7 @@ impl ReadDigest {
                 .iter()
                 .map(|(id, value)| ((*id).to_string(), fingerprint(value)))
                 .collect(),
+            ..Self::default()
         }
     }
 
@@ -185,16 +210,26 @@ impl ReadDigest {
         digest
     }
 
-    /// Whether this is the digest of the issue `frontmatter` names. A document
-    /// retargeted at another issue keeps the digest of the one it was read
-    /// from, which says nothing about the new one.
-    fn is_of(&self, frontmatter: &JiraFrontmatter) -> bool {
-        let Some((site, key)) = self.issue.rsplit_once("/browse/") else {
-            return false;
-        };
-        let instance = frontmatter.instance.trim();
-        key.eq_ignore_ascii_case(frontmatter.key.trim())
-            && (instance.is_empty() || same_site(site, instance))
+    /// Whether this is the digest of issue `key` of `instance_url`, the site
+    /// written to. A document retargeted at another issue keeps the digest of
+    /// the one it was read from, which says nothing about the new one.
+    fn is_of(&self, key: &str, instance_url: &str) -> bool {
+        self.issue
+            .rsplit_once("/browse/")
+            .is_some_and(|(site, read)| {
+                read.eq_ignore_ascii_case(key.trim()) && same_site(site, instance_url)
+            })
+    }
+
+    /// What field `id` held when read, or `None` when nothing says.
+    fn recorded(&self, id: &str) -> Option<Cow<'_, str>> {
+        if let Some(read) = self.fields.get(id) {
+            return Some(Cow::Borrowed(read));
+        }
+        // A read of every field gives no value for an empty one.
+        let entry = |unread: &String| unread.split_once('=').is_some_and(|(name, _)| name == id);
+        (self.all_fields && !self.unreadable.iter().any(entry))
+            .then(|| Cow::Owned(fingerprint(&Value::Null)))
     }
 
     /// The IDs among `sent` whose value in `now` is not the one recorded
@@ -204,9 +239,8 @@ impl ReadDigest {
         sent.iter()
             .copied()
             .filter(|id| {
-                self.fields
-                    .get(*id)
-                    .is_some_and(|read| read != now.fields.get(*id).unwrap_or(&absent))
+                self.recorded(id)
+                    .is_some_and(|read| read != *now.fields.get(*id).unwrap_or(&absent))
             })
             .collect()
     }
@@ -226,7 +260,13 @@ fn fingerprint(value: &Value) -> String {
 /// `null`, and lists are unordered.
 fn identity(value: &Value) -> Value {
     if is_adf_document(value) {
-        return normalized_without_local_ids(value);
+        // A document that says nothing is an empty field, as `null` is.
+        let doc = normalized_without_local_ids(value);
+        return if doc.get("content").is_some() {
+            doc
+        } else {
+            Value::Null
+        };
     }
     match value {
         Value::String(text) if text.is_empty() => Value::Null,
@@ -277,13 +317,42 @@ fn identity(value: &Value) -> Value {
 #[derive(Debug, thiserror::Error)]
 #[error(
     "{key} has changed since it was read, and writing would replace what changed:\n{changes}\n\
-     Nothing was written. Read the issue again and make your edit on the new document (a field \
-     whose line is removed from a document is left alone), or {remedy}"
+     Nothing was written. Read the issue again and make your edit on the new document, or \
+     {remedy}"
 )]
 pub struct IssueChangedSinceRead {
     key: String,
     changes: String,
     remedy: &'static str,
+}
+
+/// Warns that `ids`, fields `plan` sends, are written without a check, for
+/// the reason `why`.
+pub(crate) fn warn_unchecked(plan: &mut FieldPlan, ids: &[String], why: &str) {
+    if ids.is_empty() {
+        return;
+    }
+    let names: Vec<String> = ids
+        .iter()
+        .map(|id| {
+            let name = plan.changes.get(id).map_or(id, |change| &change.field);
+            format!("`{name}`")
+        })
+        .collect();
+    plan.warnings.push(format!(
+        "written without checking whether someone else changed {}: {why}",
+        names.join(", ")
+    ));
+}
+
+/// The IDs of the fields `plan` sends that are not standard ones, which alone
+/// an editor shows.
+pub(crate) fn custom_sent(plan: &FieldPlan) -> Vec<String> {
+    sent_from_document(plan, &BTreeMap::new())
+        .into_iter()
+        .filter(|id| !STANDARD_FIELDS.contains(id))
+        .map(str::to_string)
+        .collect()
 }
 
 /// The IDs of the fields `plan` sends from the document: not those `explicit`
@@ -339,21 +408,46 @@ pub(crate) fn check_read_digest(
     overwrite: bool,
 ) -> Result<(), IssueChangedSinceRead> {
     let frontmatter = &document.frontmatter;
-    let sent = sent_from_document(plan, explicit);
+    // Owned, since warnings are added to the plan while they are in use.
+    let sent: Vec<String> = sent_from_document(plan, explicit)
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let sent: Vec<&str> = sent.iter().map(String::as_str).collect();
     // A document with no key is not tied to any issue.
     if sent.is_empty() || frontmatter.key.trim().is_empty() {
         return Ok(());
     }
     let Some(read) = frontmatter
         .digest
-        .as_ref()
-        .filter(|read| read.is_of(frontmatter))
+        .as_deref()
+        .filter(|read| read.is_of(&frontmatter.key, instance_url))
     else {
         plan.warnings.push(UNCHECKED_WARNING.to_string());
         return Ok(());
     };
+    if !read.unreadable.is_empty() {
+        let entries = read.unreadable.join("`, `");
+        plan.warnings.push(format!(
+            "the document's `digest` has entries that could not be read, and so check \
+             nothing: `{}`",
+            crate::utils::terminal::line(&entries)
+        ));
+    }
     let now = ReadDigest::of_issue(current, instance_url);
     let changed = read.changed_in(&now, &sent);
+    let unchecked: Vec<String> = sent
+        .iter()
+        .filter(|id| read.recorded(id).is_none())
+        .map(|id| (*id).to_string())
+        .collect();
+    if changed.is_empty() || overwrite {
+        warn_unchecked(
+            plan,
+            &unchecked,
+            "the read recorded nothing for it (it was empty or not asked for then)",
+        );
+    }
     if changed.is_empty() {
         return Ok(());
     }
@@ -375,15 +469,17 @@ pub(crate) fn check_read_digest(
 }
 
 /// Reads the issue again and refuses `plan` when a field it sends is not as it
-/// was in `seen`, the issue the change was made or confirmed against.
+/// was in `seen`, the issue the change was made or confirmed against. The
+/// fields of `explicit`, values the caller asked for by name, are not compared.
 pub(crate) async fn check_still_as_seen(
     client: &AtlassianClient,
     key: &str,
     seen: &JiraIssue,
     plan: &FieldPlan,
+    explicit: &BTreeMap<String, Value>,
     remedy: &'static str,
 ) -> Result<()> {
-    let sent = sent_from_document(plan, &BTreeMap::new());
+    let sent = sent_from_document(plan, explicit);
     if sent.is_empty() {
         return Ok(());
     }
@@ -465,20 +561,149 @@ mod tests {
     }
 
     #[test]
-    fn a_digest_is_of_the_issue_its_document_names() {
+    fn a_digest_is_of_the_issue_and_site_written_to() {
         let read = ReadDigest {
             issue: "https://a.atlassian.net/browse/PROJ-1".to_string(),
-            fields: BTreeMap::new(),
+            ..ReadDigest::default()
         };
-        let names = |instance: &str, key: &str| {
-            let yaml = format!("instance: '{instance}'\nkey: {key}\nsummary: s\n");
-            read.is_of(&serde_norway::from_str(&yaml).unwrap())
+        assert!(read.is_of("proj-1", "https://a.atlassian.net/"));
+        assert!(!read.is_of("PROJ-2", "https://a.atlassian.net"));
+        assert!(!read.is_of("PROJ-1", "https://b.atlassian.net"));
+        assert!(!ReadDigest::default().is_of("PROJ-1", "https://a.atlassian.net"));
+    }
+
+    #[test]
+    fn entries_round_trip_and_those_unreadable_are_kept_apart() {
+        let entries: Vec<String> = [
+            "issue=https://a.atlassian.net/browse/PROJ-1",
+            "scope=all",
+            "labels=sha256:0123456789abcdef",
+            "summary=sha256:012",
+            "priority",
+        ]
+        .map(str::to_string)
+        .to_vec();
+        let read = ReadDigest::from(entries.clone());
+        assert!(read.all_fields);
+        assert_eq!(read.unreadable, ["summary=sha256:012", "priority"]);
+        assert_eq!(Vec::from(read.clone()), entries);
+        // An unreadable entry is not taken for an empty field.
+        assert!(read.recorded("summary").is_none());
+        assert_eq!(
+            read.recorded("customfield_1").unwrap(),
+            fingerprint(&Value::Null)
+        );
+    }
+
+    #[test]
+    fn a_plain_read_and_a_field_read_record_the_same_of_an_issue() {
+        use crate::atlassian::api::{ContentItem, ContentMetadata};
+        use crate::atlassian::document::{
+            content_item_to_document, issue_to_jfm_document, JfmFrontmatter,
         };
-        assert!(names("https://a.atlassian.net/", "proj-1"));
-        assert!(names("", "PROJ-1"));
-        assert!(!names("https://a.atlassian.net", "PROJ-2"));
-        assert!(!names("https://b.atlassian.net", "PROJ-1"));
-        assert!(!ReadDigest::default()
-            .is_of(&serde_norway::from_str("instance: ''\nkey: PROJ-1\nsummary: s\n").unwrap()));
+
+        let adf = paragraph("Body", "1");
+        let issue: JiraIssue = JiraIssue {
+            key: "PROJ-1".to_string(),
+            summary: "S".to_string(),
+            description_adf: Some(adf.clone()),
+            status: Some("Open".to_string()),
+            issue_type: Some("Task".to_string()),
+            assignee: Some("A".to_string()),
+            assignee_account_id: Some("1".to_string()),
+            reporter: Some("B".to_string()),
+            reporter_account_id: Some("2".to_string()),
+            priority: Some("High".to_string()),
+            labels: vec!["x".to_string()],
+            parent: Some("PROJ-2".to_string()),
+            custom_fields: Vec::new(),
+        };
+        let item = ContentItem {
+            id: issue.key.clone(),
+            title: issue.summary.clone(),
+            body_adf: Some(adf),
+            metadata: ContentMetadata::Jira {
+                status: issue.status.clone(),
+                issue_type: issue.issue_type.clone(),
+                assignee: issue.assignee.clone(),
+                assignee_account_id: issue.assignee_account_id.clone(),
+                reporter: issue.reporter.clone(),
+                reporter_account_id: issue.reporter_account_id.clone(),
+                priority: issue.priority.clone(),
+                labels: issue.labels.clone(),
+                parent: issue.parent.clone(),
+            },
+        };
+        let digest = |frontmatter| match frontmatter {
+            JfmFrontmatter::Jira(jira) => jira.digest.unwrap(),
+            JfmFrontmatter::Confluence(_) => unreachable!(),
+        };
+        let site = "https://a.atlassian.net";
+        assert_eq!(
+            digest(content_item_to_document(&item, site).unwrap().frontmatter),
+            digest(issue_to_jfm_document(&issue, site).unwrap().frontmatter)
+        );
+    }
+
+    #[test]
+    fn a_description_that_says_nothing_is_no_description() {
+        let empty = json!({"type": "doc", "version": 1, "content": []});
+        let blank = json!({"type": "doc", "version": 1, "content": [{"type": "paragraph"}]});
+        for doc in [empty, blank] {
+            assert_eq!(fingerprint(&doc), fingerprint(&Value::Null), "{doc}");
+        }
+    }
+
+    #[test]
+    fn a_retargeted_document_and_a_mangled_entry_are_warned_of() {
+        let plan = || {
+            let mut plan = FieldPlan::default();
+            plan.fields.insert("summary".to_string(), json!("Mine"));
+            plan.fields.insert("customfield_1".to_string(), json!(1));
+            plan
+        };
+        let issue = JiraIssue {
+            key: "PROJ-2".to_string(),
+            summary: "Theirs".to_string(),
+            description_adf: None,
+            status: None,
+            issue_type: None,
+            assignee: None,
+            assignee_account_id: None,
+            reporter: None,
+            reporter_account_id: None,
+            priority: None,
+            labels: Vec::new(),
+            parent: None,
+            custom_fields: Vec::new(),
+        };
+        let site = "https://a.atlassian.net";
+        let warnings = |digest: &str| {
+            let document = JiraDocument::parse(&format!(
+                "---\ntype: jira\ninstance: ''\nkey: PROJ-2\nsummary: Mine\ndigest:\n{digest}---\n"
+            ))
+            .unwrap();
+            let mut plan = plan();
+            check_read_digest(&document, &issue, site, &mut plan, &BTreeMap::new(), false).unwrap();
+            plan.warnings
+        };
+        // Read from another issue, then pointed at this one.
+        assert_eq!(
+            warnings(&format!("- issue={site}/browse/PROJ-1\n")),
+            [UNCHECKED_WARNING]
+        );
+        // With no `instance`, the site written to is the one compared.
+        assert_eq!(
+            warnings("- issue=https://b.atlassian.net/browse/PROJ-2\n"),
+            [UNCHECKED_WARNING]
+        );
+        let told = warnings(&format!(
+            "- issue={site}/browse/PROJ-2\n- summary=sha256:oops\n"
+        ));
+        assert!(told[0].contains("`summary=sha256:oops`"), "{told:?}");
+        assert!(
+            told[1].contains("`summary`") && told[1].contains("`customfield_1`"),
+            "{told:?}"
+        );
     }
 }

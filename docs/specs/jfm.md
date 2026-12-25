@@ -1379,24 +1379,31 @@ refused in the same way. So:
 - a value given by `--assignee`, `--reporter` or `--set-field` (`assignee`,
   `reporter` or `fields`) was asked for by name, and is not compared.
 
-To go on, read the issue again and redo the edit on the new document, or remove
-the field's line (an omitted field is left alone). To replace what changed
+To go on, read the issue again and redo the edit on the new document. (A
+frontmatter field other than `summary` is also left alone when its line is
+removed.) To replace what changed
 anyway, pass `--overwrite-changed-fields` (MCP: `overwrite_changed_fields:
 true`), which warns of the fields written over. Your own write changes the issue
 too: read it again before editing the document further.
+
+A write warns, naming them, of the fields it sends that were not compared:
+those the read recorded nothing for, and those of a `digest` entry that could
+not be read. A read of every field (`--all-fields`, `all_fields`) records that
+it was one, so a field that was empty then is compared as empty.
 
 A document with no `digest` (written by hand, or by an earlier version of
 jiraiya), or with one of another issue (its `key` or `instance` was changed to
 apply it elsewhere), cannot be checked. It is written as before, with a warning.
 A document without a `key` is not tied to an issue, and is not checked or warned
-about. A field the read gave no fingerprint for (a custom field that was empty
-or not asked for) is not compared, and neither is a raw ADF or wiki body, or a
+about. Neither is a raw ADF or wiki body, or a
 body with no frontmatter, which carry none.
 
 When `jira write` asks before writing, it reads the fields it will send again
-after a `y`, and refuses if one changed while the question was open. `jira edit`
+after a `y`, and refuses if one changed while the question was open (with
+`--overwrite-changed-fields` it warns instead). `jira edit`
 reads them again before writing and compares them with what the editor was
-given; `--overwrite-changed-fields` turns that off.
+given. The editor shows the standard fields alone, so a custom field added
+there is compared with its value when the editor closed, with a warning; `--overwrite-changed-fields` turns that off.
 
 Jira has no conditional update: a change made between the last of these reads
 and the update is still not seen.
