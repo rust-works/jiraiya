@@ -2424,6 +2424,15 @@ L}`, tells the caller what happened so it can narrow the query. The cap
 defaults to 100 KB and is set by `mcp.max_response_bytes` in `settings.json`;
 `0` disables it. It applies to results, not to error messages.
 
+The lists whose newest entries matter most are cut from the other end. Over the
+cap, `jira_comment` (`action: "list"`), `jira_changelog` and
+`jira_changelog_many` leave out whole entries from the oldest, keep the rest
+oldest first, and say so in a `#` comment on the first line; the second payload
+adds `"older_entries_left_out": N`. `jira_changelog_many` keeps the same number
+of newest changes for every issue, and each issue cut says how many it lost
+under `older_left_out`. An entry too long by itself, or a list of issues too long
+with one change each, is cut at its end as any other result is.
+
 The cap never cuts the record of what a write did, so an answer can be longer
 than the cap by that much:
 

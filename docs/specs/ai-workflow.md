@@ -63,9 +63,9 @@ run first; MCP deletes need `confirm: true`.
 ## Before implementing a ticket
 
 A default read leaves out custom fields, such as acceptance criteria, comments
-and the issue's history. Read all three. The history is oldest first and stops
-at 50 entries unless the limit is `0`, so the default can miss the latest
-changes.
+and the issue's history. Read all three. The history is listed oldest first and
+holds the newest 50 entries unless the limit is `0`; a warning says how many
+older ones were left out.
 
 ```sh
 jiraiya jira read PROJ-123 --all-fields
@@ -76,10 +76,10 @@ jiraiya jira changelog PROJ-123 --limit 0
 Over MCP: `jira_read` with `all_fields: true`, `jira_comment` with
 `action: "list"`, and `jira_changelog` with `limit: 0`.
 
-Over MCP a long list of comments or changes is cut, at 100 KB by default, and
-keeps the start, so what is missing is the newest, even with `limit: 0`. When a
-reply says it was truncated, use the command line, which does not cut, or ask
-the user to raise `mcp.max_response_bytes` in `~/.jiraiya/settings.json`.
+Over MCP a long list of comments or changes is capped, at 100 KB by default,
+even with `limit: 0`: the oldest entries are left out and the reply says so. When
+you need them, use the command line, which does not cut, or ask the user to raise
+`mcp.max_response_bytes` in `~/.jiraiya/settings.json`.
 
 ## Large pages and issues
 

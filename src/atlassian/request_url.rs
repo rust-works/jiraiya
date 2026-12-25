@@ -451,7 +451,7 @@ mod builder_tests {
         sends!(
             s,
             c.get_comments(RAW, 1),
-            format!("GET {issue}/comment?orderBy=created&maxResults=1&startAt=0")
+            format!("GET {issue}/comment?orderBy=-created&maxResults=1&startAt=0")
         );
         sends!(
             s,
@@ -575,7 +575,7 @@ mod builder_tests {
         sends!(
             s,
             c.get_changelog(RAW, 1),
-            format!("GET {issue}/changelog?maxResults=1&startAt=0")
+            format!("GET {issue}/changelog?maxResults=100&startAt=0")
         );
         sends!(s, c.delete_issue(RAW, false), format!("DELETE {issue}"));
         sends!(

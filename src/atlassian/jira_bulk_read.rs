@@ -42,7 +42,9 @@ use serde::Deserialize;
 use serde_json::Value;
 use tokio::time::Instant;
 
-use crate::atlassian::client::{changelog_entry, AtlassianClient};
+use crate::atlassian::client::{
+    changelog_entry, keep_newest, report_older_left_out, AtlassianClient,
+};
 use crate::atlassian::jira_bulk::is_missing;
 use crate::atlassian::jira_bulk_move::StatusRaw;
 use crate::atlassian::jira_deployment::ServerDcGap;
@@ -724,7 +726,8 @@ impl AtlassianClient {
     }
 
     /// Reads the changelogs of the issues `keys` names (keys or IDs), each
-    /// oldest first and cut to its oldest `limit` changes (`0` for all), as
+    /// oldest first and cut to its newest `limit` changes (`0` for all), with
+    /// a warning for each issue that loses older ones, as
     /// [`Self::get_changelog`] reads one.
     ///
     /// Maps the keys to issue IDs with `issue/bulkfetch` (with further
@@ -761,22 +764,17 @@ impl AtlassianClient {
             self.read_changelog_pages(chunk, None, &mut changes).await?;
         }
 
-        let limit = if limit == 0 {
-            usize::MAX
-        } else {
-            limit as usize
-        };
-        let changelogs: HashMap<String, Vec<JiraChangelogEntry>> = changes
+        let limit = limit as usize;
+        // Each issue's kept entries, and how many it has in all.
+        let changelogs: HashMap<String, (Vec<JiraChangelogEntry>, usize)> = changes
             .into_iter()
             .map(|(id, by_id)| {
                 let mut list: Vec<BulkChange> = by_id.into_values().collect();
                 list.sort_by_key(BulkChange::order_key);
-                let entries = list
-                    .into_iter()
-                    .take(limit)
-                    .map(BulkChange::into_entry)
-                    .collect();
-                (id, entries)
+                let total = list.len();
+                keep_newest(&mut list, limit);
+                let entries = list.into_iter().map(BulkChange::into_entry).collect();
+                (id, (entries, total))
             })
             .collect();
         Ok(issue_ids
@@ -784,7 +782,14 @@ impl AtlassianClient {
             .map(|entry| BulkEntry {
                 outcome: match entry.outcome {
                     BulkOutcome::Read(id) => {
-                        BulkOutcome::Read(changelogs.get(&id).cloned().unwrap_or_default())
+                        let (entries, total) = changelogs.get(&id).cloned().unwrap_or_default();
+                        report_older_left_out(
+                            &entry.key,
+                            "changelog entries",
+                            entries.len(),
+                            total,
+                        );
+                        BulkOutcome::Read(entries)
                     }
                     BulkOutcome::Failed(error) => BulkOutcome::Failed(error),
                 },
@@ -2013,10 +2018,11 @@ mod tests {
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let entries = client
-            .bulk_fetch_changelogs(&keys(&["PROJ-2", "PROJ-1", "PROJ-3", "PROJ-404"]), 3)
-            .await
-            .unwrap();
+        let (entries, warned) = crate::atlassian::warnings::collect(
+            client.bulk_fetch_changelogs(&keys(&["PROJ-2", "PROJ-1", "PROJ-3", "PROJ-404"]), 3),
+        )
+        .await;
+        let entries = entries.unwrap();
 
         assert_eq!(
             asked(&server).await,
@@ -2041,7 +2047,7 @@ mod tests {
         let two = read(0);
         assert_eq!(two.len(), 1);
         assert_eq!(two[0].created, "2026-04-21T10:00:00.000+1000");
-        // Oldest first, each change once, cut to the oldest three.
+        // Oldest first, each change once, cut to the newest three.
         let one = read(1);
         let got: Vec<(&str, &str)> = one
             .iter()
@@ -2050,14 +2056,21 @@ mod tests {
         assert_eq!(
             got,
             [
-                ("1", "2023-11-14T22:15:00.000Z"),
                 ("2", "2023-11-14T22:16:40.000Z"),
                 ("3", "2023-11-14T22:18:20.000Z"),
+                ("4", "2023-11-14T22:20:00.000Z"),
+            ]
+        );
+        assert_eq!(
+            warned,
+            [
+                "PROJ-1: showing the newest 3 of 4 changelog entries; older ones left out: 1 \
+              (a limit of 0 shows all)"
             ]
         );
         assert_eq!(one[0].author, "Alice");
         assert_eq!(one[0].author_account_id.as_deref(), Some("123456:abc"));
-        assert_eq!(one[0].items[0].to_string.as_deref(), Some("In Progress"));
+        assert_eq!(one[0].items[0].to_string.as_deref(), Some("Review"));
         // An issue with no changes has an empty changelog.
         assert!(read(2).is_empty());
         assert_eq!(failure(&entries[3]), NOT_RETURNED);
