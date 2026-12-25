@@ -2064,8 +2064,8 @@ mod tests {
         assert_eq!(
             warned,
             [
-                "PROJ-1: showing the newest 3 of 4 changelog entries; older ones left out: 1 \
-              (a limit of 0 shows all)"
+                "PROJ-1: the limit leaves out 1 older of 4 changelog entries (a limit of 0 \
+              leaves none out)"
             ]
         );
         assert_eq!(one[0].author, "Alice");
