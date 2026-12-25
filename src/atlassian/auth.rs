@@ -19,6 +19,7 @@ use crate::utils::secret_env::{secret_var, secret_var_is_set, secret_vars_set};
 use crate::utils::settings::{
     active_profile_from, EnvValueSource, Settings, SettingsEnv, SettingsLock, PROFILE_ENV_VAR,
 };
+use crate::utils::terminal;
 
 /// Environment variable / settings key for the Atlassian instance URL.
 pub const ATLASSIAN_INSTANCE_URL: &str = "ATLASSIAN_INSTANCE_URL";
@@ -440,8 +441,9 @@ fn ignored_credentials_warning(
     }
     let names: Vec<&str> = ignored.iter().map(|(_, name)| name.as_str()).collect();
     Some(format!(
-        "profile '{profile}' is selected, so it reads its credentials from its own env map \
+        "profile '{}' is selected, so it reads its credentials from its own env map \
          in $HOME/.jiraiya/settings.json alone; ignoring {} set in the process environment",
+        terminal::line(profile),
         names.join(", ")
     ))
 }
@@ -571,9 +573,12 @@ pub(crate) fn check_call_target_with(
             if !own.contains(&wanted) && !cloud_to_cloud {
                 let whose = match (call.profile.as_deref(), target.profile.as_deref()) {
                     (None, Some(p)) => {
-                        format!("the site of profile '{p}', which {PROFILE_ENV_VAR} selects")
+                        format!(
+                            "the site of profile '{}', which {PROFILE_ENV_VAR} selects",
+                            terminal::line(p)
+                        )
                     }
-                    (_, Some(p)) => format!("the site of profile '{p}'"),
+                    (_, Some(p)) => format!("the site of profile '{}'", terminal::line(p)),
                     (_, None) => "the server's own site".to_string(),
                 };
                 anyhow::bail!(
@@ -1298,7 +1303,8 @@ pub(crate) fn check_instance_url_to_save(
         if allow_insecure_http(&SystemEnv) {
             e.context(format!(
                 "{ALLOW_INSECURE_HTTP_ENV} is set in the process environment but ignored, \
-                 because profile '{profile}' is selected: set it in that profile's env map"
+                 because profile '{}' is selected: set it in that profile's env map",
+                terminal::line(profile)
             ))
         } else {
             e

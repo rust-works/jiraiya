@@ -8,6 +8,7 @@ use crate::atlassian::adf_schema::AdfSchemaViolation;
 use crate::atlassian::adf_validated::AdfValidationError;
 use crate::atlassian::confluence_types::ConfluenceContentType;
 use crate::utils::settings::EnvValueSource;
+use crate::utils::terminal;
 
 /// Errors that can occur during Atlassian operations.
 #[derive(Error, Debug)]
@@ -255,9 +256,10 @@ fn ignored_note(ignored: &[String], profile: Option<&str>) -> String {
     };
     format!(
         " {list} {verb} set in the process environment but ignored, because profile \
-         '{name}' is selected: put {pronoun} in that profile's env map (a token may use its \
+         '{}' is selected: put {pronoun} in that profile's env map (a token may use its \
          _FILE, _COMMAND or _ENV form there; an _ENV names a variable of your own, such as \
-         WORK_ATLASSIAN_TOKEN, that holds it)."
+         WORK_ATLASSIAN_TOKEN, that holds it).",
+        terminal::line(name)
     )
 }
 
@@ -281,7 +283,10 @@ pub(crate) fn profile_flag(name: &str) -> String {
     if plain {
         format!("--profile {name}")
     } else {
-        format!("--profile='{}'", name.replace('\'', r"'\''"))
+        format!(
+            "--profile='{}'",
+            terminal::line(name).replace('\'', r"'\''")
+        )
     }
 }
 
