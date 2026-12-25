@@ -164,7 +164,7 @@ pub struct JiraFrontmatter {
     /// Fingerprints of the writable fields as read, which a write compares
     /// with the issue's (rust-works/jiraiya#1008). Not written by hand.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub digest: Option<ReadDigest>,
+    pub digest: Option<Box<ReadDigest>>,
 }
 
 /// Lenient JIRA frontmatter used **only** by the `jira create` path.
@@ -887,16 +887,18 @@ impl JfmFrontmatter {
 /// `custom_fields` map keyed by human-readable name, or by ID where several
 /// fields of the issue share one.
 pub fn issue_to_jfm_document(issue: &JiraIssue, instance_url: &str) -> Result<JfmDocument> {
-    issue_to_jfm_document_keyed(issue, instance_url, &BTreeSet::new())
+    issue_to_jfm_document_keyed(issue, instance_url, &BTreeSet::new(), false)
 }
 
-/// As [`issue_to_jfm_document`], keying by ID also the fields of `by_id`: those
+/// As [`issue_to_jfm_document`], saying in the `digest` whether `issue` was
+/// read with every field, and keying by ID also the fields of `by_id`: those
 /// whose name another field of the site has (see
 /// [`ids_to_key_by`](crate::atlassian::custom_fields::ids_to_key_by)).
 pub(crate) fn issue_to_jfm_document_keyed(
     issue: &JiraIssue,
     instance_url: &str,
     by_id: &BTreeSet<String>,
+    all_fields: bool,
 ) -> Result<JfmDocument> {
     let mut body = if let Some(ref adf_value) = issue.description_adf {
         let adf_doc: AdfDocument =
@@ -924,10 +926,11 @@ pub(crate) fn issue_to_jfm_document_keyed(
         render_custom_field(field, key, &mut body, &mut custom_scalars)?;
     }
 
-    let digest = ReadDigest::of_issue(issue, instance_url);
+    let mut digest = ReadDigest::of_issue(issue, instance_url);
+    digest.all_fields = all_fields;
     Ok(JfmDocument {
         frontmatter: JfmFrontmatter::Jira(JiraFrontmatter {
-            digest: Some(digest),
+            digest: Some(Box::new(digest)),
             instance: instance_url.to_string(),
             key: issue.key.clone(),
             project: None,
@@ -1405,7 +1408,7 @@ pub fn content_item_to_document(item: &ContentItem, instance_url: &str) -> Resul
             priority: priority.clone(),
             labels: labels.clone(),
             custom_fields: BTreeMap::new(),
-            digest: Some(ReadDigest::of_standard(
+            digest: Some(Box::new(ReadDigest::of_standard(
                 instance_url,
                 &item.id,
                 &StandardValues {
@@ -1418,7 +1421,7 @@ pub fn content_item_to_document(item: &ContentItem, instance_url: &str) -> Resul
                     labels,
                     parent: parent.as_deref(),
                 },
-            )),
+            ))),
         }),
         ContentMetadata::Confluence {
             content_type,

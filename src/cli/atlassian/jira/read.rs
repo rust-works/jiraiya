@@ -247,13 +247,14 @@ pub(crate) async fn run_read_many(
     out_file: Option<&str>,
 ) -> Result<()> {
     let selected = selection.is_some();
+    let all_fields = matches!(selection, Some(FieldSelection::All));
     let entries = client
         .bulk_fetch_issues(keys, selection.unwrap_or_default())
         .await?;
 
     let (text, document, failure) = match format {
         ContentFormat::Jfm => {
-            let rendered = render_jfm(client, entries, instance_url).await;
+            let rendered = render_jfm(client, entries, instance_url, all_fields).await;
             let documents: Vec<&str> = rendered
                 .iter()
                 .filter_map(|entry| match &entry.outcome {
@@ -302,6 +303,7 @@ pub(crate) async fn render_jfm(
     client: &AtlassianClient,
     entries: Vec<BulkEntry<JiraIssue>>,
     instance_url: &str,
+    all_fields: bool,
 ) -> Vec<BulkEntry<String>> {
     let read = entries.iter().filter_map(|entry| match &entry.outcome {
         BulkOutcome::Read(issue) => Some(issue),
@@ -313,7 +315,7 @@ pub(crate) async fn render_jfm(
         .map(|entry| BulkEntry {
             outcome: match entry.outcome {
                 BulkOutcome::Read(issue) => {
-                    match issue_to_jfm_document_keyed(&issue, instance_url, &by_id)
+                    match issue_to_jfm_document_keyed(&issue, instance_url, &by_id, all_fields)
                         .and_then(|doc| doc.render())
                     {
                         Ok(document) => BulkOutcome::Read(document),

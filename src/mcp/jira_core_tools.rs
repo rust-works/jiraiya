@@ -1037,13 +1037,14 @@ async fn run_jira_read(
         };
     }
     let standard = matches!(selection, FieldSelection::Standard);
+    let all_fields = matches!(selection, FieldSelection::All);
     let issue = client.get_issue_with_fields(key, selection).await?;
     let rendered = if standard || !matches!(format, ReadFormat::Adf) {
         let by_id = match format {
             ReadFormat::Jfm => ids_to_key_by(client, [&issue]).await,
             ReadFormat::Adf | ReadFormat::Wiki => BTreeSet::new(),
         };
-        render_jira_issue(&issue, instance_url, &format, &by_id)?
+        render_jira_issue(&issue, instance_url, &format, &by_id, all_fields)?
     } else {
         issue_fields_json(&issue)?
     };
@@ -1119,9 +1120,10 @@ async fn run_jira_read_many(
         anyhow::bail!("Give at least one issue key in `keys`");
     }
     let selected = !matches!(selection, FieldSelection::Standard);
+    let all_fields = matches!(selection, FieldSelection::All);
     let entries = client.bulk_fetch_issues(&keys, selection).await?;
     let rendered: Vec<BulkEntry<String>> = match format {
-        ReadFormat::Jfm => render_jfm(client, entries, instance_url).await,
+        ReadFormat::Jfm => render_jfm(client, entries, instance_url, all_fields).await,
         ReadFormat::Adf => entries
             .into_iter()
             .map(|entry| BulkEntry {
@@ -1167,9 +1169,12 @@ fn render_jira_issue(
     instance_url: &str,
     format: &ReadFormat,
     by_id: &BTreeSet<String>,
+    all_fields: bool,
 ) -> Result<String> {
     match format {
-        ReadFormat::Jfm => issue_to_jfm_document_keyed(issue, instance_url, by_id)?.render(),
+        ReadFormat::Jfm => {
+            issue_to_jfm_document_keyed(issue, instance_url, by_id, all_fields)?.render()
+        }
         ReadFormat::Adf => {
             let adf = issue
                 .description_adf
@@ -4304,8 +4309,14 @@ mod tests {
         // A JSON string is valid JSON but cannot deserialize into AdfDocument,
         // so issue_to_jfm_document errors out — exercising the `?` partial.
         let issue = issue_with_description(Some(serde_json::Value::String("not adf".into())));
-        let err = render_jira_issue(&issue, "https://org", &ReadFormat::Jfm, &BTreeSet::new())
-            .unwrap_err();
+        let err = render_jira_issue(
+            &issue,
+            "https://org",
+            &ReadFormat::Jfm,
+            &BTreeSet::new(),
+            false,
+        )
+        .unwrap_err();
         assert!(
             err.to_string().contains("Failed to parse ADF"),
             "got: {err}"
@@ -4315,8 +4326,14 @@ mod tests {
     #[test]
     fn render_jira_issue_adf_serialises_null_when_description_absent() {
         let issue = issue_with_description(None);
-        let json =
-            render_jira_issue(&issue, "https://org", &ReadFormat::Adf, &BTreeSet::new()).unwrap();
+        let json = render_jira_issue(
+            &issue,
+            "https://org",
+            &ReadFormat::Adf,
+            &BTreeSet::new(),
+            false,
+        )
+        .unwrap();
         assert_eq!(json.trim(), "null");
     }
 
