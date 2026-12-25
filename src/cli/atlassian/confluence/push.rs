@@ -92,7 +92,7 @@ fn page_id(input: &str) -> Result<String, String> {
 impl PushCommand {
     /// Executes the push command.
     pub async fn execute(self) -> Result<()> {
-        let mut reader = io::BufReader::new(io::stdin());
+        let mut reader = crate::cli::confirm::stdin_reader();
         let mut writer = io::stdout();
         self.run_with_io(create_client, &mut reader, &mut writer)
             .await

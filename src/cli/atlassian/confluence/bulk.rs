@@ -77,7 +77,7 @@ impl BulkCommand {
         let (change, run) = self.command.into_parts();
         let (client, _instance_url) = create_client()?;
         let api = ConfluenceApi::new(client);
-        let mut reader = io::BufReader::new(io::stdin());
+        let mut reader = crate::cli::confirm::stdin_reader();
         run.run_with_io(&api, change, &mut reader, &mut io::stdout())
             .await
     }

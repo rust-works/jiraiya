@@ -57,7 +57,7 @@ impl ArchiveCommand {
     /// Archives the issues.
     pub async fn execute(self) -> Result<()> {
         let (client, _instance_url) = create_client()?;
-        let mut reader = io::BufReader::new(io::stdin());
+        let mut reader = crate::cli::confirm::stdin_reader();
         self.run_with_io(
             &client,
             WaitPolicy::default(),
@@ -260,7 +260,7 @@ impl UnarchiveCommand {
     /// Unarchives the issues.
     pub async fn execute(self) -> Result<()> {
         let (client, _instance_url) = create_client()?;
-        let mut reader = io::BufReader::new(io::stdin());
+        let mut reader = crate::cli::confirm::stdin_reader();
         self.run_with_io(&client, &mut reader, &mut io::stdout())
             .await
     }
@@ -384,7 +384,7 @@ impl ExportArchivedCommand {
     /// Asks Jira for the export.
     pub async fn execute(self) -> Result<()> {
         let (client, _instance_url) = create_client()?;
-        let mut reader = io::BufReader::new(io::stdin());
+        let mut reader = crate::cli::confirm::stdin_reader();
         self.run_with_io(&client, &mut reader, &mut io::stdout())
             .await
     }

@@ -343,7 +343,7 @@ impl WorkflowUpdateCommand {
     pub async fn execute(self) -> Result<()> {
         let definition = read_definition(&self.file)?;
         let (client, _instance_url) = create_client()?;
-        let mut reader = io::BufReader::new(io::stdin());
+        let mut reader = crate::cli::confirm::stdin_reader();
         self.run_with_io(&client, &definition, &mut reader, &mut io::stdout())
             .await
     }
@@ -547,7 +547,7 @@ impl WorkflowDeleteCommand {
     /// Deletes the workflow.
     pub async fn execute(self) -> Result<()> {
         let (client, _instance_url) = create_client()?;
-        let mut reader = io::BufReader::new(io::stdin());
+        let mut reader = crate::cli::confirm::stdin_reader();
         self.run_with_io(&client, &mut reader, &mut io::stdout())
             .await
     }

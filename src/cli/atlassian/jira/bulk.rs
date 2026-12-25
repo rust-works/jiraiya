@@ -438,7 +438,7 @@ impl TransitionCommand {
     /// Executes the bulk transition.
     pub async fn execute(self) -> Result<()> {
         let (client, _) = create_client()?;
-        let mut reader = io::BufReader::new(io::stdin());
+        let mut reader = crate::cli::confirm::stdin_reader();
         self.run_with_io(
             &client,
             WaitPolicy::default(),
@@ -652,7 +652,7 @@ impl EditCommand {
             .as_deref()
             .map(|e| read_input(Some(e)))
             .transpose()?;
-        let mut reader = io::BufReader::new(io::stdin());
+        let mut reader = crate::cli::confirm::stdin_reader();
         self.run_with_io(
             &client,
             edits.as_deref(),
@@ -798,7 +798,7 @@ impl DeleteCommand {
     /// Executes the bulk delete.
     pub async fn execute(self) -> Result<()> {
         let (client, _) = create_client()?;
-        let mut reader = io::BufReader::new(io::stdin());
+        let mut reader = crate::cli::confirm::stdin_reader();
         self.run_with_io(
             &client,
             WaitPolicy::default(),
@@ -1041,13 +1041,13 @@ impl CreateCommand {
         let input = read_input(self.file.as_deref())?;
         if self.dry_run {
             // A dry run makes no API calls, so it needs no credentials.
-            let mut reader = io::BufReader::new(io::stdin());
+            let mut reader = crate::cli::confirm::stdin_reader();
             return self
                 .run_with_io(None, &input, &mut reader, &mut io::stdout())
                 .await;
         }
         let (client, _) = create_client()?;
-        let mut reader = io::BufReader::new(io::stdin());
+        let mut reader = crate::cli::confirm::stdin_reader();
         self.run_with_io(Some(&client), &input, &mut reader, &mut io::stdout())
             .await
     }

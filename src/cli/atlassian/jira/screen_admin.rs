@@ -117,7 +117,7 @@ fn write_notes(writer: &mut (dyn Write + Send), plan: &ScreenWrite) -> Result<()
 /// Runs `change` against the site, on the terminal.
 pub(super) async fn apply(change: ScreenChange, guard: GuardArgs) -> Result<()> {
     let (client, _instance_url) = create_client()?;
-    let mut reader = io::BufReader::new(io::stdin());
+    let mut reader = crate::cli::confirm::stdin_reader();
     let mut writer = io::stdout();
     run_change(&client, &change, guard, &mut reader, &mut writer).await
 }

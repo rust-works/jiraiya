@@ -397,7 +397,7 @@ impl DeleteCommand {
     pub async fn execute(self) -> Result<()> {
         let (client, instance_url) = create_client()?;
         let api = ConfluenceApi::new(client);
-        let mut reader = io::BufReader::new(io::stdin());
+        let mut reader = crate::cli::confirm::stdin_reader();
         let mut writer = io::stdout();
         self.execute_with_io(&api, &instance_url, &mut reader, &mut writer)
             .await
@@ -522,7 +522,7 @@ impl RestoreCommand {
     pub async fn execute(self) -> Result<()> {
         let (client, instance_url) = create_client()?;
         let api = ConfluenceApi::new(client);
-        let mut reader = io::BufReader::new(io::stdin());
+        let mut reader = crate::cli::confirm::stdin_reader();
         let mut writer = io::stdout();
         self.execute_with_io(&api, &instance_url, &mut reader, &mut writer)
             .await

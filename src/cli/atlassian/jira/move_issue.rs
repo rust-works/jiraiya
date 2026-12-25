@@ -108,7 +108,7 @@ impl MoveCommand {
     /// Executes the move.
     pub async fn execute(self) -> Result<()> {
         let (client, _) = create_client()?;
-        let mut reader = io::BufReader::new(io::stdin());
+        let mut reader = crate::cli::confirm::stdin_reader();
         self.run_with_io(
             &client,
             WaitPolicy::default(),
