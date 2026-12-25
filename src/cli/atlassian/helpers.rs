@@ -35,6 +35,7 @@ use crate::atlassian::document::{
 use crate::atlassian::editor_draft::OnEditorDraft;
 use crate::atlassian::inline_comment::OnDetach;
 use crate::atlassian::jira_deployment::ServerDcGap;
+use crate::atlassian::jira_digest::check_still_as_seen;
 use crate::atlassian::jira_marks::check_marks;
 use crate::atlassian::jira_types::{FieldSelection, JiraIssue};
 use crate::atlassian::jira_write::unwritten_sections;
@@ -627,17 +628,28 @@ pub async fn run_write_jira_document(
     force: bool,
     client: &AtlassianClient,
 ) -> Result<()> {
-    run_write_jira_document_asking(key, description_adf, plan, force, client, confirm_apply).await
+    run_write_jira_document_asking(
+        key,
+        description_adf,
+        plan,
+        force,
+        client,
+        None,
+        confirm_apply,
+    )
+    .await
 }
 
 /// [`run_write_jira_document`], putting the question before the write to
-/// `confirm`.
+/// `confirm`. After a yes, a field the write sends that is no longer as in
+/// `seen`, the issue the plan was made against, has it refused.
 pub(crate) async fn run_write_jira_document_asking(
     key: &str,
     description_adf: Option<&ValidatedAdfDocument>,
     plan: &FieldPlan,
     force: bool,
     client: &AtlassianClient,
+    seen: Option<&JiraIssue>,
     confirm: impl FnOnce() -> Result<bool>,
 ) -> Result<()> {
     print_write_warnings(&plan.warnings);
@@ -652,6 +664,10 @@ pub(crate) async fn run_write_jira_document_asking(
         print_no_notify(client);
         if !confirm()? {
             return Ok(());
+        }
+        if let Some(seen) = seen {
+            let remedy = "run the write again";
+            check_still_as_seen(client, key, seen, plan, remedy).await?;
         }
     }
 
@@ -1153,6 +1169,7 @@ pub async fn run_jira_edit(
     client: &AtlassianClient,
     instance_url: &str,
     upload_images: bool,
+    overwrite_changed_fields: bool,
 ) -> Result<()> {
     safe_println!("Fetching {key}...");
     let issue = client.get_issue(key).await?;
@@ -1167,12 +1184,14 @@ pub async fn run_jira_edit(
             upload_images,
             approve: &confirm_uploads,
         },
+        overwrite_changed_fields,
     )
     .await
 }
 
 /// [`run_jira_edit`] of `issue`, the issue already read as `key`, with the
 /// terminal injected.
+#[allow(clippy::too_many_arguments)]
 async fn run_jira_edit_with(
     key: &str,
     client: &AtlassianClient,
@@ -1181,6 +1200,7 @@ async fn run_jira_edit_with(
     read_line: &mut ReadLine<'_>,
     editor: &mut OpenEditor<'_>,
     images: EditImages<'_>,
+    overwrite_changed_fields: bool,
 ) -> Result<()> {
     let original_content = issue_to_jfm_document(issue, instance_url)?.render()?;
 
@@ -1191,10 +1211,20 @@ async fn run_jira_edit_with(
         read_line,
         editor,
         |edited, file| async move {
-            let edited =
-                embed_jira_edit(key, client, issue, original, edited, &file, images).await?;
+            let edited = embed_jira_edit(
+                key,
+                client,
+                issue,
+                original,
+                edited,
+                &file,
+                images,
+                overwrite_changed_fields,
+            )
+            .await?;
             let mode = JiraEdit::Send;
-            jira_edit(key, client, issue, original, &edited, mode).await
+            let overwrite = overwrite_changed_fields;
+            jira_edit(key, client, issue, original, &edited, mode, overwrite).await
         },
     )
     .await
@@ -1209,6 +1239,7 @@ async fn run_jira_edit_with(
 /// a description or section left as it was, and the section of a field the
 /// edit screen lacks. Nor is anything uploaded for an edit it would refuse for
 /// a reason known by then.
+#[allow(clippy::too_many_arguments)]
 async fn embed_jira_edit(
     key: &str,
     client: &AtlassianClient,
@@ -1217,6 +1248,7 @@ async fn embed_jira_edit(
     edited: String,
     file: &Path,
     images: EditImages<'_>,
+    overwrite_changed_fields: bool,
 ) -> Result<String> {
     if !has_embeddable_images(&edited, images.upload_images) {
         return Ok(edited);
@@ -1264,9 +1296,18 @@ async fn embed_jira_edit(
             let preview = format!("{head}{preview}");
             async move {
                 let mode = JiraEdit::Check;
-                jira_edit(key, client, original, original_content, &preview, mode)
-                    .await
-                    .map(drop)
+                let overwrite = overwrite_changed_fields;
+                jira_edit(
+                    key,
+                    client,
+                    original,
+                    original_content,
+                    &preview,
+                    mode,
+                    overwrite,
+                )
+                .await
+                .map(drop)
             }
         },
     )
@@ -1300,7 +1341,16 @@ async fn apply_jira_edit(
     final_content: &str,
 ) -> Result<Applied> {
     let mode = JiraEdit::Send;
-    jira_edit(key, client, original, original_content, final_content, mode).await
+    jira_edit(
+        key,
+        client,
+        original,
+        original_content,
+        final_content,
+        mode,
+        false,
+    )
+    .await
 }
 
 /// What [`jira_edit`] does with a document that passes its checks.
@@ -1327,6 +1377,7 @@ async fn jira_edit(
     original_content: &str,
     final_content: &str,
     mode: JiraEdit,
+    overwrite_changed_fields: bool,
 ) -> Result<Applied> {
     let before = JiraDocument::parse(original_content)?;
     let after = JiraDocument::parse(final_content)?;
@@ -1388,6 +1439,13 @@ async fn jira_edit(
              all of it can be applied: {}",
             lost.join("; ")
         );
+    }
+
+    // The plan is against the issue as the editor showed it, so what it sends
+    // must still be as it was then.
+    if !overwrite_changed_fields {
+        let remedy = "run `jira edit --overwrite-changed-fields` to write over it";
+        check_still_as_seen(client, key, &baseline, &plan, remedy).await?;
     }
 
     if mode == JiraEdit::Check {
@@ -2954,6 +3012,39 @@ mod tests {
         }
     }
 
+    /// Answers a read of `issue` with what it holds, as an edit reads it again
+    /// before writing. A mock mounted earlier answers first.
+    async fn mount_as_held(server: &wiremock::MockServer, issue: &JiraIssue) {
+        let named =
+            |name: &Option<String>| name.as_ref().map(|name| serde_json::json!({"name": name}));
+        let user = |id: &Option<String>, name: &Option<String>| {
+            name.as_ref()
+                .map(|name| serde_json::json!({"accountId": id, "displayName": name}))
+        };
+        let body = serde_json::json!({
+            "key": issue.key,
+            "fields": {
+                "summary": issue.summary,
+                "description": issue.description_adf,
+                "status": named(&issue.status),
+                "issuetype": named(&issue.issue_type),
+                "priority": named(&issue.priority),
+                "assignee": user(&issue.assignee_account_id, &issue.assignee),
+                "reporter": user(&issue.reporter_account_id, &issue.reporter),
+                "labels": issue.labels,
+                "parent": issue.parent.as_ref().map(|key| serde_json::json!({"key": key})),
+            }
+        });
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(format!(
+                "/rest/api/3/issue/{}",
+                issue.key
+            )))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(body))
+            .mount(server)
+            .await;
+    }
+
     /// Runs `apply_jira_edit` after replacing `from` with `to` in the document,
     /// returning the field payloads of any PUT.
     async fn edited(from: &str, to: &str) -> Vec<serde_json::Value> {
@@ -2978,6 +3069,7 @@ mod tests {
             .render()
             .unwrap();
         let changed = replaced(&original, replacements);
+        mount_as_held(&server, issue).await;
         apply_jira_edit("PROJ-1", &client, issue, &original, &changed)
             .await
             .unwrap();
@@ -3709,6 +3801,7 @@ mod tests {
             .respond_with(wiremock::ResponseTemplate::new(204))
             .mount(server)
             .await;
+        mount_as_held(server, issue).await;
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let mut input: &[u8] = b"e\na\nq\n";
         let mut file = std::path::PathBuf::new();
@@ -3725,6 +3818,7 @@ mod tests {
                 Ok(())
             },
             no_uploads(),
+            false,
         )
         .await;
         let kept = fs::read_to_string(&file).ok();
@@ -3745,6 +3839,29 @@ mod tests {
             file,
             sent,
         }
+    }
+
+    #[tokio::test]
+    async fn jira_edit_keeps_the_file_when_the_field_changed_while_it_was_edited() {
+        // Issue rust-works/jiraiya#1008.
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "key": "PROJ-1",
+                    "fields": {"summary": "Theirs", "labels": ["old"]}
+                })),
+            )
+            .mount(&server)
+            .await;
+        let run = drive_jira_edit(&server, &edit_issue(), |document| {
+            document.replace("summary: Title", "summary: Mine")
+        })
+        .await;
+        assert!(run.result.is_err());
+        assert!(run.kept.is_some());
+        assert!(run.sent.is_empty());
     }
 
     #[tokio::test]
@@ -4908,6 +5025,7 @@ mod tests {
             .render()
             .unwrap();
         let changed = replaced(&shown, &[("Run it.", "Build it.")]);
+        mount_as_held(&server, &issue).await;
         apply_jira_edit("PROJ-1", &client, &issue, &shown, &changed)
             .await
             .unwrap();
@@ -5019,6 +5137,7 @@ mod tests {
                 upload_images,
                 approve: &approve,
             },
+            false,
         ))
         .await;
         let kept = file.exists();

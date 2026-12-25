@@ -632,8 +632,12 @@ and the issue's history stays clean; an empty body leaves an issue with no
 description without one. A key you remove is left alone. A changed or emptied
 read-only value such as `status` produces a warning, and unknown keys are
 rejected, as is a document whose `key` names another issue, or an issue on
-another site. The document is compared with the issue as it is now, so writing
-an old document restores its old values. Changing the `parent:` line moves the
+another site. The document is compared with the issue as it is now. So that
+this does not undo someone else's edit, the write is refused when a field it
+would send has changed since `jira read` (the document's `digest:` lines record
+what it held); `--overwrite-changed-fields` writes over it. A comment or a
+transition does not count, and a document without a `digest` is written with a
+warning. See [stale documents](specs/jfm.md#stale-documents). Changing the `parent:` line moves the
 issue to another epic or parent, as [`jira link parent`](#links) does, and
 emptying it (`parent: ''`) takes the issue out of its epic. A `--dry-run`
 reads a new parent, and refuses one that does not exist or cannot hold the
@@ -852,7 +856,9 @@ jiraiya jira edit PROJ-123
 
 Fetches the issue, opens it in your editor and offers to accept, show, edit or
 quit. Only what you changed is sent: respelling the description's markdown is
-not a change. See [editor](configuration.md#editor) for the editor variables and
+not a change. When someone else changed one of those fields while the editor
+was open, nothing is written; `--overwrite-changed-fields` writes over it. See
+[editor](configuration.md#editor) for the editor variables and
 what happens to the file when a change fails or is applied only in part.
 
 `![alt](attachment:<id or filename>)` typed into the description embeds an

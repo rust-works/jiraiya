@@ -2260,7 +2260,13 @@ async fn jira_write_upload_images_reports_a_note_and_checks_before_uploading() {
         stderr.contains("note: Uploaded 1 image(s) to PROJ-1: shot.png (id 300)"),
         "{stderr}"
     );
-    assert!(!stderr.contains("warning:"), "{stderr}");
+    // The one warning is of the hand-written document, which has no `digest`.
+    let warnings: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.starts_with("warning:"))
+        .collect();
+    assert_eq!(warnings.len(), 1, "{stderr}");
+    assert!(warnings[0].contains("has no `digest`"), "{stderr}");
 
     // Yes to the upload, no to the write.
     let (succeeded, stdout, stderr, writes) = run(document, &[], "y\nn\n").await;

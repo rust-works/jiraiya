@@ -45,6 +45,7 @@ pub use crate::atlassian::jira_bulk::{BulkIssueSpec, BulkLinkSpec};
 use crate::atlassian::jira_bulk_read::{BulkEntry, BulkOutcome};
 use crate::atlassian::jira_create_check::{check_create, NewIssue};
 use crate::atlassian::jira_deployment::ServerDcGap;
+use crate::atlassian::jira_digest::check_read_digest;
 use crate::atlassian::jira_hierarchy::{
     check_changed_parent, check_explicit_parent, check_explicit_type, removes_parent,
 };
@@ -401,6 +402,13 @@ pub struct JiraWriteParams {
     /// uploads nothing.
     #[serde(default)]
     pub upload_images: bool,
+    /// Writes a JFM document's fields over changes made in the issue since it
+    /// was read. Without it such a write is refused, and so is its dry run:
+    /// the document's `digest:` says what each field held when read, and only
+    /// the fields the write would send are compared. Set it only when the user
+    /// has seen what changed and wants it replaced. Defaults to `false`.
+    #[serde(default)]
+    pub overwrite_changed_fields: bool,
 }
 
 /// Parameters for the `jira_edit` tool.
@@ -965,10 +973,12 @@ async fn run_jira_write_wiki(
         || params.reporter.is_some()
         || params.fields.is_some()
         || params.upload_images
+        || params.overwrite_changed_fields
     {
         anyhow::bail!(
             "`format: \"wiki\"` writes the description and nothing else: leave out `assignee`, \
-             `reporter`, `fields` and `upload_images`"
+             `reporter`, `fields`, `upload_images` and \
+             `overwrite_changed_fields`"
         );
     }
     let content = content.ok_or_else(|| {
@@ -1731,6 +1741,7 @@ async fn run_jira_write(
     reporter: Option<&str>,
     extra_fields: Option<&std::collections::BTreeMap<String, serde_json::Value>>,
     dry_run: bool,
+    overwrite_changed_fields: bool,
 ) -> Result<String> {
     // Before any request, such as the edit screen read below.
     check_user_overrides(assignee, reporter)?;
@@ -1830,6 +1841,14 @@ async fn run_jira_write(
         let mut planned =
             plan_document_fields(client, key, document, &current, &merged, &mut None).await?;
         planned.set_description(DescriptionEffect::of(&current, body)?, &current);
+        check_read_digest(
+            document,
+            &current,
+            client.instance_url(),
+            &mut planned,
+            &merged,
+            overwrite_changed_fields,
+        )?;
         merged = planned.fields.clone();
         Some(planned)
     } else {
@@ -2802,8 +2821,11 @@ impl JiraiyaServer {
                        for `jira_comment`. JFM is GitHub-style markdown — \
                        see resource `jiraiya://specs/jfm` for syntax. Put no wiki markup in it: that \
                        is for `format = \"wiki\"`, on Server and Data Center. To edit, \
-                       change what `jira_read` returns, keeping its `localId`s, just before \
-                       writing: there is no version check. Whatever its form, `content` is \
+                       change what `jira_read` returns, keeping its `localId`s and `digest:` \
+                       lines. A write, dry run included, is refused when a field it would send \
+                       has changed since the read: read again and redo the edit, or, only if the \
+                       user agrees, pass `overwrite_changed_fields: true`. Comments and \
+                       transitions do not count. Whatever its form, `content` is \
                        compared with the issue's description and sent only when it differs in \
                        content, as is a `description` in `fields`; when that leaves nothing to \
                        send, nothing is. A description that is not a document is sent anyway, \
@@ -2895,6 +2917,7 @@ impl JiraiyaServer {
                             params_ref.reporter.as_deref(),
                             params_ref.fields.as_ref(),
                             true,
+                            params_ref.overwrite_changed_fields,
                         )
                         .await
                         .map(drop)
@@ -2915,6 +2938,7 @@ impl JiraiyaServer {
             params.reporter.as_deref(),
             params.fields.as_ref(),
             params.dry_run,
+            params.overwrite_changed_fields,
         )
         .await
         .map_err(tool_error)?;
@@ -5961,6 +5985,7 @@ mod tests {
                     None,
                     fields,
                     dry_run,
+                    false,
                 )
                 .await
                 .unwrap_err()
@@ -6039,6 +6064,7 @@ mod tests {
             None,
             None,
             false,
+            false,
         )
         .await
         .unwrap();
@@ -6099,8 +6125,57 @@ mod tests {
             None,
             None,
             dry_run,
+            false,
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn run_jira_write_refuses_to_revert_a_change_unless_told_to() {
+        // Issue rust-works/jiraiya#1008: the digest is of another summary than
+        // the issue now holds.
+        let server = MockServer::start().await;
+        mount_write_target(&server).await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/PROJ-1"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let site = server.uri();
+        let document = format!(
+            "---\ntype: jira\ninstance: '{site}'\nkey: PROJ-1\nsummary: Mine\ndigest:\n\
+             - issue={site}/browse/PROJ-1\n- summary=sha256:0000000000000000\n---\n\nBody\n"
+        );
+        let write = |dry_run, overwrite| {
+            let (client, document) = (&client, &document);
+            async move {
+                run_jira_write(
+                    client,
+                    &mock_cache(),
+                    "PROJ-1",
+                    Some(document),
+                    ReadFormat::Jfm,
+                    None,
+                    None,
+                    None,
+                    dry_run,
+                    overwrite,
+                )
+                .await
+            }
+        };
+        for dry_run in [true, false] {
+            let message = format!("{:#}", write(dry_run, false).await.unwrap_err());
+            assert!(
+                message.contains("has changed since it was read"),
+                "{message}"
+            );
+            assert!(message.contains("overwrite_changed_fields"), "{message}");
+        }
+        let report = write(false, true).await.unwrap();
+        assert!(report.contains("writing over what changed"), "{report}");
     }
 
     #[tokio::test]
@@ -6398,6 +6473,7 @@ mod tests {
             None,
             Some(&extras),
             false,
+            false,
         )
         .await
         .unwrap();
@@ -6425,6 +6501,7 @@ mod tests {
             None,
             None,
             false,
+            false,
         )
         .await
         .unwrap();
@@ -6442,6 +6519,7 @@ mod tests {
             None,
             None,
             None,
+            false,
             false,
         )
         .await
@@ -6462,6 +6540,7 @@ mod tests {
             None,
             None,
             None,
+            false,
             false,
         )
         .await
@@ -6489,6 +6568,7 @@ mod tests {
             None,
             None,
             None,
+            false,
             false,
         )
         .await
@@ -6527,6 +6607,7 @@ mod tests {
             None,
             None,
             Some(&extras),
+            false,
             false,
         )
         .await
@@ -6569,6 +6650,7 @@ mod tests {
             None,
             None,
             false,
+            false,
         )
         .await
         .unwrap_err();
@@ -6602,6 +6684,7 @@ mod tests {
                 assignee,
                 reporter,
                 Some(&fields),
+                false,
                 false,
             )
             .await
@@ -6639,6 +6722,7 @@ mod tests {
             None,
             None,
             false,
+            false,
         )
         .await
         .unwrap();
@@ -6666,6 +6750,7 @@ mod tests {
             Some("-1"),
             None,
             None,
+            false,
             false,
         )
         .await
@@ -6695,6 +6780,7 @@ mod tests {
             None,
             None,
             false,
+            false,
         )
         .await
         .unwrap();
@@ -6722,6 +6808,7 @@ mod tests {
             None,
             Some("000000000000000000ae0123"),
             None,
+            false,
             false,
         )
         .await
@@ -6757,6 +6844,7 @@ mod tests {
             None,
             Some(&extra),
             false,
+            false,
         )
         .await
         .unwrap();
@@ -6779,6 +6867,7 @@ mod tests {
             Some("0123456789abcdef01234567"),
             None,
             Some(&extra),
+            false,
             false,
         )
         .await
@@ -6803,6 +6892,7 @@ mod tests {
             None,
             Some("0123456789abcdef01234567"),
             Some(&extra),
+            false,
             false,
         )
         .await
@@ -6831,6 +6921,7 @@ mod tests {
             None,
             Some(&extra),
             dry_run,
+            false,
         )
         .await
         .unwrap_err()
@@ -6901,6 +6992,7 @@ mod tests {
             None,
             Some(&extra),
             false,
+            false,
         )
         .await
         .unwrap();
@@ -6918,6 +7010,7 @@ mod tests {
             None,
             None,
             None,
+            false,
             false,
         )
         .await
@@ -7001,6 +7094,7 @@ mod tests {
             None,
             Some(&extras),
             false,
+            false,
         )
         .await
         .unwrap();
@@ -7041,6 +7135,7 @@ mod tests {
             None,
             Some(&extras),
             false,
+            false,
         )
         .await
         .unwrap();
@@ -7075,6 +7170,7 @@ mod tests {
             None,
             None,
             Some(&extras),
+            false,
             false,
         )
         .await
@@ -7113,6 +7209,7 @@ mod tests {
             None,
             None,
             Some(&extras),
+            false,
             false,
         )
         .await
@@ -7157,6 +7254,7 @@ mod tests {
             None,
             Some(&extras),
             false,
+            false,
         )
         .await
         .unwrap();
@@ -7184,6 +7282,7 @@ mod tests {
             None,
             None,
             Some(&extras),
+            false,
             false,
         )
         .await
@@ -7229,6 +7328,7 @@ mod tests {
             None,
             None,
             Some(&extras),
+            false,
             false,
         )
         .await
@@ -7484,6 +7584,7 @@ mod tests {
                 None,
                 None,
                 false,
+                false,
             )
             .await
             .unwrap();
@@ -7591,6 +7692,7 @@ mod tests {
                 None,
                 None,
                 false,
+                false,
             )
             .await,
             "Fix versions",
@@ -7657,6 +7759,7 @@ mod tests {
                 None,
                 None,
                 None,
+                false,
                 false,
             )
             .await
@@ -7788,6 +7891,7 @@ mod tests {
                 None,
                 None,
                 None,
+                false,
                 false,
             )
             .await,
@@ -11705,6 +11809,7 @@ mod tests {
             None,
             Some(&extras),
             true,
+            false,
         )
         .await
         .unwrap();
@@ -11835,6 +11940,7 @@ mod tests {
                     None,
                     Some(&fields),
                     dry_run,
+                    false,
                 )
                 .await
                 .unwrap_err();
@@ -11889,6 +11995,7 @@ mod tests {
                     None,
                     Some(&fields),
                     dry_run,
+                    false,
                 )
                 .await
             }
@@ -11938,6 +12045,7 @@ mod tests {
             None,
             None,
             true,
+            false,
         )
         .await
         .unwrap_err();
@@ -12010,6 +12118,7 @@ mod tests {
             None,
             Some(&extras),
             true,
+            false,
         )
         .await
         .unwrap();
@@ -12080,6 +12189,7 @@ mod tests {
                 None,
                 Some(&fields),
                 true,
+                false,
             )
             .await
             .unwrap_err(),
@@ -12114,6 +12224,7 @@ mod tests {
                 None,
                 None,
                 dry_run,
+                false,
             )
             .await
             .unwrap_err();
@@ -12523,6 +12634,7 @@ mod tests {
             None,
             None,
             dry_run,
+            false,
         )
         .await
         .unwrap()
@@ -12668,6 +12780,7 @@ mod tests {
             None,
             Some(&edit_fields(fields)),
             dry_run,
+            false,
         )
         .await
         .unwrap()
@@ -12877,6 +12990,7 @@ mod tests {
                     None,
                     None,
                     dry_run,
+                    false,
                 )
                 .await
                 .unwrap_err();
@@ -12901,6 +13015,7 @@ mod tests {
             None,
             None,
             false,
+            false,
         )
         .await
         .unwrap_err();
@@ -12922,6 +13037,7 @@ mod tests {
                 None,
                 None,
                 None,
+                false,
                 false,
             )
             .await
@@ -14112,6 +14228,7 @@ mod tests {
                     None,
                     fields.as_ref(),
                     false,
+                    false,
                 )
                 .await
             }
@@ -14233,6 +14350,7 @@ mod tests {
             None,
             Some(&fields),
             dry_run,
+            false,
         )
         .await
     }

@@ -34,6 +34,10 @@ priority: High
 labels:
   - backend
   - auth
+digest:
+  - issue=https://myorg.atlassian.net/browse/PROJ-123
+  - labels=sha256:0123456789abcdef
+  - summary=sha256:fedcba9876543210
 ---
 
 Markdown body content describing the issue.
@@ -127,6 +131,7 @@ read it without the rendered option.
 | `reporter_account_id` | No       | Reporter's Atlassian account ID                                           |
 | `priority`            | No       | Issue priority level                                                      |
 | `labels`              | No       | List of issue labels                                                      |
+| `digest`              | No       | What each writable field held when read ([below](#stale-documents))       |
 
 Every field above but `type` and `instance`, and each label, reads as it is
 written, unquoted too, even where YAML would read a number or a boolean:
@@ -1346,9 +1351,53 @@ and prints its values. Without a document, `jira write --set-field ... --dry-run
 checks each value against the issue's edit screen and shows what would be sent;
 without credentials it says that the values were not validated.
 
-`jira write` compares with the issue as it is now, so writing a document that
-was read some time ago restores its older values; `jira edit` compares with
+`jira write` compares with the issue as it is now; `jira edit` compares with
 what the editor was given.
+
+#### Stale Documents
+
+A document holds every writable field, so writing one read before someone else
+edited the issue would put their fields back. `jira read` records in `digest:`
+which issue was read and a fingerprint of the value of each field a write can
+change: the description, `summary`, `issue_type`, `priority`, the assignee, the
+reporter, `labels`, `parent`, and each other field the read asked for that had a
+value. The list above shows it shortened. It is not written by hand.
+
+`jira write` and `jira_write` compare it with the issue for the fields they are
+about to send, and no others. When one of those no longer holds what was read,
+the write is refused, naming each such field, and nothing is sent. A dry run is
+refused in the same way. So:
+
+- a new comment, a transition, a worklog, or a change to a field the write does
+  not send does not stop it;
+- a field that someone else changed and you did not is also a refusal, since the
+  write would undo their change;
+- a field that already holds what the document says is not sent, so it is not
+  compared;
+- a value given by `--assignee`, `--reporter` or `--set-field` (`assignee`,
+  `reporter` or `fields`) was asked for by name, and is not compared.
+
+To go on, read the issue again and redo the edit on the new document, or remove
+the field's line (an omitted field is left alone). To replace what changed
+anyway, pass `--overwrite-changed-fields` (MCP: `overwrite_changed_fields:
+true`), which warns of the fields written over. Your own write changes the issue
+too: read it again before editing the document further.
+
+A document with no `digest` (written by hand, or by an earlier version of
+jiraiya), or with one of another issue (its `key` or `instance` was changed to
+apply it elsewhere), cannot be checked. It is written as before, with a warning.
+A document without a `key` is not tied to an issue, and is not checked or warned
+about. A field the read gave no fingerprint for (a custom field that was empty
+or not asked for) is not compared, and neither is a raw ADF or wiki body, or a
+body with no frontmatter, which carry none.
+
+When `jira write` asks before writing, it reads the fields it will send again
+after a `y`, and refuses if one changed while the question was open. `jira edit`
+reads them again before writing and compares them with what the editor was
+given; `--overwrite-changed-fields` turns that off.
+
+Jira has no conditional update: a change made between the last of these reads
+and the update is still not seen.
 
 ### Creating from Frontmatter
 

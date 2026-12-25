@@ -20,6 +20,11 @@ pub struct EditCommand {
 
     #[arg(long, help = NO_NOTIFY_UPLOAD_HELP)]
     pub no_notify: bool,
+
+    /// Writes your changes over ones made to the same fields while the editor
+    /// was open. Without it such an edit is refused, and nothing is written.
+    #[arg(long)]
+    pub overwrite_changed_fields: bool,
 }
 
 impl EditCommand {
@@ -28,7 +33,14 @@ impl EditCommand {
         let (client, instance_url) = create_client()?;
         let client = client.with_edit_notifications(!self.no_notify);
 
-        run_jira_edit(&self.key, &client, &instance_url, self.upload_images).await
+        run_jira_edit(
+            &self.key,
+            &client,
+            &instance_url,
+            self.upload_images,
+            self.overwrite_changed_fields,
+        )
+        .await
     }
 }
 
@@ -43,6 +55,7 @@ mod tests {
             key: "PROJ-42".to_string(),
             upload_images: false,
             no_notify: false,
+            overwrite_changed_fields: false,
         };
         assert_eq!(cmd.key, "PROJ-42");
     }

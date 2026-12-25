@@ -466,6 +466,7 @@ mod tests {
                 dry_run: false,
                 upload_images: false,
                 no_notify: false,
+                overwrite_changed_fields: false,
             }),
             instance: crate::cli::atlassian::InstanceArg::default(),
         };
@@ -479,6 +480,7 @@ mod tests {
                 key: "PROJ-1".to_string(),
                 upload_images: false,
                 no_notify: false,
+                overwrite_changed_fields: false,
             }),
             instance: crate::cli::atlassian::InstanceArg::default(),
         };

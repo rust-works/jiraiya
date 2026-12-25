@@ -25,6 +25,7 @@ use crate::atlassian::confluence_types::ConfluenceContentType;
 use crate::atlassian::convert::{adf_to_markdown, ends_in_lone_backslash};
 use crate::atlassian::error::AtlassianError;
 use crate::atlassian::fence::{classify_lines, FenceLine};
+use crate::atlassian::jira_digest::{ReadDigest, StandardValues};
 use crate::atlassian::jira_types::{JiraCustomField, JiraIssue};
 use crate::atlassian::section_view::refuse_view;
 
@@ -159,6 +160,11 @@ pub struct JiraFrontmatter {
     /// document body as extra sections instead.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub custom_fields: BTreeMap<String, serde_norway::Value>,
+
+    /// Fingerprints of the writable fields as read, which a write compares
+    /// with the issue's (rust-works/jiraiya#1008). Not written by hand.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<ReadDigest>,
 }
 
 /// Lenient JIRA frontmatter used **only** by the `jira create` path.
@@ -918,8 +924,10 @@ pub(crate) fn issue_to_jfm_document_keyed(
         render_custom_field(field, key, &mut body, &mut custom_scalars)?;
     }
 
+    let digest = ReadDigest::of_issue(issue, instance_url);
     Ok(JfmDocument {
         frontmatter: JfmFrontmatter::Jira(JiraFrontmatter {
+            digest: Some(digest),
             instance: instance_url.to_string(),
             key: issue.key.clone(),
             project: None,
@@ -1397,6 +1405,20 @@ pub fn content_item_to_document(item: &ContentItem, instance_url: &str) -> Resul
             priority: priority.clone(),
             labels: labels.clone(),
             custom_fields: BTreeMap::new(),
+            digest: Some(ReadDigest::of_standard(
+                instance_url,
+                &item.id,
+                &StandardValues {
+                    summary: &item.title,
+                    description: item.body_adf.as_ref(),
+                    issue_type: issue_type.as_deref(),
+                    priority: priority.as_deref(),
+                    assignee: assignee_account_id.as_deref().or(assignee.as_deref()),
+                    reporter: reporter_account_id.as_deref().or(reporter.as_deref()),
+                    labels,
+                    parent: parent.as_deref(),
+                },
+            )),
         }),
         ContentMetadata::Confluence {
             content_type,
@@ -1853,6 +1875,7 @@ mod tests {
                 priority: None,
                 labels: vec![],
                 custom_fields: BTreeMap::new(),
+                digest: None,
             }),
             body: "Description here.".to_string(),
         };
@@ -1882,6 +1905,7 @@ mod tests {
                 priority: None,
                 labels: vec!["test".to_string()],
                 custom_fields: BTreeMap::new(),
+                digest: None,
             }),
             body: "# Heading\n\nSome text.\n".to_string(),
         };
@@ -2101,6 +2125,7 @@ mod tests {
                 priority: None,
                 labels: vec![],
                 custom_fields: BTreeMap::new(),
+                digest: None,
             }),
             body: String::new(),
         };
@@ -2187,6 +2212,7 @@ mod tests {
             priority: None,
             labels: vec![],
             custom_fields: custom,
+            digest: None,
         });
         let got = fm.jira_custom_fields().unwrap();
         assert_eq!(got.len(), 1);

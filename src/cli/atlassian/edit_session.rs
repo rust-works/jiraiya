@@ -14,6 +14,7 @@ use anyhow::{anyhow, Context, Result};
 
 use crate::atlassian::editor_draft::LiveDocDraftDiffers;
 use crate::atlassian::error::AtlassianError;
+use crate::atlassian::jira_digest::IssueChangedSinceRead;
 use crate::atlassian::recheck::{DraftMovedOn, LiveDocMovedOn};
 use crate::utils::fs::ensure_dir_0700;
 use crate::utils::terminal::{safe_eprintln, safe_println};
@@ -172,6 +173,7 @@ impl EditSession {
             Some(AtlassianError::VersionConflict { .. })
         ) || error.is::<DraftMovedOn>()
             || error.is::<LiveDocMovedOn>()
+            || error.is::<IssueChangedSinceRead>()
         {
             // The session is tied to the content it started from.
             safe_println!(

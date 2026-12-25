@@ -61,7 +61,7 @@ use crate::atlassian::media_embed::has_embeddable_images;
 use crate::atlassian::warnings;
 
 /// Frontmatter keys a `type: jira` document may carry.
-pub(crate) const FRONTMATTER_KEYS: [&str; 15] = [
+pub(crate) const FRONTMATTER_KEYS: [&str; 16] = [
     "type",
     "instance",
     "key",
@@ -77,6 +77,7 @@ pub(crate) const FRONTMATTER_KEYS: [&str; 15] = [
     "priority",
     "labels",
     "custom_fields",
+    "digest",
 ];
 
 /// The field ID of the description.
