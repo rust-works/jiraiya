@@ -53,7 +53,8 @@ use crate::atlassian::confluence_types::{
 use crate::atlassian::confluence_write::{
     check_target, check_version_message, describes_other_target, draft_message_warning,
     name_refused_target, no_new_version_message, plan_page_write, unchanged_message,
-    unrecorded_message_note, OnMismatch, OnStaleVersion, PageContent,
+    unrecorded_message_note, would_update_verdict, OnMismatch, OnStaleVersion, PageContent,
+    INVALID_VERDICT, NO_CHANGES_VERDICT, UNKNOWN_VERDICT,
 };
 use crate::atlassian::create::{
     prepend_warnings, resolve_confluence_create, DocumentSite, ShadowedField,
@@ -95,7 +96,7 @@ use super::confluence_template_tools::{run_create_tool, ConfluenceCreateToolPara
 use super::content_input::{name_blank_comment_file, require_content_input, resolve_content_input};
 use super::dry_run::{
     dry_run_deletes_yaml, dry_run_no_change_yaml, dry_run_outcome_yaml, dry_run_request_yaml,
-    dry_run_requests_yaml,
+    dry_run_requests_yaml, dry_run_skipped_yaml,
 };
 use super::error::tool_error;
 use super::local_path::resolve_local_path;
@@ -4005,7 +4006,10 @@ impl JiraiyaServer {
                        version, the result says which version the page is still at. Set `dry_run: \
                        true` first when uncertain about required fields or formatting — validates \
                        the input, reads the page, and returns the request that would be sent \
-                       (method, path, body) without updating it. On Confluence Server and Data Center pass `format: \"storage\"` with `expected_version` (or `ignore_version: true`): the body is sent as it is. \
+                       (method, path, body) without updating it, under an `outcome` of \
+                       `would update v6 -> v7`, `would update draft (no new version)`, \
+                       `no changes` (with no request) or `unknown` (no credentials to read \
+                       with). On Confluence Server and Data Center pass `format: \"storage\"` with `expected_version` (or `ignore_version: true`): the body is sent as it is. \
                        Mirrors `jiraiya confluence write \
                        --force` (and `--dry-run`).",
         annotations(
@@ -7205,7 +7209,15 @@ async fn write_content(
     // those the page holds.
     let refs = AttachmentRefs::of_doc(&content.adf);
     let adf =
-        ValidatedAdfDocument::try_new_over(content.adf.clone(), content.source.as_deref(), &refs)?;
+        ValidatedAdfDocument::try_new_over(content.adf.clone(), content.source.as_deref(), &refs)
+            .map_err(|err| {
+            let err = anyhow::Error::from(err);
+            if dry_run {
+                err.context(INVALID_VERDICT)
+            } else {
+                err
+            }
+        })?;
     let on_mismatch = if allow_mismatch {
         OnMismatch::Allow
     } else {
@@ -7258,6 +7270,7 @@ async fn write_content(
                 on_unknown,
             )?;
             let preview = confluence_write_dry_run_preview(
+                UNKNOWN_VERDICT.to_string(),
                 content_type,
                 id,
                 content.title(),
@@ -7300,18 +7313,17 @@ async fn write_content(
     }
     if plan.unchanged && !allow_unchanged && !plan.message_asks_for_a_version(api.version_message())
     {
-        let mut report = warning_lines(&plan.skipped_warnings);
-        report.push_str(&unchanged_message(
-            content_type,
-            id,
-            "set `allow_unchanged: true`",
-        ));
+        let mut report = unchanged_message(content_type, id, "set `allow_unchanged: true`");
         let unrecorded = unrecorded_message_note(api.version_message());
         if !unrecorded.is_empty() {
             report.push('.');
             report.push_str(unrecorded);
         }
-        return Ok(report);
+        if dry_run {
+            let preview = dry_run_skipped_yaml(NO_CHANGES_VERDICT, report)?;
+            return Ok(prepend_warnings_key(&plan.skipped_warnings, preview));
+        }
+        return Ok(warning_lines(&plan.skipped_warnings) + &report);
     }
     // Only now is there a write to make: a skipped one unlinks nothing
     // (rust-works/jiraiya#808).
@@ -7329,6 +7341,7 @@ async fn write_content(
 
     if dry_run {
         let preview = confluence_write_dry_run_preview(
+            would_update_verdict(plan.base_version, plan.next_version(), plan.unchanged),
             content_type,
             id,
             Some(plan.resulting_title()),
@@ -7373,12 +7386,14 @@ async fn write_content(
 }
 
 /// Builds the would-be `PUT /wiki/api/v2/pages/{id}` (or `blogposts/{id}`)
-/// request for a write dry-run, mirroring the `ConfluenceUpdateRequest` wire
+/// request for a write dry-run, under the `outcome` verdict the CLI's dry run
+/// opens with, mirroring the `ConfluenceUpdateRequest` wire
 /// body. When the page was not read, the version number is omitted and the
 /// title may be unknown. On the wire the ADF is embedded as a JSON string under
 /// `body.value`; it is shown here as a nested value for readability.
 #[allow(clippy::too_many_arguments)]
 fn confluence_write_dry_run_preview(
+    outcome: String,
     content_type: ConfluenceContentType,
     id: &str,
     title: Option<&str>,
@@ -7416,7 +7431,8 @@ fn confluence_write_dry_run_preview(
         ConfluenceContentType::Page => "page ID",
         ConfluenceContentType::BlogPost => "blog post ID",
     };
-    dry_run_request_yaml(
+    dry_run_outcome_yaml(
+        outcome,
         "PUT",
         format!(
             "/wiki/api/v2/{}/{}",
@@ -12449,6 +12465,22 @@ mod tests {
         }
     }
 
+    /// The result of a write skipped as unchanged: a report, or on a dry run
+    /// the same report in a YAML document under its verdict.
+    fn assert_skipped_as_unchanged(text: &str, dry_run: bool) {
+        const REPORT: &str = "No changes detected: page 12345 already has this title and body, \
+                              so nothing was written. To send it anyway, set \
+                              `allow_unchanged: true`";
+        if dry_run {
+            let yaml: serde_norway::Value = serde_norway::from_str(text).unwrap();
+            assert_eq!(yaml["outcome"], "no changes");
+            assert_eq!(yaml["changed"], false);
+            assert_eq!(yaml["detail"], REPORT);
+        } else {
+            assert_eq!(text, REPORT);
+        }
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn confluence_write_of_the_pages_own_title_and_body_sends_nothing() {
         // Issue #487.
@@ -12459,11 +12491,7 @@ mod tests {
                 .confluence_write(Parameters(unchanged_write(false, dry_run)))
                 .await
                 .unwrap();
-            assert_eq!(
-                result_text(&result),
-                "No changes detected: page 12345 already has this title and body, so nothing \
-                 was written. To send it anyway, set `allow_unchanged: true`"
-            );
+            assert_skipped_as_unchanged(&result_text(&result), dry_run);
             assert!(sent_beyond_reads(&srv).await.is_empty());
         }
     }
@@ -12561,11 +12589,7 @@ mod tests {
                 .confluence_write(Parameters(params(false, dry_run)))
                 .await
                 .unwrap();
-            assert_eq!(
-                result_text(&result),
-                "No changes detected: page 12345 already has this title and body, so nothing \
-                 was written. To send it anyway, set `allow_unchanged: true`"
-            );
+            assert_skipped_as_unchanged(&result_text(&result), dry_run);
             assert!(sent_beyond_reads(&srv).await.is_empty());
 
             // Sent regardless, the write warns as any other does.
@@ -12623,11 +12647,7 @@ mod tests {
                     .confluence_write(Parameters(params(false)))
                     .await
                     .unwrap();
-                assert_eq!(
-                    result_text(&skipped),
-                    "No changes detected: page 12345 already has this title and body, so nothing \
-                     was written. To send it anyway, set `allow_unchanged: true`"
-                );
+                assert_skipped_as_unchanged(&result_text(&skipped), dry_run);
                 assert!(sent_beyond_reads(&srv).await.is_empty());
 
                 let sent = make_server()
@@ -17612,6 +17632,7 @@ mod tests {
         );
         assert!(warnings[2].contains("the link \"it's\""), "{yaml}");
         assert_eq!(preview["method"].as_str(), Some("PUT"), "{yaml}");
+        assert_eq!(preview["outcome"].as_str(), Some(UNKNOWN_VERDICT), "{yaml}");
         assert_eq!(
             preview["path"].as_str(),
             Some("/wiki/api/v2/pages/12345"),
@@ -17681,6 +17702,9 @@ mod tests {
         assert!(yaml.contains("path: /wiki/api/v2/pages/12345"));
         assert!(yaml.contains("title: Mock Page"));
         assert!(yaml.contains("atlas_doc_format"));
+        let parsed: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
+        let outcome = parsed["outcome"].as_str().unwrap();
+        assert!(outcome.starts_with("would update v"), "{yaml}");
     }
 
     #[tokio::test]
@@ -17689,12 +17713,15 @@ mod tests {
         let err = run_confluence_write("12345", bad_jfm, ContentFormat::Jfm, false, false, true)
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("invalid ADF nesting"));
+        let err = format!("{err:#}");
+        assert!(err.starts_with(INVALID_VERDICT), "{err}");
+        assert!(err.contains("invalid ADF nesting"), "{err}");
     }
 
     #[test]
     fn confluence_write_dry_run_preview_without_a_page_marks_the_title_unknown() {
         let yaml = confluence_write_dry_run_preview(
+            UNKNOWN_VERDICT.to_string(),
             ConfluenceContentType::Page,
             "12345",
             None,

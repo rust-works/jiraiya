@@ -3875,6 +3875,10 @@ The first line of a page or blog post write's `--dry-run` says the outcome:
 | `unknown (...)`             | No credentials to read with, so only the document was checked |
 | `would fail: ...`           | The document is not valid ADF                              |
 
+The MCP write dry runs give the same verdict as the `outcome` key of their YAML.
+They have no request to show for `no changes`, and report a document that is not
+valid ADF as an error that opens with `would fail: ...`.
+
 A write that would be refused for any other reason fails without a verdict, and
 so does one whose page cannot be read with the credentials given.
 `--format storage` needs the read, so it never says `unknown`.
@@ -5998,7 +6002,10 @@ Both hand-authored folders and `confluence download` directories work:
 - `manifest.json` in `DIR` records each page's ID, path (`/`-separated),
   `parent_id`, `space_key`, `version` and attachment SHA-256 digests, preserving
   any `root` entry written by `confluence download`. Re-pushing an unchanged
-  folder skips unchanged attachments and pages without creating new versions. A
+  folder skips unchanged attachments and pages without creating new versions.
+  The progress line of each page (`v3`), and `pages[].version` of the MCP
+  result, give a version only when Confluence named it: none for an updated
+  draft, which stays at version 1, or when the answer does not say. A
   page in `manifest.json` whose local `.md` file was removed is left untouched
   on Confluence with a warning.
 - `--dry-run` checks the folder, titles, parents, inline-comment anchors and

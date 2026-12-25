@@ -2813,10 +2813,12 @@ impl ConfluenceApi {
             options,
         )
         .await
+        .map(|(id, _)| id)
     }
 
     /// Sends the create request for content whose space, title and parent have
-    /// already been checked against `space_id`.
+    /// already been checked against `space_id`. Returns the new content's ID,
+    /// and its version when the answer names it.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn post_new_content(
         &self,
@@ -2828,7 +2830,7 @@ impl ConfluenceApi {
         parent_id: Option<&str>,
         status: PageStatus,
         options: NewContentOptions,
-    ) -> Result<String> {
+    ) -> Result<(String, Option<u32>)> {
         let adf_json =
             serde_json::to_string(body_adf).context("Failed to serialize ADF document")?;
 
@@ -2876,7 +2878,8 @@ impl ConfluenceApi {
         )
         .await?;
 
-        Ok(resp.id)
+        let version = resp.version_number();
+        Ok((resp.id, version))
     }
 
     /// Makes every check a create of a page or blog post makes before sending

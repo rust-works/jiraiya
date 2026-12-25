@@ -2415,6 +2415,17 @@ pub(crate) struct ConfluenceCreateResponse {
     pub(crate) id: String,
     #[serde(default)]
     pub(crate) title: Option<String>,
+    /// Read loosely: an answer that names no usable version is still a create.
+    #[serde(default)]
+    pub(crate) version: serde_json::Value,
+}
+
+impl ConfluenceCreateResponse {
+    /// The version the answer says the new content is at.
+    pub(crate) fn version_number(&self) -> Option<u32> {
+        let number = self.version.get("number")?.as_u64()?;
+        u32::try_from(number).ok()
+    }
 }
 
 // ── Update request ──────────────────────────────────────────────────
