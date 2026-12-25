@@ -7083,6 +7083,7 @@ pub(super) async fn write_content_with_images(
                 ..options.clone()
             };
             let preflight_format = format.clone();
+            let caller_dry_run = options.dry_run;
             let api = ConfluenceApi::new(client);
             embed_page_images(
                 ConfluenceAttachmentStore::new(&api, id).of_type(content_type),
@@ -7091,9 +7092,16 @@ pub(super) async fn write_content_with_images(
                 upload_images,
                 options.dry_run,
                 |preview| async move {
-                    write_content(content_type, id, &preview, preflight_format, preflight)
-                        .await
-                        .map(drop)
+                    write_content_for(
+                        content_type,
+                        id,
+                        &preview,
+                        preflight_format,
+                        preflight,
+                        caller_dry_run,
+                    )
+                    .await
+                    .map(drop)
                 },
             )
             .await?
@@ -7193,6 +7201,21 @@ async fn write_content(
     format: ContentFormat,
     options: WriteOptions,
 ) -> Result<String> {
+    let caller_dry_run = options.dry_run;
+    write_content_for(content_type, id, content, format, options, caller_dry_run).await
+}
+
+/// [`write_content`] for a caller whose own call is a dry run or not, as
+/// `caller_dry_run` says: the preflight of an image upload is a dry run of a
+/// write that may not be one, and only a dry run's error opens with a verdict.
+async fn write_content_for(
+    content_type: ConfluenceContentType,
+    id: &str,
+    content: &str,
+    format: ContentFormat,
+    options: WriteOptions,
+    caller_dry_run: bool,
+) -> Result<String> {
     let WriteOptions {
         allow_mismatch,
         ignore_version,
@@ -7212,7 +7235,7 @@ async fn write_content(
         ValidatedAdfDocument::try_new_over(content.adf.clone(), content.source.as_deref(), &refs)
             .map_err(|err| {
             let err = anyhow::Error::from(err);
-            if dry_run {
+            if caller_dry_run {
                 err.context(INVALID_VERDICT)
             } else {
                 err
@@ -12479,6 +12502,84 @@ mod tests {
         } else {
             assert_eq!(text, REPORT);
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_skipped_dry_runs_warnings_are_keys_of_its_yaml() {
+        let _lock = env_lock();
+        let (srv, _env) = mock_unchanged_page().await;
+        let mut params = unchanged_write(false, true);
+        params.content = params
+            .content
+            .map(|doc| doc.replace("title: Old", "title: ''"));
+
+        let result = make_server()
+            .confluence_write(Parameters(params))
+            .await
+            .unwrap();
+
+        let text = result_text(&result);
+        let yaml: serde_norway::Value = serde_norway::from_str(&text).unwrap();
+        assert_eq!(yaml["outcome"], "no changes", "{text}");
+        assert!(yaml["warnings"][0].as_str().is_some(), "{text}");
+        assert!(sent_beyond_reads(&srv).await.is_empty());
+    }
+
+    /// An upload's preflight is a dry run of the write, but a write that was
+    /// not asked for as one does not fail with a dry run's verdict.
+    #[tokio::test]
+    #[allow(clippy::future_not_send)]
+    async fn only_a_dry_runs_invalid_adf_error_opens_with_a_verdict() {
+        use crate::test_support::image_upload;
+
+        let server = image_upload::confluence().await;
+        let invalid =
+            ":::panel{type=info}\n:::expand{title=\"x\"}\nbody\n:::\n:::\n\n![s](shot.png)\n";
+        let (_dir, file) = image_upload::body_file(invalid);
+        let _env = crate::test_support::atlassian_env::AtlassianEnvGuard::new(
+            &server.uri(),
+            "u@t.com",
+            "tok",
+        );
+        let tools = JiraiyaServer::new();
+
+        for dry_run in [false, true] {
+            let params = serde_json::json!({
+                "id": "12345", "content_path": file, "upload_images": true, "dry_run": dry_run
+            });
+            let err = tools
+                .confluence_write(Parameters(serde_json::from_value(params).unwrap()))
+                .await
+                .unwrap_err()
+                .message;
+            assert!(err.contains("invalid ADF nesting"), "{err}");
+            assert_eq!(err.starts_with(INVALID_VERDICT), dry_run, "{err}");
+        }
+    }
+
+    /// `confluence_blog_write` opens its dry run with the verdict too.
+    #[tokio::test]
+    #[allow(clippy::future_not_send)]
+    async fn a_blog_write_dry_run_gives_an_outcome() {
+        use crate::test_support::image_upload;
+
+        let server = image_upload::confluence().await;
+        image_upload::add_blog_post(&server).await;
+        let _env = crate::test_support::atlassian_env::AtlassianEnvGuard::new(
+            &server.uri(),
+            "u@t.com",
+            "tok",
+        );
+        let params = serde_json::json!({"id": "777", "content": "New.", "dry_run": true});
+
+        let result = JiraiyaServer::new()
+            .confluence_blog_write(Parameters(serde_json::from_value(params).unwrap()))
+            .await
+            .unwrap();
+
+        let text = result_text(&result);
+        let yaml: serde_norway::Value = serde_norway::from_str(&text).unwrap();
+        assert_eq!(yaml["outcome"], "would update v3 -> v4", "{text}");
     }
 
     #[tokio::test(flavor = "current_thread")]
