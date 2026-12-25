@@ -212,8 +212,9 @@ pub(crate) async fn mount_parent_of_type(
                 "/wiki/api/v2/spaces/{space_id}"
             )))
             .respond_with(
-                wiremock::ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({"id": space_id.to_string(), "key": space_key})),
+                wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"id": space_id.to_string(), "key": space_key}),
+                ),
             )
             // A test's own mock of the space wins.
             .with_priority(10)

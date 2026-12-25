@@ -27,6 +27,10 @@
 
 #![warn(missing_docs)]
 #![deny(rustdoc::broken_intra_doc_links)]
+// The commands that prompt keep stdin unlocked: a `StdinLock` cannot cross an
+// await, and holding one deadlocks another read of stdin on the same thread.
+// `unknown_lints` is for toolchains older than 1.101.
+#![allow(unknown_lints, clippy::bufreader_stdin)]
 
 pub mod atlassian;
 pub mod build_info;

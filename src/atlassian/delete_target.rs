@@ -734,7 +734,9 @@ impl AtlassianClient {
             self.get_sprints(board_id, None, 0)
                 .await
                 .with_context(|| {
-                    format!("Could not read the sprints of board {board_id}, so nothing was deleted")
+                    format!(
+                        "Could not read the sprints of board {board_id}, so nothing was deleted"
+                    )
                 })?
                 .sprints
                 .into_iter()
