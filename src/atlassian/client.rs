@@ -1012,13 +1012,14 @@ pub(crate) fn keep_newest<T>(entries: &mut Vec<T>, limit: usize) -> usize {
 }
 
 /// Warns that a limit left the older of `key`'s entries out, when it did:
-/// `shown` of `total` `what` are kept.
-pub(crate) fn report_older_left_out(key: &str, what: &str, shown: usize, total: usize) {
-    if total > shown {
+/// `kept` of `total` `what` are kept. It counts what the limit left out, not
+/// what is shown: a response cap may leave out more.
+pub(crate) fn report_older_left_out(key: &str, what: &str, kept: usize, total: usize) {
+    if total > kept {
         crate::atlassian::warnings::report(format!(
-            "{key}: showing the newest {shown} of {total} {what}; older ones left out: {} \
-             (a limit of 0 shows all)",
-            total - shown
+            "{key}: the limit leaves out {} older of {total} {what} (a limit of 0 leaves none \
+             out)",
+            total - kept
         ));
     }
 }
@@ -4622,8 +4623,8 @@ mod tests {
         assert_eq!(
             warned,
             [
-                "PROJ-1: showing the newest 3 of 5 comments; older ones left out: 2 \
-              (a limit of 0 shows all)"
+                "PROJ-1: the limit leaves out 2 older of 5 comments (a limit of 0 leaves none \
+              out)"
             ]
         );
     }
@@ -4668,6 +4669,45 @@ mod tests {
             assert_eq!(ids, expected, "{total} {limit}");
             assert_eq!(warned.len(), usize::from(kept < total), "{warned:?}");
         }
+    }
+
+    /// Entries added while the tail is read are read too, and the newest of
+    /// them kept.
+    #[tokio::test]
+    async fn get_changelog_keeps_the_newest_of_a_history_that_grows() {
+        use wiremock::matchers::{method, path, query_param};
+        let server = wiremock::MockServer::start().await;
+        for (start, ids, total, last) in [
+            (0, 0..100, 250, false),
+            (247, 247..250, 252, false),
+            (250, 250..252, 252, true),
+        ] {
+            let values: Vec<_> = ids
+                .map(|n: u32| serde_json::json!({"id": n.to_string()}))
+                .collect();
+            wiremock::Mock::given(method("GET"))
+                .and(path("/rest/api/3/issue/PROJ-1/changelog"))
+                .and(query_param("startAt", start.to_string()))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"values": values, "total": total, "isLast": last}),
+                ))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let (entries, warned) =
+            crate::atlassian::warnings::collect(client.get_changelog("PROJ-1", 3)).await;
+        let ids: Vec<String> = entries.unwrap().into_iter().map(|e| e.id).collect();
+        assert_eq!(ids, ["249", "250", "251"]);
+        assert_eq!(
+            warned,
+            [
+                "PROJ-1: the limit leaves out 249 older of 252 changelog entries (a limit of 0 \
+              leaves none out)"
+            ]
+        );
     }
 
     #[tokio::test]
@@ -22384,21 +22424,27 @@ impl AtlassianClient {
                 return Ok(Vec::new());
             };
             let returned = changelog.histories.len();
-            if let Some(total) = changelog.total {
-                if total as usize > returned {
-                    crate::atlassian::warnings::report(format!(
-                        "Jira returned {returned} of the {total} changelog entries of {key}, and \
-                         Server and Data Center cannot page them; the rest are not shown, and may \
-                         include the newest"
-                    ));
-                }
-            }
+            let partial = changelog.total.filter(|total| *total as usize > returned);
             let mut entries: Vec<_> = changelog
                 .histories
                 .into_iter()
                 .map(changelog_entry)
                 .collect();
-            if keep_newest(&mut entries, limit) > 0 {
+            let cut = keep_newest(&mut entries, limit);
+            // One warning: of a history Jira returned part of, the newest
+            // entries kept are only the newest of that part.
+            if let Some(total) = partial {
+                let limited = if cut > 0 {
+                    format!("; the limit leaves out {cut} older of those returned")
+                } else {
+                    String::new()
+                };
+                crate::atlassian::warnings::report(format!(
+                    "Jira returned {returned} of the {total} changelog entries of {key}, and \
+                     Server and Data Center cannot page them; the rest are not shown, and may \
+                     include the newest{limited}"
+                ));
+            } else {
                 report_older_left_out(key, "changelog entries", entries.len(), returned);
             }
             return Ok(entries);
@@ -24027,10 +24073,32 @@ mod server_dc_tests {
         assert_eq!(
             warned,
             [
-                "PROJ-1: showing the newest 2 of 3 changelog entries; older ones left out: 1 \
-              (a limit of 0 shows all)"
+                "PROJ-1: the limit leaves out 1 older of 3 changelog entries (a limit of 0 \
+              leaves none out)"
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_limited_comment_read_keeps_the_newest() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/issue/PROJ-1/comment"))
+            .and(query_param("orderBy", "-created"))
+            .and(query_param("maxResults", "2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "startAt": 0, "total": 3,
+                "comments": [{"id": "3", "body": "c"}, {"id": "2", "body": "b"}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let (comments, warned) =
+            crate::atlassian::warnings::collect(pat(&server).get_wiki_comments("PROJ-1", 2)).await;
+        let ids: Vec<String> = comments.unwrap().into_iter().map(|c| c.id).collect();
+        assert_eq!(ids, ["2", "3"]);
+        assert_eq!(warned.len(), 1, "{warned:?}");
     }
 
     /// A history cut short by the site is shown with a warning. The test is
@@ -24047,7 +24115,7 @@ mod server_dc_tests {
             issue["changelog"]["total"] = serde_json::json!(5);
             changelog_request()
                 .respond_with(ResponseTemplate::new(200).set_body_json(issue))
-                .expect(3)
+                .expect(4)
                 .mount(&server)
                 .await;
             server
@@ -24077,6 +24145,14 @@ mod server_dc_tests {
         let (count, logs) = read(3);
         assert_eq!(count, 3);
         assert!(logs.contains("may include the newest"), "{logs}");
+        // A limit that cuts what did come is told in the same warning.
+        let (count, logs) = read(2);
+        assert_eq!(count, 2);
+        assert!(
+            logs.contains("include the newest; the limit leaves out 1 older of those returned"),
+            "{logs}"
+        );
+        assert_eq!(logs.matches("changelog entries").count(), 1, "{logs}");
     }
 
     #[tokio::test]

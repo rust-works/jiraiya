@@ -152,10 +152,14 @@ fn newest_entries_per_issue_result_with(yaml: String, limit: usize) -> CallToolR
                 _ => issue.clone(),
             })
             .collect();
-        let header = "# [output truncated] Older entries are left out to fit the response cap; \
-                      `older_left_out` says how many for each issue cut.\n";
+        let mut header = "# [output truncated] Older entries are left out to fit the response \
+                          cap; `older_left_out` says how many for each issue cut.\n"
+            .to_string();
         let kept = serde_norway::to_string(&cut).ok()?;
-        Some((format!("{header}{kept}"), left_out))
+        if header.len() + kept.len() > limit {
+            header.push_str("# The listing is still too long, so its end is cut too.\n");
+        }
+        Some((header + &kept, left_out))
     };
     // The most entries per issue that fits, and at least the newest.
     let (mut low, mut high) = (1, most.max(1));
@@ -168,8 +172,11 @@ fn newest_entries_per_issue_result_with(yaml: String, limit: usize) -> CallToolR
         }
     }
     match render(low) {
-        Some((text, left_out)) => cut_from_the_oldest(text, yaml.len(), limit, left_out),
-        None => build_record_result_with(yaml, 0..0, limit),
+        // With no older entry to leave out, only the end can be cut.
+        Some((text, left_out)) if left_out > 0 => {
+            cut_from_the_oldest(text, yaml.len(), limit, left_out)
+        }
+        _ => build_record_result_with(yaml, 0..0, limit),
     }
 }
 
@@ -593,6 +600,38 @@ mod tests {
                 r#""older_entries_left_out":{}"#,
                 30 - each + 31 - each
             )),
+            "{}",
+            answer[1]
+        );
+    }
+
+    #[test]
+    fn issues_with_no_older_entry_to_leave_out_are_cut_at_the_end() {
+        let issues: Vec<_> = (1..=20)
+            .map(|n| json!({"key": format!("A-{n}"), "entries": [{"id": n.to_string()}]}))
+            .collect();
+        let yaml = serde_norway::to_string(&issues).unwrap();
+        let bytes = yaml.len();
+        let result = newest_entries_per_issue_result_with(yaml.clone(), 100);
+        let answer = texts(&result);
+        assert_eq!(answer[0], format!("{}{TRUNCATION_MARKER}", &yaml[..100]));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&answer[1]).unwrap(),
+            json!({"truncated": true, "original_bytes": bytes, "limit_bytes": 100})
+        );
+    }
+
+    /// One change each still too long: the header says both cuts.
+    #[test]
+    fn issues_still_too_long_with_one_entry_each_say_the_end_is_cut() {
+        let issues: Vec<_> = (1..=20)
+            .map(|n| json!({"key": format!("A-{n}"), "entries": [{"id": "1"}, {"id": "2"}]}))
+            .collect();
+        let yaml = serde_norway::to_string(&issues).unwrap();
+        let answer = texts(&newest_entries_per_issue_result_with(yaml, 400));
+        assert!(answer[0].contains("its end is cut too"), "{}", answer[0]);
+        assert!(
+            answer[1].contains(r#""older_entries_left_out":20"#),
             "{}",
             answer[1]
         );

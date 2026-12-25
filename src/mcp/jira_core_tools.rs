@@ -13217,18 +13217,22 @@ mod tests {
         let _env = EnvGuard::set(&server.uri());
         let _cap = cap_responses_at(600);
 
-        let result = JiraiyaServer::new()
-            .jira_comment(Parameters(
-                serde_json::from_value(serde_json::json!({"key": "PROJ-1", "action": "list"}))
+        for format in ["jfm", "adf"] {
+            let result = JiraiyaServer::new()
+                .jira_comment(Parameters(
+                    serde_json::from_value(serde_json::json!(
+                        {"key": "PROJ-1", "action": "list", "format": format}
+                    ))
                     .unwrap(),
-            ))
-            .await
-            .unwrap();
-        let answer = cut_answer(&result);
-        assert!(answer.len() <= 600, "{answer}");
-        assert!(!answer.contains("id: '100'"), "{answer}");
-        let newest = answer.find("id: '129'").unwrap();
-        assert!(answer.find("id: '128'").unwrap() < newest, "{answer}");
+                ))
+                .await
+                .unwrap();
+            let answer = cut_answer(&result);
+            assert!(answer.len() <= 600, "{answer}");
+            assert!(!answer.contains("id: '100'"), "{answer}");
+            let newest = answer.find("id: '129'").unwrap();
+            assert!(answer.find("id: '128'").unwrap() < newest, "{answer}");
+        }
     }
 
     /// Issue rust-works/jiraiya#636: the report of a bulk create is whole under
