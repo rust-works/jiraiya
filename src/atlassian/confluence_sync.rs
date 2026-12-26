@@ -386,6 +386,7 @@ fn comment_fact(
         page_version,
         anchor: marker_of(comment)
             .map(|marker| anchor(comment, marker, page_version, fetched.version, docs)),
+        original_selection: comment.inline_original_selection.clone(),
     })
 }
 
@@ -694,6 +695,8 @@ mod tests {
         let fact = state.comments["5"].fact.as_ref().unwrap();
         // Made on 2 January, after version 1 and before version 2.
         assert_eq!(fact.page_version, Some(1));
+        // Kept beside the quote read from the page.
+        assert_eq!(fact.original_selection.as_deref(), Some("rewritten"));
         let anchor = fact.anchor.as_ref().unwrap();
         assert_eq!(
             (
@@ -768,8 +771,9 @@ mod tests {
             ok(server, "/wiki/api/v2/inline-comments/5/children", list(&[])).await;
             site.sync(&store).await.unwrap();
             let state = site.state(&store);
-            let anchor = state.comments["5"].fact.as_ref().unwrap().anchor.clone();
-            let anchor = anchor.unwrap();
+            let fact = state.comments["5"].fact.clone().unwrap();
+            assert_eq!(fact.original_selection.as_deref(), Some("rewritten"));
+            let anchor = fact.anchor.unwrap();
             assert_eq!(anchor.text_version, expected);
             match expected {
                 None => assert_eq!(anchor.quote, "rewritten"),
