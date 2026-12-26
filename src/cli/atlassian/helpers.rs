@@ -1,5 +1,6 @@
 //! Shared helpers for JIRA and Confluence CLI commands.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -32,8 +33,8 @@ use crate::atlassian::document::{
     content_item_to_document, custom_section_ranges, issue_to_jfm_document,
     issue_to_jfm_document_keyed, split_delimited, CustomFieldSection, JfmDocument, JfmFrontmatter,
 };
-use crate::atlassian::editor_draft::OnEditorDraft;
-use crate::atlassian::inline_comment::OnDetach;
+use crate::atlassian::editor_draft::{check_write_draft, OnEditorDraft};
+use crate::atlassian::inline_comment::{check_write_anchors_after, KeptHighlights, OnDetach};
 use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_digest::{
     check_still_as_seen, custom_sent, warn_unchecked, IssueChangedSinceRead,
@@ -50,7 +51,7 @@ use crate::atlassian::media_embed::{
     ApproveUploads, AttachmentStore, ConfluenceAttachmentStore, EmbeddedBody, JiraAttachmentStore,
     LeftAsIs,
 };
-use crate::atlassian::recheck::{check_write_of, reread_for_write, Replaced};
+use crate::atlassian::recheck::{reread_for_write, Replaced};
 use crate::atlassian::warnings;
 use crate::cli::confirm::ask;
 
@@ -1070,7 +1071,7 @@ async fn page_edit(
     let mut validated = match &original.body_adf {
         Some(adf) if untouched => body_as_read(adf)?,
         _ => ValidatedAdfDocument::try_new_over(
-            content.adf,
+            content.adf.clone(),
             content.source.as_deref(),
             &AttachmentRefs::of_stored(original.body_adf.as_ref()),
         )?,
@@ -1117,6 +1118,21 @@ async fn page_edit(
     if let Some(adf) = current.body_adf.as_ref().filter(|_| untouched) {
         validated = body_as_read(adf)?;
     }
+    // A body the edit replaces keeps the highlight of a comment added since
+    // the editor was given it.
+    let (kept_content, kept) = if untouched {
+        (Cow::Borrowed(&content), KeptHighlights::default())
+    } else {
+        content.keeping_added_highlights(&current, instance_url)
+    };
+    if let Cow::Owned(ref content) = kept_content {
+        validated = ValidatedAdfDocument::try_new_over(
+            content.adf.clone(),
+            content.source.as_deref(),
+            &AttachmentRefs::of_stored(original.body_adf.as_ref()),
+        )?;
+    }
+    plan.warnings.extend(kept.note());
     let on_unknown = if untouched && !original_had_unknown {
         OnUnknownMedia::Refuse(Some(
             "quit, read it again, and write what you read with `--unlink-media`",
@@ -1136,15 +1152,18 @@ async fn page_edit(
     .await?;
     plan.warnings.extend(media_warnings);
     plan.warnings.extend(
-        check_write_of(
+        check_write_anchors_after(
             api,
             id,
             &current,
             &validated,
             OnDetach::Refuse(Some(hint)),
-            OnEditorDraft::Refuse(Some(draft_hint)),
+            &kept.unkept,
         )
         .await?,
+    );
+    plan.warnings.extend(
+        check_write_draft(api, id, &current, OnEditorDraft::Refuse(Some(draft_hint))).await?,
     );
 
     if let PageEdit::Check(confluence) = mode {
@@ -4477,6 +4496,15 @@ mod tests {
             assert!(err.contains("comment 101 on \"rollout plan\""), "{err}");
             assert!(err.contains("--detach-comments"), "{err}");
             assert!(!api.was_update_called());
+
+            // Where the commented line reads the same, the highlight is kept
+            // (rust-works/jiraiya#1016).
+            let bolded = replaced(&shown, &[("The ", "**The** ")]);
+            apply_page_edit("12345", &api, SITE, &original, &bolded)
+                .await
+                .unwrap();
+            let sent = api.update_body.lock().unwrap().clone().unwrap();
+            assert!(sent.to_string().contains("annotation"), "{sent}");
 
             // A change of the title alone sends the body as it is now, which
             // keeps the comment.

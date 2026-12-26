@@ -1,5 +1,7 @@
 //! CLI command for writing content to Confluence pages.
 
+use std::borrow::Cow;
+
 use anyhow::Result;
 use clap::Parser;
 
@@ -20,7 +22,7 @@ use crate::atlassian::confluence_write::{
     PageContent, PageWritePlan, INVALID_VERDICT, NO_CHANGES_VERDICT, UNKNOWN_VERDICT,
 };
 use crate::atlassian::editor_draft::{check_write_draft, OnEditorDraft};
-use crate::atlassian::inline_comment::{check_write_anchors, OnDetach};
+use crate::atlassian::inline_comment::{check_write_anchors_after, OnDetach};
 use crate::atlassian::media_embed::{
     has_embeddable_images, ApproveUploads, ConfluenceAttachmentStore,
 };
@@ -71,7 +73,9 @@ pub struct WriteCommand {
     pub ignore_version: bool,
 
     /// Writes a body that drops the highlight of open inline comments,
-    /// detaching them from the text. Without it such a write is refused.
+    /// detaching them from the text. Without it such a write is refused. A
+    /// comment made after the document was read keeps its highlight without
+    /// it, when the line of text it is on has not changed.
     #[arg(long)]
     pub detach_comments: bool,
 
@@ -243,7 +247,14 @@ impl WriteCommand {
         checks: WriteChecks,
         confluence: &ConfluenceApi,
         instance_url: &str,
-    ) -> Result<Option<(ContentItem, PageWritePlan, Option<RebuiltMedia>)>> {
+    ) -> Result<
+        Option<(
+            ContentItem,
+            PageWritePlan,
+            ValidatedAdfDocument,
+            Option<RebuiltMedia>,
+        )>,
+    > {
         let api = confluence
             .content(content_type)
             .with_version_message(self.message.clone());
@@ -255,6 +266,13 @@ impl WriteCommand {
                 WRITE_CLI,
             )
             .await?;
+        // A comment added since the document was read keeps its highlight.
+        let (content, kept) = content.keeping_added_highlights(&current, instance_url);
+        let validated = match content {
+            Cow::Owned(ref content) => schema_checked(content)?,
+            Cow::Borrowed(_) => validated.clone(),
+        };
+        let content = content.as_ref();
         let mut plan = plan_page_write(
             content,
             &self.id,
@@ -268,7 +286,7 @@ impl WriteCommand {
         let (media_warnings, rebuilt) = resolve_write_media(
             &api,
             &current,
-            validated,
+            &validated,
             BodyWrite::Document,
             content_type,
             &self.id,
@@ -284,17 +302,26 @@ impl WriteCommand {
         }
         // Shown with the write's other warnings, once there is a write to
         // make: a skipped one unlinks nothing (rust-works/jiraiya#808).
+        plan.warnings.extend(kept.note());
         plan.warnings.extend(media_warnings);
         // The update checks the title again, but a taken one is better found
         // before the question is asked.
         api.check_title_change(&self.id, &current, plan.title.as_deref())
             .await?;
         plan.warnings.extend(
-            check_write_anchors(&api, &self.id, &current, validated, checks.on_detach).await?,
+            check_write_anchors_after(
+                &api,
+                &self.id,
+                &current,
+                &validated,
+                checks.on_detach,
+                &kept.unkept,
+            )
+            .await?,
         );
         plan.warnings
             .extend(check_write_draft(&api, &self.id, &current, checks.on_editor_draft).await?);
-        Ok(Some((current, plan, rebuilt)))
+        Ok(Some((current, plan, validated, rebuilt)))
     }
 
     /// Reads input and pushes to the Confluence page.
@@ -409,7 +436,7 @@ impl WriteCommand {
         let validated = schema_checked(&content)?;
         let (client, instance_url) = make_client()?;
         let confluence = ConfluenceApi::new(client);
-        let Some((current, plan, rebuilt)) = self
+        let Some((current, plan, validated, rebuilt)) = self
             .plan_write(
                 &content,
                 &validated,
@@ -436,6 +463,7 @@ impl WriteCommand {
             rebuilt,
             &plan,
             checks,
+            content.listed_comment_markers(&current, &instance_url),
             confirm,
             &api,
         )
@@ -506,6 +534,7 @@ impl WriteCommand {
     {
         // A write refuses such a document whatever the page holds.
         let invalid = schema_checked(content).is_err();
+        let mut sent = None;
         let (verdict, title, status) = match make_client() {
             Ok((client, instance_url)) => {
                 let confluence = ConfluenceApi::new(client);
@@ -520,6 +549,9 @@ impl WriteCommand {
                         WRITE_CLI,
                     )
                     .await?;
+                let (kept_content, kept) =
+                    content.keeping_added_highlights(&current, &instance_url);
+                let content = kept_content.as_ref();
                 let mut plan = plan_page_write(
                     content,
                     &self.id,
@@ -548,20 +580,29 @@ impl WriteCommand {
                     self.report_skipped(&plan, content_type);
                     return Ok(());
                 }
+                plan.warnings.extend(kept.note());
                 plan.warnings.extend(media_warnings);
                 print_write_warnings(&plan.warnings);
                 // The write checks the new title against the space as it sends it.
                 api.check_title_change(&self.id, &current, plan.title.as_deref())
                     .await?;
                 print_write_warnings(
-                    &check_write_anchors(&api, &self.id, &current, &content.adf, checks.on_detach)
-                        .await?,
+                    &check_write_anchors_after(
+                        &api,
+                        &self.id,
+                        &current,
+                        &content.adf,
+                        checks.on_detach,
+                        &kept.unkept,
+                    )
+                    .await?,
                 );
                 print_write_warnings(
                     &check_write_draft(&api, &self.id, &current, checks.on_editor_draft).await?,
                 );
                 let verdict =
                     would_update_verdict(plan.base_version, plan.next_version(), plan.unchanged);
+                sent = Some(content.adf.clone());
                 (verdict, plan.describe_title(), Some(plan.status))
             }
             // A dry run stays usable as an offline check of the document; it
@@ -603,7 +644,7 @@ impl WriteCommand {
         }
         print_dry_run(
             &self.id,
-            &content.adf,
+            sent.as_ref().unwrap_or(&content.adf),
             &title,
             status.map(PageStatus::as_str),
             self.message.as_deref(),
@@ -657,10 +698,12 @@ async fn run_write(
     mut rebuilt: Option<RebuiltMedia>,
     plan: &PageWritePlan,
     checks: WriteChecks,
+    listed: Option<&[String]>,
     confirm: Option<impl FnOnce() -> Result<bool>>,
     api: &dyn AtlassianApi,
 ) -> Result<()> {
     let id = current.id.as_str();
+    let mut kept_body = None;
     print_write_warnings(&plan.warnings);
     if let Some(confirm) = confirm {
         safe_println!("About to update {id}:");
@@ -672,18 +715,21 @@ async fn run_write(
         }
         // A comment may have been added, or a draft saved, while the
         // question waited.
-        let (warnings, refreshed) = recheck_write_with_media(
+        let rechecked = recheck_write_with_media(
             api,
             current,
             adf,
             checks.on_detach,
             checks.on_editor_draft,
             checks.on_unknown_media,
+            listed,
         )
         .await?;
-        print_new_warnings(&warnings, &plan.warnings);
-        rebuilt = refreshed;
+        print_new_warnings(&rechecked.warnings, &plan.warnings);
+        rebuilt = rechecked.rebuilt;
+        kept_body = rechecked.body;
     }
+    let adf = kept_body.as_ref().unwrap_or(adf);
 
     let outcome = match &rebuilt {
         Some(rebuilt) => {
@@ -1750,6 +1796,99 @@ mod tests {
             .collect()
     }
 
+    /// A document of [`commented_body`]'s text, without its spans, whose
+    /// `comment_markers` is `listed`.
+    fn read_before(listed: &str, body: &str) -> String {
+        format!(
+            "---\ntype: confluence\ninstance: INSTANCE\npage_id: '12345'\ntitle: My Page\n\
+             space_key: ENG\ncomment_markers: {listed}\n---\n\n{body}\n"
+        )
+    }
+
+    const SAME_TEXT: &str = "The rollout plan\n\nbudget review";
+
+    #[tokio::test]
+    async fn a_comment_added_since_the_read_keeps_its_highlight() {
+        // rust-works/jiraiya#1016: the document never had the spans.
+        let document = read_before("[]", &format!("{SAME_TEXT}\n\nNew."));
+        for dry_run in [false, true] {
+            let (result, sent) = write_to(mock_commented_page().await, &document, |cmd| {
+                cmd.dry_run = dry_run;
+            })
+            .await;
+            result.unwrap();
+            assert_eq!(sent.len(), usize::from(!dry_run), "{sent:?}");
+            if let Some(sent) = sent.first() {
+                let body = sent["body"]["value"].as_str().unwrap();
+                assert!(body.contains(r#""id":"a""#), "{body}");
+                assert!(body.contains(r#""id":"b""#), "{body}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn keeping_the_highlights_alone_leaves_nothing_to_write() {
+        let server = mock_commented_page().await;
+        let document = read_before("[]", SAME_TEXT).replace("title: My Page", "title: Old");
+        let (result, sent) = write_to(server, &document, |_| {}).await;
+        result.unwrap();
+        assert!(sent.is_empty(), "{sent:?}");
+    }
+
+    #[tokio::test]
+    async fn a_highlight_the_document_had_and_dropped_is_still_refused() {
+        for dry_run in [false, true] {
+            let document = read_before("[a, b]", SAME_TEXT);
+            let (result, sent) = write_to(mock_commented_page().await, &document, |cmd| {
+                cmd.dry_run = dry_run;
+            })
+            .await;
+            let message = result.unwrap_err().to_string();
+            assert!(
+                message.contains("comment 101 on \"rollout plan\")"),
+                "{message}"
+            );
+            assert!(sent.is_empty(), "{sent:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_highlight_on_changed_text_is_refused() {
+        let document = read_before("[]", "The rollout scheme\n\nbudget review");
+        for dry_run in [false, true] {
+            let (result, sent) = write_to(mock_commented_page().await, &document, |cmd| {
+                cmd.dry_run = dry_run;
+            })
+            .await;
+            let message = result.unwrap_err().to_string();
+            assert!(
+                message.contains("added since the document was read, and not kept"),
+                "{message}"
+            );
+            assert!(sent.is_empty(), "{sent:?}");
+        }
+        let (result, sent) = write_to(mock_commented_page().await, &document, |cmd| {
+            cmd.detach_comments = true;
+        })
+        .await;
+        result.unwrap();
+        assert_eq!(sent.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_list_of_another_page_is_not_used() {
+        let document = read_before("[]", SAME_TEXT).replace("page_id: '12345'", "page_id: '1'");
+        let (result, sent) = write_to(mock_commented_page().await, &document, |cmd| {
+            cmd.allow_mismatch = true;
+        })
+        .await;
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("drops the highlight"));
+        assert!(sent.is_empty(), "{sent:?}");
+    }
+
     #[tokio::test]
     async fn a_body_that_detaches_an_open_comment_is_refused_even_with_force() {
         // Issue #194: the write detached the comments without a word.
@@ -2277,10 +2416,11 @@ mod tests {
     /// Writes [`DOCUMENT`] to page 12345, or [`BLOG_DOCUMENT`] to blog post
     /// 777, asking first, with an inline comment added while it asks. Returns
     /// the result and the numbers of comment listings and updates.
-    async fn write_commented_while_asking(
+    async fn write_document_commented_while_asking(
         content_type: ConfluenceContentType,
+        other_document: Option<&str>,
         adjust: impl FnOnce(&mut WriteCommand),
-    ) -> (Result<()>, usize, usize) {
+    ) -> (Result<()>, usize, Vec<serde_json::Value>) {
         let (server, id, document, version) = match content_type {
             ConfluenceContentType::Page => (mock_page("current", 3).await, "12345", DOCUMENT, 3),
             ConfluenceContentType::BlogPost => (
@@ -2290,6 +2430,7 @@ mod tests {
                 2,
             ),
         };
+        let document = other_document.unwrap_or(document);
         let asked = Arc::new(AtomicBool::new(false));
         crate::test_support::mount_comment_added_once(
             &server,
@@ -2325,8 +2466,31 @@ mod tests {
         (
             result,
             crate::test_support::comment_listing_count(&server).await,
-            crate::test_support::put_bodies(&server).await.len(),
+            crate::test_support::put_bodies(&server).await,
         )
+    }
+
+    async fn write_commented_while_asking(
+        content_type: ConfluenceContentType,
+        adjust: impl FnOnce(&mut WriteCommand),
+    ) -> (Result<()>, usize, usize) {
+        let (result, listings, sent) =
+            write_document_commented_while_asking(content_type, None, adjust).await;
+        (result, listings, sent.len())
+    }
+
+    #[tokio::test]
+    async fn a_comment_added_while_the_prompt_waits_keeps_its_highlight() {
+        let document = read_before("[]", "rollout plan");
+        let (result, _, sent) = write_document_commented_while_asking(
+            ConfluenceContentType::Page,
+            Some(&document),
+            |_| {},
+        )
+        .await;
+        result.unwrap();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].to_string().contains("annotation"), "{}", sent[0]);
     }
 
     #[tokio::test]

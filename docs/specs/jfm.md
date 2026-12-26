@@ -170,6 +170,7 @@ description.
 | `version`      | No       | Version the page was read at (for optimistic locking), a number or a numeric string |
 | `parent_id`    | No       | Parent page or folder ID, a string or an integer. A blog post has none              |
 | `digest`       | No       | A [live doc](#live-docs) only: a fingerprint of its title and body as read          |
+| `comment_markers` | No    | Written by `read`: the inline-comment marks the body had (see [Inline Comments](#inline-comments)) |
 
 `read` writes every key that applies, but a Confluence document needs only `type`. A create
 takes the space and title from `--space` and `--title` (the `space_key` and
@@ -222,6 +223,7 @@ silently.
 | `status`       | Must be the page's status (see [Drafts and Trashed Pages](#drafts-and-trashed-pages)) |
 | `version`      | Must be the page's current version (see below)                                        |
 | `digest`       | Must be that of the title and body the live doc has now (see [Live Docs](#live-docs)) |
+| `comment_markers` | Not written; says which missing comment spans to keep (see [Inline Comments](#inline-comments)) |
 | any other      | Rejected                                                                              |
 
 A key that is **omitted** is not checked. `instance` is compared by host and
@@ -847,6 +849,49 @@ inline comment is deleted: page view no longer highlights the text, but a read
 still shows the span. Writing the body without its `annotation-id` removes the
 mark and is not refused.
 
+##### Comments made after a read
+
+An inline comment adds its mark to the current version without making a new
+version, so a document read before the comment lacks its span, and nothing
+about the `version` says so. `read` therefore lists in `comment_markers` the
+`annotation-id`s of the body it returned, including an empty list when there
+were none:
+
+```yaml
+comment_markers:
+- 1a2b3c4d-0000-4000-8000-000000000000
+```
+
+A write, `push` and `edit` then tell two missing spans apart:
+
+- A mark **in** the list was in the document and has been removed from it. The
+  write is refused, as above.
+- A mark **not** in the list was added to the page after the read. It is put
+  back on the same text, and the write says so. This happens only when that is
+  certain: each paragraph, heading or other line of text bearing the mark
+  reads the same in the new body as on the page, is the only one that reads so
+  in either, and is inside the same kinds of block. A line shorter than 40
+  characters must also keep the line before or after it. A mark on anything
+  but text, such as an image, is not put back. Otherwise the write is refused,
+  as above: read the page again, or add the span by hand.
+
+Formatting changes, and changes to other lines, do not stop a mark being put
+back. A write whose only difference from the page is a span that is put back
+changes nothing, and is skipped as unchanged.
+
+The list is used only for the page or blog post the document was read from: its
+`page_id` must name the target, and its `instance`, when present, the target's
+site. Without a list (a document written by hand, raw markdown, raw ADF, or one
+read by an earlier jiraiya) every missing mark is treated as removed. Do not
+edit the list: an ID taken out of it has its span put back. An earlier jiraiya
+refuses a document holding the key; remove the line to write the document with
+one.
+
+`patch` edits the page's current body, which has the marks, and reads no list:
+new section content, including a section read before the comment, that lacks a
+span is refused. `push` does not read the page again after its confirmation
+prompt, so a comment added while it waits is still detached.
+
 Resolved comments, and comments the current body already lacks a mark for,
 are not reported. The page's inline comments are listed only when a mark is
 dropped or covers other text, so a write that keeps every span costs no extra
@@ -869,8 +914,8 @@ As an inline comment makes no new version, no version conflict shows one added
 after the check. So `write`, `patch` and `restore --version`, and their `blog`
 forms, compare the marks again after a `y`, with the body as it is then, and a
 comment added while the question waited refuses the change too, unless
-`--detach-comments` was given; a warning not shown before the question is shown
-then. `confluence edit` compares them when it applies your document, with the
+`--detach-comments` was given or `write` can put its mark back; a warning not
+shown before the question is shown then. `confluence edit` compares them when it applies your document, with the
 body as it is then rather than as the editor was given it; an edit of the title
 alone sends that body, and so keeps the comment. Confluence offers no
 update conditional on comments, so one added between that read and the update
@@ -3239,7 +3284,9 @@ comment system. JFM preserves these marks for round-trip fidelity:
 - A bracket of the highlighted text that has no partner is escaped, as in any
   bracketed or `:span` wrapper: `[item 12\] in the list]{annotation-id=...}`
 - Keep the span when editing a page: a write whose body drops the span of an
-  open comment is refused (see [Inline Comments](#inline-comments)).
+  open comment is refused (see [Inline Comments](#inline-comments)). A span
+  the document never had, as its `comment_markers` shows, is put back where
+  that is certain.
 
 ## Panels and Layouts
 

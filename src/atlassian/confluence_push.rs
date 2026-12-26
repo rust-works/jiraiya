@@ -36,13 +36,16 @@ use crate::atlassian::confluence_types::{
     HISTORICAL_STATUS,
 };
 use crate::atlassian::confluence_write::{
-    check_frontmatter_keys, check_version_message, draft_message_warning, same_site,
+    check_frontmatter_keys, check_version_message, draft_message_warning, listed_comment_markers,
+    same_site,
 };
 use crate::atlassian::convert::{is_file_image, markdown_to_adf, read_image};
 use crate::atlassian::create::{Creates, DocumentSite};
 use crate::atlassian::document::{split_frontmatter, strip_bom, ConfluenceFrontmatter};
 use crate::atlassian::editor_draft::{check_write_draft, OnEditorDraft};
-use crate::atlassian::inline_comment::{check_write_anchors, OnDetach};
+use crate::atlassian::inline_comment::{
+    check_write_anchors_after, keep_added_highlights, OnDetach,
+};
 use crate::atlassian::interrupt::{self, Cancelled};
 use crate::atlassian::media_embed::{
     classify_target, find_image_refs, media_attr_block, percent_decode, read_image_file,
@@ -446,6 +449,8 @@ struct InternalPage {
     title_changed: bool,
     body_changed: bool,
     stored_body: Option<Value>,
+    /// The file's `comment_markers`, when it was read from this page.
+    listed_comment_markers: Option<Vec<String>>,
     images: Vec<PlannedImage>,
 }
 
@@ -2287,6 +2292,7 @@ pub async fn plan_push(api: Option<&ConfluenceApi>, options: PushOptions) -> Res
                     title_changed: false,
                     body_changed: true,
                     stored_body: None,
+                    listed_comment_markers: None,
                     images,
                 });
             }
@@ -2535,6 +2541,14 @@ async fn plan_connected_existing_page(
         known_ids,
     );
     fill_missing_local_ids(&mut preview_adf);
+    // A comment added since the file was read keeps its highlight.
+    let listed =
+        listed_comment_markers(&page.frontmatter, &current, instance_url).map(<[String]>::to_vec);
+    let mut kept =
+        keep_added_highlights(&preview_adf, current.body_adf.as_ref(), listed.as_deref());
+    if let Some(body) = kept.body.take() {
+        preview_adf = body;
+    }
     // An `attachment:` reference the page holds already is written back.
     let validated = ValidatedAdfDocument::try_new_over(
         preview_adf.clone(),
@@ -2584,6 +2598,7 @@ async fn plan_connected_existing_page(
             title_changed: false,
             body_changed: false,
             stored_body: current.body_adf,
+            listed_comment_markers: listed,
             images: planned_images,
         });
         return Ok(());
@@ -2618,12 +2633,17 @@ async fn plan_connected_existing_page(
         }
     }
 
-    let anchor_warnings = check_write_anchors(
+    warnings.extend(
+        kept.note()
+            .map(|note| format!("{}: {note}", page.discovered.rel_path)),
+    );
+    let anchor_warnings = check_write_anchors_after(
         &content_api,
         &page_id,
         &current,
         &validated,
         options.on_detach(),
+        &kept.unkept,
     )
     .await
     .with_context(|| format!("in {}", page.discovered.rel_path))?;
@@ -2689,6 +2709,7 @@ async fn plan_connected_existing_page(
         title_changed,
         body_changed,
         stored_body: current.body_adf,
+        listed_comment_markers: listed,
         images: planned_images,
     });
     Ok(())
@@ -2960,6 +2981,7 @@ fn plan_offline_existing_page(
         title_changed: true,
         body_changed: true,
         stored_body: None,
+        listed_comment_markers: None,
         images,
     });
     Ok(())
@@ -3331,6 +3353,17 @@ where
             &resolved_ids,
         );
         fill_missing_local_ids(&mut final_adf);
+        // As planned: the body keeps the highlights added since the file was
+        // read. The plan has said so.
+        if let Some(body) = keep_added_highlights(
+            &final_adf,
+            page.stored_body.as_ref(),
+            page.listed_comment_markers.as_deref(),
+        )
+        .body
+        {
+            final_adf = body;
+        }
         let validated = match ValidatedAdfDocument::try_new_over(
             final_adf.clone(),
             Some(&page.parsed.source_body),
@@ -3628,6 +3661,75 @@ mod tests {
             unlink_media: false,
             hints: PUSH_CLI,
         }
+    }
+
+    #[tokio::test]
+    async fn push_keeps_a_highlight_added_since_the_file_was_read() {
+        // rust-works/jiraiya#1016
+        let server = MockServer::start().await;
+        mount_space(&server, "ENG", "100").await;
+        mount_free_titles(&server, "100").await;
+        let text = json!({"type": "text", "text": "The highlighted phrase, in a line long enough to be its own"});
+        let mut marked = text.clone();
+        marked["marks"] = json!([{"type": "annotation",
+            "attrs": {"id": "marker-1", "annotationType": "inlineComment"}}]);
+        let body = json!({"version": 1, "type": "doc",
+            "content": [{"type": "paragraph", "content": [marked]}]});
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/600"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "600", "title": "Page", "status": "current", "spaceId": "100",
+                "version": {"number": 3},
+                "body": {"atlas_doc_format": {"value": body.to_string()}}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/wiki/api/v2/pages/600"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "600", "version": {"number": 4}
+            })))
+            .mount(&server)
+            .await;
+        let api = test_api(&server);
+        let file = |more: &str| {
+            format!(
+                "---\ntype: confluence\npage_id: '600'\ntitle: Page\nversion: 3\n\
+                 comment_markers: []\n---\n\nThe highlighted phrase, in a line long enough to be its own\n{more}"
+            )
+        };
+
+        // The span alone is nothing to push.
+        let dir = TempDir::new().unwrap();
+        write_file_in(dir.path(), "index.md", file(""));
+        let entry = PushManifestEntry {
+            title: "Page".to_string(),
+            path: "index.md".to_string(),
+            parent_id: None,
+            root: None,
+            space_key: Some("ENG".to_string()),
+            version: Some(3),
+            attachments: BTreeMap::new(),
+        };
+        write_manifest(dir.path(), &BTreeMap::from([("600".to_string(), entry)])).unwrap();
+        let plan = plan_push(Some(&api), default_options(dir.path()))
+            .await
+            .unwrap();
+        apply_push(&api, plan, |_| {}).await.unwrap();
+        assert!(crate::test_support::put_bodies(&server).await.is_empty());
+
+        write_file_in(dir.path(), "index.md", file("\nMore.\n"));
+        let plan = plan_push(Some(&api), default_options(dir.path()))
+            .await
+            .unwrap();
+        assert!(
+            format!("{plan:?}").contains("keeping 1 inline-comment highlight"),
+            "{plan:?}"
+        );
+        apply_push(&api, plan, |_| {}).await.unwrap();
+        let puts = crate::test_support::put_bodies(&server).await;
+        assert_eq!(puts.len(), 1);
+        assert!(puts[0].to_string().contains("marker-1"), "{}", puts[0]);
     }
 
     fn test_api(server: &MockServer) -> ConfluenceApi {

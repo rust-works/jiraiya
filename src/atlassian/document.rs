@@ -25,6 +25,7 @@ use crate::atlassian::confluence_types::ConfluenceContentType;
 use crate::atlassian::convert::{adf_to_markdown, ends_in_lone_backslash};
 use crate::atlassian::error::AtlassianError;
 use crate::atlassian::fence::{classify_lines, FenceLine};
+use crate::atlassian::inline_comment::annotation_ids;
 use crate::atlassian::jira_digest::{ReadDigest, StandardValues};
 use crate::atlassian::jira_types::{JiraCustomField, JiraIssue};
 use crate::atlassian::section_view::refuse_view;
@@ -301,6 +302,13 @@ pub struct ConfluenceFrontmatter {
     /// other content.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest: Option<String>,
+
+    /// The IDs of the inline-comment marks the body had when it was read,
+    /// empty when it had none, so that a write can tell a mark the document
+    /// never had from one removed from it (rust-works/jiraiya#1016). Not
+    /// written by hand; `None` when the document does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment_markers: Option<Vec<String>>,
 }
 
 /// Deserializes a string that a blank value (a YAML null) leaves empty.
@@ -1374,9 +1382,11 @@ fn json_to_yaml(value: &serde_json::Value) -> Option<serde_norway::Value> {
 /// Dispatches on the [`ContentMetadata`] variant to populate the correct
 /// frontmatter fields for JIRA or Confluence content.
 pub fn content_item_to_document(item: &ContentItem, instance_url: &str) -> Result<JfmDocument> {
+    let mut comment_markers = None;
     let body = if let Some(ref adf_value) = item.body_adf {
         let adf_doc: AdfDocument =
             serde_json::from_value(adf_value.clone()).context("Failed to parse ADF description")?;
+        comment_markers = Some(annotation_ids(&adf_doc));
         adf_to_markdown(&adf_doc)?
     } else {
         String::new()
@@ -1442,6 +1452,7 @@ pub fn content_item_to_document(item: &ContentItem, instance_url: &str) -> Resul
             digest: item
                 .is_held_by_digest()
                 .then(|| held_digest(Some(&item.title), item.body_adf.as_ref(), &item.id)),
+            comment_markers,
         }),
     };
 
@@ -2192,6 +2203,7 @@ mod tests {
             version: None,
             parent_id: None,
             digest: None,
+            comment_markers: None,
         });
         assert!(fm.jira_custom_fields().is_none());
     }
@@ -2931,6 +2943,7 @@ mod tests {
                 version: Some(7),
                 parent_id: None,
                 digest: None,
+                comment_markers: None,
             }),
             body: "Page body here.\n".to_string(),
         };
@@ -2956,6 +2969,7 @@ mod tests {
                 version: Some(3),
                 parent_id: Some("88888".to_string()),
                 digest: None,
+                comment_markers: None,
             }),
             body: "Content.\n".to_string(),
         };
@@ -3488,6 +3502,7 @@ mod tests {
                 version: Some(3),
                 parent_id: Some("678".to_string()),
                 digest: None,
+                comment_markers: None,
             }),
             body: String::new(),
         };

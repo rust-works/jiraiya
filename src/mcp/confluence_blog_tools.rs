@@ -603,7 +603,9 @@ impl JiraiyaServer {
                        JFM markdown (default) or raw ADF JSON. This fully replaces the body. \
                        DATA LOSS: keep the `annotation-id` spans from `confluence_blog_read`: a \
                        body that drops the span of an open inline comment would detach it, so it \
-                       is refused unless `detach_comments: true`. Unchanged media on the blog \
+                       is refused unless `detach_comments: true`. A comment made after the \
+                       document was read (not in its `comment_markers`, which keep as read) keeps \
+                       its highlight when its line of text has not changed. Unchanged media on the blog \
                        post whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`, as \
                        when it is in the trash) keeps its original `ri:attachment` from storage \
                        format; any other unknown media is refused, dry run included, unless \

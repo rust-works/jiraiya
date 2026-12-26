@@ -3925,6 +3925,13 @@ the page first:
   reworded text only warns. The comments are checked again after you agree, and
   `edit` checks them when it applies your document, so one added in the meantime
   is not detached unnoticed.
+- A comment made after you read the page is not in your document. `read` lists
+  in `comment_markers` the highlights the body had, so `write`, `push` and
+  `edit` can tell such a comment from a span you removed: where the line of text
+  it is on has not changed, its highlight is put back and the write says so;
+  otherwise the write is refused (see
+  [Inline Comments](specs/jfm.md#inline-comments)). Leave the list as it was
+  read.
 - Unchanged media already on the page whose attachment Confluence cannot find,
   read as `id=UNKNOWN_MEDIA_ID` (an attachment in the trash, say), keeps its
   original `ri:attachment` reference (cross-page references included) by

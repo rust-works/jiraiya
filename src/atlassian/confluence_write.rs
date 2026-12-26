@@ -11,6 +11,7 @@
 //! Only [`name_refused_target`] sends a request. Callers read the page, plan
 //! the write against it and send the result themselves.
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashSet};
 
 use anyhow::{bail, Result};
@@ -28,10 +29,10 @@ use crate::atlassian::convert::markdown_to_adf;
 use crate::atlassian::document::{
     split_frontmatter, ConfluenceFrontmatter, JfmDocument, JfmFrontmatter,
 };
-use crate::atlassian::inline_comment::annotation_ids;
+use crate::atlassian::inline_comment::{annotation_ids, keep_added_highlights, KeptHighlights};
 
 /// Frontmatter keys a `type: confluence` document may carry.
-pub(crate) const FRONTMATTER_KEYS: [&str; 10] = [
+pub(crate) const FRONTMATTER_KEYS: [&str; 11] = [
     "type",
     "content_type",
     "instance",
@@ -42,6 +43,7 @@ pub(crate) const FRONTMATTER_KEYS: [&str; 10] = [
     "version",
     "parent_id",
     "digest",
+    "comment_markers",
 ];
 
 /// Refuses the keys of a `type: confluence` document's frontmatter that are
@@ -210,6 +212,45 @@ impl PageContent {
         })
     }
 
+    /// The inline-comment mark IDs the body of `current` had when the document
+    /// was read from it, as its `comment_markers` says; `None` when it does not
+    /// say, or was not read from `current` on the site at `instance_url`.
+    pub fn listed_comment_markers(
+        &self,
+        current: &ContentItem,
+        instance_url: &str,
+    ) -> Option<&[String]> {
+        match &self.frontmatter {
+            Some(JfmFrontmatter::Confluence(frontmatter)) => {
+                listed_comment_markers(frontmatter, current, instance_url)
+            }
+            _ => None,
+        }
+    }
+
+    /// The content with the highlights `current` has gained since the document
+    /// was read put on its body (see [`keep_added_highlights`]), to be written
+    /// in its place, and what was done.
+    pub fn keeping_added_highlights(
+        &self,
+        current: &ContentItem,
+        instance_url: &str,
+    ) -> (Cow<'_, Self>, KeptHighlights) {
+        let mut kept = keep_added_highlights(
+            &self.adf,
+            current.body_adf.as_ref(),
+            self.listed_comment_markers(current, instance_url),
+        );
+        let content = match kept.body.take() {
+            Some(adf) => Cow::Owned(Self {
+                adf,
+                ..self.clone()
+            }),
+            None => Cow::Borrowed(self),
+        };
+        (content, kept)
+    }
+
     /// The writable status the document names, if any.
     pub fn status(&self) -> Option<PageStatus> {
         match &self.frontmatter {
@@ -233,6 +274,27 @@ impl PageContent {
             .map(JfmFrontmatter::title)
             .filter(|title| !title.trim().is_empty())
     }
+}
+
+/// The `comment_markers` of `frontmatter`, when the document was read from
+/// `current` on the site at `instance_url`. The list of another document says
+/// nothing of the marks this one never had.
+pub(crate) fn listed_comment_markers<'a>(
+    frontmatter: &'a ConfluenceFrontmatter,
+    current: &ContentItem,
+    instance_url: &str,
+) -> Option<&'a [String]> {
+    let ContentMetadata::Confluence { content_type, .. } = &current.metadata else {
+        return None;
+    };
+    let instance = frontmatter.instance.trim();
+    let same_target = frontmatter.page_id.trim() == current.id
+        && frontmatter.content_type == *content_type
+        && (instance.is_empty() || same_site(instance, instance_url));
+    frontmatter
+        .comment_markers
+        .as_deref()
+        .filter(|_| same_target)
 }
 
 /// What to do with a document that describes another page, site or content
