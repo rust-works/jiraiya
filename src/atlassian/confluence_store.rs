@@ -142,6 +142,11 @@ pub struct CommentFact {
     /// Where an inline comment was put.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anchor: Option<Anchor>,
+    /// Confluence's `inlineOriginalSelection` when the comment was first
+    /// stored, kept beside [`Anchor::quote`]. Confluence can rewrite it when
+    /// the page is edited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_selection: Option<String>,
 }
 
 /// Where an inline comment was put.
@@ -694,6 +699,7 @@ mod tests {
             created_at: created.into(),
             page_version: Some(1),
             anchor: None,
+            original_selection: None,
         })
     }
 
@@ -836,6 +842,7 @@ mod tests {
                     after: String::new(),
                     text_version,
                 }),
+                original_selection: None,
             })
         };
         let (_dir, page) = page();
