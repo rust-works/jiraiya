@@ -223,7 +223,7 @@ fn normalize_attrs(node_type: Option<&str>, attrs: &Map<String, Value>) -> Map<S
 }
 
 /// `value` with the keys of every object sorted and nothing else changed.
-fn canonical(value: &Value) -> Value {
+pub(crate) fn canonical(value: &Value) -> Value {
     match value {
         Value::Array(items) => Value::Array(items.iter().map(canonical).collect()),
         Value::Object(map) => {
