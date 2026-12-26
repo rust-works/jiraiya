@@ -605,7 +605,7 @@ impl JiraiyaServer {
                        body that drops the span of an open inline comment would detach it, so it \
                        is refused unless `detach_comments: true`. A comment made after the \
                        document was read (not in its `comment_markers`, which keep as read) keeps \
-                       its highlight when its line of text has not changed. Unchanged media on the blog \
+                       its highlight when the text it is on and around has not changed. Unchanged media on the blog \
                        post whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`, as \
                        when it is in the trash) keeps its original `ri:attachment` from storage \
                        format; any other unknown media is refused, dry run included, unless \
@@ -1531,6 +1531,46 @@ mod tests {
         );
         assert!(text.contains("Updated 777"), "{text}");
         assert_eq!(puts(&received(&server).await), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn write_keeps_a_highlight_added_since_the_read() {
+        let (server, _guard, _home) = mock_site().await;
+        let body = serde_json::json!({"version": 1, "type": "doc", "content": [
+            {"type": "paragraph", "content": [{"type": "text", "text": "Hello",
+                "marks": [{"type": "annotation",
+                    "attrs": {"id": "a", "annotationType": "inlineComment"}}]}]}]});
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/blogposts/777"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "777", "title": "Release notes", "status": "current",
+                    "spaceId": "98765", "version": {"number": 2},
+                    "body": {"atlas_doc_format": {"value": body.to_string()}}
+                })),
+            )
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        for dry_run in [true, false] {
+            let mut params = write(
+                "---\ntype: confluence\ncontent_type: blogpost\npage_id: '777'\n\
+                 title: Renamed\ncomment_markers: []\n---\n\nHello\n",
+            );
+            params.dry_run = dry_run;
+            let result = JiraiyaServer::new()
+                .confluence_blog_write(Parameters(params))
+                .await
+                .unwrap();
+            let text = text(&result);
+            assert!(
+                text.contains("keeping 1 inline-comment highlight"),
+                "{text}"
+            );
+        }
+        let puts = crate::test_support::put_bodies(&server).await;
+        assert_eq!(puts.len(), 1);
+        assert!(puts[0].to_string().contains("annotation"), "{}", puts[0]);
     }
 
     #[tokio::test(flavor = "current_thread")]

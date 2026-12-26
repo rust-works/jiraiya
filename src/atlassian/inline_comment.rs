@@ -465,11 +465,6 @@ fn classify(anchor: &AnchoredText, original: &str) -> DriftStatus {
 
 // ── Keeping highlights added since a read ───────────────────────────
 
-/// A textblock with less text than this (in characters) is matched only when a
-/// textblock beside it reads the same too: a short cell or heading that is the
-/// only one of its kind may still be another one than the comment was made on.
-const SHORT_BLOCK_CHARS: usize = 40;
-
 /// Stands around what a textblock reads as for an inline node that is not text.
 /// Confluence keeps no control characters, so page text cannot hold it.
 const NODE_BOUNDARY: char = '\u{1f}';
@@ -481,8 +476,8 @@ pub struct KeptHighlights {
     /// The new body with those highlights put on it; `None` when it has none
     /// to put.
     pub body: Option<AdfDocument>,
-    /// The text of each highlight put on the body, quoted.
-    pub kept: Vec<String>,
+    /// The mark ID of each highlight put on the body, and its text, quoted.
+    pub kept: Vec<(String, String)>,
     /// The mark IDs added since the read that could not be put on the body.
     pub unkept: Vec<String>,
 }
@@ -498,7 +493,13 @@ impl KeptHighlights {
         Some(format!(
             "keeping {count} inline-comment highlight{plural} added since the document was read, \
              on {}",
-            name_some(&self.kept)
+            name_some(
+                &self
+                    .kept
+                    .iter()
+                    .map(|(_, quoted)| quoted.clone())
+                    .collect::<Vec<_>>()
+            )
         ))
     }
 }
@@ -512,10 +513,13 @@ impl KeptHighlights {
 /// a missing mark that is listed was removed on purpose, and is left for
 /// [`check_write_anchors`] to refuse. Without a list, nothing is put back.
 ///
-/// A mark is put back only when each textblock bearing it reads the same in
-/// `new_body` and is the only one that reads so in either body, inside the
-/// same kinds of node; a short one must also keep a neighbouring textblock. A
-/// mark on anything but text, such as an image, is not put back.
+/// A mark is put back only where that is certain. Each textblock bearing it
+/// reads the same in `new_body` and is the only one that reads so in either
+/// body, with the same [surroundings](Line): the kinds of node it is in, the
+/// headings above it, the table row and header row, list item, expand or panel
+/// around it, and the lines before and after it up to the nearest on each side
+/// that is the only one of its kind. A mark in a code block, or on anything but
+/// text, such as an image, is not put back.
 pub fn keep_added_highlights(
     new_body: &AdfDocument,
     current_body: Option<&serde_json::Value>,
@@ -541,17 +545,16 @@ pub fn keep_added_highlights(
         return outcome;
     }
 
-    let before = textblocks(&current);
-    let after = textblocks(new_body);
+    let before = lines(&current);
+    let after = lines(new_body);
     let mut body = new_body.clone();
     for marker in added {
         match highlight_places(&current, &before, &after, &marker) {
             Some(places) => {
                 let mut index = 0;
                 mark_textblocks(&mut body.content, &places, &mut index);
-                outcome.kept.push(quote(&normalize(
-                    &anchored_text(&current, &marker).pieces.join(" "),
-                )));
+                let text = normalize(&anchored_text(&current, &marker).pieces.join(" "));
+                outcome.kept.push((marker, quote(&text)));
             }
             None => outcome.unkept.push(marker),
         }
@@ -562,13 +565,35 @@ pub fn keep_added_highlights(
     outcome
 }
 
-/// A node that holds inline content, such as a paragraph.
-struct Textblock<'a> {
+/// A textblock, or a node without content such as a rule or a card, with what
+/// is around it.
+struct Line<'a> {
     /// The types of the nodes it is in, outermost first, and its own.
     path: Vec<&'a str>,
-    node: &'a AdfNode,
+    /// What says which part of the document it is in: the headings above it,
+    /// and the table row and header row, list item, expand or panel around it.
+    context: Vec<String>,
     /// Its text, with a token for each inline node that is not text.
     reads: String,
+    /// The node, when it is a textblock.
+    textblock: Option<&'a AdfNode>,
+}
+
+impl Line<'_> {
+    /// Whether it has text to be told apart by.
+    fn has_text(&self) -> bool {
+        self.textblock.is_some()
+            && self
+                .reads
+                .split(NODE_BOUNDARY)
+                .step_by(2)
+                .any(|text| !text.trim().is_empty())
+    }
+
+    /// Whether both read the same in the same surroundings.
+    fn same_as(&self, other: &Line<'_>) -> bool {
+        self.reads == other.reads && self.path == other.path && self.context == other.context
+    }
 }
 
 /// Where a mark goes in one textblock: the byte ranges of what the block reads
@@ -608,28 +633,116 @@ fn inline_reading(node: &AdfNode) -> String {
     token
 }
 
-/// The textblocks of `doc`, in document order.
-fn textblocks(doc: &AdfDocument) -> Vec<Textblock<'_>> {
-    fn visit<'a>(node: &'a AdfNode, path: &mut Vec<&'a str>, out: &mut Vec<Textblock<'a>>) {
-        path.push(node.node_type.as_str());
-        if is_textblock(node) {
-            out.push(Textblock {
-                path: path.clone(),
-                node,
-                reads: node.content.iter().flatten().map(inline_reading).collect(),
+/// What a textblock reads as.
+fn textblock_reading(node: &AdfNode) -> String {
+    node.content.iter().flatten().map(inline_reading).collect()
+}
+
+/// Everything `node` reads as, with where each node in it starts and ends.
+fn whole_reading(node: &AdfNode) -> String {
+    if is_textblock(node) {
+        return textblock_reading(node);
+    }
+    let inner: String = node.content.iter().flatten().map(whole_reading).collect();
+    format!("{NODE_BOUNDARY}{}{inner}{NODE_BOUNDARY}", node.node_type)
+}
+
+/// What tells the content of `node` apart from that of others like it.
+fn label(node: &AdfNode) -> Option<String> {
+    let first = || node.content.iter().flatten().next();
+    let attr = |key: &str| {
+        let value = node.attrs.as_ref().and_then(|attrs| attrs.get(key));
+        value.map(ToString::to_string).unwrap_or_default()
+    };
+    let label = match node.node_type.as_str() {
+        // A table by its header row, a list item by its first block.
+        "table" | "listItem" | "blockTaskItem" => first().map(whole_reading)?,
+        "tableRow" => whole_reading(node),
+        "expand" | "nestedExpand" => attr("title"),
+        "panel" => attr("panelType"),
+        _ => return None,
+    };
+    Some(format!("{} {label}", node.node_type))
+}
+
+/// The walk that lists the [`Line`]s of a document.
+#[derive(Default)]
+struct Lines<'a> {
+    path: Vec<&'a str>,
+    labels: Vec<String>,
+    /// The headings above, with their levels.
+    headings: Vec<(u64, String)>,
+    out: Vec<Line<'a>>,
+}
+
+impl<'a> Lines<'a> {
+    fn visit(&mut self, node: &'a AdfNode) {
+        self.path.push(node.node_type.as_str());
+        let textblock = is_textblock(node);
+        let children = node.content.as_deref().unwrap_or_default();
+        if textblock || children.is_empty() {
+            let reads = if textblock {
+                textblock_reading(node)
+            } else {
+                inline_reading(node)
+            };
+            let level = (node.node_type == "heading").then(|| {
+                let level = node.attrs.as_ref().and_then(|attrs| attrs.get("level"));
+                level.and_then(serde_json::Value::as_u64).unwrap_or(1)
+            });
+            if let Some(level) = level {
+                self.headings.retain(|(above, _)| *above < level);
+            }
+            let context = self
+                .headings
+                .iter()
+                .map(|(_, heading)| heading.clone())
+                .chain(self.labels.iter().cloned())
+                .collect();
+            if let Some(level) = level {
+                self.headings.push((level, reads.clone()));
+            }
+            self.out.push(Line {
+                path: self.path.clone(),
+                context,
+                reads,
+                textblock: textblock.then_some(node),
             });
         } else {
-            for child in node.content.iter().flatten() {
-                visit(child, path, out);
+            let label = label(node);
+            let labelled = label.is_some();
+            self.labels.extend(label);
+            // A heading inside a node does not head what follows the node.
+            let headings = self.headings.clone();
+            let mut previous: Option<&AdfNode> = None;
+            for child in children {
+                // A nested task list follows the task it belongs to.
+                let task = previous
+                    .filter(|task| child.node_type == "taskList" && task.node_type == "taskItem");
+                self.labels
+                    .extend(task.map(|task| format!("task {}", textblock_reading(task))));
+                self.visit(child);
+                if task.is_some() {
+                    self.labels.pop();
+                }
+                previous = Some(child);
+            }
+            self.headings = headings;
+            if labelled {
+                self.labels.pop();
             }
         }
-        path.pop();
+        self.path.pop();
     }
-    let mut out = Vec::new();
+}
+
+/// The lines of `doc`, in document order.
+fn lines(doc: &AdfDocument) -> Vec<Line<'_>> {
+    let mut walk = Lines::default();
     for node in &doc.content {
-        visit(node, &mut Vec::new(), &mut out);
+        walk.visit(node);
     }
-    out
+    walk.out
 }
 
 /// How many nodes of `doc` bear the mark `marker_id`, line breaks aside.
@@ -647,16 +760,19 @@ fn count_marked(nodes: &[AdfNode], marker_id: &str) -> usize {
 /// index, or `None` when that is not certain (see [`keep_added_highlights`]).
 fn highlight_places(
     current: &AdfDocument,
-    before: &[Textblock<'_>],
-    after: &[Textblock<'_>],
+    before: &[Line<'_>],
+    after: &[Line<'_>],
     marker_id: &str,
 ) -> Option<HashMap<usize, Ranges>> {
     let mut places = HashMap::new();
     let mut found = 0;
-    for (index, block) in before.iter().enumerate() {
+    for (index, line) in before.iter().enumerate() {
+        let Some(block) = line.textblock else {
+            continue;
+        };
         let mut ranges = Ranges::new();
         let mut offset = 0;
-        for child in block.node.content.iter().flatten() {
+        for child in block.content.iter().flatten() {
             let end = offset + inline_reading(child).len();
             let mark = child
                 .marks
@@ -672,61 +788,68 @@ fn highlight_places(
         if ranges.is_empty() {
             continue;
         }
-        let target = same_textblock(before, after, index)?;
+        // Code cannot be given the mark.
+        if block.node_type == "codeBlock" {
+            return None;
+        }
+        let target = same_line(before, after, index)?;
+        // Textblocks are numbered as `mark_textblocks` counts them.
+        let target = after[..target]
+            .iter()
+            .filter(|line| line.textblock.is_some())
+            .count();
         places.insert(target, ranges);
     }
     // A mark on anything else, such as an image, is not all text.
     (found > 0 && found == count_marked(&current.content, marker_id)).then_some(places)
 }
 
-/// The textblock of `after` that is certainly `before[index]`.
-fn same_textblock(
-    before: &[Textblock<'_>],
-    after: &[Textblock<'_>],
-    index: usize,
-) -> Option<usize> {
-    let block = &before[index];
-    let only = |blocks: &[Textblock<'_>]| {
-        let mut matches = blocks
+/// The index of the line of `after` that is certainly `before[index]`.
+fn same_line(before: &[Line<'_>], after: &[Line<'_>], index: usize) -> Option<usize> {
+    let line = &before[index];
+    let only = |lines: &[Line<'_>], reads: &str| {
+        let mut matches = lines
             .iter()
             .enumerate()
-            .filter(|(_, other)| other.reads == block.reads);
+            .filter(|(_, other)| other.textblock.is_some() && other.reads == reads);
         match (matches.next(), matches.next()) {
             (Some((index, _)), None) => Some(index),
             _ => None,
         }
     };
-    only(before)?;
-    let target = only(after)?;
-    if after[target].path != block.path {
+    only(before, &line.reads)?;
+    let target = only(after, &line.reads)?;
+    if !after[target].same_as(line) {
         return None;
     }
-    if block.reads.chars().count() < SHORT_BLOCK_CHARS {
-        let reads = |blocks: &[Textblock<'_>], index: Option<usize>| {
-            index
-                .and_then(|index| blocks.get(index))
-                .map(|block| block.reads.clone())
-        };
-        let kept = |a: Option<String>, b: Option<String>| a.is_some() && a == b;
-        let alone = before.len() == 1 && after.len() == 1;
-        if !alone
-            && !kept(
-                reads(before, index.checked_sub(1)),
-                reads(after, target.checked_sub(1)),
-            )
-            && !kept(
-                reads(before, Some(index + 1)),
-                reads(after, Some(target + 1)),
-            )
-        {
-            return None;
+    // On each side, the lines read the same up to one that can be told apart
+    // from every other, or up to the end of the document in both. An empty or
+    // repeated line says nothing of where this one is, so the walk goes on.
+    let side = |step: isize| {
+        for distance in 1.. {
+            let at = |index: usize| index.checked_add_signed(step * distance);
+            let old = at(index).and_then(|index| before.get(index));
+            let new = at(target).and_then(|index| after.get(index));
+            match (old, new) {
+                (None, None) => return true,
+                (Some(old), Some(new)) if old.same_as(new) => {
+                    if old.has_text()
+                        && only(before, &old.reads).is_some()
+                        && only(after, &old.reads).is_some()
+                    {
+                        return true;
+                    }
+                }
+                _ => return false,
+            }
         }
-    }
-    Some(target)
+        false
+    };
+    (side(-1) && side(1)).then_some(target)
 }
 
 /// Adds the marks of `places` to the textblocks of `nodes`, counted as
-/// [`textblocks`] lists them.
+/// [`lines`] lists them.
 fn mark_textblocks(nodes: &mut [AdfNode], places: &HashMap<usize, Ranges>, index: &mut usize) {
     for node in nodes {
         if is_textblock(node) {
@@ -1053,7 +1176,7 @@ async fn report_anchor_changes(
             .unwrap_or_default();
             let newer = if unkept.contains(marker) {
                 " (added since the document was read, and not kept: the text it is on, or \
-                 around it, has changed or is repeated, or is not text)"
+                 around it, has changed or is repeated, or is code or not text)"
             } else {
                 ""
             };
@@ -1082,6 +1205,20 @@ async fn report_anchor_changes(
         return Ok(warnings);
     }
 
+    // A span typed back by hand is not in the list, so removing it later would
+    // put it back: a new read is the way to take in a newer comment.
+    let advice = if changes
+        .dropped
+        .iter()
+        .any(|marker| unkept.contains(marker) && open.contains_key(marker.as_str()))
+    {
+        format!(
+            "Read the {noun} again and make your edit to that: it has the new spans, and lists \
+             them in `comment_markers`"
+        )
+    } else {
+        "Keep the `annotation-id` spans that `read` shows around the commented text".to_string()
+    };
     let count = detached.len();
     let plural = if count == 1 { "" } else { "s" };
     let named = name_some(&detached);
@@ -1100,8 +1237,7 @@ async fn report_anchor_changes(
                 BodyChange::Write => bail!(
                     "Refusing to write {noun} {id}: the new body drops the highlight of {count} \
                      open inline comment{plural} ({named}). Confluence would keep {pronoun} open \
-                     but attached to no text, and nobody is told. Keep the `annotation-id` spans \
-                     that `read` shows around the commented text{hint}"
+                     but attached to no text, and nobody is told. {advice}{hint}"
                 ),
                 BodyChange::Restore(version) => bail!(
                     "Refusing to restore version {version} of {noun} {id}: its body lacks the \
@@ -1692,15 +1828,22 @@ mod tests {
 
     #[test]
     fn keeps_an_added_highlight_on_an_unchanged_paragraph() {
-        // Text around the paragraph may change.
-        let new = format!("A new introduction.\n\n{LONG_PLAIN}\n\nMore.");
+        // Text beyond the lines around it may change.
+        let current = format!("Before.\n\n{LONG}\n\nAfter.\n\nLast.");
+        let new = format!("New.\n\nBefore.\n\n{LONG_PLAIN}\n\nAfter.\n\nChanged.");
         let spanned = adf_to_markdown(&markdown_to_adf(LONG).unwrap()).unwrap();
         assert_eq!(
-            kept_markdown(LONG, &new).unwrap(),
-            format!("A new introduction.\n\n{}\n\nMore.", spanned.trim_end())
+            kept_markdown(&current, &new).unwrap(),
+            format!(
+                "New.\n\nBefore.\n\n{}\n\nAfter.\n\nChanged.",
+                spanned.trim_end()
+            )
         );
         let outcome = keep(LONG, LONG_PLAIN);
-        assert_eq!(outcome.kept, ["\"rollout plan\""]);
+        assert_eq!(
+            outcome.kept,
+            [("a".to_string(), "\"rollout plan\"".to_string())]
+        );
         assert!(outcome
             .note()
             .unwrap()
@@ -1722,36 +1865,136 @@ mod tests {
         );
     }
 
-    #[test]
-    fn does_not_keep_a_highlight_that_is_not_certain() {
-        for (why, current, new) in [
-            ("reworded", LONG, LONG_PLAIN.replace("March", "April")),
-            ("deleted", LONG, "Something else.".to_string()),
-            ("repeated", LONG, format!("{LONG_PLAIN}\n\n{LONG_PLAIN}")),
-            (
-                "repeated before",
-                &format!("{LONG}\n\n{LONG_PLAIN}"),
-                LONG_PLAIN.to_string(),
-            ),
-            ("another kind of block", LONG, format!("## {LONG_PLAIN}")),
-            ("inside another node", LONG, format!("- {LONG_PLAIN}")),
-            (
-                "a short block with other neighbours",
-                "Alpha.\n\n[Done]{annotation-id=a}\n\nOmega.",
-                "Something.\n\nDone\n\nElse.".to_string(),
-            ),
-        ] {
-            let outcome = keep(current, &new);
-            assert!(outcome.body.is_none(), "{why}: {outcome:?}");
-            assert_eq!(outcome.unkept, ["a"], "{why}");
-        }
+    fn assert_not_kept(why: &str, current: &str, new: &str) {
+        let outcome = keep(current, new);
+        assert!(outcome.body.is_none(), "{why}: {outcome:?}");
+        assert_eq!(outcome.unkept, ["a"], "{why}");
     }
 
     #[test]
-    fn keeps_a_short_block_that_keeps_a_neighbour() {
-        let current = "Alpha.\n\n[Done]{annotation-id=a}\n\nOmega.";
-        for new in ["Alpha.\n\nDone\n\nElse.", "Else.\n\nDone\n\nOmega."] {
-            assert!(kept_markdown(current, new).is_some(), "{new}");
+    fn does_not_keep_a_highlight_that_is_not_certain() {
+        let reworded = LONG_PLAIN.replace("March", "April");
+        assert_not_kept("reworded", LONG, &reworded);
+        assert_not_kept("deleted", LONG, "Something else.");
+        assert_not_kept("repeated", LONG, &format!("{LONG_PLAIN}\n\n{LONG_PLAIN}"));
+        assert_not_kept(
+            "repeated before",
+            &format!("{LONG}\n\n{LONG_PLAIN}"),
+            LONG_PLAIN,
+        );
+        assert_not_kept("another kind", LONG, &format!("## {LONG_PLAIN}"));
+        assert_not_kept("another node", LONG, &format!("- {LONG_PLAIN}"));
+        // One neighbour that reads the same is not enough, however long the
+        // line is.
+        let between = format!("Alpha.\n\n{LONG}\n\nOmega.");
+        assert_not_kept(
+            "next changed",
+            &between,
+            &format!("Alpha.\n\n{LONG_PLAIN}\n\nElse."),
+        );
+        assert_not_kept(
+            "previous changed",
+            &between,
+            &format!("Else.\n\n{LONG_PLAIN}\n\nOmega."),
+        );
+        assert_not_kept("appended to", LONG, &format!("{LONG_PLAIN}\n\nMore."));
+    }
+
+    #[test]
+    fn does_not_move_a_highlight_between_rows_sections_or_records() {
+        let header = "| Name | Approved |\n| --- | --- |\n";
+        assert_not_kept(
+            "another row",
+            &format!("{header}| Alice | [Yes]{{annotation-id=a}} |\n| Bob | No |"),
+            &format!("{header}| Alice | No |\n| Carol | Yes |\n| Bob | No |"),
+        );
+        assert_not_kept(
+            "a row that now reads otherwise",
+            &format!("{header}| Alice | [Yes]{{annotation-id=a}} |"),
+            &format!("{header}| Carol | Yes |"),
+        );
+        assert_not_kept(
+            "another header",
+            &format!("{header}| Alice | [Yes]{{annotation-id=a}} |"),
+            "| Name | Paid |\n| --- | --- |\n| Alice | Yes |",
+        );
+        assert_not_kept(
+            "another section",
+            "## Alice\n\n[Approved]{annotation-id=a}\n\n## Bob",
+            "## Alice\n\nRejected\n\n## Carol\n\nApproved\n\n## Bob",
+        );
+        assert_not_kept(
+            "an empty neighbour",
+            "| Task | State | Note |\n| --- | --- | --- |\n\
+             | Build | [Done]{annotation-id=a} |  |\n| Deploy | Open |  |",
+            "| Task | State | Note |\n| --- | --- | --- |\n\
+             | Build | Open |  |\n| Deploy | Done |  |",
+        );
+        assert_not_kept(
+            "repeated records",
+            "Alice\n\nStatus\n\n[Approved]{annotation-id=a}\n\nComments\n\n\
+             Bob\n\nStatus\n\nPending\n\nComments",
+            "Alice\n\nStatus\n\nPending\n\nComments\n\n\
+             Bob\n\nStatus\n\nApproved\n\nComments",
+        );
+        assert_not_kept(
+            "a section moved under another heading",
+            "# Alice\n\nReview\n\n[Approved]{annotation-id=a}\n\nEnd",
+            "# Bob\n\nReview\n\nApproved\n\nEnd",
+        );
+        assert_not_kept(
+            "another list item",
+            "- Alice\n\n  Result\n\n  [Approved]{annotation-id=a}\n\n  Done",
+            "- Bob\n\n  Result\n\n  Approved\n\n  Done",
+        );
+        assert_not_kept(
+            "another task",
+            "- [ ] Alice\n  - [ ] Result\n  - [ ] [Approved]{annotation-id=a}\n  - [ ] Done",
+            "- [ ] Bob\n  - [ ] Result\n  - [ ] Approved\n  - [ ] Done",
+        );
+        assert_not_kept(
+            "another expand",
+            ":::expand{title=\"Alice\"}\nResult\n\n[Approved]{annotation-id=a}\n\nDone\n:::",
+            ":::expand{title=\"Bob\"}\nResult\n\nApproved\n\nDone\n:::",
+        );
+        assert_not_kept(
+            "another panel",
+            ":::panel{type=success}\n[Approved]{annotation-id=a}\n:::",
+            ":::panel{type=error}\nApproved\n:::",
+        );
+    }
+
+    #[test]
+    fn does_not_keep_a_highlight_in_a_code_block() {
+        // Markdown cannot say it, so the current body is built.
+        let mut current = markdown_to_adf("```\nlet x = 1;\n```").unwrap();
+        current.content[0].content.as_mut().unwrap()[0].marks =
+            Some(vec![AdfMark::annotation("a", "inlineComment")]);
+        let current = serde_json::to_value(current).unwrap();
+        let new = markdown_to_adf("```\nlet x = 1;\n```").unwrap();
+        let outcome = keep_added_highlights(&new, Some(&current), Some(&[]));
+        assert!(outcome.body.is_none(), "{outcome:?}");
+        assert_eq!(outcome.unkept, ["a"]);
+    }
+
+    #[test]
+    fn keeps_a_highlight_where_the_surroundings_are_unchanged() {
+        for (current, new) in [
+            (
+                "Alpha.\n\n[Done]{annotation-id=a}\n\nOmega.",
+                "Intro.\n\nAlpha.\n\nDone\n\nOmega.\n\nMore.",
+            ),
+            (
+                "| K | V |\n| --- | --- |\n| a | [Done]{annotation-id=a} |\n| b | x |\n\nEnd.",
+                "Intro.\n\n| K | V |\n| --- | --- |\n| a | Done |\n| b | x |\n\nMore.",
+            ),
+            ("Some [`code`]{annotation-id=a} here.", "Some `code` here."),
+        ] {
+            assert!(
+                kept_markdown(current, new).is_some(),
+                "{new}: {:?}",
+                keep(current, new)
+            );
         }
     }
 

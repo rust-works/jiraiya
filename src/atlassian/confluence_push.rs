@@ -44,7 +44,7 @@ use crate::atlassian::create::{Creates, DocumentSite};
 use crate::atlassian::document::{split_frontmatter, strip_bom, ConfluenceFrontmatter};
 use crate::atlassian::editor_draft::{check_write_draft, OnEditorDraft};
 use crate::atlassian::inline_comment::{
-    check_write_anchors_after, keep_added_highlights, OnDetach,
+    annotation_ids, check_write_anchors_after, keep_added_highlights, OnDetach,
 };
 use crate::atlassian::interrupt::{self, Cancelled};
 use crate::atlassian::media_embed::{
@@ -449,6 +449,8 @@ struct InternalPage {
     title_changed: bool,
     body_changed: bool,
     stored_body: Option<Value>,
+    /// The marks the plan put back on the body.
+    kept_markers: Vec<String>,
     /// The file's `comment_markers`, when it was read from this page.
     listed_comment_markers: Option<Vec<String>>,
     images: Vec<PlannedImage>,
@@ -2293,6 +2295,7 @@ pub async fn plan_push(api: Option<&ConfluenceApi>, options: PushOptions) -> Res
                     body_changed: true,
                     stored_body: None,
                     listed_comment_markers: None,
+                    kept_markers: Vec::new(),
                     images,
                 });
             }
@@ -2549,6 +2552,7 @@ async fn plan_connected_existing_page(
     if let Some(body) = kept.body.take() {
         preview_adf = body;
     }
+    let kept_markers: Vec<String> = kept.kept.iter().map(|(id, _)| id.clone()).collect();
     // An `attachment:` reference the page holds already is written back.
     let validated = ValidatedAdfDocument::try_new_over(
         preview_adf.clone(),
@@ -2599,6 +2603,7 @@ async fn plan_connected_existing_page(
             body_changed: false,
             stored_body: current.body_adf,
             listed_comment_markers: listed,
+            kept_markers: Vec::new(),
             images: planned_images,
         });
         return Ok(());
@@ -2710,6 +2715,7 @@ async fn plan_connected_existing_page(
         body_changed,
         stored_body: current.body_adf,
         listed_comment_markers: listed,
+        kept_markers,
         images: planned_images,
     });
     Ok(())
@@ -2982,6 +2988,7 @@ fn plan_offline_existing_page(
         body_changed: true,
         stored_body: None,
         listed_comment_markers: None,
+        kept_markers: Vec::new(),
         images,
     });
     Ok(())
@@ -3364,6 +3371,24 @@ where
         {
             final_adf = body;
         }
+        // The body is made again here, with the uploads' IDs: it has to hold
+        // what the plan said it would.
+        let placed = annotation_ids(&final_adf);
+        if let Some(missing) = page.kept_markers.iter().find(|id| !placed.contains(id)) {
+            return Err(stop_push(
+                anyhow::anyhow!(
+                    "{}: the highlight of annotation {missing}, added since the file was read, \
+                     could not be put back on page {page_id} as planned, so the page was not \
+                     updated",
+                    page.parsed.discovered.rel_path
+                ),
+                &plan.canonical_root,
+                &live_manifest,
+                mutated,
+                &created_ids,
+                &updated_ids,
+            ));
+        }
         let validated = match ValidatedAdfDocument::try_new_over(
             final_adf.clone(),
             Some(&page.parsed.source_body),
@@ -3718,7 +3743,9 @@ mod tests {
         apply_push(&api, plan, |_| {}).await.unwrap();
         assert!(crate::test_support::put_bodies(&server).await.is_empty());
 
-        write_file_in(dir.path(), "index.md", file("\nMore.\n"));
+        // A new title sends the body, which keeps the highlight.
+        let renamed = file("").replace("title: Page", "title: Renamed");
+        write_file_in(dir.path(), "index.md", renamed);
         let plan = plan_push(Some(&api), default_options(dir.path()))
             .await
             .unwrap();
@@ -3726,6 +3753,17 @@ mod tests {
             format!("{plan:?}").contains("keeping 1 inline-comment highlight"),
             "{plan:?}"
         );
+        // An apply that cannot place what the plan did fails the page.
+        let mut spoiled = plan_push(Some(&api), default_options(dir.path()))
+            .await
+            .unwrap();
+        spoiled.internal[0].stored_body = Some(json!({"version": 1, "type": "doc",
+            "content": [{"type": "paragraph", "content": [
+                {"type": "text", "text": "Other", "marks": marked["marks"]}]}]}));
+        let err = apply_push(&api, spoiled, |_| {}).await.unwrap_err();
+        assert!(format!("{err:#}").contains("as planned"), "{err:#}");
+        assert!(crate::test_support::put_bodies(&server).await.is_empty());
+
         apply_push(&api, plan, |_| {}).await.unwrap();
         let puts = crate::test_support::put_bodies(&server).await;
         assert_eq!(puts.len(), 1);

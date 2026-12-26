@@ -83,8 +83,8 @@ pub enum BlogSubcommands {
     /// the span of an open inline comment would detach the comment from the
     /// text, so it is refused (dry run included) unless `--detach-comments` is
     /// given; `--force` does not skip this check. A comment made after the
-    /// document was read keeps its highlight when its line of text has not
-    /// changed.
+    /// document was read keeps its highlight when the text it is on and around
+    /// has not changed.
     ///
     /// A document with the blog post's own title and body is not written, since
     /// there is nothing to change, unless `--allow-unchanged` or `--message` is
@@ -451,7 +451,7 @@ pub struct WriteBlogCommand {
     /// Writes a body that drops the highlight of open inline comments,
     /// detaching them from the text. Without it such a write is refused. A
     /// comment made after the document was read keeps its highlight without
-    /// it, when the line of text it is on has not changed.
+    /// it, when the text it is on and around has not changed.
     #[arg(long)]
     pub detach_comments: bool,
 

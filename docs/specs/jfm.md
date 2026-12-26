@@ -867,15 +867,30 @@ A write, `push` and `edit` then tell two missing spans apart:
 - A mark **in** the list was in the document and has been removed from it. The
   write is refused, as above.
 - A mark **not** in the list was added to the page after the read. It is put
-  back on the same text, and the write says so. This happens only when that is
-  certain: each paragraph, heading or other line of text bearing the mark
-  reads the same in the new body as on the page, is the only one that reads so
-  in either, and is inside the same kinds of block. A line shorter than 40
-  characters must also keep the line before or after it. A mark on anything
-  but text, such as an image, is not put back. Otherwise the write is refused,
-  as above: read the page again, or add the span by hand.
+  back on the same text, and the write says so, only where that is certain.
+  Otherwise the write is refused, as above.
 
-Formatting changes, and changes to other lines, do not stop a mark being put
+"Certain" means all of this, for each paragraph, heading or other line of text
+bearing the mark:
+
+- it reads the same in the new body as on the page, and is the only line that
+  reads so in either;
+- it is inside the same kinds of block, under the same headings, and in the same
+  list item, task, expand (by title) and panel (by type);
+- in a table, its whole row and the table's first row read the same;
+- the lines before it and after it read the same, going each way up to the
+  nearest line that is the only one of its kind. An empty or repeated line does
+  not say where the text is, so the comparison goes on past it. The start and
+  end of the document match only each other.
+
+A mark in a code block, or on anything but text, such as an image, is never put
+back. So rewording the line, or a line next to it, means reading the page again.
+
+The refusal of a new comment says to read the page again. Do that rather than
+adding the span by hand: a span added by hand is not in `comment_markers`, so
+removing it later puts it back instead of being refused.
+
+Formatting changes, and changes further off, do not stop a mark being put
 back. A write whose only difference from the page is a span that is put back
 changes nothing, and is skipped as unchanged.
 
