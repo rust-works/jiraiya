@@ -263,6 +263,9 @@ jiraiya confluence compare run 12345678 --from previous --to latest
 
 # Anchor an inline comment to text on the page
 jiraiya confluence comment add-inline 12345678 note.md --anchor-text "rollout plan"
+
+# Copy a page's comments and history into a local store
+jiraiya confluence sync 12345678
 ```
 
 Other `confluence` subcommands: `edit`, `delete`, `publish`, `restore`, `move`,

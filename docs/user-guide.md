@@ -5166,6 +5166,33 @@ Confluence Cloud only. Whiteboards, databases and Smart Links (`type: embed` in
   commands need the corresponding `read:`, `write:` and `delete:` scopes for
   `whiteboard`, `database` or `embed`, which are not requested by default.
 
+### Syncing comments for offline use
+
+```bash
+jiraiya confluence sync 12345678
+jiraiya confluence sync https://example.atlassian.net/wiki/spaces/ENG/pages/12345678/Title
+jiraiya confluence sync page.md                                    # the page the file names
+jiraiya confluence sync 23456789 --blog                            # a blog post
+```
+
+`confluence sync` copies one page's footer and inline comments, replies, resolution
+statuses, version history and the page texts needed to place comments into a
+[local store](configuration.md#comment-store). It only reads Confluence, and never changes a
+file given as the page. Confluence Cloud only.
+
+The report says what is new since the last sync. A comment that is no longer on Confluence
+(deleted, or hidden from you) is kept in the store and listed under `NO LONGER LISTED` once.
+The replies to a deleted comment stay in their thread. A sync that cannot read everything
+fails and leaves the store as it was.
+
+A sync makes a request for each comment thread, one for each edited comment, and one for
+each earlier page version it needs the text of. A footer thread takes one for each comment
+in it.
+
+Nothing reads the store yet: viewing comments offline and sending them are later parts of
+[rust-works/jiraiya#1016](https://github.com/rust-works/jiraiya/issues/1016). The store's
+format is described in [ADR-0014](adrs/adr-0014.md).
+
 ### Version history and comparison
 
 ```bash

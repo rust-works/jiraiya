@@ -819,7 +819,7 @@ fn move_refusal_reason(body: &str) -> Option<String> {
 }
 
 /// Whether an API error says the resource does not exist.
-fn is_not_found(error: &anyhow::Error) -> bool {
+pub(crate) fn is_not_found(error: &anyhow::Error) -> bool {
     matches!(
         error.downcast_ref::<AtlassianError>(),
         Some(AtlassianError::ApiRequestFailed { status: 404, .. })
@@ -6254,6 +6254,23 @@ impl ConfluenceApi {
             if !visited.insert(url.clone()) {
                 anyhow::bail!("Incomplete listing of {what}: Confluence repeated a next-page link");
             }
+        }
+    }
+
+    /// Whether comment `comment_id` of `kind` can still be read. A deleted
+    /// comment, and one hidden from the account, answer 404, which is `false`;
+    /// any other failure is an error.
+    pub(crate) async fn comment_exists(&self, comment_id: &str, kind: CommentKind) -> Result<bool> {
+        self.require_cloud("Reading a Confluence comment", Gap::RichText)?;
+        let response = self
+            .client
+            .get_json(&self.comment_url(comment_id, kind)?)
+            .await
+            .context("Failed to fetch Confluence comment")?;
+        match AtlassianClient::ensure_success(response).await {
+            Ok(_) => Ok(true),
+            Err(err) if is_not_found(&err) => Ok(false),
+            Err(err) => Err(err),
         }
     }
 

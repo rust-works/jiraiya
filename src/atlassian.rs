@@ -32,6 +32,8 @@ pub mod confluence_media;
 pub mod confluence_push;
 pub mod confluence_rendered;
 pub(crate) mod confluence_server_dc_user;
+pub mod confluence_store;
+pub mod confluence_sync;
 pub mod confluence_task;
 pub mod confluence_template;
 pub mod confluence_types;
