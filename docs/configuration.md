@@ -469,6 +469,18 @@ environment only. See [log.md](log.md) for details.
 | `JIRAIYA_LOG_MAX_SIZE`   | Rotate the log when it would exceed this size, e.g. `10mb` (Unix only) |
 | `JIRAIYA_LOG_KEEP_FILES` | Rotated files to keep (default `3`)                                    |
 
+## Comment store
+
+[`confluence sync`](user-guide.md#syncing-comments-for-offline-use) keeps what it reads in
+`jiraiya/confluence` in the per-user data folder: `~/.local/share` on Linux (or
+`XDG_DATA_HOME`), `~/Library/Application Support` on macOS and `%APPDATA%` on Windows.
+
+| Variable            | Meaning                                                             |
+|---------------------|---------------------------------------------------------------------|
+| `JIRAIYA_STORE_DIR` | Keep the store in this folder instead. It must be an absolute path. |
+
+It is read from the process environment only.
+
 ## MCP settings
 
 The `mcp` section of `settings.json` holds defaults for `jiraiya-mcp`. Every

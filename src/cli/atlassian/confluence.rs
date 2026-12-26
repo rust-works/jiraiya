@@ -36,6 +36,7 @@ pub(crate) mod space;
 pub(crate) mod stale;
 pub(crate) mod status;
 pub(crate) mod storage;
+pub(crate) mod sync;
 pub(crate) mod task;
 pub(crate) mod template;
 pub(crate) mod user;
@@ -340,6 +341,17 @@ pub enum ConfluenceSubcommands {
     /// display names with `jiraiya confluence user get`. On Server/Data Center
     /// they are user names.
     History(history::HistoryCommand),
+    /// Copies a page's comments and version history into a local store.
+    ///
+    /// Reads footer and inline comments, replies, resolution statuses, the
+    /// version history and the page texts needed to place comments, one page
+    /// at a time, and keeps them in a private per-user folder (or
+    /// `JIRAIYA_STORE_DIR`). Nothing is sent to Confluence, and a file given
+    /// as the page is never changed. A comment that is no longer listed
+    /// (deleted, or hidden from you) is kept and recorded as such.
+    ///
+    /// Confluence Cloud only.
+    Sync(sync::SyncCommand),
     /// Compares two versions of a Confluence page or blog post (structural diff).
     Compare(compare::CompareCommandGroup),
     /// Confluence user operations.
@@ -464,6 +476,7 @@ impl ConfluenceCommand {
             ConfluenceSubcommands::Push(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Children(cmd) => cmd.execute().await,
             ConfluenceSubcommands::History(cmd) => cmd.execute().await,
+            ConfluenceSubcommands::Sync(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Compare(cmd) => cmd.execute().await,
             ConfluenceSubcommands::User(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Group(cmd) => cmd.execute().await,

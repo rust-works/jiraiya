@@ -157,6 +157,7 @@ Commands:
   push         Publishes a local Markdown folder as a Confluence page tree (mirrors the `confluence_push` MCP tool)
   children     Lists child pages of a Confluence page or top-level pages in a space (mirrors the `confluence_children` MCP tool)
   history      Lists version history (metadata) for a Confluence page or blog post (mirrors the `confluence_history` MCP tool)
+  sync         Copies a page's comments and version history into a local store
   compare      Compares two versions of a Confluence page or blog post (structural diff)
   user         Confluence user operations
   group        Confluence group operations
@@ -2271,6 +2272,23 @@ Options:
       --dry-run                 Prints what would change without changing it. Reads the content to check it
       --overwrite-editor-draft  Changes the status although the page's draft in the Confluence editor differs from the page, which may discard unpublished changes it holds
   -h, --help                    Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya confluence sync - Copies a page's comments and version history into a local store
+
+Copies a page's comments and version history into a local store
+
+Usage: sync [OPTIONS] <PAGE>
+
+Arguments:
+  <PAGE>  Confluence page ID, the page's URL, or a JFM file of the page. A file named only with digits is taken for an ID: write `./123`
+
+Options:
+      --blog             The ID is a blog post's. A file says for itself
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help             Print help (see more with '--help')
 
 
 ================================================================================

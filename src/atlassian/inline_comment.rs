@@ -43,7 +43,7 @@ use crate::atlassian::attachment_refs::AttachmentRefs;
 use crate::atlassian::confluence_api::ConfluenceApi;
 use crate::atlassian::confluence_media::{resolve_write_media, BodyWrite, OnUnknownMedia};
 use crate::atlassian::confluence_types::{
-    CommentKind, ConfluenceComment, ConfluenceContentType, PageStatus, VersionRestore,
+    CommentKind, ConfluenceComment, ConfluenceContentType, PageStatus, PageVersion, VersionRestore,
 };
 use crate::atlassian::editor_draft::{check_write_draft, OnEditorDraft};
 
@@ -382,6 +382,94 @@ async fn fetch_page_adf(
     })
 }
 
+/// The version that was current at `created`, the time a comment was made:
+/// the newest of `versions`, listed newest first, that existed then. `None`
+/// when the time or every version's cannot be read.
+pub(crate) fn version_current_at<'a>(
+    versions: &'a [PageVersion],
+    created: &str,
+) -> Option<&'a PageVersion> {
+    let created = created.parse::<jiff::Timestamp>().ok()?;
+    versions
+        .iter()
+        .find(|version| version.created_instant().is_some_and(|at| at <= created))
+}
+
+/// How many characters of text are kept on each side of a highlight.
+const CONTEXT_CHARS: usize = 80;
+
+/// A highlight and the text around it, which is enough to find it again
+/// without the page it was on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AnchorContext {
+    /// The text from the first marked character to the last.
+    pub(crate) quote: String,
+    /// Up to [`CONTEXT_CHARS`] characters before the quote.
+    pub(crate) before: String,
+    /// Up to [`CONTEXT_CHARS`] characters after the quote.
+    pub(crate) after: String,
+}
+
+/// The [`AnchorContext`] of the mark `marker_id` in `doc`; `None` when no text
+/// bears it.
+///
+/// The page is read as its text, with a newline where a block or a line ends.
+/// Inline nodes that are not text, such as mentions and emoji, add nothing.
+pub(crate) fn anchor_context(doc: &AdfDocument, marker_id: &str) -> Option<AnchorContext> {
+    fn visit(
+        node: &AdfNode,
+        marker_id: &str,
+        text: &mut String,
+        span: &mut Option<(usize, usize)>,
+    ) {
+        if is_text_node(node) {
+            let start = text.len();
+            text.push_str(node.text.as_deref().unwrap_or_default());
+            if has_annotation(node, marker_id) {
+                let start = span.map_or(start, |(first, _)| first);
+                *span = Some((start, text.len()));
+            }
+            return;
+        }
+        let inline = matches!(
+            node.node_type.as_str(),
+            "mention"
+                | "emoji"
+                | "inlineCard"
+                | "status"
+                | "date"
+                | "placeholder"
+                | "mediaInline"
+                | "inlineExtension"
+        );
+        if inline {
+            return;
+        }
+        for child in node.content.iter().flatten() {
+            visit(child, marker_id, text, span);
+        }
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+    }
+    let mut text = String::new();
+    let mut span = None;
+    for node in &doc.content {
+        visit(node, marker_id, &mut text, &mut span);
+    }
+    let (start, end) = span?;
+    let skipped = text[..start].chars().count().saturating_sub(CONTEXT_CHARS);
+    Some(AnchorContext {
+        quote: text[start..end].to_string(),
+        before: text[..start].chars().skip(skipped).collect(),
+        after: text[end..]
+            .trim_end_matches('\n')
+            .chars()
+            .take(CONTEXT_CHARS)
+            .collect(),
+    })
+}
+
 /// The text each comment was put on, keyed by comment ID.
 ///
 /// Confluence adds a comment's mark to the version of the page that is current
@@ -414,15 +502,7 @@ async fn original_selections(
         let Some(marker) = comment.inline_marker_ref.as_deref() else {
             continue;
         };
-        // Versions are listed newest first.
-        let version = made_at(comment).and_then(|created| {
-            versions.iter().find(|version| {
-                version
-                    .created_at
-                    .parse::<jiff::Timestamp>()
-                    .is_ok_and(|at| at <= created)
-            })
-        });
+        let version = version_current_at(&versions, &comment.created);
         let highlighted = if let Some(version) = version {
             let page = match pages.entry(version.number) {
                 Entry::Occupied(entry) => entry.into_mut(),

@@ -990,19 +990,22 @@ fn check_digest(
 /// Whether two instance URLs name the same site. The scheme, the host's case,
 /// a default port, a trailing slash and a trailing `/wiki` are ignored.
 pub(crate) fn same_site(a: &str, b: &str) -> bool {
-    fn site(url: &str) -> String {
-        let url = url.trim().trim_end_matches('/');
-        let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
-        let rest = rest.strip_suffix("/wiki").unwrap_or(rest);
-        let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
-        let host = host.to_ascii_lowercase();
-        let host = host
-            .strip_suffix(":443")
-            .or_else(|| host.strip_suffix(":80"))
-            .unwrap_or(&host);
-        format!("{host}{path}")
-    }
-    site(a) == site(b)
+    site_of(a) == site_of(b)
+}
+
+/// The site an instance URL names, as [`same_site`] compares it: the host in
+/// lower case, a port other than the default, and any context path.
+pub(crate) fn site_of(url: &str) -> String {
+    let url = url.trim().trim_end_matches('/');
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let rest = rest.strip_suffix("/wiki").unwrap_or(rest);
+    let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let host = host.to_ascii_lowercase();
+    let host = host
+        .strip_suffix(":443")
+        .or_else(|| host.strip_suffix(":80"))
+        .unwrap_or(&host);
+    format!("{host}{path}")
 }
 
 #[cfg(test)]
