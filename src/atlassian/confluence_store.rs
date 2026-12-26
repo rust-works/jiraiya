@@ -732,7 +732,12 @@ mod tests {
 
     #[test]
     fn a_test_cannot_reach_the_real_data_folder() {
-        let real = PathBuf::from("/Users/someone/Library/Application Support");
+        // Absolute on each platform, and neither temporary nor the crate's.
+        let real = PathBuf::from(if cfg!(windows) {
+            r"C:\Users\someone\AppData\Roaming"
+        } else {
+            "/Users/someone/Library/Application Support"
+        });
         let store = Store::private_with(&MapEnv::new(), Some(real.clone())).unwrap();
         assert!(!store.root.starts_with(real), "{}", store.root.display());
     }
