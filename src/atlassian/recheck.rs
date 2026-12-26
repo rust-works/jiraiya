@@ -26,7 +26,9 @@ use serde_json::{json, Value};
 
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_compare::{same_document, same_draft_body};
+use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::api::{AtlassianApi, ContentItem, ContentMetadata};
+use crate::atlassian::attachment_refs::AttachmentRefs;
 use crate::atlassian::confluence_api::{
     ensure_discardable, AttachmentDeleteTarget, ConfluenceApi, ContentRemoval, HeldContent,
     RemovalSubject,
@@ -39,7 +41,10 @@ use crate::atlassian::confluence_types::{
 };
 use crate::atlassian::editor_draft::{check_restore_draft, check_write_draft, OnEditorDraft};
 use crate::atlassian::error::AtlassianError;
-use crate::atlassian::inline_comment::{check_restore_anchors, check_write_anchors, OnDetach};
+use crate::atlassian::inline_comment::{
+    check_restore_anchors, check_write_anchors, check_write_anchors_after, keep_added_highlights,
+    OnDetach,
+};
 
 /// What of the content a change replaces, and so what of a draft or a live doc
 /// must be as it was when the change was planned.
@@ -78,6 +83,10 @@ pub async fn recheck_write(
 /// [`recheck_write`], also re-matching any `id=UNKNOWN_MEDIA_ID` media in
 /// `new_body` against the re-read content's storage format when `on_unknown`
 /// refuses unlinking (rust-works/jiraiya#532).
+///
+/// A highlight added meanwhile is put on the body when `listed`, the document's
+/// `comment_markers`, shows that it never had it (see
+/// [`keep_added_highlights`]); the body to send is then returned too.
 pub async fn recheck_write_with_media(
     api: &dyn AtlassianApi,
     read: &ContentItem,
@@ -85,8 +94,19 @@ pub async fn recheck_write_with_media(
     on_detach: OnDetach,
     on_draft: OnEditorDraft,
     on_unknown: OnUnknownMedia,
-) -> Result<(Vec<String>, Option<RebuiltMedia>)> {
+    listed: Option<&[String]>,
+) -> Result<Rechecked> {
     let current = reread_for_write(api, read, Replaced::ALL).await?;
+    let mut kept = keep_added_highlights(new_body, current.body_adf.as_ref(), listed);
+    let body = match kept.body.take() {
+        Some(adf) => Some(ValidatedAdfDocument::try_new_over(
+            adf,
+            None,
+            &AttachmentRefs::of_doc(new_body),
+        )?),
+        None => None,
+    };
+    let new_body = body.as_deref().unwrap_or(new_body);
     let rebuilt = match &current.metadata {
         ContentMetadata::Confluence { content_type, .. } => {
             let (_, rebuilt) = resolve_write_media(
@@ -103,8 +123,28 @@ pub async fn recheck_write_with_media(
         }
         ContentMetadata::Jira { .. } => None,
     };
-    let warnings = check_write_of(api, &read.id, &current, new_body, on_detach, on_draft).await?;
-    Ok((warnings, rebuilt))
+    let mut warnings: Vec<String> = kept.note().into_iter().collect();
+    warnings.extend(
+        check_write_anchors_after(api, &read.id, &current, new_body, on_detach, &kept.unkept)
+            .await?,
+    );
+    warnings.extend(check_write_draft(api, &read.id, &current, on_draft).await?);
+    Ok(Rechecked {
+        warnings,
+        rebuilt,
+        body,
+    })
+}
+
+/// What [`recheck_write_with_media`] found.
+#[derive(Debug)]
+pub struct Rechecked {
+    /// The warnings to show with the write.
+    pub warnings: Vec<String>,
+    /// The media to send as the storage format held it.
+    pub rebuilt: Option<RebuiltMedia>,
+    /// The body to send instead, when highlights were added to it.
+    pub body: Option<ValidatedAdfDocument>,
 }
 
 /// Reads again the page or blog post that a write was planned on as `read`.

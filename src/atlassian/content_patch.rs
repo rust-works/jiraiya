@@ -37,7 +37,7 @@ use crate::atlassian::jira_marks::check_marks;
 use crate::atlassian::media_embed::{
     embed_body_over, has_embeddable_images, ApproveUploads, AttachmentStore, LeftAsIs,
 };
-use crate::atlassian::recheck::recheck_write_with_media;
+use crate::atlassian::recheck::{recheck_write_with_media, Rechecked};
 use crate::atlassian::section_view::{
     section_digest, section_frontmatter_len, take_section_view, JiraSectionTarget, SectionRead,
     SectionSource,
@@ -704,13 +704,14 @@ pub async fn recheck_patch(
     if api.backend_name() == "jira" {
         return Ok(Vec::new());
     }
-    let (warnings, _) = recheck_write_with_media(
+    let Rechecked { warnings, .. } = recheck_write_with_media(
         api,
         &plan.read,
         &plan.body,
         checks.on_detach,
         checks.on_editor_draft,
         checks.on_unknown_media,
+        None,
     )
     .await?;
     Ok(warnings)

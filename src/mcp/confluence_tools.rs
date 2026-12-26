@@ -12,6 +12,8 @@ use super::truncate::{
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use std::borrow::Cow;
+
 use anyhow::{Context, Result};
 use rmcp::{
     handler::server::wrapper::Parameters, model::CallToolResult, schemars, tool, tool_router,
@@ -65,8 +67,8 @@ use crate::atlassian::document::{
 };
 use crate::atlassian::editor_draft::{check_restore_draft, check_write_draft, OnEditorDraft};
 use crate::atlassian::inline_comment::{
-    audit_inline_comments, check_restore_anchors, check_write_anchors, reanchor_inline_comment,
-    OnDetach,
+    audit_inline_comments, check_restore_anchors, check_write_anchors_after,
+    reanchor_inline_comment, OnDetach,
 };
 use crate::atlassian::media_embed::{
     confluence_jfm, embed_body, has_embeddable_images, ConfluenceAttachmentStore,
@@ -3965,7 +3967,9 @@ impl JiraiyaServer {
                        comment is anchored by the span around the text it highlights; a body that drops \
                        the span of an open inline comment would detach it (it stays open but highlights \
                        nothing), so such a write, and its dry run, is refused, naming the comments, \
-                       unless `detach_comments: true`. \
+                       unless `detach_comments: true`. A comment made after the document was read \
+                       (not in its `comment_markers`, which keep as read) keeps its highlight when \
+                       the line of text it is on has not changed. \
                        Unchanged media on the page whose attachment Confluence cannot find \
                        (read as `id=UNKNOWN_MEDIA_ID`, as when the attachment is in the trash) \
                        keeps its original `ri:attachment` reference from the page's storage \
@@ -7319,6 +7323,16 @@ async fn write_content_for(
     let current = confluence
         .hint_content_type(api.get_content(id).await, content_type, id, WRITE_MCP)
         .await?;
+    // A comment added since the document was read keeps its highlight.
+    let (content, kept) = content.keeping_added_highlights(&current, &instance_url);
+    let adf = match content {
+        Cow::Owned(ref content) => ValidatedAdfDocument::try_new_over(
+            content.adf.clone(),
+            content.source.as_deref(),
+            &refs,
+        )?,
+        Cow::Borrowed(_) => adf,
+    };
     let mut plan = plan_page_write(&content, id, &current, &instance_url, on_mismatch, on_stale)?;
     refs.check(&AttachmentRefs::of_stored(current.body_adf.as_ref()))?;
     let (media_warnings, rebuilt) = resolve_write_media(
@@ -7350,14 +7364,16 @@ async fn write_content_for(
     }
     // Only now is there a write to make: a skipped one unlinks nothing
     // (rust-works/jiraiya#808).
+    plan.warnings.extend(kept.note());
     plan.warnings.extend(media_warnings);
     if dry_run {
         // The write checks the new title against the space as it sends it.
         api.check_title_change(id, &current, plan.title.as_deref())
             .await?;
     }
-    plan.warnings
-        .extend(check_write_anchors(&api, id, &current, &adf, on_detach).await?);
+    plan.warnings.extend(
+        check_write_anchors_after(&api, id, &current, &adf, on_detach, &kept.unkept).await?,
+    );
     plan.warnings.extend(
         check_write_draft(&api, id, &current, on_editor_draft(overwrite_editor_draft)).await?,
     );
@@ -8119,7 +8135,8 @@ mod tests {
         ignore_version: bool,
         dry_run: bool,
     ) -> Result<String> {
-        write_content(
+        // Boxed: the future is large for the tests that hold it.
+        Box::pin(write_content(
             ConfluenceContentType::Page,
             id,
             content,
@@ -8134,7 +8151,7 @@ mod tests {
                 overwrite_editor_draft: false,
                 dry_run,
             },
-        )
+        ))
         .await
     }
 
@@ -12898,6 +12915,45 @@ mod tests {
                 crate::test_support::put_bodies(&srv).await.len(),
                 usize::from(!dry_run)
             );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_write_keeps_a_highlight_added_since_the_read() {
+        // rust-works/jiraiya#1016: the dry run says what the write does.
+        let _lock = env_lock();
+        for dry_run in [false, true] {
+            let (srv, _env) = mock_commented_page().await;
+            crate::test_support::mount_title_lookup(&srv, "98765", serde_json::json!([])).await;
+            wiremock::Mock::given(wiremock::matchers::method("PUT"))
+                .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200).set_body_json(
+                        serde_json::json!({"id": "12345", "version": {"number": 4}}),
+                    ),
+                )
+                .mount(&srv)
+                .await;
+            let mut params = commented_write(false, dry_run);
+            params.content = Some(
+                "---\ntype: confluence\npage_id: '12345'\ntitle: New\ncomment_markers: []\n\
+                 ---\n\nThe rollout plan\n"
+                    .to_string(),
+            );
+            let result = make_server()
+                .confluence_write(Parameters(params))
+                .await
+                .unwrap();
+            let text = format!("{result:?}");
+            assert!(
+                text.contains("keeping 1 inline-comment highlight"),
+                "{text}"
+            );
+            let puts = crate::test_support::put_bodies(&srv).await;
+            assert_eq!(puts.len(), usize::from(!dry_run), "{puts:?}");
+            assert!(puts
+                .iter()
+                .all(|put| put.to_string().contains("annotation")));
         }
     }
 
