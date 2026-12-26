@@ -88,10 +88,13 @@ pub enum Fact {
         comment_id: String,
         /// Confluence's status, such as `open` or `resolved`.
         status: String,
-        /// Orders observations; see [`PageState::next_seq`].
-        seq: u64,
         /// When it was seen.
         observed_at: String,
+        /// The observations this one replaces, by file name without `.json`:
+        /// those of the comment's status that its writer held and had not
+        /// seen replaced.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        follows: Vec<String>,
     },
     /// A comment seen to stop, or to start again, being listed.
     Listing {
@@ -100,10 +103,12 @@ pub enum Fact {
         /// `false` when it is no longer on Confluence: deleted, or hidden from
         /// the account.
         listed: bool,
-        /// Orders observations; see [`PageState::next_seq`].
-        seq: u64,
         /// When it was seen.
         observed_at: String,
+        /// The listing observations this one replaces, as for
+        /// [`Fact::Resolution`].
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        follows: Vec<String>,
     },
     /// The body of a version of the page. Kept under `texts/`.
     PageText {
@@ -146,12 +151,37 @@ pub struct Anchor {
     pub marker_ref: String,
     /// The highlighted text.
     pub quote: String,
-    /// The text before it; empty when the version read did not bear the mark.
+    /// The text before it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub before: String,
-    /// The text after it; empty when the version read did not bear the mark.
+    /// The text after it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub after: String,
+    /// The page version whose text the quote and the words around it were
+    /// taken from; `None` when no text read bore the mark, and the quote is
+    /// the one Confluence stores on the comment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_version: Option<u32>,
+}
+
+impl CommentFact {
+    /// How much the fact says about where the comment was put; the lower, the
+    /// more: the text of the version it was made on, then of another, then
+    /// Confluence's quote alone, then nothing.
+    pub(crate) fn anchor_rank(&self) -> u8 {
+        match &self.anchor {
+            Some(Anchor {
+                text_version: Some(version),
+                ..
+            }) if Some(*version) == self.page_version => 0,
+            Some(Anchor {
+                text_version: Some(_),
+                ..
+            }) => 1,
+            Some(_) => 2,
+            None => 3,
+        }
+    }
 }
 
 /// A fact as written.
@@ -274,6 +304,7 @@ impl Store {
         Ok(PageStore {
             dir: site.join(page_id),
             lock: site.join(format!("{page_id}.lock")),
+            site,
         })
     }
 }
@@ -290,6 +321,7 @@ pub(crate) fn check_page_id(page_id: &str) -> Result<()> {
 /// One page's part of a store.
 #[derive(Debug, Clone)]
 pub struct PageStore {
+    site: PathBuf,
     dir: PathBuf,
     lock: PathBuf,
 }
@@ -304,6 +336,10 @@ impl PageStore {
     /// Waits for any other sync of the page, and holds the others off until
     /// the lock is dropped. Blocks the thread.
     pub fn lock(&self) -> Result<FileLock> {
+        refuse_link(&self.site)?;
+        if std::fs::symlink_metadata(&self.lock).is_ok_and(|meta| !meta.is_file()) {
+            bail!("{} is not a regular file", self.lock.display());
+        }
         lock_exclusive(&self.lock, LOCK_WAIT)
     }
 
@@ -315,7 +351,7 @@ impl PageStore {
             _ => "facts",
         };
         let bytes = encode(fact)?;
-        let folder = self.dir.join(folder);
+        let folder = self.folder(folder)?;
         let path = folder.join(format!("{}.json", digest(&bytes)));
         match std::fs::symlink_metadata(&path) {
             Ok(meta) if !meta.is_file() => {
@@ -331,12 +367,23 @@ impl PageStore {
         Ok(true)
     }
 
+    /// The folder `name` of the page, which need not exist yet. Neither it
+    /// nor any folder above it, up to the store's own, may be a link: what is
+    /// read and written stays inside the store.
+    fn folder(&self, name: &str) -> Result<PathBuf> {
+        let folder = self.dir.join(name);
+        for path in [&self.site, &self.dir, &folder] {
+            refuse_link(path)?;
+        }
+        Ok(folder)
+    }
+
     /// Everything the store holds on the page.
     pub fn read(&self) -> Result<PageState> {
         let mut state = PageState::default();
         let mut skipped = 0usize;
         for folder in ["facts", "texts"] {
-            for (name, bytes) in read_folder(&self.dir.join(folder), &mut skipped)? {
+            for (name, bytes) in read_folder(&self.folder(folder)?, &mut skipped)? {
                 match decode(&bytes) {
                     Some(fact) => state.add(&name, fact),
                     None => skipped += 1,
@@ -350,6 +397,20 @@ impl PageStore {
             ));
         }
         Ok(state)
+    }
+}
+
+/// Refuses `path` when something other than a folder is there, a link
+/// included.
+fn refuse_link(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_dir() => bail!(
+            "{} is not a folder; the store does not follow links",
+            path.display()
+        ),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err).with_context(|| format!("failed to read {}", path.display())),
     }
 }
 
@@ -402,9 +463,62 @@ fn decode(bytes: &[u8]) -> Option<Fact> {
     serde_json::from_value(value).ok()
 }
 
-/// What an observation is ordered by: its sequence number, then when it was
-/// made, then its file's name, so every copy of a store agrees.
-type Order = (u64, String, String);
+/// `text` as a time, ordered so that one that cannot be read comes last.
+fn latest_key(text: &str) -> Option<jiff::Timestamp> {
+    text.parse().ok()
+}
+
+/// As [`latest_key`], for picking the earliest.
+fn earliest_key(text: &str) -> (bool, Option<jiff::Timestamp>) {
+    let time = latest_key(text);
+    (time.is_none(), time)
+}
+
+/// Every observation of one thing about one comment.
+#[derive(Debug, Clone)]
+struct Observed<T> {
+    /// By file name: when it was made, and what was seen.
+    seen: BTreeMap<String, (Option<jiff::Timestamp>, T)>,
+    /// The names that another observation replaces.
+    replaced: BTreeSet<String>,
+}
+
+impl<T> Default for Observed<T> {
+    fn default() -> Self {
+        Self {
+            seen: BTreeMap::new(),
+            replaced: BTreeSet::new(),
+        }
+    }
+}
+
+impl<T> Observed<T> {
+    fn add(&mut self, name: &str, observed_at: &str, follows: Vec<String>, value: T) {
+        self.seen
+            .insert(name.to_string(), (latest_key(observed_at), value));
+        self.replaced.extend(follows);
+    }
+
+    /// Those no other replaces.
+    fn unreplaced(&self) -> impl Iterator<Item = (&String, &(Option<jiff::Timestamp>, T))> {
+        self.seen
+            .iter()
+            .filter(|(name, _)| !self.replaced.contains(*name))
+    }
+
+    /// Of those no other replaces, the latest; the file name settles a tie, so
+    /// every copy of a store agrees.
+    fn current(&self) -> Option<&T> {
+        self.unreplaced()
+            .max_by(|(a, (at, _)), (b, (bt, _))| at.cmp(bt).then_with(|| a.cmp(b)))
+            .map(|(_, (_, value))| value)
+    }
+
+    /// What a new observation replaces.
+    fn heads(&self) -> Vec<String> {
+        self.unreplaced().map(|(name, _)| name.clone()).collect()
+    }
+}
 
 /// A version of a comment's text.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -417,30 +531,52 @@ pub struct CommentText {
     pub body_adf: Option<Value>,
 }
 
+impl CommentText {
+    /// Which of two facts of one version to keep: one with a body, then the
+    /// earlier, since a reply left behind by a deleted thread is dated at the
+    /// deletion.
+    fn rank(&self) -> (bool, (bool, Option<jiff::Timestamp>)) {
+        (self.body_adf.is_none(), earliest_key(&self.created_at))
+    }
+}
+
 /// What the store holds on one comment.
 #[derive(Debug, Clone, Default)]
 pub struct CommentState {
     /// The comment as made. When copies of a store disagree, the one naming a
-    /// parent wins, then the earliest: a reply left behind by a deleted thread
-    /// is listed as a new comment, dated at the deletion.
+    /// parent wins, then the earliest (a reply left behind by a deleted thread
+    /// is listed as a new comment, dated at the deletion), then the one saying
+    /// most about where it was put.
     pub fact: Option<CommentFact>,
     /// The versions of its text, by number.
     pub versions: BTreeMap<u32, CommentText>,
-    resolution: Option<(Order, String)>,
-    listing: Option<(Order, bool)>,
+    resolution: Observed<String>,
+    listing: Observed<bool>,
 }
 
 impl CommentState {
-    /// The resolution status last seen.
+    /// The resolution status that is current.
     #[must_use]
     pub fn resolution(&self) -> Option<&str> {
-        self.resolution.as_ref().map(|(_, status)| status.as_str())
+        self.resolution.current().map(String::as_str)
     }
 
-    /// Whether Confluence still listed the comment when last seen.
+    /// Whether Confluence still listed the comment, as far as is known.
     #[must_use]
     pub fn listed(&self) -> bool {
-        self.listing.as_ref().is_none_or(|(_, listed)| *listed)
+        self.listing.current().is_none_or(|listed| *listed)
+    }
+
+    /// The status observations a new one replaces.
+    #[must_use]
+    pub fn resolution_heads(&self) -> Vec<String> {
+        self.resolution.heads()
+    }
+
+    /// The listing observations a new one replaces.
+    #[must_use]
+    pub fn listing_heads(&self) -> Vec<String> {
+        self.listing.heads()
     }
 }
 
@@ -456,17 +592,9 @@ pub struct PageState {
     /// The body of each version that is held as replaced, which no longer
     /// changes.
     pub final_texts: BTreeMap<u32, Value>,
-    max_seq: u64,
 }
 
 impl PageState {
-    /// The sequence number of the next observation: one past every one the
-    /// store holds, so that it follows them whatever the clocks say.
-    #[must_use]
-    pub fn next_seq(&self) -> u64 {
-        self.max_seq.saturating_add(1)
-    }
-
     fn add(&mut self, name: &str, fact: Fact) {
         match fact {
             Fact::Page { .. } => {}
@@ -478,7 +606,8 @@ impl PageState {
                 let rank = |f: &CommentFact| {
                     (
                         f.parent_id.is_none(),
-                        f.created_at.parse::<jiff::Timestamp>().ok(),
+                        earliest_key(&f.created_at),
+                        f.anchor_rank(),
                     )
                 };
                 if held.fact.as_ref().is_none_or(|old| rank(&new) < rank(old)) {
@@ -493,43 +622,40 @@ impl PageState {
                 body_adf,
             } => {
                 let versions = &mut self.comments.entry(comment_id).or_default().versions;
-                if versions.get(&number).is_none_or(|v| v.body_adf.is_none()) {
-                    versions.insert(
-                        number,
-                        CommentText {
-                            author_id,
-                            created_at,
-                            body_adf,
-                        },
-                    );
+                let new = CommentText {
+                    author_id,
+                    created_at,
+                    body_adf,
+                };
+                if versions
+                    .get(&number)
+                    .is_none_or(|old| new.rank() < old.rank())
+                {
+                    versions.insert(number, new);
                 }
             }
             Fact::Resolution {
                 comment_id,
                 status,
-                seq,
                 observed_at,
-            } => {
-                self.max_seq = self.max_seq.max(seq);
-                let held = &mut self.comments.entry(comment_id).or_default().resolution;
-                let order = (seq, observed_at, name.to_string());
-                if held.as_ref().is_none_or(|(old, _)| *old < order) {
-                    *held = Some((order, status));
-                }
-            }
+                follows,
+            } => self.comments.entry(comment_id).or_default().resolution.add(
+                name,
+                &observed_at,
+                follows,
+                status,
+            ),
             Fact::Listing {
                 comment_id,
                 listed,
-                seq,
                 observed_at,
-            } => {
-                self.max_seq = self.max_seq.max(seq);
-                let held = &mut self.comments.entry(comment_id).or_default().listing;
-                let order = (seq, observed_at, name.to_string());
-                if held.as_ref().is_none_or(|(old, _)| *old < order) {
-                    *held = Some((order, listed));
-                }
-            }
+                follows,
+            } => self.comments.entry(comment_id).or_default().listing.add(
+                name,
+                &observed_at,
+                follows,
+                listed,
+            ),
             Fact::PageText {
                 version,
                 is_final,
@@ -571,13 +697,31 @@ mod tests {
         })
     }
 
-    fn resolution(status: &str, seq: u64, at: &str) -> Fact {
+    fn resolution(status: &str, at: &str) -> Fact {
+        following(status, at, &[])
+    }
+
+    fn following(status: &str, at: &str, follows: &[&Fact]) -> Fact {
         Fact::Resolution {
             comment_id: "7".into(),
             status: status.into(),
-            seq,
             observed_at: at.into(),
+            follows: follows
+                .iter()
+                .map(|fact| digest(&encode(fact).unwrap()))
+                .collect(),
         }
+    }
+
+    fn status_of(facts: &[&Fact]) -> String {
+        let (_dir, page) = page();
+        for fact in facts {
+            page.put(fact).unwrap();
+        }
+        page.read().unwrap().comments["7"]
+            .resolution()
+            .unwrap()
+            .to_string()
     }
 
     fn files(dir: &Path) -> Vec<PathBuf> {
@@ -590,7 +734,7 @@ mod tests {
     #[test]
     fn a_fact_is_one_owner_only_file_named_by_its_content() {
         let (_dir, page) = page();
-        let fact = resolution("open", 1, "2026-01-01T00:00:00Z");
+        let fact = resolution("open", "2026-01-01T00:00:00Z");
         assert!(page.put(&fact).unwrap());
         assert!(!page.put(&fact).unwrap());
         let files = files(&page.dir().join("facts"));
@@ -626,18 +770,112 @@ mod tests {
     }
 
     #[test]
-    fn the_latest_observation_wins_by_sequence_then_time() {
+    fn an_observation_replaces_those_it_follows_whatever_the_clocks_say() {
+        let open = resolution("open", "2026-01-05T00:00:00Z");
+        let resolved = following("resolved", "2026-01-01T00:00:00Z", &[&open]);
+        assert_eq!(status_of(&[&open, &resolved]), "resolved");
+    }
+
+    #[test]
+    fn of_two_merged_stores_the_later_concurrent_observation_wins() {
+        let open = resolution("open", "2026-01-01T00:00:00Z");
+        let monday = following("resolved", "2026-01-05T00:00:00Z", &[&open]);
+        let friday = following("reopened", "2026-01-09T00:00:00Z", &[&open]);
+        assert_eq!(status_of(&[&open, &monday, &friday]), "reopened");
+        // The next change replaces both.
+        let next = following("open", "2026-01-02T00:00:00Z", &[&monday, &friday]);
+        assert_eq!(status_of(&[&open, &monday, &friday, &next]), "open");
+    }
+
+    #[test]
+    fn times_are_compared_as_times_and_an_unreadable_one_is_oldest() {
+        // As text, the whole second would sort after the fraction.
+        let whole = resolution("resolved", "2026-01-01T00:00:00Z");
+        let later = resolution("reopened", "2026-01-01T00:00:00.5Z");
+        assert_eq!(status_of(&[&whole, &later]), "reopened");
+        let unreadable = resolution("open", "not a time");
+        assert_eq!(status_of(&[&whole, &unreadable]), "resolved");
+    }
+
+    #[test]
+    fn the_original_date_beats_that_of_a_reply_left_behind_or_none() {
+        let version = |at: &str| Fact::CommentVersion {
+            comment_id: "7".into(),
+            number: 1,
+            author_id: "a".into(),
+            created_at: at.into(),
+            body_adf: Some(json!({"type": "doc"})),
+        };
         let (_dir, page) = page();
-        for fact in [
-            resolution("open", 1, "2026-01-03T00:00:00Z"),
-            resolution("reopened", 3, "2026-01-01T00:00:00Z"),
-            resolution("resolved", 2, "2026-01-02T00:00:00Z"),
-        ] {
-            page.put(&fact).unwrap();
+        for at in ["2026-02-01T00:00:00Z", "", "2026-01-01T00:00:00Z"] {
+            page.put(&version(at)).unwrap();
+            page.put(&comment(Some("1"), at)).unwrap();
         }
-        let state = page.read().unwrap();
-        assert_eq!(state.comments["7"].resolution(), Some("reopened"));
-        assert_eq!(state.next_seq(), 4);
+        let held = &page.read().unwrap().comments["7"];
+        assert_eq!(held.versions[&1].created_at, "2026-01-01T00:00:00Z");
+        assert_eq!(
+            held.fact.as_ref().unwrap().created_at,
+            "2026-01-01T00:00:00Z"
+        );
+    }
+
+    #[test]
+    fn a_fact_that_says_where_the_comment_was_put_wins() {
+        let fact = |quote: &str, text_version| {
+            Fact::Comment(CommentFact {
+                comment_id: "7".into(),
+                comment_kind: CommentKind::Inline,
+                parent_id: None,
+                author_id: "a".into(),
+                created_at: "2026-01-01T00:00:00Z".into(),
+                page_version: Some(2),
+                anchor: Some(Anchor {
+                    marker_ref: "m".into(),
+                    quote: quote.into(),
+                    before: String::new(),
+                    after: String::new(),
+                    text_version,
+                }),
+            })
+        };
+        let (_dir, page) = page();
+        for (quote, text_version) in [("stored", None), ("later", Some(3)), ("base", Some(2))] {
+            page.put(&fact(quote, text_version)).unwrap();
+            let held = page.read().unwrap().comments["7"].fact.clone().unwrap();
+            assert_eq!(held.anchor.unwrap().quote, quote);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_folder_is_not_followed() {
+        for linked in ["site", "page", "facts", "texts"] {
+            let dir = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            let page = Store::at(dir.path()).page(SITE, "123").unwrap();
+            let link = match linked {
+                "site" => page.site.clone(),
+                "page" => page.dir.clone(),
+                name => page.dir.join(name),
+            };
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+            assert!(page.read().is_err(), "{linked}");
+            let fact = if linked == "texts" {
+                Fact::PageText {
+                    version: 1,
+                    is_final: false,
+                    adf: json!({}),
+                }
+            } else {
+                resolution("open", "t")
+            };
+            assert!(page.put(&fact).is_err(), "{linked}");
+            if linked == "site" {
+                assert!(page.lock().is_err());
+            }
+            assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+        }
     }
 
     #[test]
@@ -654,7 +892,7 @@ mod tests {
     #[test]
     fn damaged_linked_and_unknown_files_are_not_used() {
         let (dir, page) = page();
-        page.put(&resolution("open", 1, "t")).unwrap();
+        page.put(&resolution("open", "t")).unwrap();
         let facts = page.dir().join("facts");
         let write = |bytes: &[u8]| {
             std::fs::write(facts.join(format!("{}.json", digest(bytes))), bytes).unwrap();
@@ -665,12 +903,12 @@ mod tests {
         std::fs::write(facts.join(".tmp123"), b"half").unwrap();
         #[cfg(unix)]
         {
-            let bytes = encode(&resolution("resolved", 9, "t")).unwrap();
+            let bytes = encode(&resolution("resolved", "u")).unwrap();
             let outside = dir.path().join("outside");
             std::fs::write(&outside, &bytes).unwrap();
             let link = facts.join(format!("{}.json", digest(&bytes)));
             std::os::unix::fs::symlink(&outside, &link).unwrap();
-            assert!(page.put(&resolution("resolved", 9, "t")).is_err());
+            assert!(page.put(&resolution("resolved", "u")).is_err());
         }
         let _ = dir;
         let state = page.read().unwrap();
@@ -680,7 +918,7 @@ mod tests {
     #[test]
     fn a_damaged_file_is_written_again() {
         let (_dir, page) = page();
-        let fact = resolution("open", 1, "t");
+        let fact = resolution("open", "t");
         page.put(&fact).unwrap();
         let path = files(&page.dir().join("facts")).remove(0);
         std::fs::write(&path, b"torn").unwrap();
@@ -747,7 +985,6 @@ mod tests {
         let (_dir, page) = page();
         let state = page.read().unwrap();
         assert!(state.comments.is_empty());
-        assert_eq!(state.next_seq(), 1);
     }
 
     #[test]

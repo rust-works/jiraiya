@@ -1,9 +1,10 @@
 //! `confluence sync`: copies a page's comments and history into the local
 //! store ([ADR-0014](../../docs/adrs/adr-0014.md)). Only reads Confluence.
 //!
-//! Everything is read before anything is written, so a sync that fails part of
-//! the way leaves the store as it was, and no comment is taken for gone
-//! because a listing was not finished.
+//! Everything is read before anything is written, so a sync whose reading
+//! fails leaves the store as it was, and no comment is taken for gone because
+//! a listing was not finished. One stopped while writing leaves whole files,
+//! and the next sync writes the rest.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -247,7 +248,15 @@ async fn fetch_texts(
     }
 
     let mut parsed = BTreeMap::new();
-    let held = anchored
+    // A held comment may be placed better from a text the store holds.
+    let placed_badly = state
+        .comments
+        .values()
+        .filter_map(|held| held.fact.as_ref())
+        .filter(|fact| fact.anchor.is_some() && fact.anchor_rank() > 0)
+        .filter_map(|fact| fact.page_version);
+    let wanted: BTreeSet<u32> = anchored.iter().copied().chain(placed_badly).collect();
+    let held = wanted
         .iter()
         .filter_map(|v| state.final_texts.get(v).map(|adf| (v, adf)));
     for (version, adf) in held.chain(read.iter()) {
@@ -296,49 +305,88 @@ async fn find_gone(
     Ok(gone)
 }
 
-/// The comment as made, from the first listing of it.
-fn comment_fact(
+/// Where inline comment `comment`, on mark `marker`, was put: read from the
+/// text of the version it was made on, else from the current text, since a
+/// comment made while the page was being edited can leave its mark only there.
+fn anchor(
     comment: &ConfluenceComment,
-    versions: &[PageVersion],
+    marker: &str,
+    page_version: Option<u32>,
+    current: u32,
     docs: &BTreeMap<u32, AdfDocument>,
-) -> CommentFact {
-    let page_version = version_current_at(versions, &comment.created).map(|v| v.number);
-    let anchor = comment
+) -> Anchor {
+    let marker_ref = marker.to_string();
+    let found = page_version
+        .into_iter()
+        .chain([current])
+        .find_map(|version| {
+            let context = anchor_context(docs.get(&version)?, marker)?;
+            Some((version, context))
+        });
+    match found {
+        Some((version, context)) => Anchor {
+            marker_ref,
+            quote: context.quote,
+            before: context.before,
+            after: context.after,
+            text_version: Some(version),
+        },
+        None => Anchor {
+            marker_ref,
+            quote: comment
+                .inline_original_selection
+                .clone()
+                .unwrap_or_default(),
+            before: String::new(),
+            after: String::new(),
+            text_version: None,
+        },
+    }
+}
+
+/// The mark of an inline comment that starts a thread.
+fn marker_of(comment: &ConfluenceComment) -> Option<&str> {
+    comment
         .inline_marker_ref
         .as_deref()
         .filter(|_| comment.parent_comment_id.is_none())
-        .map(|marker| {
-            let context = page_version
-                .and_then(|v| docs.get(&v))
-                .and_then(|doc| anchor_context(doc, marker));
-            let marker_ref = marker.to_string();
-            match context {
-                Some(context) => Anchor {
-                    marker_ref,
-                    quote: context.quote,
-                    before: context.before,
-                    after: context.after,
-                },
-                None => Anchor {
-                    marker_ref,
-                    quote: comment
-                        .inline_original_selection
-                        .clone()
-                        .unwrap_or_default(),
-                    before: String::new(),
-                    after: String::new(),
-                },
-            }
-        });
-    CommentFact {
+}
+
+/// The fact to write of `comment`, if any: the comment as made when the store
+/// does not hold it, or the held one with a better account of where it was
+/// put.
+fn comment_fact(
+    held: Option<&CommentFact>,
+    comment: &ConfluenceComment,
+    fetched: &Fetched,
+    docs: &BTreeMap<u32, AdfDocument>,
+) -> Option<CommentFact> {
+    if let Some(held) = held {
+        let marker = marker_of(comment)?;
+        held.anchor.as_ref()?;
+        let better = CommentFact {
+            anchor: Some(anchor(
+                comment,
+                marker,
+                held.page_version,
+                fetched.version,
+                docs,
+            )),
+            ..held.clone()
+        };
+        return (better.anchor_rank() < held.anchor_rank()).then_some(better);
+    }
+    let page_version = version_current_at(&fetched.versions, &comment.created).map(|v| v.number);
+    Some(CommentFact {
         comment_id: comment.id.clone(),
         comment_kind: comment.kind,
         parent_id: comment.parent_comment_id.clone(),
         author_id: comment.author.clone(),
         created_at: comment.created.clone(),
         page_version,
-        anchor,
-    }
+        anchor: marker_of(comment)
+            .map(|marker| anchor(comment, marker, page_version, fetched.version, docs)),
+    })
 }
 
 /// Writes what was fetched that the store does not hold, and notes it in
@@ -386,21 +434,17 @@ fn record(
         report.new_page_versions += 1;
     }
 
-    let seq = state.next_seq();
     let nothing = CommentState::default();
     for (id, comment) in &fetched.comments {
         let held = state.comments.get(id).unwrap_or(&nothing);
         let new = held.fact.is_none();
-        if new {
-            store.put(&Fact::Comment(comment_fact(
-                comment,
-                &fetched.versions,
-                docs,
-            )))?;
-            report.new_comments.push(id.clone());
-        }
         let number = comment.version.unwrap_or(1);
         let held_text = held.versions.get(&number);
+        if comment.body_adf.is_none() {
+            warnings::report(format!(
+                "the body of comment {id} could not be read, so it is stored without one"
+            ));
+        }
         if held_text.is_none_or(|v| v.body_adf.is_none() && comment.body_adf.is_some()) {
             let written = store.put(&Fact::CommentVersion {
                 comment_id: id.clone(),
@@ -424,8 +468,8 @@ fn record(
                 store.put(&Fact::Resolution {
                     comment_id: id.clone(),
                     status: status.clone(),
-                    seq,
                     observed_at: observed_at.to_string(),
+                    follows: held.resolution_heads(),
                 })?;
                 // A reply left behind by a deleted thread gains a status,
                 // which is no change of one.
@@ -438,18 +482,27 @@ fn record(
             store.put(&Fact::Listing {
                 comment_id: id.clone(),
                 listed: true,
-                seq,
                 observed_at: observed_at.to_string(),
+                follows: held.listing_heads(),
             })?;
             report.listed_again.push(id.clone());
         }
+        // Last, so that a sync stopped before it leaves a comment the next
+        // one still takes for new.
+        if let Some(fact) = comment_fact(held.fact.as_ref(), comment, fetched, docs) {
+            store.put(&Fact::Comment(fact))?;
+        }
+        if new {
+            report.new_comments.push(id.clone());
+        }
     }
     for id in gone {
+        let held = state.comments.get(&id).unwrap_or(&nothing);
         store.put(&Fact::Listing {
             comment_id: id.clone(),
             listed: false,
-            seq,
             observed_at: observed_at.to_string(),
+            follows: held.listing_heads(),
         })?;
         report.no_longer_listed.push(id);
     }
@@ -682,6 +735,70 @@ mod tests {
             assert_eq!(report.status_changes.len(), changes);
             assert_eq!(site.state(&store).comments["5"].resolution(), Some(status));
         }
+    }
+
+    #[tokio::test]
+    async fn a_mark_only_the_current_text_bears_places_the_comment() {
+        let site = Site::new().await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path());
+        let server = &site.server;
+        // Version 1, the one the comment was made on, lacks the mark, and at
+        // first so does the current text.
+        let bare = doc(&[text("Before the marked words and after.", None)]);
+        for (current, expected) in [(&bare, None), (&marked(), Some(2))] {
+            server.reset().await;
+            Mock::given(method("GET"))
+                .and(path(PAGE))
+                .and(query_param("version", "1"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "id": "100", "title": "T", "status": "current", "spaceId": "1",
+                    "version": {"number": 1}, "body": body(&bare),
+                })))
+                .mount(server)
+                .await;
+            page(server, 2, current).await;
+            ok(server, &format!("{PAGE}/footer-comments"), list(&[])).await;
+            ok(
+                server,
+                &format!("{PAGE}/inline-comments"),
+                list(&[inline("5", "open")]),
+            )
+            .await;
+            ok(server, "/wiki/api/v2/inline-comments/5/children", list(&[])).await;
+            site.sync(&store).await.unwrap();
+            let state = site.state(&store);
+            let anchor = state.comments["5"].fact.as_ref().unwrap().anchor.clone();
+            let anchor = anchor.unwrap();
+            assert_eq!(anchor.text_version, expected);
+            match expected {
+                None => assert_eq!(anchor.quote, "rewritten"),
+                Some(_) => assert_eq!(anchor.before, "Before the "),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_comment_a_stopped_sync_half_wrote_is_still_new() {
+        let site = Site::new().await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path());
+        site.with_thread(2, "open").await;
+        // All that a sync stopped before the comment's own fact would leave.
+        store
+            .page(&site.server.uri(), "100")
+            .unwrap()
+            .put(&Fact::CommentVersion {
+                comment_id: "5".into(),
+                number: 1,
+                author_id: "ann".into(),
+                created_at: "2026-01-02T00:00:00Z".into(),
+                body_adf: None,
+            })
+            .unwrap();
+        let report = site.sync(&store).await.unwrap();
+        assert_eq!(report.new_comments, ["5", "6"]);
+        assert!(report.edited_comments.is_empty());
     }
 
     #[tokio::test]

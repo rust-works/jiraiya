@@ -5183,11 +5183,17 @@ file given as the page. Confluence Cloud only.
 The report says what is new since the last sync. A comment that is no longer on Confluence
 (deleted, or hidden from you) is kept in the store and listed under `NO LONGER LISTED` once.
 The replies to a deleted comment stay in their thread. A sync that cannot read everything
-fails and leaves the store as it was.
+fails and writes nothing. One stopped while writing (a crash, a full disk) keeps what it
+had written, and the next sync writes the rest.
 
-A sync makes a request for each comment thread, one for each edited comment, and one for
-each earlier page version it needs the text of. A footer thread takes one for each comment
-in it.
+A sync of a page without comments makes five requests: the two comment listings, the page,
+its space and its version history. To these it adds:
+
+- one for each inline thread, and one for every footer comment and reply, to list replies
+- one for each edited comment or reply, to read who first wrote it and when
+- two for each earlier page version whose text it needs
+- one for each comment the store holds that is no longer listed, and two more if any is gone
+- more for long listings, which Confluence returns in pages
 
 Nothing reads the store yet: viewing comments offline and sending them are later parts of
 [rust-works/jiraiya#1016](https://github.com/rust-works/jiraiya/issues/1016). The store's
