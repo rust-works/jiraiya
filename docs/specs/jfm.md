@@ -878,6 +878,9 @@ bearing the mark:
 - it is inside the same kinds of block, under the same headings, and in the same
   list item, task, expand (by title) and panel (by type);
 - in a table, its whole row and the table's first row read the same;
+- "reads the same" covers more than the words: where a link leads, a status
+  colour, the file of an image, and what a mention, date, card or macro refers
+  to (a macro's parameters, not what Confluence records about it);
 - the lines before it and after it read the same, going each way up to the
   nearest line that is the only one of its kind. An empty or repeated line does
   not say where the text is, so the comparison goes on past it. The start and

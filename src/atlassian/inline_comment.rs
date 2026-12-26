@@ -35,7 +35,8 @@ use std::collections::{HashMap, HashSet};
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
 
-use crate::atlassian::adf::{AdfDocument, AdfMark, AdfNode};
+use crate::atlassian::adf::{is_editor_attr, AdfDocument, AdfMark, AdfNode};
+use crate::atlassian::adf_compare::canonical;
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::api::{AtlassianApi, ContentItem, ContentMetadata};
 use crate::atlassian::attachment_refs::AttachmentRefs;
@@ -515,10 +516,10 @@ impl KeptHighlights {
 ///
 /// A mark is put back only where that is certain. Each textblock bearing it
 /// reads the same in `new_body` and is the only one that reads so in either
-/// body, with the same [surroundings](Line): the kinds of node it is in, the
+/// body, with the same surroundings: the kinds of node it is in, the
 /// headings above it, the table row and header row, list item, expand or panel
-/// around it, and the lines before and after it up to the nearest on each side
-/// that is the only one of its kind. A mark in a code block, or on anything but
+/// around it, where it links and what it refers to, and the lines before and
+/// after it up to the nearest on each side that is the only one of its kind. A mark in a code block, or on anything but
 /// text, such as an image, is not put back.
 pub fn keep_added_highlights(
     new_body: &AdfDocument,
@@ -575,6 +576,8 @@ struct Line<'a> {
     context: Vec<String>,
     /// Its text, with a token for each inline node that is not text.
     reads: String,
+    /// Which parts of it lead where.
+    links: Vec<(std::ops::Range<usize>, String)>,
     /// The node, when it is a textblock.
     textblock: Option<&'a AdfNode>,
 }
@@ -592,7 +595,10 @@ impl Line<'_> {
 
     /// Whether both read the same in the same surroundings.
     fn same_as(&self, other: &Line<'_>) -> bool {
-        self.reads == other.reads && self.path == other.path && self.context == other.context
+        self.reads == other.reads
+            && self.links == other.links
+            && self.path == other.path
+            && self.context == other.context
     }
 }
 
@@ -612,25 +618,95 @@ fn inline_reading(node: &AdfNode) -> String {
     if is_text_node(node) {
         return node.text.clone().unwrap_or_default();
     }
-    let mut token = format!("{NODE_BOUNDARY}{}", node.node_type);
-    // What says which mention, emoji, date or link it is. Media is left to its
-    // type, as an upload gives it its ID only when it is sent.
-    if !node.node_type.starts_with("media") {
-        for key in [
+    format!("{NODE_BOUNDARY}{}{NODE_BOUNDARY}", identity(node))
+}
+
+/// What tells a node that is not text apart from others of its type: what it
+/// refers to or says, and where it links. Attributes that only lay it out, or
+/// that the server or the editor fill in, are left out.
+fn identity(node: &AdfNode) -> String {
+    // A file is its ID, or its URL when it is not stored on the site.
+    let keys: &[&str] = match node.node_type.as_str() {
+        "media" | "mediaInline" => &["id", "url"],
+        // Its `text` is the line break the server spells out.
+        "hardBreak" => &[],
+        _ => &[
             "id",
             "shortName",
             "text",
+            "color",
             "timestamp",
             "url",
+            "data",
+            "title",
+            "extensionType",
             "extensionKey",
-        ] {
-            if let Some(value) = node.attrs.as_ref().and_then(|attrs| attrs.get(key)) {
-                token.push_str(&format!(" {key}={value}"));
+            "parameters",
+        ],
+    };
+    let mut identity = node.node_type.clone();
+    for &key in keys {
+        let Some(value) = node.attrs.as_ref().and_then(|attrs| attrs.get(key)) else {
+            continue;
+        };
+        if value.is_null() || value.as_str() == Some("") {
+            continue;
+        }
+        let value = if key == "parameters" {
+            macro_content(value)
+        } else {
+            canonical(value)
+        };
+        identity.push_str(&format!(" {key}={value}"));
+    }
+    if let Some(href) = link_of(node) {
+        identity.push_str(&format!(" href={}", serde_json::Value::from(href)));
+    }
+    identity
+}
+
+/// The parameters of a macro, less what Confluence keeps about it: its
+/// metadata, the content it is in or shows, and `__` keys.
+fn macro_content(parameters: &serde_json::Value) -> serde_json::Value {
+    let mut parameters = canonical(parameters);
+    if let Some(object) = parameters.as_object_mut() {
+        object.retain(|key, _| key != "macroMetadata" && !is_editor_attr(key));
+    }
+    if let Some(params) = parameters
+        .get_mut("macroParams")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        params.remove("_parentId");
+        params.remove("_referencedContentId");
+    }
+    parameters
+}
+
+/// Where `node` links to, if it bears a link.
+fn link_of(node: &AdfNode) -> Option<&str> {
+    node.marks
+        .iter()
+        .flatten()
+        .find(|mark| mark.mark_type == "link")
+        .and_then(|mark| mark.attrs.as_ref()?.get("href")?.as_str())
+}
+
+/// The links of the text of a textblock: which parts of what it reads as lead
+/// where, however the text is split into nodes.
+fn text_links(node: &AdfNode) -> Vec<(std::ops::Range<usize>, String)> {
+    let mut links: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    let mut offset = 0;
+    for child in node.content.iter().flatten() {
+        let end = offset + inline_reading(child).len();
+        if let Some(href) = link_of(child).filter(|_| is_text_node(child)) {
+            match links.last_mut() {
+                Some((range, last)) if range.end == offset && last == href => range.end = end,
+                _ => links.push((offset..end, href.to_string())),
             }
         }
+        offset = end;
     }
-    token.push(NODE_BOUNDARY);
-    token
+    links
 }
 
 /// What a textblock reads as.
@@ -641,10 +717,14 @@ fn textblock_reading(node: &AdfNode) -> String {
 /// Everything `node` reads as, with where each node in it starts and ends.
 fn whole_reading(node: &AdfNode) -> String {
     if is_textblock(node) {
-        return textblock_reading(node);
+        let links = text_links(node);
+        return format!(
+            "{}{NODE_BOUNDARY}{links:?}{NODE_BOUNDARY}",
+            textblock_reading(node)
+        );
     }
     let inner: String = node.content.iter().flatten().map(whole_reading).collect();
-    format!("{NODE_BOUNDARY}{}{inner}{NODE_BOUNDARY}", node.node_type)
+    format!("{NODE_BOUNDARY}{}{inner}{NODE_BOUNDARY}", identity(node))
 }
 
 /// What tells the content of `node` apart from that of others like it.
@@ -660,6 +740,9 @@ fn label(node: &AdfNode) -> Option<String> {
         "tableRow" => whole_reading(node),
         "expand" | "nestedExpand" => attr("title"),
         "panel" => attr("panelType"),
+        // A macro around content, and a link on a figure.
+        "bodiedExtension" | "multiBodiedExtension" => identity(node),
+        "mediaSingle" => link_of(node)?.to_string(),
         _ => return None,
     };
     Some(format!("{} {label}", node.node_type))
@@ -706,6 +789,7 @@ impl<'a> Lines<'a> {
                 path: self.path.clone(),
                 context,
                 reads,
+                links: text_links(node),
                 textblock: textblock.then_some(node),
             });
         } else {
@@ -1962,6 +2046,107 @@ mod tests {
             ":::panel{type=success}\n[Approved]{annotation-id=a}\n:::",
             ":::panel{type=error}\nApproved\n:::",
         );
+    }
+
+    /// A table whose one row holds `cell` beside "Approved", which bears the
+    /// mark `a`, as the server holds it.
+    fn row_beside(cell: &serde_json::Value) -> AdfDocument {
+        let cell_of = |content: &serde_json::Value| {
+            serde_json::json!({"type": "tableCell",
+            "attrs": {}, "content": [{"type": "paragraph",
+                "attrs": {"localId": "p-1"}, "content": [content]}]})
+        };
+        let approved = serde_json::json!({"type": "text", "text": "Approved",
+            "marks": [{"type": "annotation",
+                "attrs": {"id": "a", "annotationType": "inlineComment"}}]});
+        serde_json::from_value(serde_json::json!({"version": 1, "type": "doc", "content": [
+            {"type": "table", "content": [{"type": "tableRow",
+                "content": [cell_of(cell), cell_of(&approved)]}]}]}))
+        .unwrap()
+    }
+
+    /// [`keep_added_highlights`] of what a read of the page holding `before`
+    /// converts back to, over the page as it is.
+    fn keep_over_read_back(before: &serde_json::Value, now: &serde_json::Value) -> KeptHighlights {
+        let mut read = row_beside(before);
+        remove_annotation(&mut read, "a");
+        let new = markdown_to_adf(&adf_to_markdown(&read).unwrap()).unwrap();
+        let current = serde_json::to_value(row_beside(now)).unwrap();
+        keep_added_highlights(&new, Some(&current), Some(&[]))
+    }
+
+    fn jira_macro(key: &str, macro_id: &str) -> serde_json::Value {
+        serde_json::json!({"type": "inlineExtension", "attrs": {
+            "extensionType": "com.atlassian.confluence.macro.core", "extensionKey": "jira",
+            "localId": "e-1",
+            "parameters": {
+                "macroParams": {"key": {"value": key}},
+                "macroMetadata": {"macroId": {"value": macro_id}, "schemaVersion": {"value": "1"},
+                    "title": "Jira"}}}})
+    }
+
+    fn linked(href: &str) -> serde_json::Value {
+        serde_json::json!({"type": "text", "text": "the ticket", "marks": [
+            {"type": "link", "attrs": {"href": href,
+                "__confluenceMetadata": {"linkType": "page"}}}]})
+    }
+
+    fn status(color: &str) -> serde_json::Value {
+        serde_json::json!({"type": "status",
+            "attrs": {"text": "Q1", "color": color, "localId": "s-1", "style": "bold"}})
+    }
+
+    fn inline_media(id: &str) -> serde_json::Value {
+        serde_json::json!({"type": "mediaInline", "attrs": {"id": id, "collection": "c",
+            "type": "file", "localId": "m-1", "__fileName": "a.pdf"}})
+    }
+
+    #[test]
+    fn what_a_row_refers_to_has_to_be_unchanged() {
+        for (what, before, after) in [
+            (
+                "macro parameters",
+                jira_macro("ABC-1", "m"),
+                jira_macro("ABC-2", "m"),
+            ),
+            (
+                "link",
+                linked("https://example.com/1"),
+                linked("https://example.com/2"),
+            ),
+            ("status colour", status("green"), status("red")),
+            ("media", inline_media("f-1"), inline_media("f-2")),
+        ] {
+            // The document was read while the row said `before`.
+            let outcome = keep_over_read_back(&before, &after);
+            assert!(outcome.body.is_none(), "{what}: {outcome:?}");
+            assert_eq!(outcome.unkept, ["a"], "{what}");
+            // And a plain read-back keeps the highlight, despite what the
+            // server adds.
+            for same in [&before, &after] {
+                let outcome = keep_over_read_back(same, same);
+                assert!(outcome.body.is_some(), "{what}: {outcome:?}");
+            }
+        }
+        // What Confluence keeps about a macro is not what it refers to.
+        let outcome = keep_over_read_back(&jira_macro("ABC-1", "m"), &jira_macro("ABC-1", "n"));
+        assert!(outcome.body.is_some(), "{outcome:?}");
+    }
+
+    #[test]
+    fn a_read_back_keeps_highlights_beside_every_inline_node() {
+        for node in [
+            serde_json::json!({"type": "mention", "attrs": {"id": "u-1", "text": "@Ada",
+                "accessLevel": "CONTAINER", "localId": "n-1"}}),
+            serde_json::json!({"type": "emoji", "attrs": {"shortName": ":smile:",
+                "id": "1f604", "text": "\u{1f604}"}}),
+            serde_json::json!({"type": "date", "attrs": {"timestamp": "1700000000000"}}),
+            serde_json::json!({"type": "inlineCard",
+                "attrs": {"url": "https://example.com/card"}}),
+        ] {
+            let outcome = keep_over_read_back(&node, &node);
+            assert!(outcome.body.is_some(), "{node}: {outcome:?}");
+        }
     }
 
     #[test]
