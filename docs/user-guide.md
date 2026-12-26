@@ -3928,8 +3928,8 @@ the page first:
 - A comment made after you read the page is not in your document. `read` lists
   in `comment_markers` the highlights the body had, so `write`, `push` and
   `edit` can tell such a comment from a span you removed: where the line of text
-  it is on has not changed, its highlight is put back and the write says so;
-  otherwise the write is refused (see
+  it is on and the lines around it have not changed, its highlight is put back
+  and the write says so; otherwise the write is refused: read the page again (see
   [Inline Comments](specs/jfm.md#inline-comments)). Leave the list as it was
   read.
 - Unchanged media already on the page whose attachment Confluence cannot find,

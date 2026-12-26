@@ -51,8 +51,8 @@ pub struct PushCommand {
 
     /// Updates a page even when the new body drops the highlight of open
     /// inline comments, detaching them from the text. A comment made after a
-    /// file was read keeps its highlight without it, when the line of text it
-    /// is on has not changed.
+    /// file was read keeps its highlight without it, when the text it is on
+    /// and around has not changed.
     #[arg(long)]
     pub detach_comments: bool,
 

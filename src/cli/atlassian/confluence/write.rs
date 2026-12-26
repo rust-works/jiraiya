@@ -75,7 +75,7 @@ pub struct WriteCommand {
     /// Writes a body that drops the highlight of open inline comments,
     /// detaching them from the text. Without it such a write is refused. A
     /// comment made after the document was read keeps its highlight without
-    /// it, when the line of text it is on has not changed.
+    /// it, when the text it is on and around has not changed.
     #[arg(long)]
     pub detach_comments: bool,
 
@@ -1810,7 +1810,7 @@ mod tests {
     #[tokio::test]
     async fn a_comment_added_since_the_read_keeps_its_highlight() {
         // rust-works/jiraiya#1016: the document never had the spans.
-        let document = read_before("[]", &format!("{SAME_TEXT}\n\nNew."));
+        let document = read_before("[]", SAME_TEXT);
         for dry_run in [false, true] {
             let (result, sent) = write_to(mock_commented_page().await, &document, |cmd| {
                 cmd.dry_run = dry_run;
@@ -1822,6 +1822,27 @@ mod tests {
                 let body = sent["body"]["value"].as_str().unwrap();
                 assert!(body.contains(r#""id":"a""#), "{body}");
                 assert!(body.contains(r#""id":"b""#), "{body}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn blog_write_keeps_a_highlight_added_since_the_read() {
+        for dry_run in [false, true] {
+            let server = mock_blog_post_among(serde_json::json!([])).await;
+            mount_comments(&server, "/wiki/api/v2/blogposts/777", "777", 2).await;
+            let document = format!(
+                "---\ntype: confluence\ncontent_type: blogpost\npage_id: '777'\n\
+                 comment_markers: []\n---\n\n{SAME_TEXT}\n"
+            );
+            // The title is kept, so the body alone would change nothing.
+            let document = document.replace("page_id", "title: New Title\npage_id");
+            let (result, sent) = write_to_blog_post(server, &document, dry_run).await;
+            result.unwrap();
+            assert_eq!(sent.len(), usize::from(!dry_run), "{sent:?}");
+            if let Some((_, body)) = sent.first() {
+                let body = body["body"]["value"].as_str().unwrap();
+                assert!(body.contains(r#""id":"a""#), "{body}");
             }
         }
     }
@@ -1855,6 +1876,8 @@ mod tests {
     #[tokio::test]
     async fn a_new_highlight_on_changed_text_is_refused() {
         let document = read_before("[]", "The rollout scheme\n\nbudget review");
+        // A span typed back by hand would not be listed, so the advice is to
+        // read again.
         for dry_run in [false, true] {
             let (result, sent) = write_to(mock_commented_page().await, &document, |cmd| {
                 cmd.dry_run = dry_run;
@@ -1865,6 +1888,7 @@ mod tests {
                 message.contains("added since the document was read, and not kept"),
                 "{message}"
             );
+            assert!(message.contains("Read the page again"), "{message}");
             assert!(sent.is_empty(), "{sent:?}");
         }
         let (result, sent) = write_to(mock_commented_page().await, &document, |cmd| {

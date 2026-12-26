@@ -3969,7 +3969,7 @@ impl JiraiyaServer {
                        nothing), so such a write, and its dry run, is refused, naming the comments, \
                        unless `detach_comments: true`. A comment made after the document was read \
                        (not in its `comment_markers`, which keep as read) keeps its highlight when \
-                       the line of text it is on has not changed. \
+                       the text it is on and around has not changed. \
                        Unchanged media on the page whose attachment Confluence cannot find \
                        (read as `id=UNKNOWN_MEDIA_ID`, as when the attachment is in the trash) \
                        keeps its original `ri:attachment` reference from the page's storage \
