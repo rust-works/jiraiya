@@ -410,11 +410,45 @@ pub(crate) struct AnchorContext {
     pub(crate) after: String,
 }
 
-/// The [`AnchorContext`] of the mark `marker_id` in `doc`; `None` when no text
+/// What stands in an anchor's text for a node that has none to show, such as
+/// an image without a description.
+const OBJECT: &str = "\u{fffc}";
+
+/// How a node that is not text reads in an anchor's text; `None` for one that
+/// holds other nodes. These are the nodes besides text that can bear a
+/// comment's mark.
+fn atom_text(node: &AdfNode) -> Option<String> {
+    let attr = |name: &str| {
+        node.attrs
+            .as_ref()
+            .and_then(|attrs| attrs.get(name))
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.is_empty())
+    };
+    let shown = match node.node_type.as_str() {
+        "hardBreak" => Some("\n".to_string()),
+        "mention" | "status" | "placeholder" => attr("text").map(str::to_string),
+        "emoji" => attr("text")
+            .or_else(|| attr("shortName"))
+            .map(str::to_string),
+        "date" => attr("timestamp")
+            .and_then(|millis| millis.parse().ok())
+            .and_then(|millis| jiff::Timestamp::from_millisecond(millis).ok())
+            .map(|at| at.strftime("%Y-%m-%d").to_string()),
+        "inlineCard" => attr("url").map(str::to_string),
+        "media" | "mediaInline" => attr("alt").map(str::to_string),
+        "inlineExtension" => None,
+        _ => return None,
+    };
+    Some(shown.unwrap_or_else(|| OBJECT.to_string()))
+}
+
+/// The [`AnchorContext`] of the mark `marker_id` in `doc`; `None` when nothing
 /// bears it.
 ///
-/// The page is read as its text, with a newline where a block or a line ends.
-/// Inline nodes that are not text, such as mentions and emoji, add nothing.
+/// The page is read as its text, with a newline where a block or a line ends,
+/// and each other node that can bear the mark as [`atom_text`] has it
+/// (ADR-0014).
 pub(crate) fn anchor_context(doc: &AdfDocument, marker_id: &str) -> Option<AnchorContext> {
     fn visit(
         node: &AdfNode,
@@ -422,27 +456,18 @@ pub(crate) fn anchor_context(doc: &AdfDocument, marker_id: &str) -> Option<Ancho
         text: &mut String,
         span: &mut Option<(usize, usize)>,
     ) {
-        if is_text_node(node) {
+        let own = if is_text_node(node) {
+            Some(node.text.clone().unwrap_or_default())
+        } else {
+            atom_text(node)
+        };
+        if let Some(own) = own {
             let start = text.len();
-            text.push_str(node.text.as_deref().unwrap_or_default());
+            text.push_str(&own);
             if has_annotation(node, marker_id) {
                 let start = span.map_or(start, |(first, _)| first);
                 *span = Some((start, text.len()));
             }
-            return;
-        }
-        let inline = matches!(
-            node.node_type.as_str(),
-            "mention"
-                | "emoji"
-                | "inlineCard"
-                | "status"
-                | "date"
-                | "placeholder"
-                | "mediaInline"
-                | "inlineExtension"
-        );
-        if inline {
             return;
         }
         for child in node.content.iter().flatten() {
@@ -4670,5 +4695,71 @@ mod tests {
         let sent = crate::test_support::put_bodies(&server).await;
         let body = sent[0]["body"]["value"].as_str().unwrap();
         assert!(body.contains("attachment:a.png"), "{body}");
+    }
+
+    #[test]
+    fn a_highlight_takes_in_the_nodes_that_are_not_text() {
+        let mark = serde_json::json!([{"type": "annotation", "attrs": {"id": "m"}}]);
+        for (node, attrs, shown) in [
+            ("mention", serde_json::json!({"text": "@Ann"}), "@Ann"),
+            (
+                "emoji",
+                serde_json::json!({"shortName": ":wave:"}),
+                ":wave:",
+            ),
+            ("status", serde_json::json!({"text": "DONE"}), "DONE"),
+            (
+                "date",
+                serde_json::json!({"timestamp": "1767312000000"}),
+                "2026-01-02",
+            ),
+            (
+                "inlineCard",
+                serde_json::json!({"url": "https://x.test/"}),
+                "https://x.test/",
+            ),
+            ("mediaInline", serde_json::json!({"alt": "a cat"}), "a cat"),
+            ("mediaInline", serde_json::json!({}), OBJECT),
+            ("inlineExtension", serde_json::json!({}), OBJECT),
+            ("hardBreak", serde_json::json!({}), "\n"),
+        ] {
+            let doc: AdfDocument = serde_json::from_value(serde_json::json!({
+                "version": 1, "type": "doc", "content": [{"type": "paragraph", "content": [
+                    {"type": "text", "text": "a "},
+                    {"type": node, "attrs": attrs, "marks": mark},
+                    {"type": "text", "text": " z"}
+                ]}]
+            }))
+            .unwrap();
+            let context = anchor_context(&doc, "m").expect(node);
+            assert_eq!(
+                (
+                    context.before.as_str(),
+                    context.quote.as_str(),
+                    context.after.as_str()
+                ),
+                ("a ", shown, " z"),
+                "{node}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_highlight_on_an_image_or_running_past_a_mention_is_whole() {
+        let mark = serde_json::json!([{"type": "annotation", "attrs": {"id": "m"}}]);
+        let doc: AdfDocument = serde_json::from_value(serde_json::json!({
+            "version": 1, "type": "doc", "content": [
+                {"type": "paragraph", "content": [
+                    {"type": "text", "text": "ask ", "marks": mark},
+                    {"type": "mention", "attrs": {"text": "@Ann"}, "marks": mark}
+                ]},
+                {"type": "mediaSingle", "content": [
+                    {"type": "media", "attrs": {"type": "file"}, "marks": mark}
+                ]}
+            ]
+        }))
+        .unwrap();
+        let context = anchor_context(&doc, "m").unwrap();
+        assert_eq!(context.quote, format!("ask @Ann\n{OBJECT}"));
     }
 }
