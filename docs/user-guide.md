@@ -5177,8 +5177,8 @@ jiraiya confluence sync 23456789 --blog                            # a blog post
 
 `confluence sync` copies one page's footer and inline comments, replies, resolution
 statuses, version history and the page texts needed to place comments into a
-[local store](configuration.md#comment-store). It only reads Confluence, and never changes a
-file given as the page. Confluence Cloud only.
+[local store](configuration.md#comment-store). Without `--send` it only reads Confluence, and
+it never changes a file given as the page. Confluence Cloud only.
 
 The report says what is new since the last sync. A comment that is no longer on Confluence
 (deleted, or hidden from you) is kept in the store and listed under `NO LONGER LISTED` once.
@@ -5193,11 +5193,88 @@ its space and its version history. To these it adds:
 - one for each edited comment or reply, to read who first wrote it and when
 - two for each earlier page version whose text it needs
 - one for each comment the store holds that is no longer listed, and two more if any is gone
+- one to read which account you are, so that changes queued later can name it
 - more for long listings, which Confluence returns in pages
 
-Sending comments is a later part of
-[rust-works/jiraiya#1016](https://github.com/rust-works/jiraiya/issues/1016). The store's
-format is described in [ADR-0014](adrs/adr-0014.md).
+The store's format is described in [ADR-0014](adrs/adr-0014.md).
+
+### Commenting offline and sending later
+
+```bash
+jiraiya confluence sync 12345678                                   # once, while online
+
+jiraiya confluence comment queue add page.md body.md               # a footer comment
+jiraiya confluence comment queue add-inline page.md body.md --anchor-text "end of March"
+jiraiya confluence comment queue reply page.md 111 body.md
+jiraiya confluence comment queue edit page.md 111 body.md
+jiraiya confluence comment queue resolve page.md 111               # or reopen
+jiraiya confluence comment queue delete page.md 222 [--orphan-replies]
+
+jiraiya confluence comment queue list [page.md]
+jiraiya confluence sync page.md --send --dry-run                   # what would be sent
+jiraiya confluence sync page.md --send                             # asks first
+```
+
+`confluence comment queue` sends no request. Its `PAGE` is a JFM file, a page ID or a
+page's URL; a comment ID is one `comment stored` shows. Bodies are JFM (or `--format adf`)
+and are checked as `comment add` checks them; images cannot be queued, since they would have
+to be uploaded. A change to a comment is checked against the store, so sync first.
+
+The selection of an inline comment is checked when queued, against the file when `PAGE` is
+one, else against the page text last synced. It must be text of one paragraph (or other
+block) that is not code; `--match-index` picks one of several occurrences.
+
+`confluence sync PAGE --send` syncs first, then lists what each queued change would do,
+with its body, and asks `Send N change(s)? [y/N]`. **Nothing is sent without a `y`, or
+`--force`** for use without a terminal. `--dry-run` shows the list and changes nothing in
+the queue. Each change is checked against Confluence again just before it is sent, and is
+removed from the queue once done.
+
+Only the account that queued a change sends it. A change that cannot be sent safely stays
+queued, with the reason shown by `queue list`:
+
+| Queued                   | Meanwhile on Confluence   | Result                                    |
+|--------------------------|---------------------------|-------------------------------------------|
+| New inline comment       | Text moved                | Sent at the new place                     |
+| New inline comment       | Text changed or unclear   | Held                                      |
+| Inline comment on a file | The page was not pushed   | Held until it is                          |
+| Edit                     | Edited too                | Held, showing both versions               |
+| Edit                     | Already has the new text  | Removed, nothing to send                  |
+| Reply                    | Thread resolved           | Sent; it stays resolved, and you are told |
+| Reply or edit            | Comment gone              | Held: `post-as-new`, or `drop`            |
+| Resolve or reopen        | Already so                | Removed, nothing to send                  |
+| Resolve or reopen        | Status changed otherwise  | Held                                      |
+| Resolve or delete        | New replies or edits      | Held                                      |
+| Delete                   | Comment gone              | Removed, nothing to send                  |
+
+What to do with a held change:
+
+- `queue drop PAGE ID` discards it. To do it after all, `confluence sync`, read what
+  changed, and queue it again.
+- `queue post-as-new PAGE ID` turns a reply or edit of a comment that is gone into a new
+  footer comment, or with `--anchor-text` an inline one.
+- `queue keep-local PAGE ID` keeps it without ever sending it (`--undo` reverses that).
+
+**A new comment or reply whose answer was lost** is not sent again blindly. The next send
+looks for a comment of yours, in the same place with the same body, that was not there
+before: if there is one, the change is done. If you have made some other comment there
+since, the change is held, since that may be it; check, then `drop` it or `post-as-new` it.
+After an outcome that is unknown, the rest of the queue is not sent in that run. An edit,
+resolve or delete whose answer was lost is checked against the comment itself.
+
+`sync --send` exits with an error when a change failed or its outcome is unknown; a held
+change is not an error. With `-o json` or another format, the list and the question go to
+stderr, and stdout has the report alone, with a `send` array.
+
+Limits:
+
+- Two copies of the queue (on two machines) can send the same comment twice. Two processes
+  on one machine cannot.
+- A resolve or delete can cross with a change made between the check and the send.
+- A comment sent moments before a lost answer may not be listed yet: an immediate retry
+  could then send it twice.
+- A queued comment cannot be replied to, edited or resolved until it has been sent and
+  synced.
 
 ### Reading stored comments offline
 

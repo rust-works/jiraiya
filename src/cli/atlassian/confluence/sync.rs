@@ -1,21 +1,28 @@
-//! CLI command that copies a page's comments and history into the local store.
+//! CLI command that copies a page's comments and history into the local store,
+//! and with `--send` sends the comment changes queued for it.
 
+use std::io::{BufRead, Write};
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
 
+use crate::atlassian::auth;
 use crate::atlassian::confluence_api::{ConfluenceApi, BLOG_FLAG_CLI};
-use crate::atlassian::confluence_store::{check_page_id, Store};
+use crate::atlassian::confluence_send::{plan, send, Outcome, Sender, Verdict};
+use crate::atlassian::confluence_store::{check_page_id, PageStore, Store};
 use crate::atlassian::confluence_sync::{sync_page, SyncReport};
 use crate::atlassian::confluence_types::ConfluenceContentType;
 use crate::atlassian::confluence_write::same_site;
 use crate::atlassian::document::{JfmDocument, JfmFrontmatter};
+use crate::cli::atlassian::confluence::queue::login_of;
 use crate::cli::atlassian::format::{
     print_listing, Cell, JsonlSerialize, Listing, OutputFormat, Table,
 };
-use crate::cli::atlassian::helpers::create_client;
+use crate::cli::atlassian::helpers::create_client_from;
 use crate::cli::atlassian::pasted_url;
+use crate::cli::confirm::{ask, stdin_reader};
+use crate::utils::terminal::{safe_eprintln, safe_writeln};
 
 /// Copies the comments and version history of a page into the local store.
 #[derive(Parser)]
@@ -29,13 +36,26 @@ pub struct SyncCommand {
     #[arg(long)]
     pub blog: bool,
 
+    /// After syncing, sends the comment changes queued for the page
+    /// (`confluence comment queue`), once you have seen the list and agreed.
+    #[arg(long)]
+    pub send: bool,
+
+    /// Shows what --send would send, without sending it or changing the queue.
+    #[arg(long, requires = "send")]
+    pub dry_run: bool,
+
+    /// Sends without asking.
+    #[arg(long, requires = "send")]
+    pub force: bool,
+
     /// Output format.
     #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table)]
     pub output: OutputFormat,
 }
 
 /// The page a [`SyncCommand`] names.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Target {
     page_id: String,
     content_type: ConfluenceContentType,
@@ -82,10 +102,173 @@ impl SyncCommand {
     pub async fn execute(self) -> Result<()> {
         // Before credentials are loaded, so a bad file is reported first.
         let target = resolve_target(&self.target, self.blog)?;
-        let (client, _instance_url) = create_client()?;
-        let report = run_sync(&ConfluenceApi::new(client), target, &Store::private()?).await?;
-        print_listing(&report, &self.output, || sync_listing(&report))
+        let credentials = auth::load_credentials()?;
+        let login = login_of(&credentials);
+        let (client, _instance_url) = create_client_from(credentials)?;
+        let api = ConfluenceApi::new(client);
+        let store = Store::private()?;
+        let mut report = run_sync(&api, target.clone(), &store).await?;
+        remember_account(&api, &store, &login).await;
+        let page = store.page(api.instance_url(), &report.page_id)?;
+        report.queued = queued_count(&page)?;
+        let table = matches!(self.output, OutputFormat::Table);
+        if !self.send {
+            print_listing(&report, &self.output, || sync_listing(&report))?;
+            if report.queued > 0 {
+                safe_eprintln!(
+                    "{} queued comment change(s) were not sent; see `jiraiya confluence comment \
+                     queue list {}`, and send them with --send.",
+                    report.queued,
+                    report.page_id
+                );
+            }
+            return Ok(());
+        }
+        // In another format than a table, stdout holds one document: the
+        // report, last. The list and the question then go to stderr.
+        if table {
+            print_listing(&report, &self.output, || sync_listing(&report))?;
+        }
+        let mut writer: Box<dyn Write + Send> = if table {
+            Box::new(std::io::stdout())
+        } else {
+            Box::new(std::io::stderr())
+        };
+        let options = SendOptions {
+            login,
+            dry_run: self.dry_run,
+            force: self.force,
+        };
+        let outcomes =
+            run_send(&api, &page, &options, &mut stdin_reader(), writer.as_mut()).await?;
+        let changed = outcomes
+            .iter()
+            .any(|o| matches!(o.result, Verdict::Sent | Verdict::Completed));
+        if changed {
+            // So that the store, and what `comment stored` shows, has them.
+            if let Err(err) = run_sync(&api, target, &store).await {
+                safe_eprintln!("warning: could not sync after sending: {err:#}");
+            }
+        }
+        report.queued = queued_count(&page)?;
+        let unsent = outcomes
+            .iter()
+            .filter(|o| matches!(o.result, Verdict::Failed | Verdict::Unknown))
+            .count();
+        if !table {
+            report.send = Some(outcomes);
+            print_listing(&report, &self.output, || sync_listing(&report))?;
+        }
+        if unsent > 0 {
+            bail!("{unsent} queued change(s) failed or have an unknown outcome; they are kept");
+        }
+        Ok(())
     }
+}
+
+/// Records which account `login` is, for changes queued offline later. A
+/// failure only leaves them to be bound to an account when first sent.
+async fn remember_account(api: &ConfluenceApi, store: &Store, login: &str) {
+    let recorded = match api.current_account_id().await {
+        Ok(account) => store.record_account(api.instance_url(), login, &account),
+        Err(err) => Err(err),
+    };
+    if let Err(err) = recorded {
+        tracing::debug!(error = %err, "could not record which account synced");
+    }
+}
+
+/// How many changes are queued for `page`, ones that cannot be read included.
+fn queued_count(page: &PageStore) -> Result<usize> {
+    let queue = page.queue()?;
+    Ok(queue.items.len() + queue.unreadable.len())
+}
+
+/// How [`run_send`] is to send.
+struct SendOptions {
+    login: String,
+    dry_run: bool,
+    force: bool,
+}
+
+/// `outcomes` as the user reads them.
+fn describe(outcomes: &[Outcome]) -> String {
+    let mut out = String::new();
+    for outcome in outcomes {
+        let verdict = match outcome.result {
+            Verdict::WouldSend => "send",
+            Verdict::WouldComplete => "remove, nothing to send",
+            Verdict::Sent => "sent",
+            Verdict::Completed => "removed, nothing sent",
+            Verdict::Held => "held",
+            Verdict::LocalOnly => "local only",
+            Verdict::Failed => "failed",
+            Verdict::Unknown => "outcome unknown",
+        };
+        out.push_str(&format!("{}  {verdict}: {}", outcome.id, outcome.action));
+        if let Some(id) = &outcome.comment_id {
+            out.push_str(&format!(" (comment {id})"));
+        }
+        out.push('\n');
+        if let Some(reason) = &outcome.reason {
+            out.push_str(&format!("    {reason}\n"));
+        }
+        let quoted = |out: &mut String, label: &str, body: &str| {
+            out.push_str(&format!("    {label}:\n"));
+            for line in body.lines() {
+                out.push_str(&format!("    | {line}\n"));
+            }
+        };
+        let done = matches!(outcome.result, Verdict::Sent | Verdict::Completed);
+        if let Some(body) = outcome.body.as_deref().filter(|_| !done) {
+            quoted(&mut out, "queued", body);
+        }
+        if let Some(body) = &outcome.body_on_confluence {
+            quoted(&mut out, "on Confluence", body);
+        }
+    }
+    out
+}
+
+/// Shows what is queued for `page`, asks, and sends what was agreed to.
+/// Nothing is sent without a `y` or `--force`.
+async fn run_send(
+    api: &ConfluenceApi,
+    page: &PageStore,
+    options: &SendOptions,
+    reader: &mut (dyn BufRead + Send),
+    writer: &mut (dyn Write + Send),
+) -> Result<Vec<Outcome>> {
+    let who = Sender::of(api, Some(options.login.clone())).await?;
+    let planned = plan(api, page, &who).await?;
+    for id in page.queue()?.unreadable {
+        safe_writeln!(
+            writer,
+            "{id}  not sent: damaged, or written by a newer jiraiya"
+        )?;
+    }
+    if planned.is_empty() {
+        safe_writeln!(writer, "Nothing is queued to send.")?;
+        return Ok(planned);
+    }
+    safe_writeln!(writer, "\n{}", describe(&planned).trim_end())?;
+    if options.dry_run {
+        safe_writeln!(writer, "Dry run: nothing was sent.")?;
+        return Ok(planned);
+    }
+    let sends = planned
+        .iter()
+        .filter(|o| o.result == Verdict::WouldSend)
+        .count();
+    if sends > 0
+        && !options.force
+        && !ask(&format!("Send {sends} change(s)? [y/N] "), reader, writer)?
+    {
+        return Ok(planned);
+    }
+    let outcomes = send(api, page, &who, &planned, jiff::Timestamp::now()).await?;
+    safe_writeln!(writer, "\n{}", describe(&outcomes).trim_end())?;
+    Ok(outcomes)
 }
 
 /// Syncs `target` into `store`.
@@ -123,7 +306,7 @@ fn sync_listing(report: &SyncReport) -> Listing {
     let version = report
         .page_version
         .map_or_else(String::new, |v| v.to_string());
-    let rows: [(&str, String); 11] = [
+    let rows: [(&str, String); 12] = [
         ("PAGE", format!("{} ({})", report.title, report.page_id)),
         ("VERSION", version),
         ("COMMENTS", report.comments.to_string()),
@@ -134,6 +317,7 @@ fn sync_listing(report: &SyncReport) -> Listing {
         ("LISTED AGAIN", report.listed_again.join(", ")),
         ("NEW PAGE VERSIONS", report.new_page_versions.to_string()),
         ("TEXTS READ", texts.join(", ")),
+        ("QUEUED", report.queued.to_string()),
         ("STORE", report.store.clone()),
     ];
     Listing::new(Table::fields(
@@ -147,6 +331,7 @@ fn sync_listing(report: &SyncReport) -> Listing {
 mod tests {
     use super::*;
     use crate::atlassian::client::AtlassianClient;
+    use crate::atlassian::confluence_queue::{enqueue, Author, Origin, Request};
 
     fn file(dir: &Path, text: &str) -> String {
         let path = dir.join("page.md");
@@ -226,5 +411,101 @@ mod tests {
         };
         let text = sync_listing(&report).table_view();
         assert!(text.contains("T (9)") && text.contains("1, 2"), "{text}");
+    }
+
+    /// A site that takes one new comment, and a store with one queued.
+    async fn queued_comment() -> (
+        wiremock::MockServer,
+        ConfluenceApi,
+        tempfile::TempDir,
+        PageStore,
+    ) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+
+        let server = wiremock::MockServer::start().await;
+        let ok = |body: serde_json::Value| ResponseTemplate::new(200).set_body_json(body);
+        Mock::given(method("GET"))
+            .and(path("/wiki/rest/api/user/current"))
+            .respond_with(ok(serde_json::json!(
+                {"accountId": "me", "displayName": "Me", "type": "known"}
+            )))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/9/footer-comments"))
+            .respond_with(ok(serde_json::json!({"results": []})))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/wiki/api/v2/footer-comments"))
+            .respond_with(ok(serde_json::json!({"id": "7"})))
+            .mount(&server)
+            .await;
+        let api =
+            ConfluenceApi::new(AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let page = Store::at(dir.path()).page(&server.uri(), "9").unwrap();
+        let origin = Origin {
+            instance: server.uri(),
+            page_id: "9".into(),
+            content_type: None,
+            author: Author::default(),
+        };
+        let body_adf = serde_json::json!({"type": "doc", "version": 1, "content": [
+            {"type": "paragraph", "content": [{"type": "text", "text": "queued words"}]}
+        ]});
+        enqueue(
+            &page,
+            &origin,
+            Request::Comment { body_adf },
+            jiff::Timestamp::now(),
+        )
+        .unwrap();
+        (server, api, dir, page)
+    }
+
+    /// Runs a send answered with `answer`; returns what was said and how many
+    /// comments were posted.
+    async fn sending(answer: &str, dry_run: bool, force: bool) -> (Result<String>, usize, usize) {
+        let (server, api, _dir, page) = queued_comment().await;
+        let options = SendOptions {
+            login: "basic:u@t.com".into(),
+            dry_run,
+            force,
+        };
+        let mut reader = std::io::Cursor::new(answer.as_bytes().to_vec());
+        let mut out = Vec::new();
+        let ran = run_send(&api, &page, &options, &mut reader, &mut out).await;
+        let posted = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| request.method.as_str() != "GET")
+            .count();
+        let said = ran.map(|_| String::from_utf8(out).unwrap());
+        (said, posted, page.queue().unwrap().items.len())
+    }
+
+    #[tokio::test]
+    async fn nothing_is_sent_without_a_yes_or_force() {
+        for (answer, dry_run, force, sent) in [
+            ("n\n", false, false, 0),
+            ("\n", false, false, 0),
+            ("y\n", false, false, 1),
+            ("", false, true, 1),
+            ("y\n", true, false, 0),
+            ("", true, true, 0),
+        ] {
+            let (said, posted, queued) = sending(answer, dry_run, force).await;
+            let said = said.unwrap();
+            assert_eq!((posted, queued), (sent, 1 - sent), "{answer:?}: {said}");
+            assert!(said.contains("queued words"), "{said}");
+        }
+        // Input that ends without an answer is an error, not a yes.
+        let (said, posted, queued) = sending("", false, false).await;
+        assert!(said.unwrap_err().to_string().contains("--force"));
+        assert_eq!((posted, queued), (0, 1));
     }
 }

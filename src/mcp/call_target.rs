@@ -229,8 +229,9 @@ mod tests {
             "task::spawn(",
             ".spawn(async",
         ];
-        const CHECKED: [&str; 16] = [
+        const CHECKED: [&str; 17] = [
             "src/atlassian/adf_schema/drift.rs",
+            "src/atlassian/confluence_send.rs",
             "src/atlassian/confluence_sync.rs",
             "src/atlassian/oauth/listener.rs",
             "src/atlassian/oauth/session.rs",

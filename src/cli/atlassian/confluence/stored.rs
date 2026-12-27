@@ -83,7 +83,7 @@ fn resolve_target(target: &str) -> Result<Target> {
 
 /// The site whose store to read: a file's own, else the configured one.
 /// `selected` is `--instance`, and `configured` what requests would go to.
-fn resolve_instance(
+pub(crate) fn resolve_instance(
     file: Option<String>,
     selected: Option<&str>,
     configured: impl FnOnce() -> Option<String>,

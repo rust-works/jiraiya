@@ -14,6 +14,7 @@ use serde::Serialize;
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::api::{AtlassianApi, ContentItem, ContentMetadata};
 use crate::atlassian::confluence_api::{is_not_found, ConfluenceApi};
+use crate::atlassian::confluence_send::Outcome;
 use crate::atlassian::confluence_store::{
     check_page_id, Anchor, CommentFact, CommentState, Fact, PageState, PageStore, Store,
 };
@@ -55,6 +56,11 @@ pub struct SyncReport {
     pub new_page_versions: usize,
     /// The page versions whose text was read.
     pub texts_read: Vec<u32>,
+    /// How many comment changes are still queued for the page.
+    pub queued: usize,
+    /// What `--send` did, or with `--dry-run` would do, with the queue.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub send: Option<Vec<Outcome>>,
 }
 
 /// What Confluence said, all of it read before the store is changed.

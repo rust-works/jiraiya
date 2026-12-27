@@ -529,10 +529,14 @@ pub(crate) fn page_reading(doc: &AdfDocument) -> PageReading<'_> {
 pub(crate) fn anchor_context(doc: &AdfDocument, marker_id: &str) -> Option<AnchorContext> {
     let reading = page_reading(doc);
     let span = reading.marked(marker_id)?;
-    let text = reading.text;
+    Some(context_at(&reading.text, span))
+}
+
+/// The [`AnchorContext`] of `span`, a range of a page's reading `text`.
+pub(crate) fn context_at(text: &str, span: std::ops::Range<usize>) -> AnchorContext {
     let (start, end) = (span.start, span.end);
     let skipped = text[..start].chars().count().saturating_sub(CONTEXT_CHARS);
-    Some(AnchorContext {
+    AnchorContext {
         quote: text[start..end].to_string(),
         before: text[..start].chars().skip(skipped).collect(),
         after: text[end..]
@@ -540,7 +544,7 @@ pub(crate) fn anchor_context(doc: &AdfDocument, marker_id: &str) -> Option<Ancho
             .chars()
             .take(CONTEXT_CHARS)
             .collect(),
-    })
+    }
 }
 
 /// The text each comment was put on, keyed by comment ID.
@@ -1965,6 +1969,69 @@ fn collect_selectable_text(node: &AdfNode, out: &mut String) {
     }
     for child in node.content.iter().flatten() {
         collect_selectable_text(child, out);
+    }
+}
+
+/// [`selectable_text`] with where each of its stretches stands in the page's
+/// [`PageReading`].
+#[derive(Debug)]
+pub(crate) struct Selectable {
+    /// [`selectable_text`] of the document.
+    pub(crate) text: String,
+    /// For each text node in it: where it starts in `text`, where it starts
+    /// in the reading, and its length.
+    runs: Vec<(usize, usize, usize)>,
+}
+
+impl Selectable {
+    /// Of `doc`, whose reading is `reading`.
+    pub(crate) fn of(doc: &AdfDocument, reading: &PageReading<'_>) -> Self {
+        let in_code = |path: &[usize]| {
+            let mut nodes = &doc.content;
+            path.iter().any(|index| {
+                let Some(node) = nodes.get(*index) else {
+                    return false;
+                };
+                nodes = match &node.content {
+                    Some(content) => content,
+                    None => return is_code_block(node),
+                };
+                is_code_block(node)
+            })
+        };
+        let mut text = String::new();
+        let mut runs = Vec::new();
+        for leaf in &reading.leaves {
+            if !leaf.is_text || in_code(&leaf.path) {
+                continue;
+            }
+            runs.push((text.len(), leaf.start, leaf.end - leaf.start));
+            text.push_str(&reading.text[leaf.start..leaf.end]);
+        }
+        Self { text, runs }
+    }
+
+    /// The range of the reading that `range` of [`Self::text`] is.
+    pub(crate) fn to_reading(
+        &self,
+        range: std::ops::Range<usize>,
+    ) -> Option<std::ops::Range<usize>> {
+        let at = |offset: usize| {
+            self.runs
+                .iter()
+                .find(|(start, _, len)| *start <= offset && offset < start + len)
+                .map(|(start, read, _)| read + (offset - start))
+        };
+        Some(at(range.start)?..at(range.end.checked_sub(1)?)? + 1)
+    }
+
+    /// Where `range` of the reading starts in [`Self::text`]; `None` when it
+    /// starts outside it, as in a code block.
+    pub(crate) fn offset_of(&self, range: &std::ops::Range<usize>) -> Option<usize> {
+        self.runs
+            .iter()
+            .find(|(_, read, len)| *read <= range.start && range.start < read + len)
+            .map(|(start, read, _)| start + (range.start - read))
     }
 }
 

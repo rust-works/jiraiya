@@ -450,6 +450,17 @@ fn unconfirmed_version_restore(restore: &VersionRestore) -> Create {
     )
 }
 
+/// A comment as it is now.
+#[derive(Debug, Clone)]
+pub(crate) struct CommentNow {
+    /// Its version number.
+    pub(crate) version: u32,
+    /// Its resolution status, for an inline comment that starts a thread.
+    pub(crate) status: Option<String>,
+    /// Its body as ADF.
+    pub(crate) body_adf: Option<serde_json::Value>,
+}
+
 /// Reads the new comment's ID from a successful create-comment response.
 async fn created_comment_id(response: reqwest::Response) -> Result<String> {
     let created: ConfluenceCreatedComment =
@@ -6272,6 +6283,48 @@ impl ConfluenceApi {
             Err(err) if is_not_found(&err) => Ok(false),
             Err(err) => Err(err),
         }
+    }
+
+    /// Comment `comment_id` of `kind` as it is now; `None` when it answers
+    /// 404: deleted, or hidden from the account.
+    pub(crate) async fn comment_now(
+        &self,
+        comment_id: &str,
+        kind: CommentKind,
+    ) -> Result<Option<CommentNow>> {
+        self.require_cloud("Reading a Confluence comment", Gap::RichText)?;
+        let url = format!(
+            "{}?body-format=atlas_doc_format",
+            self.comment_url(comment_id, kind)?
+        );
+        let response = self
+            .client
+            .get_json(&url)
+            .await
+            .context("Failed to fetch Confluence comment")?;
+        let response = match AtlassianClient::ensure_success(response).await {
+            Ok(response) => response,
+            Err(err) if is_not_found(&err) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let comment: serde_json::Value =
+            AtlassianClient::parse_json(response, "Failed to parse Confluence comment detail")
+                .await?;
+        let body_adf = comment["body"]["atlas_doc_format"]["value"]
+            .as_str()
+            .map(|adf| serde_json::from_str(adf).context("Failed to parse the comment's ADF body"))
+            .transpose()?;
+        let version = comment["version"]["number"]
+            .as_u64()
+            .and_then(|number| u32::try_from(number).ok())
+            .with_context(|| {
+                format!("Confluence comment {comment_id} response is missing version.number")
+            })?;
+        Ok(Some(CommentNow {
+            version,
+            status: comment["resolutionStatus"].as_str().map(str::to_string),
+            body_adf,
+        }))
     }
 
     /// Lists footer comments on a Confluence page, handling pagination.

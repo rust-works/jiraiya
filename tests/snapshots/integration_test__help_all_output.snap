@@ -834,6 +834,7 @@ Usage: comment <COMMAND>
 
 Commands:
   stored      Prints a page's comments from the local store as JSON, placed against a file
+  queue       Queues comment changes offline, to send later with `confluence sync --send`
   list        Lists comments on a Confluence page or blog post (mirrors the `confluence_comment_list` MCP tool)
   add         Adds a footer comment to a Confluence page or blog post (mirrors the `confluence_comment_add` MCP tool)
   add-inline  Adds an inline (anchored) comment to a Confluence page or blog post (mirrors the `confluence_comment_add_inline` MCP tool)
@@ -969,6 +970,226 @@ Options:
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
       --format <FORMAT>  Reads the bodies as storage format, as they are (`body_storage` in JSON and YAML), from Confluence Server or Data Center, replies included. Needed there; Cloud comments are not listed this way [possible values: storage]
   -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya confluence comment queue - Queues comment changes offline, to send later with `confluence sync --send`
+
+Queues comment changes offline, to send later with `confluence sync --send`
+
+Usage: queue <COMMAND>
+
+Commands:
+  add          Queues a new footer comment
+  add-inline   Queues a new inline comment
+  reply        Queues a reply to a stored comment
+  edit         Queues a new body for a stored comment
+  resolve      Queues resolving a stored inline comment
+  reopen       Queues reopening a stored inline comment
+  delete       Queues deleting a stored comment
+  list         Lists what is queued
+  drop         Removes a queued change, which is then never sent
+  keep-local   Marks a queued change as never to be sent, keeping it
+  post-as-new  Makes a held change into a new comment to send
+  help         Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya confluence comment queue add - Queues a new footer comment
+
+Queues a new footer comment
+
+Usage: add [OPTIONS] <PAGE> [FILE]
+
+Arguments:
+  <PAGE>  A JFM file of the page, a page ID or a page's URL. A file named only with digits is taken for an ID: write `./123`
+  [FILE]  Input file (reads from stdin if omitted or "-")
+
+Options:
+      --blog             The ID is a blog post's. A file or a synced page says for itself
+      --format <FORMAT>  Input format [default: jfm] [possible values: jfm, adf]
+      --unlink-media     Queues a body holding media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which is refused without it
+  -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya confluence comment queue add-inline - Queues a new inline comment
+
+Queues a new inline comment
+
+Usage: add-inline [OPTIONS] --anchor-text <ANCHOR_TEXT> <PAGE> [FILE]
+
+Arguments:
+  <PAGE>  A JFM file of the page, a page ID or a page's URL. A file named only with digits is taken for an ID: write `./123`
+  [FILE]  Input file (reads from stdin if omitted or "-")
+
+Options:
+      --blog                       The ID is a blog post's. A file or a synced page says for itself
+      --format <FORMAT>            Input format [default: jfm] [possible values: jfm, adf]
+      --unlink-media               Queues a body holding media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which is refused without it
+      --anchor-text <ANCHOR_TEXT>  Exact text on one line that the comment should anchor to
+      --match-index <MATCH_INDEX>  1-based occurrence to anchor to when `--anchor-text` appears more than once, not counting code blocks
+  -h, --help                       Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya confluence comment queue delete - Queues deleting a stored comment
+
+Queues deleting a stored comment
+
+Usage: delete [OPTIONS] <PAGE> <COMMENT_ID>
+
+Arguments:
+  <PAGE>        A JFM file of the page, a page ID or a page's URL. A file named only with digits is taken for an ID: write `./123`
+  <COMMENT_ID>  ID of the comment to delete
+
+Options:
+      --orphan-replies  Deletes it even though it has replies, which Confluence keeps, outside the thread
+  -h, --help            Print help
+
+
+================================================================================
+
+jiraiya confluence comment queue drop - Removes a queued change, which is then never sent
+
+Removes a queued change, which is then never sent
+
+Usage: drop <PAGE> <QUEUE_ID>
+
+Arguments:
+  <PAGE>      A JFM file of the page, a page ID or a page's URL. A file named only with digits is taken for an ID: write `./123`
+  <QUEUE_ID>  The queue ID, from `queue list`
+
+Options:
+  -h, --help  Print help
+
+
+================================================================================
+
+jiraiya confluence comment queue edit - Queues a new body for a stored comment
+
+Queues a new body for a stored comment
+
+Usage: edit [OPTIONS] <PAGE> <COMMENT_ID> [FILE]
+
+Arguments:
+  <PAGE>        A JFM file of the page, a page ID or a page's URL. A file named only with digits is taken for an ID: write `./123`
+  <COMMENT_ID>  ID of the comment to edit
+  [FILE]        Input file (reads from stdin if omitted or "-")
+
+Options:
+      --format <FORMAT>  Input format [default: jfm] [possible values: jfm, adf]
+      --unlink-media     Queues a body holding media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which is refused without it
+  -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya confluence comment queue keep-local - Marks a queued change as never to be sent, keeping it
+
+Marks a queued change as never to be sent, keeping it
+
+Usage: keep-local [OPTIONS] <PAGE> <QUEUE_ID>
+
+Arguments:
+  <PAGE>      A JFM file of the page, a page ID or a page's URL. A file named only with digits is taken for an ID: write `./123`
+  <QUEUE_ID>  The queue ID, from `queue list`
+
+Options:
+      --undo  Clears the mark, so the change is sent again
+  -h, --help  Print help
+
+
+================================================================================
+
+jiraiya confluence comment queue list - Lists what is queued
+
+Lists what is queued
+
+Usage: list [OPTIONS] [PAGE]
+
+Arguments:
+  [PAGE]  The page to list; every page's queue when omitted
+
+Options:
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya confluence comment queue post-as-new - Makes a held change into a new comment to send
+
+Makes a held change into a new comment to send
+
+Usage: post-as-new [OPTIONS] <PAGE> <QUEUE_ID>
+
+Arguments:
+  <PAGE>      A JFM file of the page, a page ID or a page's URL. A file named only with digits is taken for an ID: write `./123`
+  <QUEUE_ID>  The queue ID, from `queue list`
+
+Options:
+      --anchor-text <ANCHOR_TEXT>  Makes it an inline comment on this text of the page as last synced
+      --match-index <MATCH_INDEX>  1-based occurrence of `--anchor-text`
+  -h, --help                       Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya confluence comment queue reopen - Queues reopening a stored inline comment
+
+Queues reopening a stored inline comment
+
+Usage: reopen <PAGE> <COMMENT_ID>
+
+Arguments:
+  <PAGE>        A JFM file of the page, a page ID or a page's URL. A file named only with digits is taken for an ID: write `./123`
+  <COMMENT_ID>  ID of the inline comment that starts the thread
+
+Options:
+  -h, --help  Print help
+
+
+================================================================================
+
+jiraiya confluence comment queue reply - Queues a reply to a stored comment
+
+Queues a reply to a stored comment
+
+Usage: reply [OPTIONS] <PAGE> <COMMENT_ID> [FILE]
+
+Arguments:
+  <PAGE>        A JFM file of the page, a page ID or a page's URL. A file named only with digits is taken for an ID: write `./123`
+  <COMMENT_ID>  ID of the comment to reply to
+  [FILE]        Input file (reads from stdin if omitted or "-")
+
+Options:
+      --format <FORMAT>  Input format [default: jfm] [possible values: jfm, adf]
+      --unlink-media     Queues a body holding media whose attachment Confluence cannot find (`id=UNKNOWN_MEDIA_ID`), which is refused without it
+  -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya confluence comment queue resolve - Queues resolving a stored inline comment
+
+Queues resolving a stored inline comment
+
+Usage: resolve <PAGE> <COMMENT_ID>
+
+Arguments:
+  <PAGE>        A JFM file of the page, a page ID or a page's URL. A file named only with digits is taken for an ID: write `./123`
+  <COMMENT_ID>  ID of the inline comment that starts the thread
+
+Options:
+  -h, --help  Print help
 
 
 ================================================================================
@@ -2304,6 +2525,9 @@ Arguments:
 
 Options:
       --blog             The ID is a blog post's. A file says for itself
+      --send             After syncing, sends the comment changes queued for the page (`confluence comment queue`), once you have seen the list and agreed
+      --dry-run          Shows what --send would send, without sending it or changing the queue
+      --force            Sends without asking
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')
 
