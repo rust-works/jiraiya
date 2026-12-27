@@ -443,46 +443,94 @@ fn atom_text(node: &AdfNode) -> Option<String> {
     Some(shown.unwrap_or_else(|| OBJECT.to_string()))
 }
 
-/// The [`AnchorContext`] of the mark `marker_id` in `doc`; `None` when nothing
-/// bears it.
-///
-/// The page is read as its text, with a newline where a block or a line ends,
-/// and each other node that can bear the mark as [`atom_text`] has it
-/// (ADR-0014).
-pub(crate) fn anchor_context(doc: &AdfDocument, marker_id: &str) -> Option<AnchorContext> {
-    fn visit(
-        node: &AdfNode,
-        marker_id: &str,
-        text: &mut String,
-        span: &mut Option<(usize, usize)>,
-    ) {
-        let own = if is_text_node(node) {
+/// A node that stands in a page's text: a text node, or one [`atom_text`]
+/// reads.
+#[derive(Debug, Clone)]
+pub(crate) struct PageLeaf<'a> {
+    /// The `content` indices that lead from the document to the node.
+    pub(crate) path: Vec<usize>,
+    /// Where its reading starts in [`PageReading::text`], in bytes.
+    pub(crate) start: usize,
+    /// Where it ends.
+    pub(crate) end: usize,
+    /// Whether it is a text node, so that positions inside it mean something.
+    pub(crate) is_text: bool,
+    /// The node.
+    pub(crate) node: &'a AdfNode,
+}
+
+impl PageLeaf<'_> {
+    /// Whether the node bears the mark `marker_id`.
+    pub(crate) fn has_marker(&self, marker_id: &str) -> bool {
+        has_annotation(self.node, marker_id)
+    }
+}
+
+/// A page read as one string, with where each node stands in it.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PageReading<'a> {
+    /// The text.
+    pub(crate) text: String,
+    /// The nodes that make it up, in document order.
+    pub(crate) leaves: Vec<PageLeaf<'a>>,
+}
+
+impl PageReading<'_> {
+    /// From the first byte of the first node bearing the mark `marker_id` to
+    /// the last of the last; `None` when nothing bears it.
+    pub(crate) fn marked(&self, marker_id: &str) -> Option<std::ops::Range<usize>> {
+        let mut bearers = self.leaves.iter().filter(|leaf| leaf.has_marker(marker_id));
+        let first = bearers.next()?;
+        let end = bearers.next_back().map_or(first.end, |last| last.end);
+        Some(first.start..end)
+    }
+}
+
+/// Reads `doc` as its text, with a newline where a block or a line ends, and
+/// each other node that can bear a mark as [`atom_text`] has it (ADR-0014).
+pub(crate) fn page_reading(doc: &AdfDocument) -> PageReading<'_> {
+    fn visit<'a>(node: &'a AdfNode, path: &mut Vec<usize>, reading: &mut PageReading<'a>) {
+        let is_text = is_text_node(node);
+        let own = if is_text {
             Some(node.text.clone().unwrap_or_default())
         } else {
             atom_text(node)
         };
         if let Some(own) = own {
-            let start = text.len();
-            text.push_str(&own);
-            if has_annotation(node, marker_id) {
-                let start = span.map_or(start, |(first, _)| first);
-                *span = Some((start, text.len()));
-            }
+            let start = reading.text.len();
+            reading.text.push_str(&own);
+            reading.leaves.push(PageLeaf {
+                path: path.clone(),
+                start,
+                end: reading.text.len(),
+                is_text,
+                node,
+            });
             return;
         }
-        for child in node.content.iter().flatten() {
-            visit(child, marker_id, text, span);
+        for (index, child) in node.content.iter().flatten().enumerate() {
+            path.push(index);
+            visit(child, path, reading);
+            path.pop();
         }
-        if !text.is_empty() && !text.ends_with('\n') {
-            text.push('\n');
+        if !reading.text.is_empty() && !reading.text.ends_with('\n') {
+            reading.text.push('\n');
         }
     }
-    let mut text = String::new();
-    let mut span = None;
-    for node in &doc.content {
-        visit(node, marker_id, &mut text, &mut span);
+    let mut reading = PageReading::default();
+    for (index, node) in doc.content.iter().enumerate() {
+        visit(node, &mut vec![index], &mut reading);
     }
-    let (start, end) = span?;
+    reading
+}
+
+/// The [`AnchorContext`] of the mark `marker_id` in `doc`; `None` when nothing
+/// bears it. The page is read as [`page_reading`] has it.
+pub(crate) fn anchor_context(doc: &AdfDocument, marker_id: &str) -> Option<AnchorContext> {
+    let reading = page_reading(doc);
+    let span = reading.marked(marker_id)?;
+    let text = reading.text;
+    let (start, end) = (span.start, span.end);
     let skipped = text[..start].chars().count().saturating_sub(CONTEXT_CHARS);
     Some(AnchorContext {
         quote: text[start..end].to_string(),
@@ -1973,7 +2021,10 @@ fn normalize(text: &str) -> String {
 /// The byte offsets at which `needle` starts in `haystack`, including matches
 /// that overlap (`aa` is in `aaa` twice), as Confluence counts them. An empty
 /// needle matches nowhere.
-fn match_starts<'a>(haystack: &'a str, needle: &'a str) -> impl Iterator<Item = usize> + 'a {
+pub(crate) fn match_starts<'a>(
+    haystack: &'a str,
+    needle: &'a str,
+) -> impl Iterator<Item = usize> + 'a {
     haystack
         .char_indices()
         .map(|(start, _)| start)
