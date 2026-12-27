@@ -5,9 +5,12 @@ use std::io::Write;
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64;
+use base64::Engine as _;
 use clap::{Parser, Subcommand};
 use serde::Serialize;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
@@ -31,14 +34,26 @@ use crate::cli::atlassian::format::{
 };
 use crate::cli::atlassian::helpers::{input_name, read_input};
 use crate::cli::atlassian::pasted_url;
+use crate::utils::secret::Secret;
 use crate::utils::terminal::safe_writeln;
 
-/// How `login` names the credentials in use, as a queued change records it.
+/// How the credentials in use are named where the account they last synced as
+/// is kept. A token alone names nobody: an OAuth login or a personal access
+/// token is named by a digest of it, so that no other login of the site can be
+/// taken for it.
 pub(crate) fn login_of(credentials: &AtlassianCredentials) -> String {
+    let digest = |token: Option<&Secret>| {
+        let token = token.map_or("", |secret| secret.expose_secret());
+        BASE64.encode(&Sha256::digest(token.as_bytes())[..12])
+    };
     match &credentials.auth {
         AtlassianAuth::Basic { email, .. } => format!("basic:{}", email.trim().to_lowercase()),
-        AtlassianAuth::OAuth(oauth) => format!("oauth:{}", oauth.cloud_id),
-        AtlassianAuth::Bearer { .. } => "pat".to_string(),
+        // The refresh token outlasts the access token.
+        AtlassianAuth::OAuth(oauth) => format!(
+            "oauth:{}",
+            digest(oauth.refresh_token.as_ref().or(oauth.access_token.as_ref()))
+        ),
+        AtlassianAuth::Bearer { token } => format!("pat:{}", digest(Some(token))),
     }
 }
 
@@ -241,7 +256,8 @@ struct Config {
     /// The instance requests would go to.
     configured: Option<String>,
     /// The login in use, as [`login_of`] names it, or why it cannot be told.
-    login: std::result::Result<String, String>,
+    /// Called only to queue, so that nothing else loads credentials.
+    login: Box<dyn Fn() -> std::result::Result<String, String>>,
 }
 
 impl Config {
@@ -253,9 +269,11 @@ impl Config {
                 .into_iter()
                 .next()
                 .and_then(|scope| scope.instance_url),
-            login: auth::load_credentials()
-                .map(|credentials| login_of(&credentials))
-                .map_err(|err| format!("{err:#}")),
+            login: Box::new(|| {
+                auth::load_credentials()
+                    .map(|credentials| login_of(&credentials))
+                    .map_err(|err| format!("{err:#}"))
+            }),
         }
     }
 }
@@ -398,15 +416,30 @@ fn queue(
 /// Who is queuing for the site at `instance`: the configured login, and the
 /// account it last synced as.
 fn author(store: &Store, instance: &str, config: &Config) -> Result<Author> {
-    let login = config.login.clone().map_err(|why| {
+    let unknown = |why: String| {
         anyhow::anyhow!(
             "cannot tell who is queuing this, and only its author may send it, so nothing was \
              queued: {why}"
         )
-    })?;
+    };
+    let login = (config.login)().map_err(unknown)?;
     let account_id = store.account(instance, &login);
+    // An email names a person by itself; anything else needs the account.
+    if login.starts_with("basic:") {
+        return Ok(Author {
+            login: Some(login),
+            account_id,
+        });
+    }
+    if account_id.is_none() {
+        return Err(unknown(
+            "this login has not synced the site since it was made or its tokens were last \
+             refreshed: run `jiraiya confluence sync` while online, then queue again"
+                .to_string(),
+        ));
+    }
     Ok(Author {
-        login: Some(login),
+        login: None,
         account_id,
     })
 }
@@ -634,7 +667,7 @@ mod tests {
         let config = Config {
             selected: None,
             configured: Some(SITE.to_string()),
-            login: Ok("basic:me@x.org".to_string()),
+            login: Box::new(|| Ok("basic:me@x.org".to_string())),
         };
         run(command(args), store, &config, &mut out)?;
         Ok(String::from_utf8(out).unwrap())
@@ -683,10 +716,62 @@ mod tests {
         let config = Config {
             selected: None,
             configured: None,
-            login: Err("no credentials".into()),
+            login: Box::new(|| Err("no credentials".into())),
         };
         let error = author(&Store::at(dir.path()), SITE, &config).unwrap_err();
         assert!(error.to_string().contains("no credentials"), "{error}");
+    }
+
+    #[test]
+    fn an_oauth_login_queues_only_once_its_account_is_known() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path());
+        let config = Config {
+            selected: None,
+            configured: None,
+            login: Box::new(|| Ok("oauth:abc".to_string())),
+        };
+        let error = author(&store, SITE, &config).unwrap_err().to_string();
+        assert!(error.contains("confluence sync"), "{error}");
+
+        store.record_account(SITE, "oauth:abc", "me").unwrap();
+        let known = author(&store, SITE, &config).unwrap();
+        assert_eq!((known.login, known.account_id), (None, Some("me".into())));
+    }
+
+    #[test]
+    fn listing_and_dropping_load_no_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path());
+        let page = store.page(SITE, "9").unwrap();
+        let origin = Origin {
+            instance: SITE.into(),
+            page_id: "9".into(),
+            content_type: None,
+            author: Author::default(),
+        };
+        let body_adf = serde_json::json!({"type": "doc", "version": 1, "content": []});
+        let id = enqueue(
+            &page,
+            &origin,
+            Request::Comment { body_adf },
+            jiff::Timestamp::now(),
+        )
+        .unwrap()
+        .id;
+        let config = Config {
+            selected: None,
+            configured: Some(SITE.to_string()),
+            login: Box::new(|| panic!("credentials were loaded")),
+        };
+        for args in [
+            vec!["list", "9"],
+            vec!["keep-local", "9", &id],
+            vec!["drop", "9", &id],
+        ] {
+            run(command(&args), &store, &config, &mut Vec::new()).unwrap();
+        }
+        assert!(page.queue().unwrap().items.is_empty());
     }
 
     #[test]

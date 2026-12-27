@@ -27,7 +27,7 @@ use crate::atlassian::comment_body::render_comment_body_jfm;
 use crate::atlassian::confluence_api::{CommentNow, ConfluenceApi, OnReplies};
 use crate::atlassian::confluence_placement::{place, State};
 use crate::atlassian::confluence_queue::{Action, Attempt, Member, Queued, Selection};
-use crate::atlassian::confluence_store::{Anchor, PageStore};
+use crate::atlassian::confluence_store::{Anchor, CommentState, Fact, PageStore};
 use crate::atlassian::confluence_types::{CommentKind, ConfluenceComment, InlineAnchor};
 use crate::atlassian::error::AtlassianError;
 use crate::atlassian::inline_comment::{match_starts, page_reading, Selectable};
@@ -98,6 +98,12 @@ pub struct Outcome {
     /// The comment it made.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub comment_id: Option<String>,
+    /// The comment a resolve, reopen or delete acts on, as JFM.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// What the user was shown it would do, so that nothing else is done.
+    #[serde(skip)]
+    shown: Option<String>,
 }
 
 impl Outcome {
@@ -110,8 +116,47 @@ impl Outcome {
             body: render(item.action.body()),
             body_on_confluence: None,
             comment_id: None,
+            target: target_text(&item.action),
+            shown: None,
         }
     }
+}
+
+/// The text of the comment `action` resolves, reopens or deletes.
+fn target_text(action: &Action) -> Option<String> {
+    let (Action::Resolve {
+        comment_id, thread, ..
+    }
+    | Action::Delete {
+        comment_id, thread, ..
+    }) = action
+    else {
+        return None;
+    };
+    let member = thread.iter().find(|member| member.id == *comment_id)?;
+    render(member.body_adf.as_ref())
+}
+
+/// What `step` would do with `item`, to hold against what was shown. The
+/// thread a change was written against is left out, since this run's own
+/// comments are added to it.
+fn fingerprint(item: &Queued, step: &Step) -> Result<String> {
+    let mut action = item.action.clone();
+    if let Action::Resolve { thread, .. } | Action::Delete { thread, .. } = &mut action {
+        thread.clear();
+    }
+    let does = match step {
+        Step::Send { ready, .. } => match ready {
+            Ready::Inline(_, anchor) => {
+                format!("send {} of {}", anchor.match_index, anchor.match_count)
+            }
+            _ => "send".to_string(),
+        },
+        Step::Done { made, .. } => format!("done {made:?}"),
+        Step::LocalOnly => "local".to_string(),
+        Step::Held { .. } => "held".to_string(),
+    };
+    serde_json::to_string(&(action, does)).context("failed to encode a queued change")
 }
 
 /// `body` as JFM, for showing.
@@ -191,6 +236,7 @@ fn find_sent(
     listed: &[ConfluenceComment],
     selected: Option<&str>,
     who: &Sender,
+    here: impl Fn(&ConfluenceComment) -> bool,
 ) -> Option<Step> {
     let attempt = item.attempt.as_ref()?;
     let body = item.action.body();
@@ -206,6 +252,8 @@ fn find_sent(
             let theirs = c.inline_original_selection.as_deref();
             selected.is_none_or(|quote| theirs.is_none_or(|theirs| theirs == quote))
         })
+        // One that reads the same elsewhere is not the one sought.
+        .filter(|c| here(c))
         .collect();
     let named = |found: &[&ConfluenceComment]| {
         found
@@ -249,44 +297,73 @@ fn known(item: &Queued, listed: &[ConfluenceComment]) -> BTreeSet<String> {
     )
 }
 
+/// The page body `adf`; empty when there is none.
+fn page_doc(adf: Option<&Value>) -> Result<AdfDocument> {
+    match adf {
+        Some(adf) => serde_json::from_value(adf.clone()).context("failed to parse page ADF"),
+        None => Ok(AdfDocument::new()),
+    }
+}
+
+/// Whether the mark of `comment` stands on the page `doc` where `anchor` would
+/// put it.
+fn is_at(doc: &AdfDocument, comment: &ConfluenceComment, anchor: &InlineAnchor) -> bool {
+    let reading = page_reading(doc);
+    let selectable = Selectable::of(doc, &reading);
+    let marked = comment
+        .inline_marker_ref
+        .as_deref()
+        .and_then(|marker| reading.marked(marker))
+        .filter(|range| reading.text.get(range.clone()) == Some(anchor.text.as_str()));
+    marked.is_some_and(|range| {
+        match_starts(&selectable.text, &anchor.text).nth(anchor.match_index)
+            == selectable.offset_of(&range)
+    })
+}
+
 /// Where `selection` is to be anchored on the page as it is now, or why it is
-/// held.
+/// held. On text that reads as it did when selected, the occurrence chosen
+/// then is the place; on any other it is found as a stored comment's is.
 fn anchor_now(
     selection: &Selection,
     current: Option<&Value>,
 ) -> Result<std::result::Result<InlineAnchor, String>> {
     let old: AdfDocument = serde_json::from_value(selection.text_adf.clone())
         .context("the text the selection was made in could not be read")?;
-    let new: AdfDocument = match current {
-        Some(adf) => serde_json::from_value(adf.clone()).context("failed to parse page ADF")?,
-        None => AdfDocument::new(),
-    };
+    let new = page_doc(current)?;
+    let old_reading = page_reading(&old);
     let reading = page_reading(&new);
+    let selectable = Selectable::of(&new, &reading);
+    let starts: Vec<usize> = match_starts(&selectable.text, &selection.quote).collect();
+    let anchor = |index: usize| InlineAnchor {
+        text: selection.quote.clone(),
+        match_index: index,
+        match_count: starts.len(),
+    };
+    if old_reading.text == reading.text
+        && Selectable::of(&old, &old_reading).text == selectable.text
+        && selection.occurrence < starts.len()
+    {
+        return Ok(Ok(anchor(selection.occurrence)));
+    }
     // Placed as a stored comment would be, with a marker no page bears.
-    let anchor = Anchor {
+    let stored = Anchor {
         marker_ref: "jiraiya:queued".to_string(),
         quote: selection.quote.clone(),
         before: selection.before.clone(),
         after: selection.after.clone(),
         text_version: Some(1),
     };
-    let placed = place(&anchor, Some(1), std::slice::from_ref(&old), &new, &reading);
-    let selectable = Selectable::of(&new, &reading);
-    let range = placed
+    let placed = place(&stored, Some(1), std::slice::from_ref(&old), &new, &reading);
+    let found = placed
         .range
         .filter(|_| placed.state == State::OnThisText)
-        .filter(|range| reading.text.get(range.clone()) == Some(selection.quote.as_str()));
-    let found = range.and_then(|range| {
-        let offset = selectable.offset_of(&range)?;
-        let starts: Vec<usize> = match_starts(&selectable.text, &selection.quote).collect();
-        let index = starts.iter().position(|start| *start == offset)?;
-        Some(InlineAnchor {
-            text: selection.quote.clone(),
-            match_index: index,
-            match_count: starts.len(),
-        })
-    });
-    Ok(found.ok_or_else(|| {
+        .filter(|range| reading.text.get(range.clone()) == Some(selection.quote.as_str()))
+        .and_then(|range| {
+            let offset = selectable.offset_of(&range)?;
+            starts.iter().position(|start| *start == offset)
+        });
+    Ok(found.map(anchor).ok_or_else(|| {
         let why = match placed.state {
             State::TextChanged => "the text commented on has changed",
             State::NotInThisVersion => "the text commented on is not on the page",
@@ -337,27 +414,43 @@ fn thread_changes(
     (!changes.is_empty()).then(|| changes.join(", "))
 }
 
+/// Why `who` may not send `item`; `None` when they are known to be who queued
+/// it: the same account, or, with no account recorded, the same login of a
+/// kind that names a person.
+fn not_the_author(item: &Queued, who: &Sender) -> Option<String> {
+    let author = &item.author;
+    let theirs = match &author.account_id {
+        Some(account) => *account == who.account_id,
+        None => {
+            author
+                .login
+                .as_deref()
+                .is_some_and(|login| login.starts_with("basic:"))
+                && author.login == who.login
+        }
+    };
+    if theirs {
+        return None;
+    }
+    Some(
+        match author.login.as_deref().or(author.account_id.as_deref()) {
+            Some(by) => format!(
+                "it was queued by {by}, and only its author sends it: log in as them, or drop it"
+            ),
+            None => "who queued it cannot be verified, and only its author sends it: drop it \
+                     and queue it again"
+                .to_string(),
+        },
+    )
+}
+
 /// Judges `item` against Confluence as it is now.
 async fn judge(api: &ConfluenceApi, item: &Queued, who: &Sender) -> Result<Step> {
     if item.local_only {
         return Ok(Step::LocalOnly);
     }
-    let other_login = item.author.login.is_some() && item.author.login != who.login;
-    let other_account = item
-        .author
-        .account_id
-        .as_ref()
-        .is_some_and(|id| *id != who.account_id);
-    if other_login || other_account {
-        let author = item
-            .author
-            .login
-            .as_deref()
-            .or(item.author.account_id.as_deref())
-            .unwrap_or("another account");
-        return Ok(held(format!(
-            "it was queued by {author}, and only its author sends it: log in as them, or drop it"
-        )));
+    if let Some(why) = not_the_author(item, who) {
+        return Ok(held(why));
     }
     let content_type = item.content_type;
     let page_id = item.page_id.as_str();
@@ -366,7 +459,7 @@ async fn judge(api: &ConfluenceApi, item: &Queued, who: &Sender) -> Result<Step>
             let listed = api
                 .get_comments_of(content_type, page_id, CommentKind::Footer)
                 .await?;
-            match find_sent(item, &listed, None, who) {
+            match find_sent(item, &listed, None, who, |_| true) {
                 Some(step) => step,
                 None => Step::Send {
                     ready: Ready::Footer(document(body_adf, None)?),
@@ -382,11 +475,18 @@ async fn judge(api: &ConfluenceApi, item: &Queued, who: &Sender) -> Result<Step>
             let listed = api
                 .get_comments_of(content_type, page_id, CommentKind::Inline)
                 .await?;
-            if let Some(step) = find_sent(item, &listed, Some(&selection.quote), who) {
+            let page = api.content(content_type).get_content(page_id).await?;
+            let anchor = anchor_now(selection, page.body_adf.as_ref())?;
+            let current = page_doc(page.body_adf.as_ref())?;
+            let here = |comment: &ConfluenceComment| {
+                anchor
+                    .as_ref()
+                    .is_ok_and(|anchor| is_at(&current, comment, anchor))
+            };
+            if let Some(step) = find_sent(item, &listed, Some(&selection.quote), who, here) {
                 return Ok(step);
             }
-            let page = api.content(content_type).get_content(page_id).await?;
-            match anchor_now(selection, page.body_adf.as_ref())? {
+            match anchor {
                 Ok(anchor) => Step::Send {
                     ready: Ready::Inline(document(body_adf, None)?, anchor),
                     note: None,
@@ -417,7 +517,7 @@ async fn judge(api: &ConfluenceApi, item: &Queued, who: &Sender) -> Result<Step>
                 CommentKind::Inline => root,
             };
             let listed = api.get_comment_replies(parent, *comment_kind).await?;
-            if let Some(step) = find_sent(item, &listed, None, who) {
+            if let Some(step) = find_sent(item, &listed, None, who, |_| true) {
                 return Ok(step);
             }
             let resolved = *comment_kind == CommentKind::Inline
@@ -555,7 +655,17 @@ fn preview(item: &Queued, step: &Step) -> Outcome {
             comment_id: made.clone(),
             ..Outcome::new(item, Verdict::WouldComplete, Some(reason.clone()))
         },
-        Step::Send { note, .. } => Outcome::new(item, Verdict::WouldSend, note.clone()),
+        Step::Send { ready, note, .. } => {
+            let mut outcome = Outcome::new(item, Verdict::WouldSend, note.clone());
+            if let Ready::Inline(_, anchor) = ready {
+                outcome.action.push_str(&format!(
+                    " (occurrence {} of {})",
+                    anchor.match_index + 1,
+                    anchor.match_count
+                ));
+            }
+            outcome
+        }
     }
 }
 
@@ -569,7 +679,10 @@ pub async fn plan(api: &ConfluenceApi, store: &PageStore, who: &Sender) -> Resul
             Ok(step) => step,
             Err(err) => held(format!("it could not be checked: {err:#}")),
         };
-        outcomes.push(preview(&item, &step));
+        outcomes.push(Outcome {
+            shown: Some(fingerprint(&item, &step)?),
+            ..preview(&item, &step)
+        });
     }
     Ok(outcomes)
 }
@@ -647,6 +760,25 @@ fn effect(item: &Queued, made: Option<&str>) -> Option<Effect> {
         }),
         Action::Resolve { .. } | Action::Delete { .. } => None,
     }
+}
+
+/// Records that jiraiya deleted comment `id`, so that a sync does not report
+/// it as deleted or hidden by someone else.
+fn record_delete(store: &PageStore, id: &str, now: jiff::Timestamp) -> Result<()> {
+    let follows = store
+        .read()?
+        .comments
+        .get(id)
+        .map(CommentState::listing_heads)
+        .unwrap_or_default();
+    store.put(&Fact::Listing {
+        comment_id: id.to_string(),
+        listed: false,
+        observed_at: now.to_string(),
+        follows,
+        deleted: true,
+    })?;
+    Ok(())
 }
 
 /// Makes the request `ready` stands for; returns the comment made, if one was
@@ -729,7 +861,7 @@ async fn send_one(
     store: &PageStore,
     mut item: Queued,
     who: &Sender,
-    agreed: Verdict,
+    agreed: &Outcome,
     now: jiff::Timestamp,
 ) -> Result<(Outcome, bool)> {
     let step = match judge(api, &item, who).await {
@@ -739,11 +871,14 @@ async fn send_one(
             return Ok((outcome, false));
         }
     };
+    if matches!(step, Step::Send { .. } | Step::Done { .. })
+        && agreed.shown != Some(fingerprint(&item, &step)?)
+    {
+        let reason = "it, or Confluence, changed after the list was shown: send again";
+        let outcome = Outcome::new(&item, Verdict::Held, Some(reason.to_string()));
+        return Ok((outcome, true));
+    }
     match step {
-        Step::Send { .. } if agreed != Verdict::WouldSend => {
-            let reason = "Confluence changed after the list was shown: send again".to_string();
-            Ok((Outcome::new(&item, Verdict::Held, Some(reason)), true))
-        }
         Step::Send {
             ready,
             note,
@@ -767,6 +902,9 @@ async fn send_one(
             store.save_queued(&item)?;
             match carry_out(api, &item, &ready).await {
                 Ok(made) => {
+                    if let Action::Delete { comment_id, .. } = &item.action {
+                        record_delete(store, comment_id, now)?;
+                    }
                     store.remove_queued(&item.id)?;
                     if let Some(effect) = effect(&item, made.as_deref()) {
                         tell_others(store, &effect)?;
@@ -862,7 +1000,7 @@ pub async fn send(
         };
         match planned.result {
             Verdict::WouldSend | Verdict::WouldComplete if !stopped => {
-                let (outcome, go_on) = send_one(api, store, item, who, planned.result, now).await?;
+                let (outcome, go_on) = send_one(api, store, item, who, planned, now).await?;
                 stopped = !go_on;
                 outcomes.push(outcome);
             }

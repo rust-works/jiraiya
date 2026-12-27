@@ -10,7 +10,7 @@ use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 use super::*;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_queue::tests::{context, doc, hold, page, text_fact};
-use crate::atlassian::confluence_queue::{enqueue, set_local_only, Request as Queue};
+use crate::atlassian::confluence_queue::{enqueue, set_local_only, Origin, Request as Queue};
 use crate::atlassian::confluence_types::ConfluenceContentType;
 
 /// What a write meets.
@@ -48,6 +48,38 @@ struct Site {
 
 #[derive(Clone)]
 struct Fake(Arc<Mutex<Site>>);
+
+/// Puts the mark of inline comment `id` on occurrence `nth` of `quote`, which
+/// lies within one text node.
+fn mark(page: &mut Value, id: &str, quote: &str, mut nth: usize) {
+    for block in page["content"].as_array_mut().unwrap() {
+        let nodes = block["content"].as_array_mut().unwrap();
+        for at in 0..nodes.len() {
+            let text = nodes[at]["text"].as_str().unwrap().to_string();
+            let found: Vec<usize> = text.match_indices(quote).map(|(i, _)| i).collect();
+            let Some(&start) = found.get(nth) else {
+                nth -= found.len();
+                continue;
+            };
+            let mut marks = nodes[at]["marks"].as_array().cloned().unwrap_or_default();
+            let plain = marks.clone();
+            marks.push(json!({"type": "annotation",
+                "attrs": {"annotationType": "inlineComment", "id": format!("m{id}")}}));
+            let end = start + quote.len();
+            let split: Vec<Value> = [
+                (&text[..start], &plain),
+                (&text[start..end], &marks),
+                (&text[end..], &plain),
+            ]
+            .into_iter()
+            .filter(|(text, _)| !text.is_empty())
+            .map(|(text, marks)| json!({"type": "text", "text": text, "marks": marks}))
+            .collect();
+            nodes.splice(at..=at, split);
+            return;
+        }
+    }
+}
 
 impl Fake {
     fn json(&self, id: &str, held: &Held) -> Value {
@@ -119,6 +151,11 @@ impl Fake {
                 let selection = body["inlineCommentProperties"]["textSelection"]
                     .as_str()
                     .map(str::to_string);
+                if let Some(quote) = &selection {
+                    let nth = &body["inlineCommentProperties"]["textSelectionMatchIndex"];
+                    let nth = usize::try_from(nth.as_u64().unwrap()).unwrap();
+                    mark(&mut site.page, &id, quote, nth);
+                }
                 site.comments.insert(
                     id.clone(),
                     Held {
@@ -808,4 +845,144 @@ async fn a_change_that_cannot_be_checked_does_not_keep_the_rest() {
         [Verdict::Held, Verdict::Sent],
         "{outcomes:?}"
     );
+}
+
+/// An OAuth login as the CLI names it, with the account it synced as, if any.
+fn oauth_author(account: Option<&str>) -> Origin {
+    let mut origin = context();
+    origin.author.login = Some("oauth:x".into());
+    origin.author.account_id = account.map(Into::into);
+    origin
+}
+
+#[tokio::test]
+async fn a_login_that_names_no_person_is_not_taken_for_the_author() {
+    let world = World::new().await;
+    let request = Queue::Comment {
+        body_adf: doc(&["B's words"]),
+    };
+    enqueue(
+        &world.store,
+        &oauth_author(None),
+        request,
+        jiff::Timestamp::now(),
+    )
+    .unwrap();
+    // The same login name, another person.
+    let other = Sender {
+        login: Some("oauth:x".into()),
+        account_id: "me".into(),
+    };
+    let planned = plan(&world.api, &world.store, &other).await.unwrap();
+    assert_eq!(verdicts(&planned), [Verdict::Held]);
+    assert!(
+        reason(&planned[0]).contains("cannot be verified")
+            || reason(&planned[0]).contains("author"),
+        "{planned:?}"
+    );
+}
+
+/// An inline comment on a page unchanged since it was selected goes where it
+/// was chosen, however little the text around it says.
+#[tokio::test]
+async fn an_inline_comment_on_an_unchanged_page_is_sent_to_the_chosen_occurrence() {
+    let fox = "The quick brown fox jumps over the lazy dog near the river bank today.";
+    let cases: [(&[&str], &str, Option<usize>); 4] = [
+        (&["Ship in March."], "March", None),
+        (&["Some words here"], "words", None),
+        (&["Status", "Done", "Owner", "Sam"], "Done", None),
+        (&[fox, fox, fox, fox, fox], "lazy dog", Some(3)),
+    ];
+    for (text, quote, match_index) in cases {
+        let world = World::new().await;
+        world.site().page = doc(text);
+        text_fact(&world.store, 3, doc(text));
+        world.queue(Queue::InlineComment {
+            body_adf: doc(&["about it"]),
+            selection: quote.into(),
+            match_index,
+            file: None,
+        });
+        world.fault(Fault::AnswerLost);
+        let planned = world.plan().await;
+        let nth = format!("(occurrence {} of ", match_index.unwrap_or(1));
+        assert!(planned[0].action.contains(&nth), "{planned:?}");
+        assert_eq!(
+            verdicts(&world.carry_out(&planned).await),
+            [Verdict::Unknown],
+            "{text:?}"
+        );
+        assert_eq!(
+            world.site().writes[0].2["inlineCommentProperties"]["textSelectionMatchIndex"],
+            match_index.map_or(0, |i| i - 1),
+            "{text:?}"
+        );
+        // And the comment made there is known for the one sent.
+        assert_eq!(
+            verdicts(&world.send().await),
+            [Verdict::Completed],
+            "{text:?}"
+        );
+        assert_eq!(world.writes(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_comment_alike_on_another_occurrence_is_not_taken_for_the_one_sent() {
+    let world = World::new().await;
+    let text = doc(&[
+        "Alpha beta gamma delta epsilon zeta.",
+        "Second mention of gamma right here.",
+    ]);
+    world.site().page = text.clone();
+    text_fact(&world.store, 3, text);
+    world.queue(Queue::InlineComment {
+        body_adf: doc(&["typo"]),
+        selection: "gamma".into(),
+        match_index: Some(2),
+        file: None,
+    });
+    world.fault(Fault::RequestLost);
+    world.send().await;
+    // The same words from the same person, on the first one.
+    world.on_site("7", true, None, "me", "typo");
+    {
+        let mut site = world.site();
+        site.comments.get_mut("7").unwrap().selection = Some("gamma".into());
+        mark(&mut site.page, "7", "gamma", 0);
+    }
+    let outcomes = world.send().await;
+    assert_eq!(verdicts(&outcomes), [Verdict::Held], "{outcomes:?}");
+    assert_eq!(world.queued(), 1);
+}
+
+#[tokio::test]
+async fn a_change_that_is_not_as_it_was_shown_is_not_made() {
+    let world = World::new().await;
+    let id = world.add("new");
+    world.fault(Fault::AnswerLost);
+    world.send().await;
+    // Shown as already made; before the answer, told to post it again.
+    let shown = world.plan().await;
+    assert_eq!(verdicts(&shown), [Verdict::WouldComplete]);
+    crate::atlassian::confluence_queue::post_as_new(&world.store, &id, None).unwrap();
+    let outcomes = world.carry_out(&shown).await;
+    assert_eq!(verdicts(&outcomes), [Verdict::Held], "{outcomes:?}");
+    assert!(
+        reason(&outcomes[0]).contains("changed after"),
+        "{outcomes:?}"
+    );
+    assert_eq!((world.writes(), world.queued()), (1, 1));
+}
+
+#[tokio::test]
+async fn a_delete_sent_from_here_is_recorded_as_one() {
+    let world = World::new().await;
+    world.existing("4", false, None, "bye");
+    world.delete("4");
+    let planned = world.plan().await;
+    assert_eq!(planned[0].target.as_deref(), Some("bye"));
+    assert_eq!(verdicts(&world.carry_out(&planned).await), [Verdict::Sent]);
+    let state = world.store.read().unwrap();
+    assert!(state.comments["4"].deleted_by_jiraiya() && !state.comments["4"].listed());
 }

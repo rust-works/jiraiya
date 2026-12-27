@@ -5225,16 +5225,22 @@ one, else against the page text last synced. It must be text of one paragraph (o
 block) that is not code; `--match-index` picks one of several occurrences.
 
 `confluence sync PAGE --send` syncs first, then lists what each queued change would do,
-with its body, and asks `Send N change(s)? [y/N]`. **Nothing is sent without a `y`, or
-`--force`** for use without a terminal. `--dry-run` shows the list and changes nothing in
+with its body (and, for a resolve or delete, the comment acted on; for an inline comment,
+which occurrence of the text), and asks `Send N change(s)? [y/N]`. A change with nothing
+left to send is removed from the queue, and that is asked about in the same way. **Nothing
+is sent or removed without a `y`, or `--force`** for use without a terminal. `--dry-run` shows the list and changes nothing in
 the queue. Each change is checked against Confluence again just before it is sent, and is
 removed from the queue once done.
 
-Only the account that queued a change sends it. A change that cannot be sent safely stays
-queued, with the reason shown by `queue list`:
+Only the account that queued a change sends it. With an email and API token the email says
+who that is. An OAuth login or a personal access token does not say offline, so it can queue
+only after `confluence sync` has seen which account it is; OAuth replaces its tokens from
+time to time, and then needs a sync again before it can queue. A change that cannot be sent
+safely stays queued, with the reason shown by `queue list`:
 
 | Queued                   | Meanwhile on Confluence   | Result                                    |
 |--------------------------|---------------------------|-------------------------------------------|
+| New inline comment       | Page text unchanged       | Sent on the occurrence chosen             |
 | New inline comment       | Text moved                | Sent at the new place                     |
 | New inline comment       | Text changed or unclear   | Held                                      |
 | Inline comment on a file | The page was not pushed   | Held until it is                          |
@@ -5257,7 +5263,8 @@ What to do with a held change:
 
 **A new comment or reply whose answer was lost** is not sent again blindly. The next send
 looks for a comment of yours, in the same place with the same body, that was not there
-before: if there is one, the change is done. If you have made some other comment there
+before: if there is one, the change is done. For an inline comment the place is where its
+highlight stands on the page, not only the words highlighted. If you have made some other comment there
 since, the change is held, since that may be it; check, then `drop` it or `post-as-new` it.
 After an outcome that is unknown, the rest of the queue is not sent in that run. An edit,
 resolve or delete whose answer was lost is checked against the comment itself.
@@ -5313,6 +5320,7 @@ is changed.
       "status": "open",
       "on_confluence": true,
       "gone_since": null,
+      "deleted_by_jiraiya": false,
       "page_version": 7,
       "text_version": 7,
       "quote": "end of March",
@@ -5352,7 +5360,8 @@ change raises it, so ignore fields you do not know.
   none is.
 - `status` is Confluence's word, such as `open`, `resolved` or `reopened`, or `null`.
 - `on_confluence` is `false` for a comment no longer on Confluence (deleted, or hidden from
-  you), and `gone_since` says when a sync first saw that.
+  you), and `gone_since` says when a sync first saw that. `deleted_by_jiraiya` is `true`
+  when `sync --send` deleted it from here.
 - `quote` is `null` for footer comments and replies. `quote` and `original_selection` are
   what was stored, not what the file says now.
 - `placement` is `null` when no file was given. Replies go where their thread does.

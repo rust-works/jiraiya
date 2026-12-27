@@ -88,6 +88,8 @@ pub struct Comment {
     pub on_confluence: bool,
     /// When that was seen.
     pub gone_since: Option<String>,
+    /// `true` when it is gone because jiraiya deleted it.
+    pub deleted_by_jiraiya: bool,
     /// The page version current when it was made.
     pub page_version: Option<u32>,
     /// The page version the quote was read from.
@@ -216,6 +218,7 @@ fn comment(id: &str, held: &CommentState) -> Option<Comment> {
         status: held.resolution().map(str::to_string),
         on_confluence: held.listed(),
         gone_since: held.unlisted_since().map(|at| at.to_string()),
+        deleted_by_jiraiya: held.deleted_by_jiraiya(),
         page_version: fact.page_version,
         text_version: fact.anchor.as_ref().and_then(|anchor| anchor.text_version),
         quote: fact.anchor.as_ref().map(|anchor| anchor.quote.clone()),
@@ -460,6 +463,7 @@ mod tests {
                 listed: false,
                 observed_at: "2026-01-06T00:00:00Z".into(),
                 follows: Vec::new(),
+                deleted: false,
             },
             // No comment fact, so none of this is shown.
             body("7", 1, "orphan"),

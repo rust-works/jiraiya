@@ -112,6 +112,9 @@ pub enum Fact {
         /// [`Fact::Resolution`].
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         follows: Vec<String>,
+        /// Whether jiraiya deleted it, when it is not listed.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        deleted: bool,
     },
     /// The body of a version of the page. Kept under `texts/`.
     PageText {
@@ -625,6 +628,8 @@ pub struct CommentState {
     pub versions: BTreeMap<u32, CommentText>,
     resolution: Observed<String>,
     listing: Observed<bool>,
+    /// The listing observations that record a delete by jiraiya.
+    deletions: BTreeSet<String>,
 }
 
 impl CommentState {
@@ -632,6 +637,16 @@ impl CommentState {
     #[must_use]
     pub fn resolution(&self) -> Option<&str> {
         self.resolution.current().map(String::as_str)
+    }
+
+    /// Whether jiraiya deleted the comment, as far as is known.
+    #[must_use]
+    pub fn deleted_by_jiraiya(&self) -> bool {
+        !self.listed()
+            && self
+                .listing
+                .unreplaced()
+                .any(|(name, _)| self.deletions.contains(name))
     }
 
     /// Whether Confluence still listed the comment, as far as is known.
@@ -758,12 +773,14 @@ impl PageState {
                 listed,
                 observed_at,
                 follows,
-            } => self.comments.entry(comment_id).or_default().listing.add(
-                name,
-                &observed_at,
-                follows,
-                listed,
-            ),
+                deleted,
+            } => {
+                let held = self.comments.entry(comment_id).or_default();
+                if deleted {
+                    held.deletions.insert(name.to_string());
+                }
+                held.listing.add(name, &observed_at, follows, listed);
+            }
             Fact::PageText {
                 version,
                 is_final,
