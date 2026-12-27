@@ -474,6 +474,7 @@ environment only. See [log.md](log.md) for details.
 [`confluence sync`](user-guide.md#syncing-comments-for-offline-use) keeps what it reads in
 `jiraiya/confluence` in the per-user data folder: `~/.local/share` on Linux (or
 `XDG_DATA_HOME`), `~/Library/Application Support` on macOS and `%APPDATA%` on Windows.
+[`confluence comment stored`](user-guide.md#reading-stored-comments-offline) reads it offline.
 
 | Variable            | Meaning                                                             |
 |---------------------|---------------------------------------------------------------------|

@@ -36,6 +36,39 @@ fn jiraiya_logging_to(log: &std::path::Path) -> std::process::Command {
     common::logged_binary(env!("CARGO_BIN_EXE_jiraiya"), log)
 }
 
+/// rust-works/jiraiya#1016: `confluence comment stored` needs no credentials,
+/// reads a file from standard input, and creates nothing in the store.
+#[test]
+fn stored_comments_are_read_offline_from_standard_input() -> Result<()> {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let dir = TempDir::new()?;
+    let store = dir.path().join("store");
+    let mut child = jiraiya_unlogged()
+        .args(["confluence", "comment", "stored", "-", "--compact"])
+        .env("JIRAIYA_STORE_DIR", &store)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("no stdin"))?
+        .write_all(
+            b"---\ntype: confluence\ninstance: https://a.atlassian.net\npage_id: '9'\n\
+              title: T\nspace_key: S\n---\n\nText\n",
+        )?;
+    let output = child.wait_with_output()?;
+    assert!(output.status.success());
+    let printed: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(printed["format"], 1);
+    assert_eq!(printed["instance"], "https://a.atlassian.net");
+    assert_eq!(printed["synced"], false);
+    assert!(!store.exists());
+    Ok(())
+}
+
 /// rust-works/jiraiya#1001: `auth status` lists the profiles, and none of
 /// their values, when there are no credentials to verify and when the selected
 /// profile's are incomplete.

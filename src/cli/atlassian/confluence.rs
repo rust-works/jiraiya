@@ -36,6 +36,7 @@ pub(crate) mod space;
 pub(crate) mod stale;
 pub(crate) mod status;
 pub(crate) mod storage;
+pub(crate) mod stored;
 pub(crate) mod sync;
 pub(crate) mod task;
 pub(crate) mod template;

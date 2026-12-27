@@ -52,6 +52,20 @@ pub struct CommentCommand {
 /// Comment subcommands.
 #[derive(Subcommand)]
 pub enum CommentSubcommands {
+    /// Prints a page's comments from the local store as JSON, placed against a file.
+    ///
+    /// Reads only what `confluence sync` stored: no request is sent and no
+    /// credentials are needed, so it works offline. PAGE is a JFM file of the
+    /// page (`-` reads one from standard input, as an editor does with an
+    /// unsaved buffer), a page ID or a page's URL. With a file, each inline
+    /// comment is placed in it: `on_this_text`, `text_changed`,
+    /// `not_in_this_version` or `uncertain`; a footer comment is on the
+    /// `whole_page`. With an ID or URL the site is the configured one (or
+    /// `--instance`) and nothing is placed.
+    ///
+    /// The JSON is described in the user guide, and its `format` changes when
+    /// it changes incompatibly.
+    Stored(crate::cli::atlassian::confluence::stored::StoredCommand),
     /// Lists comments on a Confluence page or blog post (mirrors the `confluence_comment_list` MCP tool).
     ///
     /// Comment authors are returned as Atlassian account IDs — resolve them to
@@ -118,6 +132,7 @@ impl CommentCommand {
     /// Executes the comment command.
     pub async fn execute(self) -> Result<()> {
         match self.command {
+            CommentSubcommands::Stored(cmd) => cmd.execute(),
             CommentSubcommands::List(cmd) => cmd.execute().await,
             CommentSubcommands::Add(cmd) => cmd.execute().await,
             CommentSubcommands::AddInline(cmd) => cmd.execute().await,

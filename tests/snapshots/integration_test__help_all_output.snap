@@ -833,6 +833,7 @@ Manages comments on a Confluence page or blog post
 Usage: comment <COMMAND>
 
 Commands:
+  stored      Prints a page's comments from the local store as JSON, placed against a file
   list        Lists comments on a Confluence page or blog post (mirrors the `confluence_comment_list` MCP tool)
   add         Adds a footer comment to a Confluence page or blog post (mirrors the `confluence_comment_add` MCP tool)
   add-inline  Adds an inline (anchored) comment to a Confluence page or blog post (mirrors the `confluence_comment_add_inline` MCP tool)
@@ -1060,6 +1061,22 @@ Arguments:
 
 Options:
   -h, --help  Print help
+
+
+================================================================================
+
+jiraiya confluence comment stored - Prints a page's comments from the local store as JSON, placed against a file
+
+Prints a page's comments from the local store as JSON, placed against a file
+
+Usage: stored [OPTIONS] <PAGE>
+
+Arguments:
+  <PAGE>  A JFM file of the page (`-` for standard input), a page ID or a page's URL. A file named only with digits is taken for an ID: write `./123`
+
+Options:
+      --compact  Outputs compact JSON instead of pretty-printed
+  -h, --help     Print help (see more with '--help')
 
 
 ================================================================================

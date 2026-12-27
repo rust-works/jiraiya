@@ -514,9 +514,14 @@ impl<T> Observed<T> {
     /// Of those no other replaces, the latest; the file name settles a tie, so
     /// every copy of a store agrees.
     fn current(&self) -> Option<&T> {
+        self.current_at().map(|(_, value)| value)
+    }
+
+    /// [`Self::current`] with when it was seen.
+    fn current_at(&self) -> Option<(Option<jiff::Timestamp>, &T)> {
         self.unreplaced()
             .max_by(|(a, (at, _)), (b, (bt, _))| at.cmp(bt).then_with(|| a.cmp(b)))
-            .map(|(_, (_, value))| value)
+            .map(|(_, (at, value))| (*at, value))
     }
 
     /// What a new observation replaces.
@@ -572,6 +577,16 @@ impl CommentState {
         self.listing.current().is_none_or(|listed| *listed)
     }
 
+    /// When the comment was seen to be gone, as the current observation
+    /// records it; `None` while it is listed.
+    #[must_use]
+    pub fn unlisted_since(&self) -> Option<jiff::Timestamp> {
+        self.listing
+            .current_at()
+            .filter(|(_, listed)| !**listed)
+            .and_then(|(at, _)| at)
+    }
+
     /// The status observations a new one replaces.
     #[must_use]
     pub fn resolution_heads(&self) -> Vec<String> {
@@ -588,6 +603,8 @@ impl CommentState {
 /// A page's facts, resolved into what is current.
 #[derive(Debug, Clone, Default)]
 pub struct PageState {
+    /// Whether it is a page or a blog post; `None` when no fact says.
+    pub content_type: Option<ConfluenceContentType>,
     /// Each comment and reply, by ID.
     pub comments: BTreeMap<String, CommentState>,
     /// The page versions recorded.
@@ -597,12 +614,32 @@ pub struct PageState {
     /// The body of each version that is held as replaced, which no longer
     /// changes.
     pub final_texts: BTreeMap<u32, Value>,
+    /// The copies of each version's body read while it was current. They can
+    /// differ in their comment markers.
+    pub current_texts: BTreeMap<u32, Vec<Value>>,
 }
 
 impl PageState {
+    /// Whether the store holds anything on the page.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.content_type.is_none()
+            && self.comments.is_empty()
+            && self.page_versions.is_empty()
+            && self.texts.is_empty()
+    }
+
+    /// Every held copy of the body of `version`, the final ones first.
+    pub fn texts_of(&self, version: u32) -> impl Iterator<Item = &Value> {
+        self.final_texts
+            .get(&version)
+            .into_iter()
+            .chain(self.current_texts.get(&version).into_iter().flatten())
+    }
+
     fn add(&mut self, name: &str, fact: Fact) {
         match fact {
-            Fact::Page { .. } => {}
+            Fact::Page { content_type } => self.content_type = Some(content_type),
             Fact::PageVersion { number, .. } => {
                 self.page_versions.insert(number);
             }
@@ -669,6 +706,8 @@ impl PageState {
                 self.texts.insert(version);
                 if is_final {
                     self.final_texts.insert(version, adf);
+                } else {
+                    self.current_texts.entry(version).or_default().push(adf);
                 }
             }
         }

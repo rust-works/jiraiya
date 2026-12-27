@@ -5195,9 +5195,115 @@ its space and its version history. To these it adds:
 - one for each comment the store holds that is no longer listed, and two more if any is gone
 - more for long listings, which Confluence returns in pages
 
-Nothing reads the store yet: viewing comments offline and sending them are later parts of
+Sending comments is a later part of
 [rust-works/jiraiya#1016](https://github.com/rust-works/jiraiya/issues/1016). The store's
 format is described in [ADR-0014](adrs/adr-0014.md).
+
+### Reading stored comments offline
+
+```bash
+jiraiya confluence comment stored page.md          # placed against the file
+jiraiya confluence comment stored - < page.md      # an unsaved buffer
+jiraiya confluence comment stored 12345678         # no file, so nothing is placed
+```
+
+`confluence comment stored` prints what [`confluence sync`](#syncing-comments-for-offline-use)
+stored on a page, as JSON. It sends no request and loads no credentials. The page and its
+site come from the file's `page_id` and `instance`. With an ID or URL, or a file without
+`instance`, the site is the configured one, or `--instance`. Neither the file nor the store
+is changed.
+
+```json
+{
+  "format": 1,
+  "page_id": "12345678",
+  "content_type": "page",
+  "instance": "https://example.atlassian.net",
+  "synced": true,
+  "threads": [
+    {
+      "id": "111",
+      "kind": "inline",
+      "parent_id": null,
+      "author_id": "5b10a2844c20165700ede21g",
+      "created_at": "2026-01-02T03:04:05.000Z",
+      "version": 1,
+      "updated_at": "2026-01-02T03:04:05.000Z",
+      "updated_by": "5b10a2844c20165700ede21g",
+      "body": "Is this still right?",
+      "body_adf": { "type": "doc", "version": 1, "content": [] },
+      "status": "open",
+      "on_confluence": true,
+      "gone_since": null,
+      "page_version": 7,
+      "quote": "end of March",
+      "original_selection": "end of March",
+      "placement": {
+        "state": "on_this_text",
+        "reason": "diff",
+        "position": {
+          "start_line": 12,
+          "end_line": 12,
+          "start": { "path": [3, 0], "offset": 41 },
+          "end": { "path": [3, 0], "offset": 53 },
+          "text": "end of March"
+        },
+        "candidates": []
+      },
+      "replies": []
+    }
+  ]
+}
+```
+
+`format` is the version of this shape. A new field, or a new `reason`, keeps it; any other
+change raises it, so ignore fields you do not know.
+
+- `threads` are oldest first. Each is its first comment's fields, with `placement` and
+  `replies`. A reply has the same fields as a comment, and `replies` holds those at every
+  depth, oldest first. A reply whose parent is not stored starts a thread of its own.
+- `synced` is `false` when the store holds nothing on the page: run `confluence sync`.
+- Authors are account IDs. The store holds no display names.
+- `version` and the fields after it describe the latest text held. They are `null` when
+  none is.
+- `status` is Confluence's word, such as `open`, `resolved` or `reopened`, or `null`.
+- `on_confluence` is `false` for a comment no longer on Confluence (deleted, or hidden from
+  you), and `gone_since` says when a sync first saw that.
+- `quote` is `null` for footer comments and replies. `quote` and `original_selection` are
+  what was stored, not what the file says now.
+- `placement` is `null` when no file was given. Replies go where their thread does.
+
+| `state`               | Meaning                                  | `position`               |
+|-----------------------|------------------------------------------|--------------------------|
+| `on_this_text`        | The words commented on are here          | where they are           |
+| `text_changed`        | The place is here, with other words      | the words now there      |
+| `not_in_this_version` | The words are not in this file           | `null`                   |
+| `whole_page`          | A footer comment                         | `null`                   |
+| `uncertain`           | It cannot be told, so nothing is guessed | sometimes; `candidates`  |
+
+`reason` says why:
+
+| `reason`               | Meaning                                                                       |
+|------------------------|-------------------------------------------------------------------------------|
+| `footer`               | A footer comment                                                              |
+| `marker`               | The file has the comment's `annotation-id` span                               |
+| `marker_text_differs`  | The span is on other words than were stored                                   |
+| `marker_repeated`      | The span is in several places                                                 |
+| `diff`                 | A diff from the commented version leads here, and the surrounding words agree |
+| `context`              | Found by the words and those around them, such as after a move                |
+| `changed`              | The surrounding words are there and what is between them differs              |
+| `absent`               | The words are gone                                                            |
+| `repeated_text`        | Several places fit                                                            |
+| `weak_context`         | The surrounding words do not settle it                                        |
+| `highlight_read_later` | The stored words were read after the comment was made, so may not be its own  |
+| `no_anchor`            | The store has no highlight, as for a reply left behind by a deleted thread    |
+
+A position gives the lines of the top-level blocks it starts and ends in, counted from 1
+with the frontmatter, and `start` and `end` points in the ADF that
+[`convert to-adf`](#offline-conversion) makes of the same file. `path` is the
+`content` indices from the document to a node, and `offset` counts UTF-16 code units in a
+text node's text; on any other node, such as a mention, `0` is before it and `1` after.
+`end` is after the last character. Columns in the source are not given.
 
 ### Version history and comparison
 
