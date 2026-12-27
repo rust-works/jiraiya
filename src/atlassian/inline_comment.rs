@@ -721,23 +721,23 @@ pub fn keep_added_highlights(
 
 /// A textblock, or a node without content such as a rule or a card, with what
 /// is around it.
-struct Line<'a> {
+pub(crate) struct Line<'a> {
     /// The types of the nodes it is in, outermost first, and its own.
     path: Vec<&'a str>,
     /// What says which part of the document it is in: the headings above it,
     /// and the table row and header row, list item, expand or panel around it.
-    context: Vec<String>,
+    pub(crate) context: Vec<String>,
     /// Its text, with a token for each inline node that is not text.
-    reads: String,
+    pub(crate) reads: String,
     /// Which parts of it lead where.
     links: Vec<(std::ops::Range<usize>, String)>,
     /// The node, when it is a textblock.
-    textblock: Option<&'a AdfNode>,
+    pub(crate) textblock: Option<&'a AdfNode>,
 }
 
 impl Line<'_> {
     /// Whether it has text to be told apart by.
-    fn has_text(&self) -> bool {
+    pub(crate) fn has_text(&self) -> bool {
         self.textblock.is_some()
             && self
                 .reads
@@ -747,7 +747,7 @@ impl Line<'_> {
     }
 
     /// Whether both read the same in the same surroundings.
-    fn same_as(&self, other: &Line<'_>) -> bool {
+    pub(crate) fn same_as(&self, other: &Line<'_>) -> bool {
         self.reads == other.reads
             && self.links == other.links
             && self.path == other.path
@@ -974,7 +974,7 @@ impl<'a> Lines<'a> {
 }
 
 /// The lines of `doc`, in document order.
-fn lines(doc: &AdfDocument) -> Vec<Line<'_>> {
+pub(crate) fn lines(doc: &AdfDocument) -> Vec<Line<'_>> {
     let mut walk = Lines::default();
     for node in &doc.content {
         walk.visit(node);
