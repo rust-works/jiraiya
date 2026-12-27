@@ -5220,6 +5220,7 @@ is changed.
   "content_type": "page",
   "instance": "https://example.atlassian.net",
   "synced": true,
+  "unreadable_files": 0,
   "threads": [
     {
       "id": "111",
@@ -5236,6 +5237,7 @@ is changed.
       "on_confluence": true,
       "gone_since": null,
       "page_version": 7,
+      "text_version": 7,
       "quote": "end of March",
       "original_selection": "end of March",
       "placement": {
@@ -5248,7 +5250,8 @@ is changed.
           "end": { "path": [3, 0], "offset": 53 },
           "text": "end of March"
         },
-        "candidates": []
+        "candidates": [],
+        "candidate_count": 0
       },
       "replies": []
     }
@@ -5263,6 +5266,10 @@ change raises it, so ignore fields you do not know.
   `replies`. A reply has the same fields as a comment, and `replies` holds those at every
   depth, oldest first. A reply whose parent is not stored starts a thread of its own.
 - `synced` is `false` when the store holds nothing on the page: run `confluence sync`.
+- `unreadable_files` counts store files that are damaged or from a newer jiraiya. What
+  they hold is missing from the rest.
+- `text_version` is the page version the quote was read from, or `null`.
+- `candidates` lists at most 10 places; `candidate_count` says how many there are.
 - Authors are account IDs. The store holds no display names.
 - `version` and the fields after it describe the latest text held. They are `null` when
   none is.
@@ -5283,20 +5290,26 @@ change raises it, so ignore fields you do not know.
 
 `reason` says why:
 
-| `reason`               | Meaning                                                                       |
-|------------------------|-------------------------------------------------------------------------------|
-| `footer`               | A footer comment                                                              |
-| `marker`               | The file has the comment's `annotation-id` span                               |
-| `marker_text_differs`  | The span is on other words than were stored                                   |
-| `marker_repeated`      | The span is in several places                                                 |
-| `diff`                 | A diff from the commented version leads here, and the surrounding words agree |
-| `context`              | Found by the words and those around them, such as after a move                |
-| `changed`              | The surrounding words are there and what is between them differs              |
-| `absent`               | The words are gone                                                            |
-| `repeated_text`        | Several places fit                                                            |
-| `weak_context`         | The surrounding words do not settle it                                        |
-| `highlight_read_later` | The stored words were read after the comment was made, so may not be its own  |
-| `no_anchor`            | The store has no highlight, as for a reply left behind by a deleted thread    |
+| `reason`               | Meaning                                                                      |
+|------------------------|------------------------------------------------------------------------------|
+| `footer`               | A footer comment                                                             |
+| `marker`               | The file has the comment's `annotation-id` span                              |
+| `marker_text_differs`  | The span is on other words than were stored                                  |
+| `marker_repeated`      | The span is in several places                                                |
+| `diff`                 | A diff from the commented version leads to these words                       |
+| `context`              | Found elsewhere than the diff leads, such as after a move                    |
+| `changed`              | The surrounding words are there and what is between them differs             |
+| `absent`               | The words are gone                                                           |
+| `repeated_text`        | Several places fit                                                           |
+| `weak_context`         | The line and its surroundings do not settle it                               |
+| `highlight_read_later` | The stored words were read after the comment was made, so may not be its own |
+| `no_anchor`            | The store has no highlight, as for a reply left behind by a deleted thread   |
+
+`on_this_text` is only given when the file has the span, when the highlighted line is there
+as it was (with its headings and table row, and, for a short or repeated line, the lines
+around it), or when an edit left words beside the quote on its line. Otherwise the answer is
+`uncertain`, so an edit near a short or repeated line often gives that. The rules are in
+[ADR-0014](adrs/adr-0014.md#placing-a-comment).
 
 A position gives the lines of the top-level blocks it starts and ends in, counted from 1
 with the frontmatter, and `start` and `end` points in the ADF that

@@ -395,6 +395,7 @@ impl PageStore {
                 }
             }
         }
+        state.unreadable = skipped;
         if skipped > 0 {
             warnings::report(format!(
                 "{skipped} file(s) in {} could not be used: damaged, or written by a newer jiraiya",
@@ -603,6 +604,9 @@ impl CommentState {
 /// A page's facts, resolved into what is current.
 #[derive(Debug, Clone, Default)]
 pub struct PageState {
+    /// How many files could not be used: damaged, or of a format or kind this
+    /// build does not know.
+    pub unreadable: usize,
     /// Whether it is a page or a blog post; `None` when no fact says.
     pub content_type: Option<ConfluenceContentType>,
     /// Each comment and reply, by ID.

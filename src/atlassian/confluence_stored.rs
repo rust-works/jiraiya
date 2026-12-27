@@ -23,6 +23,9 @@ use crate::atlassian::warnings;
 /// The version of the JSON's shape.
 pub const FORMAT: u32 = 1;
 
+/// The most places listed for one comment.
+pub const MAX_CANDIDATES: usize = 10;
+
 /// The comments of one page.
 #[derive(Debug, Serialize)]
 pub struct StoredPage {
@@ -36,6 +39,9 @@ pub struct StoredPage {
     pub instance: String,
     /// Whether the store holds anything on the page.
     pub synced: bool,
+    /// Files of the store that could not be used: damaged, or written by a
+    /// newer jiraiya. What they hold is missing from the rest.
+    pub unreadable_files: usize,
     /// The threads, oldest first.
     pub threads: Vec<Thread>,
 }
@@ -84,6 +90,8 @@ pub struct Comment {
     pub gone_since: Option<String>,
     /// The page version current when it was made.
     pub page_version: Option<u32>,
+    /// The page version the quote was read from.
+    pub text_version: Option<u32>,
     /// The highlighted text as stored; `null` for a footer comment or reply.
     pub quote: Option<String>,
     /// What Confluence said was selected when the comment was first stored.
@@ -99,8 +107,11 @@ pub struct PlacementReport {
     pub reason: Reason,
     /// Where it is; `null` when there is no one place.
     pub position: Option<Position>,
-    /// The places it could be, when `uncertain`.
+    /// The places it could be, when `uncertain`: the first
+    /// [`MAX_CANDIDATES`].
     pub candidates: Vec<Position>,
+    /// How many places there are.
+    pub candidate_count: usize,
 }
 
 /// A stretch of the file.
@@ -206,6 +217,7 @@ fn comment(id: &str, held: &CommentState) -> Option<Comment> {
         on_confluence: held.listed(),
         gone_since: held.unlisted_since().map(|at| at.to_string()),
         page_version: fact.page_version,
+        text_version: fact.anchor.as_ref().and_then(|anchor| anchor.text_version),
         quote: fact.anchor.as_ref().map(|anchor| anchor.quote.clone()),
         original_selection: fact.original_selection.clone(),
     })
@@ -285,10 +297,6 @@ pub fn stored_page(
     }
 
     let old = old_texts(state);
-    let old: BTreeMap<u32, Vec<PageReading<'_>>> = old
-        .iter()
-        .map(|(version, copies)| (*version, copies.iter().map(page_reading).collect()))
-        .collect();
     let new = against.map(|against| (against, page_reading(&against.doc)));
     let placement = |id: &str, kind: CommentKind| -> Option<PlacementReport> {
         let (against, new) = new.as_ref()?;
@@ -303,6 +311,7 @@ pub fn stored_page(
                     .text_version
                     .and_then(|version| old.get(&version))
                     .map_or(&[], Vec::as_slice),
+                &against.doc,
                 new,
             ),
         };
@@ -310,9 +319,11 @@ pub fn stored_page(
             state: placed.state,
             reason: placed.reason,
             position: placed.range.and_then(|range| against.position(new, &range)),
+            candidate_count: placed.candidates.len(),
             candidates: placed
                 .candidates
                 .iter()
+                .take(MAX_CANDIDATES)
                 .filter_map(|range| against.position(new, range))
                 .collect(),
         })
@@ -346,6 +357,7 @@ pub fn stored_page(
         content_type: state.content_type,
         instance: instance.to_string(),
         synced: !state.is_empty(),
+        unreadable_files: state.unreadable,
         threads,
     }
 }
@@ -498,6 +510,40 @@ mod tests {
     }
 
     #[test]
+    fn candidates_are_capped_and_counted() {
+        let (_dir, page) = page();
+        page.put(&fact(
+            "1",
+            None,
+            "2026-01-01T00:00:00Z",
+            Some(anchor("a", "", "")),
+        ))
+        .unwrap();
+        let out = render(&page, Some(&format!("{}\n", "a ".repeat(500))));
+        let placement = &out["threads"][0]["placement"];
+        assert_eq!(placement["state"], "uncertain");
+        assert_eq!(
+            placement["candidates"].as_array().unwrap().len(),
+            MAX_CANDIDATES
+        );
+        assert_eq!(placement["candidate_count"], 500);
+        assert_eq!(out["threads"][0]["text_version"], 1);
+    }
+
+    #[test]
+    fn files_that_cannot_be_read_are_counted() {
+        let (_dir, page) = page();
+        page.put(&fact("1", None, "2026-01-01T00:00:00Z", None))
+            .unwrap();
+        let damaged = page
+            .dir()
+            .join("facts")
+            .join(format!("{}.json", "0".repeat(64)));
+        std::fs::write(damaged, b"torn").unwrap();
+        assert_eq!(render(&page, None)["unreadable_files"], 1);
+    }
+
+    #[test]
     fn positions_count_lines_of_the_file_and_utf16_units_of_the_adf() {
         let (_dir, page) = page();
         for fact in [
@@ -505,7 +551,11 @@ mod tests {
                 "1",
                 None,
                 "2026-01-01T00:00:00Z",
-                Some(anchor("end of March", "\u{1f680} We ship at the ", ".")),
+                Some(anchor(
+                    "end of March",
+                    "Title\nitem\n\u{1f680} We ship at the ",
+                    ".",
+                )),
             ),
             fact("2", None, "2026-01-02T00:00:00Z", None),
         ] {
