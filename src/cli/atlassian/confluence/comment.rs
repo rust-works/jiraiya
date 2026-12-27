@@ -66,6 +66,13 @@ pub enum CommentSubcommands {
     /// The JSON is described in the user guide, and its `format` changes when
     /// it changes incompatibly.
     Stored(crate::cli::atlassian::confluence::stored::StoredCommand),
+    /// Queues comment changes offline, to send later with `confluence sync --send`.
+    ///
+    /// Nothing here sends a request. Changes to a stored comment are checked
+    /// against the local store, so run `confluence sync` first. The queue is
+    /// kept in the private store, and each change is sent only by the account
+    /// that queued it.
+    Queue(crate::cli::atlassian::confluence::queue::QueueCommand),
     /// Lists comments on a Confluence page or blog post (mirrors the `confluence_comment_list` MCP tool).
     ///
     /// Comment authors are returned as Atlassian account IDs — resolve them to
@@ -133,6 +140,7 @@ impl CommentCommand {
     pub async fn execute(self) -> Result<()> {
         match self.command {
             CommentSubcommands::Stored(cmd) => cmd.execute(),
+            CommentSubcommands::Queue(cmd) => cmd.execute(),
             CommentSubcommands::List(cmd) => cmd.execute().await,
             CommentSubcommands::Add(cmd) => cmd.execute().await,
             CommentSubcommands::AddInline(cmd) => cmd.execute().await,
@@ -1041,15 +1049,15 @@ fn render_drifts(drifts: &[CommentDrift]) -> String {
 
 /// Where a comment body comes from and how it is checked.
 #[derive(Clone)]
-struct CommentInput<'a> {
+pub(crate) struct CommentInput<'a> {
     /// The input file, `None` or `-` for stdin.
-    file: Option<&'a str>,
+    pub(crate) file: Option<&'a str>,
     /// Its format.
-    format: ContentFormat,
+    pub(crate) format: ContentFormat,
     /// The write the body is for.
-    write: CommentWrite<'a>,
+    pub(crate) write: CommentWrite<'a>,
     /// Whether media Confluence cannot find is unlinked rather than refused.
-    unlink_media: bool,
+    pub(crate) unlink_media: bool,
 }
 
 /// What a comment with images to upload goes to, checked before the upload so
@@ -1232,7 +1240,7 @@ fn parse_comment_text(text: &str, input: CommentInput<'_>) -> Result<ValidatedAd
 
 /// [`parse_comment_text`] of the new body of a comment that holds the
 /// `attachment:` references in `stored`, which ADF input may keep.
-fn parse_comment_over(
+pub(crate) fn parse_comment_over(
     text: &str,
     input: CommentInput<'_>,
     stored: &AttachmentRefs,

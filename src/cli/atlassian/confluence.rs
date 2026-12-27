@@ -27,6 +27,7 @@ pub(crate) mod permissions;
 pub(crate) mod property;
 pub(crate) mod publish;
 pub(crate) mod push;
+pub(crate) mod queue;
 pub(crate) mod read;
 pub(crate) mod restore;
 pub(crate) mod restriction;
@@ -347,9 +348,14 @@ pub enum ConfluenceSubcommands {
     /// Reads footer and inline comments, replies, resolution statuses, the
     /// version history and the page texts needed to place comments, one page
     /// at a time, and keeps them in a private per-user folder (or
-    /// `JIRAIYA_STORE_DIR`). Nothing is sent to Confluence, and a file given
-    /// as the page is never changed. A comment that is no longer listed
-    /// (deleted, or hidden from you) is kept and recorded as such.
+    /// `JIRAIYA_STORE_DIR`). A file given as the page is never changed. A
+    /// comment that is no longer listed (deleted, or hidden from you) is kept
+    /// and recorded as such.
+    ///
+    /// Nothing is sent to Confluence without `--send`, which lists the comment
+    /// changes queued for the page (`confluence comment queue`) and asks
+    /// before sending them. Anything unclear is held in the queue with the
+    /// reason, to be dropped or queued again.
     ///
     /// Confluence Cloud only.
     Sync(sync::SyncCommand),

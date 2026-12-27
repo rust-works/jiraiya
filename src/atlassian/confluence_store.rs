@@ -11,6 +11,9 @@
 //! <root>/<site>/<page ID>.lock
 //! ```
 //!
+//! The private store also holds the queue of changes not yet sent
+//! (`confluence_queue`), which is no part of a page's facts.
+//!
 //! The page ID comes from the server and the site from settings, so neither is
 //! used in a path unchecked ([`Store::page`]); nothing else in a fact is ever
 //! part of a path.
@@ -301,6 +304,44 @@ impl Store {
         Self { root: root.into() }
     }
 
+    /// The folder the store is in.
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// The account ID login `login` last synced the site at `instance_url`
+    /// as; `None` when none did, or the record cannot be read.
+    pub fn account(&self, instance_url: &str, login: &str) -> Option<String> {
+        self.accounts(instance_url).ok()?.remove(login)
+    }
+
+    /// Records that login `login` syncs the site at `instance_url` as account
+    /// `account_id`, so that a change queued offline can name its account.
+    pub fn record_account(&self, instance_url: &str, login: &str, account_id: &str) -> Result<()> {
+        let mut accounts = self.accounts(instance_url).unwrap_or_default();
+        if accounts.get(login).is_some_and(|held| held == account_id) {
+            return Ok(());
+        }
+        accounts.insert(login.to_string(), account_id.to_string());
+        let site = self.root.join(site_folder(instance_url)?);
+        refuse_link(&site)?;
+        ensure_dir_0700(&self.root)?;
+        ensure_dir_0700(&site)?;
+        let bytes = serde_json::to_vec(&accounts).context("failed to encode the accounts")?;
+        write_atomic_0600(&site.join("accounts.json"), &bytes)
+    }
+
+    fn accounts(&self, instance_url: &str) -> Result<BTreeMap<String, String>> {
+        let site = self.root.join(site_folder(instance_url)?);
+        refuse_link(&site)?;
+        let path = site.join("accounts.json");
+        if !std::fs::symlink_metadata(&path)?.is_file() {
+            bail!("{} is not a regular file", path.display());
+        }
+        Ok(serde_json::from_slice(&std::fs::read(&path)?)?)
+    }
+
     /// The part of the store for page or blog post `page_id` of the site at
     /// `instance_url`. Nothing is created.
     pub fn page(&self, instance_url: &str, page_id: &str) -> Result<PageStore> {
@@ -332,6 +373,18 @@ pub struct PageStore {
 }
 
 impl PageStore {
+    /// The page whose folder is `dir`, found by listing the site folder
+    /// `site`.
+    pub(crate) fn at_dir(site: &Path, dir: &Path) -> Self {
+        let mut lock = dir.as_os_str().to_os_string();
+        lock.push(".lock");
+        Self {
+            site: site.to_path_buf(),
+            dir: dir.to_path_buf(),
+            lock: lock.into(),
+        }
+    }
+
     /// The folder holding the page's facts.
     #[must_use]
     pub fn dir(&self) -> &Path {
@@ -341,11 +394,20 @@ impl PageStore {
     /// Waits for any other sync of the page, and holds the others off until
     /// the lock is dropped. Blocks the thread.
     pub fn lock(&self) -> Result<FileLock> {
+        self.lock_at(&self.lock)
+    }
+
+    /// Takes the lock `<page ID>.<name>` beside the page's folder.
+    pub(crate) fn lock_named(&self, name: &str) -> Result<FileLock> {
+        self.lock_at(&self.lock.with_extension(name))
+    }
+
+    fn lock_at(&self, lock: &Path) -> Result<FileLock> {
         refuse_link(&self.site)?;
-        if std::fs::symlink_metadata(&self.lock).is_ok_and(|meta| !meta.is_file()) {
-            bail!("{} is not a regular file", self.lock.display());
+        if std::fs::symlink_metadata(lock).is_ok_and(|meta| !meta.is_file()) {
+            bail!("{} is not a regular file", lock.display());
         }
-        lock_exclusive(&self.lock, LOCK_WAIT)
+        lock_exclusive(lock, LOCK_WAIT)
     }
 
     /// Writes `fact`, unless it is already there. Returns whether it was
@@ -375,7 +437,7 @@ impl PageStore {
     /// The folder `name` of the page, which need not exist yet. Neither it
     /// nor any folder above it, up to the store's own, may be a link: what is
     /// read and written stays inside the store.
-    fn folder(&self, name: &str) -> Result<PathBuf> {
+    pub(crate) fn folder(&self, name: &str) -> Result<PathBuf> {
         let folder = self.dir.join(name);
         for path in [&self.site, &self.dir, &folder] {
             refuse_link(path)?;

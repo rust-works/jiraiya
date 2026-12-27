@@ -475,6 +475,10 @@ environment only. See [log.md](log.md) for details.
 `jiraiya/confluence` in the per-user data folder: `~/.local/share` on Linux (or
 `XDG_DATA_HOME`), `~/Library/Application Support` on macOS and `%APPDATA%` on Windows.
 [`confluence comment stored`](user-guide.md#reading-stored-comments-offline) reads it offline.
+The store also holds the
+[comments queued to send](user-guide.md#commenting-offline-and-sending-later), and, in each
+site's `accounts.json`, which account ID each configured login (for Basic authentication, your
+email address) last synced as. All of it is readable by you alone.
 
 | Variable            | Meaning                                                             |
 |---------------------|---------------------------------------------------------------------|
