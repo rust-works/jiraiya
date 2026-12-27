@@ -5306,9 +5306,10 @@ change raises it, so ignore fields you do not know.
 | `no_anchor`            | The store has no highlight, as for a reply left behind by a deleted thread   |
 
 `on_this_text` is only given when the file has the span, when the highlighted line is there
-as it was (with its headings and table row, and, for a short or repeated line, the lines
-around it), or when an edit left words beside the quote on its line. Otherwise the answer is
-`uncertain`, so an edit near a short or repeated line often gives that. The rules are in
+as it was (with its headings and table row, and with the lines around it: both for a short
+or repeated line, else at least one), or when an edit left words beside the quote on its
+line. Otherwise the answer is `uncertain`, so a line moved away from both its neighbours, or
+an edit near a short or repeated line, often gives that. The rules are in
 [ADR-0014](adrs/adr-0014.md#placing-a-comment).
 
 A position gives the lines of the top-level blocks it starts and ends in, counted from 1
