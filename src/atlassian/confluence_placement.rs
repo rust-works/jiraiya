@@ -319,6 +319,55 @@ fn same_lines(
             .all(|(x, y)| x.same_as(y))
 }
 
+/// Whether the one line reading as `old_range`'s does, at `new_range`, can be
+/// taken for it rather than for a copy made before it was edited. The nearest
+/// lines with text on both sides are the same (or neither page has one there);
+/// or one of them is, and no line new to the page looks like an edit of it.
+fn in_its_place(
+    old: &Page<'_>,
+    old_range: &Range<usize>,
+    new: &Page<'_>,
+    new_range: &Range<usize>,
+) -> bool {
+    let (Some((old_first, old_last, _)), Some((new_first, new_last, _))) =
+        (old.block(old_range), new.block(new_range))
+    else {
+        return false;
+    };
+    let before =
+        |page: &'_ Page<'_>, at: usize| (0..at).rev().find(|&index| page.lines[index].has_text());
+    let after = |page: &'_ Page<'_>, at: usize| {
+        (at + 1..page.lines.len()).find(|&index| page.lines[index].has_text())
+    };
+    let sides = [
+        (before(old, old_first), before(new, new_first)),
+        (after(old, old_last), after(new, new_last)),
+    ];
+    let same = |(x, y): &(Option<usize>, Option<usize>)| match (x, y) {
+        (Some(x), Some(y)) => old.lines[*x].same_as(&new.lines[*y]),
+        _ => false,
+    };
+    let unchanged = sides
+        .iter()
+        .all(|side| *side == (None, None) || matches!(side, (Some(_), Some(_))) && same(side));
+    // The edge of a page is no evidence on its own.
+    unchanged || (sides.iter().any(same) && !edited_elsewhere(old, old_first, old_last, new))
+}
+
+/// Whether `new` has a line that `old` had not, which starts and ends much as
+/// one of the lines `first..=last` of `old` does.
+fn edited_elsewhere(old: &Page<'_>, first: usize, last: usize, new: &Page<'_>) -> bool {
+    old.lines[first..=last].iter().any(|line| {
+        let length = line.reads.chars().count();
+        let enough = SIDE_CHARS.max(length / 2);
+        new.lines.iter().any(|other| {
+            old.count(&other.reads) == 0
+                && common_start(&line.reads, &other.reads) + common_end(&line.reads, &other.reads)
+                    >= enough
+        })
+    })
+}
+
 /// Whether the lines around `new_range` are those around `old_range`: on each
 /// side the same up to one that can be told apart from every other, or up to
 /// the end of both (as a write tells a line, in `keep_added_highlights`).
@@ -497,7 +546,12 @@ fn marker_place(anchor: &Anchor, new: &PageReading<'_>) -> Option<Placement> {
     let apart = runs
         .windows(2)
         .any(|pair| new.text[pair[0].end..pair[1].start].contains('\n'));
-    if runs.len() > 1 && (apart || runs.iter().any(|run| new.text[run.clone()] == anchor.quote)) {
+    // Text typed inside a highlight splits it; copies of it add up to more.
+    let marked: usize = runs.iter().map(ExactSizeIterator::len).sum();
+    let copies = marked * 2 > anchor.quote.len() * 3;
+    if runs.len() > 1
+        && (apart || copies || runs.iter().any(|run| new.text[run.clone()] == anchor.quote))
+    {
         return Some(Placement::unsure(Reason::MarkerRepeated, runs));
     }
     Some(Placement::at(
@@ -606,7 +660,8 @@ fn follow_from(
             .map(|line| line.reads.chars().count())
             .sum::<usize>()
             >= LINE_CHARS;
-        let mut fits: Vec<Range<usize>> = if long && twins == 1 && sames.len() == 1 {
+        let alone = long && twins == 1 && sames.len() == 1;
+        let mut fits: Vec<Range<usize>> = if alone && in_its_place(old, highlight, new, &sames[0]) {
             sames.clone()
         } else {
             sames
@@ -862,14 +917,20 @@ mod tests {
         );
         let new = "Beta releases ship on Friday after a long soak.\n\n\
                    Alpha releases ship on Friday without further review.\n";
-        let found = placed(&old, new);
-        assert_eq!(found.0, State::OnThisText);
-        let new_doc = doc(new);
+        // The two changed places, so neither has a line beside it to go by.
+        assert_eq!(placed(&old, new).0, State::Uncertain);
+        // Under a line that stays, the commented one is told from the other.
+        let under = |lines: &str| format!("Release days for each channel.\n\n{lines}");
+        let (first, second) = old.split_once("\n\n").unwrap();
+        let new = under(&unmarked(&format!("{first}\n\nAnother line.\n\n{second}")));
+        let old = under(&old);
+        let new_doc = doc(&new);
         let reading = page_reading(&new_doc);
         let place = place(&anchor(&old), Some(1), &[doc(&old)], &new_doc, &reading);
+        assert_eq!(place.state, State::OnThisText);
         assert_eq!(
             place.range.unwrap().start,
-            reading.text.rfind("Friday").unwrap()
+            reading.text.find("Friday").unwrap()
         );
     }
 
@@ -1145,5 +1206,76 @@ mod tests {
             marked("of March")
         ));
         assert_eq!(placed(&old, &new).0, State::TextChanged);
+    }
+
+    #[test]
+    fn a_copy_of_the_line_before_it_was_edited_is_not_the_comment() {
+        let line = |day: &str| format!("The release manager must approve the build by {day}.");
+        let commented = line(&marked("Friday"));
+        let (edited, copy) = (line("Monday"), line("Friday"));
+        type Layout = fn(&[&str]) -> String;
+        let plain: Layout = |lines| lines.join("\n\n") + "\n";
+        let under_a_heading: Layout = |lines| format!("## Notes\n\n{}\n", lines.join("\n\n"));
+        let bullets: Layout = |lines| {
+            let items: Vec<String> = lines.iter().map(|line| format!("- {line}")).collect();
+            items.join("\n") + "\n"
+        };
+        let (web, mobile) = ("Web team notes.", "Mobile team notes.");
+        for (layout, web, mobile) in [
+            (plain, web, mobile),
+            (plain, "**Web team**", "**Mobile team**"),
+            (under_a_heading, web, mobile),
+            (bullets, web, mobile),
+        ] {
+            let old = layout(&[web, &commented, mobile]);
+            for new in [
+                layout(&[web, &edited, mobile, &copy]),
+                layout(&[web, &edited, &copy, mobile]),
+                layout(&[web, &copy, &edited, mobile]),
+                layout(&[&copy, web, &edited, mobile]),
+                layout(&[web, &edited, mobile, &copy, "Desktop team notes."]),
+            ] {
+                never_on(&old, &new);
+            }
+        }
+        // The commented line at the end of the page, and so is the copy.
+        never_on(
+            &plain(&[web, &commented]),
+            &plain(&[web, &edited, mobile, &copy]),
+        );
+    }
+
+    #[test]
+    fn a_lone_line_needs_a_neighbour_to_stay_on_this_text() {
+        let commented = format!(
+            "The release manager must approve the build by {}.",
+            marked("Friday")
+        );
+        let old = format!("First note.\n\n{commented}\n\nSecond note.\n\nThird note.\n");
+        let line = unmarked(&commented);
+        for new in [
+            format!("Added.\n\nFirst note.\n\n{line}\n\nAdded too.\n\nSecond note.\n"),
+            format!("First note.\n\nSecond note.\n\n{line}\n\nSecond note.\n"),
+        ] {
+            assert_eq!(placed(&old, &new).0, State::OnThisText, "{new}");
+        }
+        let moved = format!("First note.\n\nSecond note.\n\nThird note.\n\n{line}\n");
+        assert_eq!(placed(&old, &moved).0, State::Uncertain);
+    }
+
+    #[test]
+    fn edited_copies_within_one_paragraph_are_not_one_highlight() {
+        let sentence = |quote: &str| format!("We ship at {quote} without fail.");
+        let old = sentence(&marked("the end of March"));
+        let new = format!(
+            "{} {}\n",
+            sentence(&marked("the end of April")),
+            sentence(&marked("the end of May"))
+        );
+        let found = placed(&old, &new);
+        assert_eq!(
+            (found.0, found.1),
+            (State::Uncertain, Reason::MarkerRepeated)
+        );
     }
 }
