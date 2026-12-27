@@ -38,7 +38,8 @@ const MAX_ITEM_BYTES: u64 = 32 * 1024 * 1024;
 /// Who queued a change: only the same account sends it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Author {
-    /// The login configured when it was queued, such as `basic:me@x.org`.
+    /// The login configured when it was queued, when the login itself names a
+    /// person: `basic:me@x.org`. An OAuth login does not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login: Option<String>,
     /// The Atlassian account ID, once known.
@@ -86,6 +87,8 @@ pub struct Selection {
     pub from_file: bool,
     /// The text they were selected in, as ADF.
     pub text_adf: Value,
+    /// Which occurrence of them in it, from 0, as Confluence counts.
+    pub occurrence: usize,
 }
 
 /// What a queued change does.
@@ -539,6 +542,7 @@ fn selection(
         after: context.after,
         from_file,
         text_adf: serde_json::to_value(&doc).context("failed to encode the page text")?,
+        occurrence: index,
     })
 }
 
@@ -1139,6 +1143,7 @@ pub(crate) mod tests {
             listed: false,
             observed_at: "2026-02-01T00:00:00Z".into(),
             follows: Vec::new(),
+            deleted: false,
         })
         .unwrap();
         let item = post_as_new(&page, &reply.id, None).unwrap();

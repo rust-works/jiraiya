@@ -491,6 +491,7 @@ fn record(
                 listed: true,
                 observed_at: observed_at.to_string(),
                 follows: held.listing_heads(),
+                deleted: false,
             })?;
             report.listed_again.push(id.clone());
         }
@@ -510,6 +511,7 @@ fn record(
             listed: false,
             observed_at: observed_at.to_string(),
             follows: held.listing_heads(),
+            deleted: false,
         })?;
         report.no_longer_listed.push(id);
     }

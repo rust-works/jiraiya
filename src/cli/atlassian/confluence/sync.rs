@@ -108,7 +108,9 @@ impl SyncCommand {
         let api = ConfluenceApi::new(client);
         let store = Store::private()?;
         let mut report = run_sync(&api, target.clone(), &store).await?;
-        remember_account(&api, &store, &login).await;
+        // Loaded again: the requests may have refreshed an OAuth login's tokens.
+        let current = auth::load_credentials().map_or_else(|_| login.clone(), |c| login_of(&c));
+        remember_account(&api, &store, &current).await;
         let page = store.page(api.instance_url(), &report.page_id)?;
         report.queued = queued_count(&page)?;
         let table = matches!(self.output, OutputFormat::Table);
@@ -220,6 +222,9 @@ fn describe(outcomes: &[Outcome]) -> String {
             }
         };
         let done = matches!(outcome.result, Verdict::Sent | Verdict::Completed);
+        if let Some(body) = outcome.target.as_deref().filter(|_| !done) {
+            quoted(&mut out, "comment", body);
+        }
         if let Some(body) = outcome.body.as_deref().filter(|_| !done) {
             quoted(&mut out, "queued", body);
         }
@@ -256,15 +261,22 @@ async fn run_send(
         safe_writeln!(writer, "Dry run: nothing was sent.")?;
         return Ok(planned);
     }
-    let sends = planned
-        .iter()
-        .filter(|o| o.result == Verdict::WouldSend)
-        .count();
-    if sends > 0
-        && !options.force
-        && !ask(&format!("Send {sends} change(s)? [y/N] "), reader, writer)?
-    {
-        return Ok(planned);
+    let count = |verdict| planned.iter().filter(|o| o.result == verdict).count();
+    // A removal is asked about too: the change is gone from the queue after it.
+    let question = match (count(Verdict::WouldSend), count(Verdict::WouldComplete)) {
+        (0, 0) => None,
+        (sends, 0) => Some(format!("Send {sends} change(s)? [y/N] ")),
+        (0, removals) => Some(format!(
+            "Remove {removals} change(s) with nothing to send from the queue? [y/N] "
+        )),
+        (sends, removals) => Some(format!(
+            "Send {sends} change(s), and remove {removals} with nothing to send? [y/N] "
+        )),
+    };
+    if let Some(question) = question {
+        if !options.force && !ask(&question, reader, writer)? {
+            return Ok(planned);
+        }
     }
     let outcomes = send(api, page, &who, &planned, jiff::Timestamp::now()).await?;
     safe_writeln!(writer, "\n{}", describe(&outcomes).trim_end())?;
@@ -332,6 +344,8 @@ mod tests {
     use super::*;
     use crate::atlassian::client::AtlassianClient;
     use crate::atlassian::confluence_queue::{enqueue, Author, Origin, Request};
+    use crate::atlassian::confluence_queue::{Action, Attempt, Member, Queued};
+    use crate::atlassian::confluence_types::CommentKind;
 
     fn file(dir: &Path, text: &str) -> String {
         let path = dir.join("page.md");
@@ -450,7 +464,10 @@ mod tests {
             instance: server.uri(),
             page_id: "9".into(),
             content_type: None,
-            author: Author::default(),
+            author: Author {
+                login: Some("basic:u@t.com".into()),
+                account_id: None,
+            },
         };
         let body_adf = serde_json::json!({"type": "doc", "version": 1, "content": [
             {"type": "paragraph", "content": [{"type": "text", "text": "queued words"}]}
@@ -507,5 +524,112 @@ mod tests {
         let (said, posted, queued) = sending("", false, false).await;
         assert!(said.unwrap_err().to_string().contains("--force"));
         assert_eq!((posted, queued), (0, 1));
+    }
+
+    #[tokio::test]
+    async fn the_comment_a_change_acts_on_is_shown() {
+        let (server, api, _dir, page) = queued_comment().await;
+        wiremock::Mock::given(wiremock::matchers::path("/wiki/api/v2/footer-comments/4"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "4", "pageId": "9", "version": {"number": 1, "authorId": "me"},
+                "body": {"atlas_doc_format": {"value": r#"{"type":"doc","version":1,"content":
+                    [{"type":"paragraph","content":[{"type":"text","text":"the words to go"}]}]}"#}},
+            })))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::path(
+            "/wiki/api/v2/footer-comments/4/children",
+        ))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({"results": []})),
+        )
+        .mount(&server)
+        .await;
+        let item = page.queue().unwrap().items.remove(0);
+        page.save_queued(&Queued {
+            action: Action::Delete {
+                comment_id: "4".into(),
+                comment_kind: CommentKind::Footer,
+                orphan_replies: false,
+                thread: vec![Member {
+                    id: "4".into(),
+                    version: Some(1),
+                    body_adf: Some(serde_json::json!({"type": "doc", "version": 1, "content": [
+                        {"type": "paragraph", "content": [
+                            {"type": "text", "text": "the words to go"}]}]})),
+                }],
+            },
+            ..item
+        })
+        .unwrap();
+        let options = SendOptions {
+            login: "basic:u@t.com".into(),
+            dry_run: true,
+            force: false,
+        };
+        let mut out = Vec::new();
+        run_send(
+            &api,
+            &page,
+            &options,
+            &mut std::io::Cursor::new(Vec::new()),
+            &mut out,
+        )
+        .await
+        .unwrap();
+        let said = String::from_utf8(out).unwrap();
+        assert!(said.contains("the words to go"), "{said}");
+    }
+
+    #[tokio::test]
+    async fn removing_a_change_with_nothing_to_send_is_asked_about() {
+        for (answer, removed) in [("n\n", false), ("y\n", true)] {
+            let (server, api, _dir, page) = queued_comment().await;
+            let item = page.queue().unwrap().items.remove(0);
+            // An earlier send made it, and its answer was lost.
+            let comment = serde_json::json!({"results": [{
+                "id": "7", "pageId": "9",
+                "version": {"number": 1, "authorId": "me"},
+                "body": {"atlas_doc_format": {"value":
+                    serde_json::to_string(item.action.body().unwrap()).unwrap()}},
+            }]});
+            server.reset().await;
+            for (at, body) in [
+                (
+                    "/wiki/rest/api/user/current",
+                    serde_json::json!({"accountId": "me", "displayName": "Me", "type": "known"}),
+                ),
+                ("/wiki/api/v2/pages/9/footer-comments", comment),
+            ] {
+                wiremock::Mock::given(wiremock::matchers::path(at))
+                    .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(body))
+                    .mount(&server)
+                    .await;
+            }
+            page.save_queued(&Queued {
+                attempt: Some(Attempt {
+                    at: "2026-01-01T00:00:00Z".into(),
+                    known_ids: std::collections::BTreeSet::new(),
+                }),
+                ..item
+            })
+            .unwrap();
+            let options = SendOptions {
+                login: "basic:u@t.com".into(),
+                dry_run: false,
+                force: false,
+            };
+            let mut reader = std::io::Cursor::new(answer.as_bytes().to_vec());
+            let mut out = Vec::new();
+            run_send(&api, &page, &options, &mut reader, &mut out)
+                .await
+                .unwrap();
+            let said = String::from_utf8(out).unwrap();
+            assert!(
+                said.contains("Remove 1 change(s) with nothing to send"),
+                "{said}"
+            );
+            assert_eq!(page.queue().unwrap().items.is_empty(), removed, "{said}");
+        }
     }
 }
