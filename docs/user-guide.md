@@ -5230,8 +5230,8 @@ block) that is not code; `--match-index` picks one of several occurrences.
 with its body (and, for a resolve or delete, the comment acted on; for an inline comment,
 which occurrence of the text), and asks `Send N change(s)? [y/N]`. A change with nothing
 left to send is removed from the queue, and that is asked about in the same way. **Nothing
-is sent or removed without a `y`, or `--force`** for use without a terminal. `--dry-run` shows the list and changes nothing in
-the queue. Each change is checked against Confluence again just before it is sent, and is
+is sent or removed without a `y`, or `--force`** for use without a terminal, or `--approved`
+(below). `--dry-run` shows the list and changes nothing in the queue. Each change is checked against Confluence again just before it is sent, and is
 removed from the queue once done.
 
 Only the account that queued a change sends it. Queuing is offline, so it has to know your
@@ -5252,6 +5252,24 @@ A change that cannot be sent safely stays queued, with the reason shown by `queu
 A send goes out only as the account checked at its start. When an OAuth token changes while
 it runs (a refresh, or a `jiraiya login` elsewhere, say at the question), the new one is
 asked which account it is before it is used, and a change is not sent with another's.
+
+**A program that asks you itself**, such as an editor, should not then use `--force`, which
+sends whatever is queued by that time. Each change that `--send --dry-run -o json` would send
+or remove has an `approval` in the `send` array. Hand back those of the changes agreed to:
+
+```bash
+jiraiya confluence sync page.md --send --dry-run -o json           # the list, to show
+jiraiya confluence sync page.md --send -o json --approved 0123456789ab:9f86... --approved ...
+```
+
+- Only those changes are sent, also with `send` set to `auto`. Others stay in the queue as
+  they are, and are not in the `send` array.
+- An approval covers the change, the page or comment it acts on, what the list said of it,
+  and the account sending. One that would now do anything else is held; list it again. So is
+  one whose send was tried meanwhile with an unknown outcome.
+- One no longer in the queue is reported as held, with that reason.
+- An approval is not a secret and not proof that anyone was asked. It says what was agreed
+  to, not by whom, and may not be valid for another version of jiraiya.
 
 If you would rather not be asked, set `"comments": {"send": "auto"}` in your own
 `~/.jiraiya/settings.json`: then `confluence sync PAGE` sends what is queued for the page

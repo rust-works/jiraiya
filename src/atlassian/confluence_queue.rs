@@ -232,7 +232,7 @@ pub struct Queue {
 }
 
 /// Whether `id` has the shape of a queue ID, and so can name a file.
-fn is_queue_id(id: &str) -> bool {
+pub(crate) fn is_queue_id(id: &str) -> bool {
     id.len() == 12 && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
 

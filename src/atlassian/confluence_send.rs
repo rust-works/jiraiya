@@ -4,7 +4,8 @@
 //! [`plan`] says what each queued change would do, reading Confluence and
 //! writing nothing. [`send`] then carries out those the user agreed to. Each
 //! is judged again against Confluence just before it is sent, and anything
-//! unclear is held in the queue with a reason.
+//! unclear is held in the queue with a reason. A program that asks the user by
+//! itself hands back the [`Approval`]s of a plan instead ([`approved`]).
 //!
 //! A new comment or reply can be made twice, so before its `POST` the change
 //! records an [`Attempt`]. While it has one, what is on Confluence is searched
@@ -17,16 +18,18 @@ use std::collections::BTreeSet;
 use anyhow::{Context, Result};
 use serde::Serialize;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_compare::same_document;
+use crate::atlassian::adf_schema::drift::hex_encode;
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::api::AtlassianApi;
 use crate::atlassian::attachment_refs::AttachmentRefs;
 use crate::atlassian::comment_body::render_comment_body_jfm;
 use crate::atlassian::confluence_api::{CommentNow, ConfluenceApi, OnReplies};
 use crate::atlassian::confluence_placement::{place, State};
-use crate::atlassian::confluence_queue::{Action, Attempt, Member, Queued, Selection};
+use crate::atlassian::confluence_queue::{is_queue_id, Action, Attempt, Member, Queued, Selection};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::atlassian::confluence_store::{Anchor, CommentState, Fact, PageStore};
@@ -105,6 +108,10 @@ pub struct Outcome {
     /// The comment a resolve, reopen or delete acts on, as JFM.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
+    /// In a plan, what approves just this: an [`Approval`] as text. Only a
+    /// change that would be sent or removed has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval: Option<String>,
     /// What the user was shown it would do, so that nothing else is done.
     #[serde(skip)]
     shown: Option<String>,
@@ -121,9 +128,116 @@ impl Outcome {
             body_on_confluence: None,
             comment_id: None,
             target: target_text(&item.action),
+            approval: None,
             shown: None,
         }
     }
+}
+
+/// Why a change that was agreed to and is not in the queue is not sent.
+const NOT_QUEUED: &str = "it is no longer queued: another process took it";
+
+/// The user's agreement to one change of a plan, as a program that asked them
+/// hands it back: `<queue ID>:<SHA-256>` of all that the change would do. It
+/// is not a secret, and proves nothing about who agreed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Approval {
+    id: String,
+    token: String,
+}
+
+impl std::str::FromStr for Approval {
+    type Err = String;
+
+    fn from_str(token: &str) -> std::result::Result<Self, Self::Err> {
+        token
+            .split_once(':')
+            .filter(|(id, digest)| {
+                is_queue_id(id)
+                    && digest.len() == 64
+                    && digest.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+            .map(|(id, _)| Self {
+                id: id.to_string(),
+                token: token.to_string(),
+            })
+            .ok_or_else(|| {
+                "not an approval: take it from `approval` in the output of `confluence sync \
+                 --send --dry-run -o json`"
+                    .to_string()
+            })
+    }
+}
+
+/// The text of [`Approval`] for what `step` would do with `item`. Unlike
+/// [`fingerprint`] it covers the thread a change was written against, since
+/// this run has not added to it yet, and whether a send was already tried, so
+/// that one whose outcome is unknown is approved anew.
+fn approval(item: &Queued, step: &Step, who: &Sender) -> Result<Option<String>> {
+    let reason = match step {
+        Step::Send { note, .. } => note.as_deref(),
+        Step::Done { reason, .. } => Some(reason.as_str()),
+        Step::LocalOnly | Step::Held { .. } => return Ok(None),
+    };
+    let covered = serde_json::to_vec(&(
+        "jiraiya approval 1",
+        (&item.instance, &item.page_id, &item.id, &who.account_id),
+        &item.action,
+        item.attempt.as_ref().map(|attempt| &attempt.at),
+        fingerprint(item, step)?,
+        reason,
+    ))
+    .context("failed to encode a queued change")?;
+    let digest = hex_encode(&Sha256::digest(&covered));
+    Ok(Some(format!("{}:{digest}", item.id)))
+}
+
+/// What of `planned` to carry out when `approvals` is all that was agreed to.
+///
+/// A change that would do just what was approved is kept as it is. One that
+/// would not, or is no longer queued, is held. The rest is left out, and so
+/// untouched.
+#[must_use]
+pub fn approved(planned: Vec<Outcome>, approvals: &[Approval]) -> Vec<Outcome> {
+    let mut agreed = Vec::new();
+    for outcome in &planned {
+        let mut given = approvals.iter().filter(|a| a.id == outcome.id).peekable();
+        if given.peek().is_none() {
+            continue;
+        }
+        let as_approved = given.any(|a| Some(&a.token) == outcome.approval.as_ref());
+        // One that is held anyway says why itself.
+        if as_approved || outcome.approval.is_none() {
+            agreed.push(outcome.clone());
+        } else {
+            let reason = "it, or Confluence, changed after it was approved: list it and approve \
+                          it again";
+            agreed.push(Outcome {
+                result: Verdict::Held,
+                reason: Some(reason.to_string()),
+                approval: None,
+                ..outcome.clone()
+            });
+        }
+    }
+    for Approval { id, .. } in approvals {
+        if agreed.iter().any(|outcome| outcome.id == *id) {
+            continue;
+        }
+        agreed.push(Outcome {
+            id: id.clone(),
+            action: "approved change".to_string(),
+            result: Verdict::Held,
+            reason: Some(NOT_QUEUED.to_string()),
+            body: None,
+            body_on_confluence: None,
+            comment_id: None,
+            target: None,
+            approval: None,
+            shown: None,
+        });
+    }
+    agreed
 }
 
 /// The text of the comment `action` resolves, reopens or deletes.
@@ -684,6 +798,7 @@ pub async fn plan(api: &ConfluenceApi, store: &PageStore, who: &Sender) -> Resul
             Err(err) => held(format!("it could not be checked: {err:#}")),
         };
         outcomes.push(Outcome {
+            approval: approval(&item, &step, who)?,
             shown: Some(fingerprint(&item, &step)?),
             ..preview(&item, &step)
         });
@@ -1056,7 +1171,8 @@ pub async fn send(
         let Some(mut item) = found else {
             outcomes.push(Outcome {
                 result: Verdict::Held,
-                reason: Some("it is no longer queued: another process took it".to_string()),
+                reason: Some(NOT_QUEUED.to_string()),
+                approval: None,
                 ..planned.clone()
             });
             continue;
@@ -1070,6 +1186,7 @@ pub async fn send(
             Verdict::WouldSend | Verdict::WouldComplete => outcomes.push(Outcome {
                 result: Verdict::Held,
                 reason: Some("not sent, since the one before it failed".to_string()),
+                approval: None,
                 ..planned.clone()
             }),
             _ => {

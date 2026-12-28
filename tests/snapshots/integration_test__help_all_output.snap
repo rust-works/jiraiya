@@ -2524,13 +2524,14 @@ Arguments:
   <PAGE>  Confluence page ID, the page's URL, or a JFM file of the page. A file named only with digits is taken for an ID: write `./123`
 
 Options:
-      --blog             The ID is a blog post's. A file says for itself
-      --send             After syncing, sends the comment changes queued for the page (`confluence comment queue`), once you have seen the list and agreed
-      --dry-run          Shows what --send would send, without sending it or changing the queue
-      --force            Sends without asking
-      --no-send          Only syncs, when `comments.send` is `auto` and a sync would send
-  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
-  -h, --help             Print help (see more with '--help')
+      --blog                 The ID is a blog post's. A file says for itself
+      --send                 After syncing, sends the comment changes queued for the page (`confluence comment queue`), once you have seen the list and agreed
+      --dry-run              Shows what --send would send, without sending it or changing the queue
+      --force                Sends without asking
+      --approved <APPROVAL>  Sends only the change this approves, without asking, and holds it if it would now do anything else. Repeat it for each change. Each `approval` is in the output of --send --dry-run -o json
+      --no-send              Only syncs, when `comments.send` is `auto` and a sync would send
+  -o, --output <OUTPUT>      Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
+  -h, --help                 Print help (see more with '--help')
 
 
 ================================================================================
