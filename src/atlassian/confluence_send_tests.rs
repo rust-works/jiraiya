@@ -985,6 +985,182 @@ async fn a_change_that_is_not_as_it_was_shown_is_not_made() {
     assert_eq!((world.writes(), world.queued()), (1, 1));
 }
 
+/// The approvals of those of `planned` that have the IDs `ids`.
+fn approvals(planned: &[Outcome], ids: &[&String]) -> Vec<Approval> {
+    planned
+        .iter()
+        .filter(|o| ids.contains(&&o.id))
+        .map(|o| o.approval.as_ref().unwrap().parse().unwrap())
+        .collect()
+}
+
+impl World {
+    async fn send_approved(&self, approvals: &[Approval]) -> Vec<Outcome> {
+        let agreed = approved(self.plan().await, approvals);
+        self.carry_out(&agreed).await
+    }
+}
+
+#[tokio::test]
+async fn only_what_was_approved_is_sent() {
+    let world = World::new().await;
+    world.existing("1", true, None, "root");
+    let first = world.add("first");
+    let refused = world.add("not agreed to");
+    let resolve = world.resolve("1");
+    let shown = world.plan().await;
+    let later = world.add("queued later");
+
+    let outcomes = world
+        .send_approved(&approvals(&shown, &[&first, &resolve]))
+        .await;
+    assert_eq!(verdicts(&outcomes), [Verdict::Sent; 2], "{outcomes:?}");
+    assert!(outcomes.iter().all(|o| o.approval.is_none()));
+    assert_eq!(world.writes(), 2);
+    let left = world.store.queue().unwrap().items;
+    let left: Vec<&String> = left.iter().map(|item| &item.id).collect();
+    assert_eq!(left.len(), 2);
+    assert!(left.contains(&&refused) && left.contains(&&later));
+
+    // Approving again what was sent sends nothing.
+    let outcomes = world.send_approved(&approvals(&shown, &[&first])).await;
+    assert_eq!(verdicts(&outcomes), [Verdict::Held]);
+    assert!(reason(&outcomes[0]).contains("no longer queued"));
+    assert_eq!(world.writes(), 2);
+}
+
+#[tokio::test]
+async fn approved_changes_do_not_hold_the_ones_after_them() {
+    let world = World::new().await;
+    world.existing("1", true, None, "root");
+    let ids = [
+        world.reply("1", "done"),
+        world.edit("1", "new"),
+        world.resolve("1"),
+    ];
+    let shown = world.plan().await;
+    let outcomes = world
+        .send_approved(&approvals(&shown, &[&ids[0], &ids[1], &ids[2]]))
+        .await;
+    assert_eq!(verdicts(&outcomes), [Verdict::Sent; 3], "{outcomes:?}");
+}
+
+#[tokio::test]
+async fn an_approved_change_that_would_do_something_else_is_held() {
+    // The text moved, so that another occurrence would be sent to.
+    let world = World::new().await;
+    let id = world.inline("gamma delta");
+    let given = approvals(&world.plan().await, &[&id]);
+    world.site().page = doc(&[
+        "First gamma delta here.",
+        "Alpha beta gamma delta epsilon zeta.",
+        "Another line of the page.",
+    ]);
+    let outcomes = world.send_approved(&given).await;
+    assert_eq!(verdicts(&outcomes), [Verdict::Held], "{outcomes:?}");
+    assert!(reason(&outcomes[0]).contains("after it was approved"));
+
+    // Its body was changed under the same ID.
+    let world = World::new().await;
+    let id = world.add("agreed words");
+    let given = approvals(&world.plan().await, &[&id]);
+    let mut item = world.store.queue().unwrap().items.remove(0);
+    item.action = Action::Comment {
+        body_adf: doc(&["other words"]),
+    };
+    world.store.save_queued(&item).unwrap();
+    let outcomes = world.send_approved(&given).await;
+    assert_eq!(verdicts(&outcomes), [Verdict::Held], "{outcomes:?}");
+
+    // Another send of mine added to the thread that was to be deleted. The
+    // queue takes that for known, but the user was not shown it.
+    let world = World::new().await;
+    world.existing("4", true, None, "bye");
+    let resolve = world.resolve("4");
+    let reply = world.reply("4", "wait");
+    let shown = world.plan().await;
+    let elsewhere = world.send_approved(&approvals(&shown, &[&reply])).await;
+    assert_eq!(verdicts(&elsewhere), [Verdict::Sent]);
+    let outcomes = world.send_approved(&approvals(&shown, &[&resolve])).await;
+    assert_eq!(verdicts(&outcomes), [Verdict::Held], "{outcomes:?}");
+    assert_eq!(world.writes(), 1);
+
+    // It became a removal.
+    let world = World::new().await;
+    world.existing("1", true, None, "root");
+    let id = world.resolve("1");
+    let given = approvals(&world.plan().await, &[&id]);
+    world.site().comments.get_mut("1").unwrap().status = Some("resolved".into());
+    let outcomes = world.send_approved(&given).await;
+    assert_eq!(verdicts(&outcomes), [Verdict::Held], "{outcomes:?}");
+    // Which can be approved in turn.
+    let given = approvals(&world.plan().await, &[&id]);
+    let outcomes = world.send_approved(&given).await;
+    assert_eq!(verdicts(&outcomes), [Verdict::Completed], "{outcomes:?}");
+    assert_eq!((world.writes(), world.queued()), (0, 0));
+}
+
+#[tokio::test]
+async fn a_send_with_an_unknown_outcome_is_approved_anew() {
+    let world = World::new().await;
+    let id = world.add("new");
+    let given = approvals(&world.plan().await, &[&id]);
+    world.fault(Fault::RequestLost);
+    let outcomes = world.send_approved(&given).await;
+    assert_eq!(verdicts(&outcomes), [Verdict::Unknown]);
+    let outcomes = world.send_approved(&given).await;
+    assert_eq!(verdicts(&outcomes), [Verdict::Held], "{outcomes:?}");
+    let given = approvals(&world.plan().await, &[&id]);
+    let outcomes = world.send_approved(&given).await;
+    assert_eq!(verdicts(&outcomes), [Verdict::Sent], "{outcomes:?}");
+    assert_eq!(world.queued(), 0);
+}
+
+#[tokio::test]
+async fn an_approval_is_for_one_account_and_only_of_what_would_be_done() {
+    let world = World::new().await;
+    world.existing("3", false, None, "old");
+    let id = world.add("new");
+    let edit = world.edit("3", "mine");
+    world.site().comments.get_mut("3").unwrap().body = doc(&["theirs"]);
+    let planned = world.plan().await;
+    assert_eq!(verdicts(&planned), [Verdict::WouldSend, Verdict::Held]);
+    assert!(planned[1].approval.is_none());
+    // The reason a change is held for is not hidden by a stale approval.
+    let stale: Approval = format!("{edit}:{}", "0".repeat(64)).parse().unwrap();
+    let agreed = approved(planned, &[stale]);
+    assert_eq!(agreed.len(), 1);
+    assert!(reason(&agreed[0]).contains("edited on Confluence too"));
+
+    let item = world.store.queue().unwrap().items.remove(0);
+    assert_eq!(item.id, id);
+    let step = done("the same");
+    let of = |account: &str| {
+        let who = Sender {
+            account_id: account.into(),
+            ..World::who()
+        };
+        approval(&item, &step, &who).unwrap()
+    };
+    assert_eq!(of("me"), of("me"));
+    assert_ne!(of("me"), of("you"));
+}
+
+#[test]
+fn only_a_whole_approval_is_taken() {
+    let digest = "a".repeat(64);
+    assert!(format!("0123456789ab:{digest}").parse::<Approval>().is_ok());
+    for bad in [
+        "0123456789ab".to_string(),
+        format!("0123456789ab:{}", &digest[1..]),
+        format!("../456789abc:{digest}"),
+        format!("0123456789ab:{}é", &digest[2..]),
+        digest,
+    ] {
+        assert!(bad.parse::<Approval>().is_err(), "{bad}");
+    }
+}
+
 #[tokio::test]
 async fn a_delete_sent_from_here_is_recorded_as_one() {
     let world = World::new().await;

@@ -12,7 +12,7 @@ use clap::Parser;
 use crate::atlassian::auth;
 use crate::atlassian::confluence_api::{ConfluenceApi, BLOG_FLAG_CLI};
 use crate::atlassian::confluence_comment_settings::{CommentSettings, StoreChoice};
-use crate::atlassian::confluence_send::{plan, send, Outcome, Sender, Verdict};
+use crate::atlassian::confluence_send::{approved, plan, send, Approval, Outcome, Sender, Verdict};
 use crate::atlassian::confluence_store::{check_page_id, PageStore, Store};
 use crate::atlassian::confluence_sync::{sync_page, SyncReport};
 use crate::atlassian::confluence_types::ConfluenceContentType;
@@ -53,8 +53,15 @@ pub struct SyncCommand {
     #[arg(long, requires = "send")]
     pub force: bool,
 
+    /// Sends only the change this approves, without asking, and holds it if it
+    /// would now do anything else. Repeat it for each change. Each `approval`
+    /// is in the output of --send --dry-run -o json.
+    #[arg(long, value_name = "APPROVAL", requires = "send",
+          conflicts_with_all = ["dry_run", "force"])]
+    pub approved: Vec<Approval>,
+
     /// Only syncs, when `comments.send` is `auto` and a sync would send.
-    #[arg(long, conflicts_with_all = ["send", "dry_run", "force"])]
+    #[arg(long, conflicts_with_all = ["send", "dry_run", "force", "approved"])]
     pub no_send: bool,
 
     /// Output format.
@@ -109,7 +116,8 @@ impl SyncCommand {
     /// How to send, if at all: `auto` is the user's `comments.send`, and
     /// `queued` how many changes wait.
     fn sending(&self, auto: bool, queued: usize) -> Option<Sending> {
-        let auto = auto && !self.no_send;
+        // What was approved is all that is sent, whatever the setting.
+        let auto = auto && !self.no_send && self.approved.is_empty();
         (self.send || (auto && queued > 0)).then_some(Sending {
             dry_run: self.dry_run,
             unasked: self.force || auto,
@@ -174,6 +182,7 @@ impl SyncCommand {
             login,
             dry_run: sending.dry_run,
             force: sending.unasked,
+            approved: self.approved,
         };
         let sent = run_send(&api, &page, &options, &mut stdin_reader(), writer.as_mut()).await;
         // Again, whatever became of it: sending may have refreshed the tokens.
@@ -293,10 +302,13 @@ fn note_shared(settings: &CommentSettings, report: &SyncReport, added: usize) {
 }
 
 /// How [`run_send`] is to send.
+#[derive(Default)]
 struct SendOptions {
     login: String,
     dry_run: bool,
     force: bool,
+    /// When there are any, only these are sent, and nothing is asked.
+    approved: Vec<Approval>,
 }
 
 /// `outcomes` as the user reads them.
@@ -342,7 +354,7 @@ fn describe(outcomes: &[Outcome]) -> String {
 }
 
 /// Shows what is queued for `page`, asks, and sends what was agreed to.
-/// Nothing is sent without a `y` or `--force`.
+/// Nothing is sent without a `y`, `--force` or an approval of that change.
 async fn run_send(
     api: &ConfluenceApi,
     page: &PageStore,
@@ -351,12 +363,26 @@ async fn run_send(
     writer: &mut (dyn Write + Send),
 ) -> Result<Vec<Outcome>> {
     let who = Sender::of(api, Some(options.login.clone())).await?;
-    let planned = plan(api, page, &who).await?;
+    let mut planned = plan(api, page, &who).await?;
     for id in page.queue()?.unreadable {
         safe_writeln!(
             writer,
             "{id}  not sent: damaged, or written by a newer jiraiya"
         )?;
+    }
+    if !options.approved.is_empty() {
+        let listed: Vec<String> = planned.iter().map(|o| o.id.clone()).collect();
+        planned = approved(planned, &options.approved);
+        let others = listed
+            .iter()
+            .filter(|id| !planned.iter().any(|o| o.id == **id))
+            .count();
+        if others > 0 {
+            safe_writeln!(
+                writer,
+                "{others} other queued change(s) were not approved, and are left as they are."
+            )?;
+        }
     }
     if planned.is_empty() {
         safe_writeln!(writer, "Nothing is queued to send.")?;
@@ -380,7 +406,8 @@ async fn run_send(
         )),
     };
     if let Some(question) = question {
-        if !options.force && !ask(&question, reader, writer)? {
+        let agreed = options.force || !options.approved.is_empty();
+        if !agreed && !ask(&question, reader, writer)? {
             return Ok(planned);
         }
     }
@@ -493,6 +520,20 @@ mod tests {
             sending(&["--send", "--dry-run"], true, 2),
             Some((true, true, false))
         );
+        // An approval is all that is sent, whatever the setting.
+        let approval = format!("0123456789ab:{}", "a".repeat(64));
+        let given = ["--send", "--approved", &approval, "--approved", &approval];
+        assert_eq!(sending(&given, true, 2), Some((false, false, false)));
+        for flags in [
+            &["--approved", &approval][..],
+            &["--send", "--force", "--approved", &approval],
+            &["--send", "--dry-run", "--approved", &approval],
+            &["--no-send", "--approved", &approval],
+            &["--send", "--approved", "0123456789ab"],
+        ] {
+            let args = ["sync", "9"].iter().chain(flags);
+            assert!(SyncCommand::try_parse_from(args).is_err(), "{flags:?}");
+        }
         for flag in ["--send", "--force"] {
             assert!(SyncCommand::try_parse_from(["sync", "9", "--no-send", flag]).is_err());
         }
@@ -635,6 +676,7 @@ mod tests {
             login: "basic:u@t.com".into(),
             dry_run,
             force,
+            ..SendOptions::default()
         };
         let mut reader = std::io::Cursor::new(answer.as_bytes().to_vec());
         let mut out = Vec::new();
@@ -669,6 +711,56 @@ mod tests {
         let (said, posted, queued) = sending("", false, false).await;
         assert!(said.unwrap_err().to_string().contains("--force"));
         assert_eq!((posted, queued), (0, 1));
+    }
+
+    #[tokio::test]
+    async fn an_approval_from_the_dry_run_sends_that_change_alone_unasked() {
+        let (server, api, _dir, page) = queued_comment().await;
+        let run = |dry_run: bool, approved: Vec<Approval>| {
+            let options = SendOptions {
+                login: "basic:u@t.com".into(),
+                dry_run,
+                approved,
+                ..SendOptions::default()
+            };
+            let (api, page) = (&api, &page);
+            async move {
+                let mut out = Vec::new();
+                // No answer to read: a question would be an error.
+                let mut reader = std::io::Cursor::new(Vec::new());
+                let outcomes = run_send(api, page, &options, &mut reader, &mut out)
+                    .await
+                    .unwrap();
+                (outcomes, String::from_utf8(out).unwrap())
+            }
+        };
+        let (planned, _) = run(true, Vec::new()).await;
+        // As a program reads it.
+        let json = serde_json::to_value(&planned).unwrap();
+        let approval: Approval = json[0]["approval"].as_str().unwrap().parse().unwrap();
+        let first = page.queue().unwrap().items.remove(0);
+        page.save_queued(&Queued {
+            id: "ffffffffffff".into(),
+            ..first.clone()
+        })
+        .unwrap();
+
+        let (outcomes, said) = run(false, vec![approval.clone()]).await;
+        assert_eq!(outcomes.len(), 1, "{said}");
+        assert_eq!(outcomes[0].result, Verdict::Sent, "{said}");
+        assert!(said.contains("1 other queued change(s)"), "{said}");
+        let left = page.queue().unwrap().items;
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].id, "ffffffffffff");
+
+        // With nothing queued, an approval is still answered.
+        page.remove_queued("ffffffffffff").unwrap();
+        let (outcomes, said) = run(false, vec![approval]).await;
+        assert_eq!(outcomes[0].result, Verdict::Held, "{said}");
+        assert!(said.contains("no longer queued"), "{said}");
+        let posts = server.received_requests().await.unwrap();
+        let posts = posts.iter().filter(|r| r.method.as_str() == "POST");
+        assert_eq!(posts.count(), 1);
     }
 
     #[tokio::test]
@@ -711,6 +803,7 @@ mod tests {
             login: "basic:u@t.com".into(),
             dry_run: true,
             force: false,
+            ..SendOptions::default()
         };
         let mut out = Vec::new();
         run_send(
@@ -763,6 +856,7 @@ mod tests {
                 login: "basic:u@t.com".into(),
                 dry_run: false,
                 force: false,
+                ..SendOptions::default()
             };
             let mut reader = std::io::Cursor::new(answer.as_bytes().to_vec());
             let mut out = Vec::new();
@@ -1005,6 +1099,7 @@ mod tests {
             login: "oauth:x".into(),
             dry_run: false,
             force: false,
+            ..SendOptions::default()
         };
         let mut reader = LoginWhileAsked {
             answer: std::io::Cursor::new(b"y\n".to_vec()),
