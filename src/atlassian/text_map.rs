@@ -7,7 +7,7 @@
 //! lands. A match that does not hold up is not reported, so what is reported can
 //! be relied on.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 
 use serde::Serialize;
@@ -118,22 +118,45 @@ fn block_runs(block: &str, first_line: usize, texts: &[Text<'_>], runs: &mut Vec
     }
 }
 
+/// How often one block is parsed to check its candidates. Each parse reads the
+/// whole block, so without a limit a large block with many false candidates
+/// takes time that grows with the square of its size.
+const MAX_PARSES: usize = 64;
+
 /// The candidates that hold. A marker that upsets the parse can take others
-/// down with it, so those that fail together are tried again in halves.
+/// down with it, so those that fail together are tried again in two groups,
+/// largest groups first, until [`MAX_PARSES`]. What has not held by then is
+/// left out.
 fn verified(
     block: &str,
     source: &[Source],
     texts: &[Text<'_>],
     candidates: Vec<Candidate>,
 ) -> Vec<Candidate> {
-    let alone = candidates.len() <= 1;
-    let (mut good, mut bad) = check(block, source, texts, candidates);
-    if !alone && !bad.is_empty() {
-        let rest = bad.split_off(bad.len() / 2);
-        good.extend(verified(block, source, texts, bad));
-        good.extend(verified(block, source, texts, rest));
-        good.sort_by_key(|c| (c.node, c.start));
+    let mut good = Vec::new();
+    let mut groups = VecDeque::from([candidates]);
+    for _ in 0..MAX_PARSES {
+        let Some(group) = groups.pop_front() else {
+            break;
+        };
+        let alone = group.len() <= 1;
+        let (held, failed) = check(block, source, texts, group);
+        good.extend(held);
+        if alone || failed.is_empty() {
+            continue;
+        }
+        // Every other one, as a marker mostly upsets those next to it.
+        let (mut even, mut odd) = (Vec::new(), Vec::new());
+        for (index, candidate) in failed.into_iter().enumerate() {
+            if index % 2 == 0 {
+                even.push(candidate);
+            } else {
+                odd.push(candidate);
+            }
+        }
+        groups.extend([even, odd].into_iter().filter(|group| !group.is_empty()));
     }
+    good.sort_by_key(|c| (c.node, c.start));
     good
 }
 
@@ -235,29 +258,53 @@ fn closing(text: &str, open: usize, opens: u8, closes: u8) -> Option<usize> {
     None
 }
 
-/// Lines the texts up with the source, as a diff of the two.
+/// The words of `chars`, each with the position it starts at. A word is a run of
+/// letters and digits at consecutive positions; any other character is one alone.
+fn words(chars: impl Iterator<Item = (usize, char)>) -> Vec<(usize, Vec<char>)> {
+    let mut words: Vec<(usize, Vec<char>)> = Vec::new();
+    for (at, c) in chars {
+        match words.last_mut() {
+            Some((start, word))
+                if *start + word.len() == at
+                    && c.is_alphanumeric()
+                    && word.last().is_some_and(|last| last.is_alphanumeric()) =>
+            {
+                word.push(c);
+            }
+            _ => words.push((at, vec![c])),
+        }
+    }
+    words
+}
+
+/// Lines the texts up with the source, as a diff of the two. It is one of words,
+/// which are fewer than characters and leave less to chance. It has to be the
+/// raw algorithm: `Algorithm::Myers` sets aside what is repeated often, and so
+/// misses nearly all of a long list or table whose rows are alike.
 fn align(source: &[Source], texts: &[Text<'_>]) -> Vec<Candidate> {
     // Newlines are left out on both sides: a run never crosses one.
-    let (from, written): (Vec<usize>, Vec<char>) = source
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| !s.syntax)
-        .map(|(at, s)| (at, s.c))
-        .unzip();
-    let (owners, read): (Vec<(usize, usize)>, Vec<char>) = texts
+    let (from, written): (Vec<usize>, Vec<Vec<char>>) = words(
+        source
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !s.syntax)
+            .map(|(at, s)| (at, s.c)),
+    )
+    .into_iter()
+    .unzip();
+    let (owners, read): (Vec<(usize, usize)>, Vec<Vec<char>>) = texts
         .iter()
         .enumerate()
         .flat_map(|(node, text)| {
-            text.chars
-                .iter()
-                .enumerate()
-                .map(move |(at, &c)| ((node, at), c))
+            let chars = text.chars.iter().copied().enumerate();
+            words(chars.filter(|&(_, c)| c != '\n'))
+                .into_iter()
+                .map(move |(at, word)| ((node, at), word))
         })
-        .filter(|&(_, c)| c != '\n')
         .unzip();
 
     let mut candidates: Vec<Candidate> = Vec::new();
-    for op in capture_diff_slices(Algorithm::Myers, &written, &read) {
+    for op in capture_diff_slices(Algorithm::RawMyers, &written, &read) {
         let DiffOp::Equal {
             old_index,
             new_index,
@@ -269,15 +316,16 @@ fn align(source: &[Source], texts: &[Text<'_>]) -> Vec<Candidate> {
         for i in 0..len {
             let at = from[old_index + i];
             let (node, start) = owners[new_index + i];
+            let len = read[new_index + i].len();
             match candidates.last_mut() {
                 Some(c) if c.node == node && c.start + c.len == start && c.at + c.len == at => {
-                    c.len += 1;
+                    c.len += len;
                 }
                 _ => candidates.push(Candidate {
                     node,
                     start,
                     at,
-                    len: 1,
+                    len,
                 }),
             }
         }
@@ -439,6 +487,34 @@ mod tests {
             let (found, total) = covered(spec);
             assert!(found * 100 >= total * 95, "{found} of {total}");
         }
+    }
+
+    #[test]
+    fn a_large_block_is_mapped_in_full() {
+        // The words between are not text of the document, and more places are in
+        // doubt than there are parses to try them in.
+        let mut table = String::from("| a | b |\n|---|---|\n");
+        let mut list = String::new();
+        for i in 0..4 * MAX_PARSES {
+            table.push_str("| :status[Done]{color=green} ");
+            table.push_str(&i.to_string());
+            table.push_str(" | :mention[@Al]{id=q} hi |\n");
+            list.push_str("- see https://example.com/page ok\n");
+        }
+        // All but the spaces, which can be matched to others beside them.
+        let (found, total) = covered(&table);
+        assert!(found * 100 >= total * 60, "{found} of {total}");
+        let (_, runs) = runs(&table);
+        for row in 1..=4 * MAX_PARSES {
+            for cell in 0..2 {
+                assert!(
+                    runs.iter().any(|r| r.path[..3] == [0, row, cell]),
+                    "row {row}, cell {cell}"
+                );
+            }
+        }
+        let (found, total) = covered(&list);
+        assert_eq!(found, total);
     }
 
     #[test]
