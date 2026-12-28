@@ -137,13 +137,13 @@ impl SyncCommand {
         // Loaded again: the requests may have refreshed an OAuth login's tokens.
         let current = auth::load_credentials().map_or_else(|_| login.clone(), |c| login_of(&c));
         remember_account(&api, &store, &current).await;
+        // At once, so that nothing that fails later leaves it unsaid.
+        note_shared(&settings, &report, report.shared_files_added.unwrap_or(0));
         let page = store.page(api.instance_url(), &report.page_id)?;
         report.queued = queued_count(&page)?;
         let table = matches!(self.output, OutputFormat::Table);
-        let mut added = report.shared_files_added.unwrap_or(0);
         let Some(sending) = self.sending(settings.send_auto, report.queued) else {
             print_listing(&report, &self.output, || sync_listing(&report))?;
-            note_shared(&settings, &report, added);
             if report.queued > 0 {
                 safe_eprintln!(
                     "{} queued comment change(s) were not sent; see `jiraiya confluence comment \
@@ -183,14 +183,16 @@ impl SyncCommand {
         if changed {
             // So that the store, and what `comment stored` shows, has them.
             match run_sync(&api, target, &store, shared.as_ref()).await {
-                Ok(after) => added += after.shared_files_added.unwrap_or(0),
+                Ok(after) => {
+                    let added = after.shared_files_added.unwrap_or(0);
+                    note_shared(&settings, &after, added);
+                    if let Some(total) = &mut report.shared_files_added {
+                        *total += added;
+                    }
+                }
                 Err(err) => safe_eprintln!("warning: could not sync after sending: {err:#}"),
             }
         }
-        if report.shared_files_added.is_some() {
-            report.shared_files_added = Some(added);
-        }
-        note_shared(&settings, &report, added);
         report.queued = queued_count(&page)?;
         let unsent = outcomes
             .iter()

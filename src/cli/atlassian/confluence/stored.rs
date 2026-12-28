@@ -13,6 +13,7 @@ use crate::atlassian::confluence_store::{check_page_id, Store};
 use crate::atlassian::confluence_stored::{stored_page, Against, StoredPage};
 use crate::atlassian::confluence_write::same_site;
 use crate::atlassian::document::{markdown_body, JfmDocument, JfmFrontmatter};
+use crate::atlassian::warnings;
 use crate::cli::atlassian::pasted_url;
 use crate::utils::terminal::{print_document, Document};
 
@@ -111,7 +112,13 @@ fn run_stored(
 ) -> Result<StoredPage> {
     let page = store.page(instance, &target.page_id)?;
     let state = match shared {
-        Some(shared) => page.read_with(&shared.page(instance, &target.page_id)?)?,
+        Some(shared) => page
+            .read_with(&shared.page(instance, &target.page_id)?)
+            // Other people's files must not hide this copy's own.
+            .or_else(|err| {
+                warnings::report(format!("the repository store was not read: {err:#}"));
+                page.read()
+            })?,
         None => page.read()?,
     };
     Ok(stored_page(

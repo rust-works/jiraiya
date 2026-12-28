@@ -5333,6 +5333,8 @@ is changed.
       "original_selection": "end of March",
       "shared_only": false,
       "shared_text": false,
+      "shared_parent": false,
+      "shared_status": false,
       "placement": {
         "state": "on_this_text",
         "reason": "diff",
@@ -5373,7 +5375,9 @@ change raises it, so ignore fields you do not know.
 - `shared_only` is `true` for a comment that only the
   [repository store](#sharing-comments-through-git) holds: no sync of yours has seen it.
   `shared_text` is `true` when the text shown is one only the repository holds, as a later
-  version than your own sync saw.
+  version than your own sync saw. `shared_parent` is `true` when only the repository says
+  which thread a comment is in, and `shared_status` when `status`, `on_confluence` or
+  `deleted_by_jiraiya` is the repository's word and not what your own sync saw.
 - `quote` is `null` for footer comments and replies. `quote` and `original_selection` are
   what was stored, not what the file says now.
 - `placement` is `null` when no file was given. Replies go where their thread does.
@@ -5445,11 +5449,16 @@ tell whether Confluence ever said it. So it is only shown:
 - Queuing and sending go by your private store alone. To reply to, edit, resolve or delete a
   comment you have only through git (`shared_only` in `comment stored`), run
   `confluence sync` first.
-- Where your own store and the repository's disagree on who made a comment or what one
-  version of it says, yours is shown. A later version, and a later status or deletion,
+- Where your own store and the repository's disagree on who made a comment, when, or what
+  one version of it says, yours is shown. A later version, and a later status or deletion,
   from the repository does show, as a teammate's newer knowledge would: someone who can
   commit can make `comment stored` show these although Confluence has none of it.
-  `shared_text` marks such a text.
+  `shared_text` and `shared_status` mark them.
+- The one thread taken from the repository for a comment you have synced yourself is that
+  of an inline reply whose thread was deleted before your first sync; it is marked
+  `shared_parent`.
+- Nothing in the repository store stops a sync or a send. A link, a file that cannot be
+  written, or a folder holding more than is read is reported on stderr and passed over.
 
 **Switching** loses nothing: a sync always writes your private store. The first sync with
 `repo` writes the comments Confluence lists then, not the earlier texts or the deleted

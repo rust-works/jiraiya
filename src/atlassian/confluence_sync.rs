@@ -28,6 +28,7 @@ use crate::atlassian::confluence_types::{
 };
 use crate::atlassian::inline_comment::{anchor_context, version_current_at};
 use crate::atlassian::warnings;
+use crate::utils::fs::{ensure_dir_0700, write_atomic_0600};
 
 /// What one sync found, against what the store held before it.
 #[derive(Debug, Clone, Default, Serialize)]
@@ -110,22 +111,40 @@ pub async fn sync_page(
         .await
         .context("the lock task failed")??;
     let state = page_store.read()?;
-    // Read before any request, so that a store that cannot be used is told of
-    // at once.
-    let shared = shared
-        .map(|shared| {
+    // What a repository holds is other people's, so none of its troubles stop
+    // the sync, or what is queued from being sent.
+    let shared = match shared {
+        Some(shared) => {
             let page = shared.page(api.instance_url(), page_id)?;
-            let state = page.read()?;
-            Ok::<_, anyhow::Error>((page, state))
-        })
-        .transpose()?;
+            match page.read() {
+                Ok(theirs) if theirs.truncated => {
+                    // What it says is not all known, so anything written could
+                    // be written again by every sync.
+                    warnings::report(format!(
+                        "nothing is written to {}, which holds more than is read",
+                        page.dir().display()
+                    ));
+                    None
+                }
+                Ok(theirs) => Some((page, theirs)),
+                Err(err) => {
+                    warnings::report(format!(
+                        "the repository store was not used or written: {err:#}"
+                    ));
+                    None
+                }
+            }
+        }
+        None => None,
+    };
 
     let fetched = fetch(api, content_type, page_id).await?;
     let (texts, fetched_texts) = fetch_texts(api, content_type, page_id, &fetched, &state).await?;
     let gone = find_gone(api, content_type, page_id, &fetched, &state).await?;
     let gone_shared = match &shared {
         Some((_, theirs)) => {
-            find_gone_shared(api, content_type, page_id, &fetched, &state, theirs).await?
+            let asked = shared_lookups(&page_store, &fetched, &state, theirs);
+            find_gone_shared(api, content_type, page_id, theirs, &asked).await?
         }
         None => BTreeSet::new(),
     };
@@ -161,7 +180,7 @@ pub async fn sync_page(
             &gone_shared,
             content_type,
             &now.to_string(),
-        )?;
+        );
         report.shared_store = Some(shared.dir().display().to_string());
         report.shared_files_added = Some(added);
     }
@@ -358,33 +377,72 @@ async fn find_gone(
     Ok(gone)
 }
 
-/// The comments only the repository store holds that are no longer on
-/// Confluence. What they are is what someone committed, so a request that
-/// fails leaves one as it was and does not stop the sync.
+/// The comments only the repository store holds, and that are not listed,
+/// that this sync asks Confluence about: at most [`MAX_SHARED_LOOKUPS`].
+///
+/// Each sync goes on from where the last one stopped, which the private store
+/// keeps, so that IDs someone committed cannot keep others from ever being
+/// asked about.
+fn shared_lookups(
+    private: &PageStore,
+    fetched: &Fetched,
+    mine: &PageState,
+    theirs: &PageState,
+) -> Vec<String> {
+    let unknown: Vec<&String> = theirs
+        .comments
+        .iter()
+        .filter(|(id, held)| {
+            held.fact.is_some()
+                && held.listed()
+                && !fetched.comments.contains_key(*id)
+                && mine.comments.get(*id).is_none_or(|own| own.fact.is_none())
+        })
+        .map(|(id, _)| id)
+        .collect();
+    if unknown.len() <= MAX_SHARED_LOOKUPS {
+        return unknown.into_iter().cloned().collect();
+    }
+    let cursor = private.dir().join("shared-lookup");
+    let last = std::fs::read_to_string(&cursor).unwrap_or_default();
+    let start = unknown.partition_point(|id| id.as_str() <= last.as_str());
+    let asked: Vec<String> = unknown
+        .iter()
+        .cycle()
+        .skip(start)
+        .take(MAX_SHARED_LOOKUPS)
+        .map(|id| (*id).clone())
+        .collect();
+    warnings::report(format!(
+        "the repository store holds {} comments that are not listed; {MAX_SHARED_LOOKUPS} of \
+         them are checked by each sync",
+        unknown.len()
+    ));
+    let kept = asked.last().map_or(Ok(()), |last| {
+        ensure_dir_0700(private.dir())?;
+        write_atomic_0600(&cursor, last.as_bytes())
+    });
+    if let Err(err) = kept {
+        warnings::report(format!("which were checked could not be recorded: {err:#}"));
+    }
+    asked
+}
+
+/// Those of `asked`, comments only the repository store holds, that are no
+/// longer on Confluence. What they are is what someone committed, so a request
+/// that fails leaves one as it was and does not stop the sync.
 async fn find_gone_shared(
     api: &ConfluenceApi,
     content_type: ConfluenceContentType,
     page_id: &str,
-    fetched: &Fetched,
-    mine: &PageState,
     theirs: &PageState,
+    asked: &[String],
 ) -> Result<BTreeSet<String>> {
     let mut gone = BTreeSet::new();
-    let mut asked = 0usize;
-    for (id, held) in &theirs.comments {
-        let Some(fact) = &held.fact else { continue };
-        let known = mine.comments.get(id).is_some_and(|own| own.fact.is_some());
-        if known || !held.listed() || fetched.comments.contains_key(id) {
+    for id in asked {
+        let Some(fact) = theirs.comments.get(id).and_then(|held| held.fact.as_ref()) else {
             continue;
-        }
-        if asked == MAX_SHARED_LOOKUPS {
-            warnings::report(format!(
-                "the repository store holds more than {MAX_SHARED_LOOKUPS} comments that are not \
-                 listed; the rest were not checked"
-            ));
-            break;
-        }
-        asked += 1;
+        };
         match api.comment_exists(id, fact.comment_kind).await {
             Ok(false) => {
                 gone.insert(id.clone());
@@ -404,7 +462,8 @@ async fn find_gone_shared(
 
 /// Writes to the repository store `shared`, which held `theirs`, what
 /// Confluence says now, as far as `theirs` does not say it. Returns how many
-/// files were added.
+/// files were added. A file that cannot be written is warned of and ends the
+/// writing, not the sync.
 ///
 /// Comments, their latest text and page versions are taken from what was just
 /// fetched or from the private store `mine`; never an older text, and never a
@@ -417,14 +476,23 @@ fn share(
     gone_shared: &BTreeSet<String>,
     content_type: ConfluenceContentType,
     observed_at: &str,
-) -> Result<usize> {
+) -> usize {
     let mut added = 0usize;
-    let mut put = |fact: &Fact| -> Result<()> {
-        added += usize::from(shared.put(fact)?);
-        Ok(())
+    let mut failed = false;
+    let mut put = |fact: &Fact| {
+        if failed {
+            return;
+        }
+        match shared.put(fact) {
+            Ok(written) => added += usize::from(written),
+            Err(err) => {
+                failed = true;
+                warnings::report(format!("the repository store was not written: {err:#}"));
+            }
+        }
     };
     if theirs.content_type.is_none() {
-        put(&Fact::Page { content_type })?;
+        put(&Fact::Page { content_type });
     }
     for version in &fetched.versions {
         if !theirs.page_versions.contains(&version.number) {
@@ -434,7 +502,7 @@ fn share(
                 author_id: version.author_id.clone(),
                 message: version.message.clone(),
                 minor_edit: version.minor_edit,
-            })?;
+            });
         }
     }
     let nothing = CommentState::default();
@@ -450,7 +518,7 @@ fn share(
                 author_id: text.author_id.clone(),
                 created_at: text.created_at.clone(),
                 body_adf: text.body_adf.clone(),
-            })?;
+            });
         }
         if let Some(status) = own.resolution() {
             if held.resolution() != Some(status) {
@@ -459,7 +527,7 @@ fn share(
                     status: status.to_string(),
                     observed_at: observed_at.to_string(),
                     follows: held.resolution_heads(),
-                })?;
+                });
             }
         }
         if !held.listed() {
@@ -469,10 +537,10 @@ fn share(
                 observed_at: observed_at.to_string(),
                 follows: held.listing_heads(),
                 deleted: false,
-            })?;
+            });
         }
         if let Some(fact) = &own.fact {
-            put(&Fact::Comment(fact.clone()))?;
+            put(&Fact::Comment(fact.clone()));
         }
     }
     for (id, held) in &theirs.comments {
@@ -484,13 +552,16 @@ fn share(
             put(&Fact::Listing {
                 comment_id: id.clone(),
                 listed: false,
-                observed_at: observed_at.to_string(),
+                // When this copy saw it, if it did before now.
+                observed_at: own
+                    .and_then(CommentState::unlisted_since)
+                    .map_or_else(|| observed_at.to_string(), |at| at.to_string()),
                 follows: held.listing_heads(),
                 deleted: own.is_some_and(CommentState::deleted_by_jiraiya),
-            })?;
+            });
         }
     }
-    Ok(added)
+    added
 }
 
 /// Where inline comment `comment`, on mark `marker`, was put: read from the
@@ -1045,6 +1116,19 @@ mod tests {
         let state = site.merged(&Store::at(empty.path()), repo.path());
         assert!(state.comments["5"].deleted_by_jiraiya());
         assert!(!state.comments["6"].deleted_by_jiraiya());
+        let own = site.state(&store);
+        let merged = site.merged(&store, repo.path());
+        for id in ["5", "6"] {
+            assert!(!merged.comments[id].shared_status, "{id}");
+            assert_eq!(
+                merged.comments[id].unlisted_since(),
+                own.comments[id].unlisted_since()
+            );
+        }
+        assert_eq!(
+            state.comments["5"].unlisted_since(),
+            own.comments["5"].unlisted_since()
+        );
     }
 
     fn forged_comment(id: &str, parent: Option<&str>) -> Fact {
@@ -1218,31 +1302,206 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_link_anywhere_in_the_repository_store_stops_the_sync_at_once() {
+    async fn a_link_anywhere_in_the_repository_store_is_not_followed_and_stops_nothing() {
         let site = Site::new().await;
         site.with_thread(2, "open").await;
-        let kept = tempfile::tempdir().unwrap();
-        let store = Store::at(kept.path());
         let clean = tempfile::tempdir().unwrap();
         let layout = site.shared_page(clean.path()).dir().join("facts");
         let parts: Vec<_> = layout.strip_prefix(clean.path()).unwrap().iter().collect();
         for linked in 1..=parts.len() {
             let repo = tempfile::tempdir().unwrap();
             let outside = tempfile::tempdir().unwrap();
+            let kept = tempfile::tempdir().unwrap();
+            let store = Store::at(kept.path());
             let link: std::path::PathBuf = std::iter::once(repo.path().as_os_str())
                 .chain(parts[..linked].iter().copied())
                 .collect();
             std::fs::create_dir_all(link.parent().unwrap()).unwrap();
             std::os::unix::fs::symlink(outside.path(), &link).unwrap();
-            let before = site.server.received_requests().await.unwrap().len();
-            let error = site.share(&store, repo.path()).await.unwrap_err();
-            assert!(
-                error.to_string().contains("does not follow links"),
-                "{error}"
-            );
-            assert_eq!(site.server.received_requests().await.unwrap().len(), before);
+            let report = site.share(&store, repo.path()).await.unwrap();
+            assert_eq!(report.new_comments, ["5", "6"]);
+            assert_eq!(report.shared_store, None);
             assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
         }
+    }
+
+    #[tokio::test]
+    async fn something_that_is_no_file_at_a_fact_name_is_passed_over() {
+        let site = Site::new().await;
+        site.with_thread(2, "open").await;
+        let (mine, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let store = Store::at(mine.path());
+        let first = site.share(&store, repo.path()).await.unwrap();
+        // The names a sync writes are known to whoever saw them once.
+        let facts = site.shared_page(repo.path()).dir().join("facts");
+        let names: Vec<_> = std::fs::read_dir(&facts)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        for name in &names {
+            std::fs::remove_file(name).unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::symlink("/nowhere", name).unwrap();
+            #[cfg(not(unix))]
+            std::fs::create_dir(name).unwrap();
+        }
+        let report = site.share(&store, repo.path()).await.unwrap();
+        assert_eq!(report.comments, first.comments);
+        assert!(names.iter().all(|name| !name.is_file()));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_repository_store_that_cannot_be_written_stops_nothing() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let site = Site::new().await;
+        site.with_thread(2, "open").await;
+        let (mine, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let facts = site.shared_page(repo.path()).dir().join("facts");
+        std::fs::create_dir_all(&facts).unwrap();
+        std::fs::set_permissions(&facts, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let report = site.share(&Store::at(mine.path()), repo.path()).await;
+        std::fs::set_permissions(&facts, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let report = report.unwrap();
+        assert_eq!(report.new_comments, ["5", "6"]);
+        assert_eq!(report.shared_files_added, Some(0));
+    }
+
+    #[tokio::test]
+    async fn a_store_holding_more_than_is_read_is_not_added_to() {
+        let site = Site::new().await;
+        site.with_thread(2, "resolved").await;
+        let (mine, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let store = Store::at(mine.path());
+        let facts = site.shared_page(repo.path()).dir().join("facts");
+        std::fs::create_dir_all(&facts).unwrap();
+        for n in 0..33 {
+            let file = std::fs::File::create(facts.join(format!("{n:064}.json"))).unwrap();
+            file.set_len(2 * 1024 * 1024).unwrap();
+        }
+        for _ in 0..3 {
+            let report = site.share(&store, repo.path()).await.unwrap();
+            assert_eq!(report.shared_store, None);
+        }
+        assert_eq!(std::fs::read_dir(&facts).unwrap().count(), 33);
+        assert!(site.merged(&store, repo.path()).truncated);
+    }
+
+    #[tokio::test]
+    async fn committed_ids_cannot_keep_others_from_being_checked() {
+        let site = Site::new().await;
+        site.with_thread(2, "open").await;
+        let (mine, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let store = Store::at(mine.path());
+        let shared = site.shared_page(repo.path());
+        for n in 100..250 {
+            let id = n.to_string();
+            shared.put(&forged_comment(&id, None)).unwrap();
+            ok(
+                &site.server,
+                &format!("/wiki/api/v2/inline-comments/{id}"),
+                json!({"id": id}),
+            )
+            .await;
+        }
+        // Sorts after all of them, and is gone.
+        shared.put(&forged_comment("900", None)).unwrap();
+        status(&site.server, "/wiki/api/v2/inline-comments/900", 404).await;
+
+        site.share(&store, repo.path()).await.unwrap();
+        assert!(site.merged(&store, repo.path()).comments["900"].listed());
+        site.share(&store, repo.path()).await.unwrap();
+        assert!(!site.merged(&store, repo.path()).comments["900"].listed());
+    }
+
+    #[tokio::test]
+    async fn a_thread_a_repository_names_never_takes_over_my_own_comment() {
+        let site = Site::new().await;
+        let (mine, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let store = Store::at(mine.path());
+        let server = &site.server;
+        server.reset().await;
+        page(server, 2, &marked()).await;
+        ok(
+            server,
+            &format!("{PAGE}/footer-comments"),
+            list(&[comment("1", 1, "2026-01-02T00:00:00Z", None)]),
+        )
+        .await;
+        ok(
+            server,
+            &format!("{PAGE}/inline-comments"),
+            // One with a highlight, and one as a deleted thread leaves a reply.
+            list(&[
+                inline("5", "open"),
+                comment("6", 1, "2026-01-04T00:00:00Z", Some("open")),
+            ]),
+        )
+        .await;
+        for route in [
+            "footer-comments/1",
+            "inline-comments/5",
+            "inline-comments/6",
+        ] {
+            ok(server, &format!("/wiki/api/v2/{route}/children"), list(&[])).await;
+        }
+        let shared = site.shared_page(repo.path());
+        for (id, kind) in [
+            ("1", CommentKind::Footer),
+            ("5", CommentKind::Inline),
+            ("6", CommentKind::Inline),
+        ] {
+            let Fact::Comment(mut forged) = forged_comment(id, Some("77")) else {
+                unreachable!();
+            };
+            forged.comment_kind = kind;
+            shared.put(&Fact::Comment(forged)).unwrap();
+        }
+        site.share(&store, repo.path()).await.unwrap();
+        let merged = site.merged(&store, repo.path());
+        for id in ["1", "5"] {
+            let fact = merged.comments[id].fact.as_ref().unwrap();
+            assert_eq!(fact.parent_id, None, "{id}");
+            assert_ne!(fact.created_at, "2000-01-01T00:00:00Z");
+            assert!(!merged.comments[id].shared_parent);
+        }
+        // The reply left behind takes its thread, marked, and keeps its date.
+        let fact = merged.comments["6"].fact.as_ref().unwrap();
+        assert_eq!(fact.parent_id.as_deref(), Some("77"));
+        assert_eq!(fact.created_at, "2026-01-04T00:00:00Z");
+        assert!(merged.comments["6"].shared_parent && !merged.comments["6"].shared_only);
+    }
+
+    #[tokio::test]
+    async fn a_status_or_deletion_only_the_repository_has_is_marked() {
+        let site = Site::new().await;
+        site.with_thread(2, "open").await;
+        let (mine, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let store = Store::at(mine.path());
+        site.share(&store, repo.path()).await.unwrap();
+        let merged = site.merged(&store, repo.path());
+        assert!(!merged.comments["5"].shared_status && !merged.comments["6"].shared_status);
+
+        let shared = site.shared_page(repo.path());
+        shared
+            .put(&Fact::Resolution {
+                comment_id: "5".into(),
+                status: "resolved".into(),
+                observed_at: "9999-01-01T00:00:00Z".into(),
+                follows: Vec::new(),
+            })
+            .unwrap();
+        shared
+            .put(&Fact::Listing {
+                comment_id: "6".into(),
+                listed: false,
+                observed_at: "9999-01-01T00:00:00Z".into(),
+                follows: Vec::new(),
+                deleted: true,
+            })
+            .unwrap();
+        let merged = site.merged(&store, repo.path());
+        assert!(merged.comments["5"].shared_status && merged.comments["6"].shared_status);
     }
 
     #[tokio::test]
