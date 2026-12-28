@@ -238,6 +238,9 @@ fn is_queue_id(id: &str) -> bool {
 
 impl PageStore {
     fn queue_dir(&self) -> Result<PathBuf> {
+        if self.is_shared() {
+            bail!("a repository store holds no queue");
+        }
         self.folder("queue")
     }
 

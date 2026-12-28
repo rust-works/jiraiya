@@ -98,6 +98,12 @@ pub struct Comment {
     pub quote: Option<String>,
     /// What Confluence said was selected when the comment was first stored.
     pub original_selection: Option<String>,
+    /// `true` when only the repository store holds the comment: it was
+    /// committed by someone, and no sync of this copy has seen it.
+    pub shared_only: bool,
+    /// `true` when the text shown is one only the repository store holds: a
+    /// later version than this copy has seen, or all of a comment it has not.
+    pub shared_text: bool,
 }
 
 /// Where a thread stands in the file.
@@ -223,6 +229,8 @@ fn comment(id: &str, held: &CommentState) -> Option<Comment> {
         text_version: fact.anchor.as_ref().and_then(|anchor| anchor.text_version),
         quote: fact.anchor.as_ref().map(|anchor| anchor.quote.clone()),
         original_selection: fact.original_selection.clone(),
+        shared_only: held.shared_only,
+        shared_text: held.shared_text,
     })
 }
 

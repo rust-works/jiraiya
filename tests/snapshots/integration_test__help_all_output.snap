@@ -2528,6 +2528,7 @@ Options:
       --send             After syncing, sends the comment changes queued for the page (`confluence comment queue`), once you have seen the list and agreed
       --dry-run          Shows what --send would send, without sending it or changing the queue
       --force            Sends without asking
+      --no-send          Only syncs, when `comments.send` is `auto` and a sync would send
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl, csv, plain]
   -h, --help             Print help (see more with '--help')
 

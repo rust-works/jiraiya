@@ -22,6 +22,7 @@ pub(crate) mod blog_date;
 pub mod client;
 pub mod comment_body;
 pub mod confluence_api;
+pub mod confluence_comment_settings;
 pub mod confluence_deployment;
 #[cfg(any(test, feature = "live-probe"))]
 pub mod confluence_link_probe;

@@ -223,6 +223,14 @@ pub struct Settings {
     /// [`McpSettings::default`].
     #[serde(default)]
     pub mcp: McpSettings,
+
+    /// The `comments` section, as written: how `confluence sync` keeps and
+    /// sends comments. Read by
+    /// [`CommentSettings`](crate::atlassian::confluence_comment_settings::CommentSettings),
+    /// which reports what it cannot use, so that a mistake here does not make
+    /// the whole file unreadable.
+    #[serde(default)]
+    pub comments: Option<serde_json::Value>,
 }
 
 /// Returns the active profile name from `raw` (the process environment), or
