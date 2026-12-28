@@ -35,7 +35,8 @@ use crate::atlassian::interrupt;
 use crate::atlassian::oauth::gateway::Gateway;
 use crate::atlassian::oauth::scopes;
 use crate::atlassian::oauth::session::{Session, Token};
-use crate::atlassian::oauth::OAuthCredentials;
+use crate::atlassian::oauth::token::{AuthServer, TokenError};
+use crate::atlassian::oauth::{Endpoints, OAuthCredentials};
 use crate::utils::http::NotResent;
 use crate::utils::secret::Secret;
 
@@ -52,6 +53,19 @@ pub(crate) struct OAuthTransport {
     gateway: Gateway,
     session: Session,
     granted: Vec<String>,
+    /// The site the login is for, and where the servers are: what asking
+    /// which account a token is of takes.
+    site_url: String,
+    cloud_id: String,
+    endpoints: Endpoints,
+    required: std::sync::Mutex<Option<Required>>,
+}
+
+/// The one account requests may be made as.
+struct Required {
+    account_id: String,
+    /// The last access token seen to be that account's.
+    verified: Option<Secret>,
 }
 
 /// Whether a `GET` follows the redirects it is answered with.
@@ -95,7 +109,56 @@ impl OAuthTransport {
             )?,
             session: Session::new(credentials, site_url),
             granted: credentials.scopes.clone(),
+            site_url: site_url.to_string(),
+            cloud_id: credentials.cloud_id.clone(),
+            endpoints: credentials.runtime.endpoints.clone(),
+            required: std::sync::Mutex::new(None),
         })
+    }
+
+    /// From now on, sends a request only with a token of the account
+    /// `account_id`. A token is asked about before its first use, whether the
+    /// session refreshed it or adopted it from `settings.json`, where another
+    /// login may have written it.
+    pub(crate) fn require_account(&self, account_id: &str) {
+        let mut required = self.required();
+        if required
+            .as_ref()
+            .is_none_or(|held| held.account_id != account_id)
+        {
+            *required = Some(Required {
+                account_id: account_id.to_string(),
+                verified: None,
+            });
+        }
+    }
+
+    fn required(&self) -> std::sync::MutexGuard<'_, Option<Required>> {
+        self.required
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The account `token` still has to be shown to be of, if any.
+    fn unverified(&self, token: &Token) -> Option<String> {
+        let required = self.required();
+        let required = required.as_ref()?;
+        (required.verified.as_ref() != Some(&token.secret)).then(|| required.account_id.clone())
+    }
+
+    /// Asks which account `token` is of, and remembers it when it is
+    /// `account_id`.
+    async fn verify(&self, token: &Token, account_id: &str) -> Result<()> {
+        let account = AuthServer::new(self.endpoints.clone())?
+            .current_account_id(&token.secret, &self.site_url, &self.cloud_id)
+            .await?;
+        if account != account_id {
+            bail!("it is another account");
+        }
+        if let Some(required) = self.required().as_mut() {
+            required.verified = Some(token.secret.clone());
+        }
+        Ok(())
     }
 
     /// Sends the request for `url` and returns the response.
@@ -141,6 +204,26 @@ impl OAuthTransport {
         let mut refreshed = false;
         loop {
             let token = self.session.token().await?;
+            // With this very token, which is the one sent below.
+            if let Some(account_id) = self.unverified(&token) {
+                if let Err(error) = self.verify(&token, &account_id).await {
+                    let unauthorized = matches!(
+                        error.downcast_ref(),
+                        Some(TokenError::Refused { status: 401, .. })
+                    );
+                    if unauthorized
+                        && !refreshed
+                        && self
+                            .session
+                            .refresh_after_unauthorized(token.generation)
+                            .await?
+                    {
+                        refreshed = true;
+                        continue;
+                    }
+                    return Err(AtlassianError::OAuthAccountUnverified(format!("{error:#}")).into());
+                }
+            }
             // A write is not sent again after the refresh a 401 led to once
             // its call is cancelled, as the retry loop does not send it again
             // either. Asked here, past every wait before the resend.

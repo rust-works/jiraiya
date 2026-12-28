@@ -864,4 +864,191 @@ mod tests {
         remember_account(&api, &store, "unused", &mut recorded).await;
         assert_eq!(server.received_requests().await.unwrap().len(), requests);
     }
+
+    /// Standard input that takes `wait` to be answered, and replaces
+    /// `settings.json` meanwhile when given a file.
+    struct LoginWhileAsked {
+        answer: std::io::Cursor<Vec<u8>>,
+        login: Option<(std::path::PathBuf, String)>,
+        wait: std::time::Duration,
+    }
+
+    impl std::io::Read for LoginWhileAsked {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            std::io::Read::read(&mut self.answer, buf)
+        }
+    }
+
+    impl BufRead for LoginWhileAsked {
+        fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+            std::thread::sleep(std::mem::take(&mut self.wait));
+            if let Some((path, text)) = self.login.take() {
+                std::fs::write(path, text)?;
+            }
+            self.answer.fill_buf()
+        }
+
+        fn consume(&mut self, amount: usize) {
+            self.answer.consume(amount);
+        }
+    }
+
+    /// Sends what Alice queued, her access token expiring `expires_in`
+    /// seconds from the start and no longer accepted for a `POST`, and the
+    /// question answered after `wait`, with Bob logged in by then if `bob`.
+    /// Returns the outcomes and the tokens each `POST` of a comment carried.
+    async fn send_as_alice(expires_in: i64, wait: u64, bob: bool) -> (Vec<Outcome>, Vec<String>) {
+        use crate::atlassian::oauth::{
+            now_unix, Endpoints, OAuthCredentials, OAuthRuntime, TokenHome,
+        };
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let settings = dir.path().join("settings.json");
+        let site = "https://org.atlassian.net";
+        let file = |access: &str, refresh: &str, expires_in: i64| {
+            serde_json::json!({"env": {
+                "ATLASSIAN_INSTANCE_URL": site,
+                "ATLASSIAN_OAUTH_ACCESS_TOKEN": access,
+                "ATLASSIAN_OAUTH_REFRESH_TOKEN": refresh,
+                "ATLASSIAN_OAUTH_CLOUD_ID": "cloud-1",
+                "ATLASSIAN_OAUTH_EXPIRES_AT": (now_unix() + expires_in).to_string(),
+                "JIRAIYA_OAUTH_CLIENT_ID": "c",
+                "JIRAIYA_OAUTH_CLIENT_SECRET": "s",
+            }})
+            .to_string()
+        };
+        std::fs::write(&settings, file("a1", "r1", expires_in)).unwrap();
+        let wiki = "/ex/confluence/cloud-1/wiki";
+        let ok = |body: serde_json::Value| ResponseTemplate::new(200).set_body_json(body);
+        for (token, who) in [("a1", "alice"), ("a2", "alice"), ("b1", "bob")] {
+            Mock::given(method("GET"))
+                .and(path(format!("{wiki}/rest/api/user/current")))
+                .and(header("authorization", format!("Bearer {token}").as_str()))
+                .respond_with(ok(serde_json::json!(
+                    {"type": "known", "accountId": who, "displayName": who}
+                )))
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(path(format!("{wiki}/api/v2/pages/9/footer-comments")))
+            .respond_with(ok(serde_json::json!({"results": []})))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(ok(serde_json::json!(
+                {"access_token": "a2", "refresh_token": "r2", "expires_in": 3600}
+            )))
+            .mount(&server)
+            .await;
+        for (token, answer) in [
+            ("a1", ResponseTemplate::new(401)),
+            ("a2", ok(serde_json::json!({"id": "7"}))),
+            ("b1", ok(serde_json::json!({"id": "7"}))),
+        ] {
+            Mock::given(method("POST"))
+                .and(path(format!("{wiki}/api/v2/footer-comments")))
+                .and(header("authorization", format!("Bearer {token}").as_str()))
+                .respond_with(answer)
+                .mount(&server)
+                .await;
+        }
+        let credentials = AtlassianCredentials {
+            instance_url: site.to_string(),
+            auth: AtlassianAuth::OAuth(Box::new(OAuthCredentials {
+                access_token: Some(Secret::new("a1")),
+                refresh_token: Some(Secret::new("r1")),
+                expires_at: Some(now_unix() + expires_in),
+                cloud_id: "cloud-1".to_string(),
+                scopes: Vec::new(),
+                account_id: None,
+                home: TokenHome {
+                    settings_path: Some(settings.clone()),
+                    profile: None,
+                    read_only: None,
+                },
+                runtime: OAuthRuntime {
+                    endpoints: Endpoints {
+                        auth_base: server.uri(),
+                        api_base: server.uri(),
+                    },
+                    env: std::sync::Arc::new(crate::test_support::env::MapEnv::new()),
+                },
+            })),
+        };
+        let (client, _) = create_client_from(credentials).unwrap();
+        let api = ConfluenceApi::new(client);
+        let page = Store::at(dir.path().join("store")).page(site, "9").unwrap();
+        let origin = Origin {
+            instance: site.into(),
+            page_id: "9".into(),
+            content_type: None,
+            author: Author {
+                login: None,
+                account_id: Some("alice".into()),
+            },
+        };
+        let body_adf = serde_json::json!({"type": "doc", "version": 1, "content": [
+            {"type": "paragraph", "content": [{"type": "text", "text": "alice's words"}]}]});
+        enqueue(
+            &page,
+            &origin,
+            Request::Comment { body_adf },
+            jiff::Timestamp::now(),
+        )
+        .unwrap();
+        let options = SendOptions {
+            login: "oauth:x".into(),
+            dry_run: false,
+            force: false,
+        };
+        let mut reader = LoginWhileAsked {
+            answer: std::io::Cursor::new(b"y\n".to_vec()),
+            login: bob.then(|| (settings, file("b1", "rb", 3600))),
+            wait: std::time::Duration::from_secs(wait),
+        };
+        let outcomes = run_send(&api, &page, &options, &mut reader, &mut Vec::new())
+            .await
+            .unwrap();
+        for kept in page.queue().unwrap().items {
+            assert!(kept.attempt.is_none(), "{kept:?}");
+        }
+        let posted = server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.method.as_str() == "POST" && r.url.path() != "/oauth/token")
+            .map(|r| r.headers["authorization"].to_str().unwrap().to_string())
+            .collect();
+        (outcomes, posted)
+    }
+
+    #[tokio::test]
+    async fn a_post_refused_after_another_login_is_not_resent_as_them() {
+        let (outcomes, posted) = send_as_alice(3600, 0, true).await;
+        assert_eq!(outcomes[0].result, Verdict::Failed, "{outcomes:?}");
+        assert_eq!(posted, ["Bearer a1"], "{outcomes:?}");
+    }
+
+    #[tokio::test]
+    async fn a_token_expiring_at_the_question_is_not_replaced_by_anothers() {
+        // Not yet within the margin when the sender is checked, and within it
+        // once the question is answered, so the next request adopts what
+        // `settings.json` holds by then.
+        let (outcomes, posted) = send_as_alice(65, 6, true).await;
+        assert_eq!(outcomes[0].result, Verdict::Failed, "{outcomes:?}");
+        assert!(posted.is_empty(), "{posted:?}");
+    }
+
+    #[tokio::test]
+    async fn a_token_refreshed_while_sending_is_used_once_seen_to_be_the_senders() {
+        let (outcomes, posted) = send_as_alice(3600, 0, false).await;
+        assert_eq!(outcomes[0].result, Verdict::Sent, "{outcomes:?}");
+        assert_eq!(posted, ["Bearer a1", "Bearer a2"], "{outcomes:?}");
+    }
 }

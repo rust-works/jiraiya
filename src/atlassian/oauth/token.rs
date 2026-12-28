@@ -336,10 +336,12 @@ impl AuthServer {
         const WHAT: &str = "account lookup";
         let gateway = Gateway::new(&self.endpoints.api_base, site_url, cloud_id)?;
         let mut refused = anyhow::anyhow!("no account was returned");
+        let mut unauthorized = false;
         for path in ["/wiki/rest/api/user/current", "/rest/api/3/myself"] {
             let url = gateway.route(&format!("{}{path}", site_url.trim_end_matches('/')))?;
             let url = url.as_str();
-            let response = send_with_retry(
+            // A request that gets no answer still leaves Jira to ask.
+            let sent = send_with_retry(
                 || {
                     self.http
                         .get(url)
@@ -349,8 +351,16 @@ impl AuthServer {
                 Capture::default(),
                 |attempt| log_attempt("GET", url, attempt),
             )
-            .await
-            .map_err(|error| failed(WHAT, &error))?;
+            .await;
+            let response = match sent {
+                Ok(response) => response,
+                Err(error) => {
+                    if !unauthorized {
+                        refused = failed(WHAT, &error).into();
+                    }
+                    continue;
+                }
+            };
             let status = response.status().as_u16();
             let account = response
                 .text()
@@ -363,7 +373,10 @@ impl AuthServer {
                 .filter(|id| !id.trim().is_empty());
             match account {
                 Some(account) => return Ok(account.trim().to_string()),
-                None => {
+                // A 401 is kept over what Jira says after it, since a
+                // refreshed token may answer it.
+                None if !unauthorized => {
+                    unauthorized = status == 401;
                     refused = TokenError::Refused {
                         what: WHAT,
                         status,
@@ -371,6 +384,7 @@ impl AuthServer {
                     }
                     .into();
                 }
+                None => {}
             }
         }
         Err(refused)
@@ -1103,5 +1117,41 @@ mod tests {
         let text = format!("{grant:?} {:?}", app());
         assert!(!text.contains("token-value"), "{text}");
         assert!(!text.contains("client-secret-value"), "{text}");
+    }
+
+    /// A request the server hangs up on is not the end of the lookup.
+    #[tokio::test]
+    async fn jira_is_asked_when_confluence_gives_no_answer() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let serve = async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0; 4096];
+                let read = stream.read(&mut request).await.unwrap();
+                if String::from_utf8_lossy(&request[..read]).contains("/ex/jira/") {
+                    let body = r#"{"accountId":"acct"}"#;
+                    let answer = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(answer.as_bytes()).await.unwrap();
+                }
+            }
+        };
+        let server = AuthServer::new(Endpoints {
+            auth_base: base.clone(),
+            api_base: base,
+        })
+        .unwrap();
+        let access = Secret::new("a");
+        let lookup = server.current_account_id(&access, "https://example.atlassian.net", "cloud-1");
+        let account = tokio::select! {
+            account = lookup => account.unwrap(),
+            () = serve => unreachable!("the server never stops"),
+        };
+        assert_eq!(account, "acct");
     }
 }

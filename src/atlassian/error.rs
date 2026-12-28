@@ -91,6 +91,16 @@ pub enum AtlassianError {
     )]
     OAuthLoginChanged,
 
+    /// The OAuth tokens changed while requests had to be made as one account
+    /// (`AtlassianClient::require_account`), and
+    /// the new ones are not known to be its. The message says why. The request
+    /// was not carried out.
+    #[error(
+        "the Atlassian login changed while sending, and is not verified to be the account that \
+         was checked ({0}), so nothing was sent with it; run the command again"
+    )]
+    OAuthAccountUnverified(String),
+
     /// Atlassian issued new OAuth tokens and they could not be saved, so the
     /// refresh token in `settings.json` is spent. The message says why, and to
     /// log in again.
