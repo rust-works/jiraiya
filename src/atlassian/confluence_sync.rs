@@ -1222,6 +1222,19 @@ mod tests {
         let merged = site.merged(&store, repo.path());
         assert!(merged.comments["5"].shared_text && !merged.comments["5"].shared_only);
         assert!(!site.state(&store).comments["5"].versions.contains_key(&9));
+
+        shared
+            .put(&Fact::CommentVersion {
+                comment_id: "5".into(),
+                number: 10,
+                author_id: "mallory".into(),
+                created_at: "2000-01-01T00:00:00Z".into(),
+                body_adf: None,
+            })
+            .unwrap();
+        let merged = site.merged(&store, repo.path());
+        assert!(merged.comments["5"].versions[&10].body_adf.is_none());
+        assert!(merged.comments["5"].shared_text);
     }
 
     /// Writes `text` into `folder` as a fact file is named.
