@@ -592,8 +592,11 @@ impl PageStore {
                     .iter()
                     .next_back()
                     .is_some_and(|(number, text)| {
-                        text.body_adf.is_some()
-                            && own.versions.get(&(id.clone(), *number)) != Some(&true)
+                        // A later version with no text blanks the comment, so
+                        // it is marked as much as one with text.
+                        own.versions
+                            .get(&(id.clone(), *number))
+                            .is_none_or(|had_body| !had_body && text.body_adf.is_some())
                     });
             let seen = own.seen.get(id).unwrap_or(&unseen);
             // When this copy saw it go, that is when it is said to have gone.
