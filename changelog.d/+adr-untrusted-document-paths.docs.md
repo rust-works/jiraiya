@@ -1,0 +1,1 @@
+- **An ADR records why files named by a document are untrusted**: [ADR-0015](docs/adrs/adr-0015.md) sets out the rules `confluence push` and `--upload-images` apply to a local image path taken from a body, and why a path the caller names directly is not restricted by them. Nothing changes in how either behaves.

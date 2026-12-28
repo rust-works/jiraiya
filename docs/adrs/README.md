@@ -47,6 +47,7 @@ by Michael Nygard.
 | [ADR-0012](adr-0012.md)                                 | ✅ Accepted                              | 2026-12-15 | Pass Server and Data Center Rich Text Through as It Is                                      |
 | [ADR-0013](adr-0013.md)                                 | ✅ Accepted                              | 2026-12-26 | Refuse a Jira Write That Would Revert a Change Made Since the Read                          |
 | [ADR-0014](adr-0014.md)                                 | ✅ Accepted                              | 2026-12-27 | Store Confluence Comments as One Immutable File per Fact                                    |
+| [ADR-0015](adr-0015.md)                                 | ✅ Accepted                              | 2026-12-28 | Files Named by Document Content Are Untrusted                                               |
 
 ## Renumbering
 
