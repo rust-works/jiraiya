@@ -27,6 +27,7 @@ use crate::atlassian::confluence_types::{CommentKind, ConfluenceContentType};
 use crate::atlassian::convert::markdown_to_adf;
 use crate::atlassian::document::{markdown_body, JfmDocument, JfmFrontmatter};
 use crate::atlassian::media_embed::has_embeddable_images;
+use crate::atlassian::oauth::store::tokens_digest;
 use crate::cli::atlassian::confluence::comment::{parse_comment_over, CommentInput};
 use crate::cli::atlassian::confluence::stored::resolve_instance;
 use crate::cli::atlassian::format::{
@@ -42,19 +43,23 @@ use crate::utils::terminal::safe_writeln;
 /// token is named by a digest of it, so that no other login of the site can be
 /// taken for it.
 pub(crate) fn login_of(credentials: &AtlassianCredentials) -> String {
-    let digest = |token: Option<&Secret>| {
-        let token = token.map_or("", |secret| secret.expose_secret());
-        BASE64.encode(&Sha256::digest(token.as_bytes())[..12])
-    };
     match &credentials.auth {
         AtlassianAuth::Basic { email, .. } => format!("basic:{}", email.trim().to_lowercase()),
-        // The refresh token outlasts the access token.
-        AtlassianAuth::OAuth(oauth) => format!(
-            "oauth:{}",
-            digest(oauth.refresh_token.as_ref().or(oauth.access_token.as_ref()))
+        AtlassianAuth::OAuth(oauth) => {
+            oauth_login_of(oauth.access_token.as_ref(), oauth.refresh_token.as_ref())
+        }
+        AtlassianAuth::Bearer { token } => format!(
+            "pat:{}",
+            BASE64.encode(&Sha256::digest(token.expose_secret().as_bytes())[..12])
         ),
-        AtlassianAuth::Bearer { token } => format!("pat:{}", digest(Some(token))),
     }
+}
+
+/// [`login_of`] for an OAuth login holding these tokens. Both count: the two
+/// can be supplied from different places, and requests are made with the
+/// access token.
+pub(crate) fn oauth_login_of(access: Option<&Secret>, refresh: Option<&Secret>) -> String {
+    format!("oauth:{}", tokens_digest(access, refresh))
 }
 
 /// Queues comment changes offline, to send later.
@@ -255,9 +260,30 @@ struct Config {
     selected: Option<String>,
     /// The instance requests would go to.
     configured: Option<String>,
-    /// The login in use, as [`login_of`] names it, or why it cannot be told.
-    /// Called only to queue, so that nothing else loads credentials.
-    login: Box<dyn Fn() -> std::result::Result<String, String>>,
+    /// The login in use, or why it cannot be told. Called only to queue, so
+    /// that nothing else loads credentials.
+    login: Box<dyn Fn() -> std::result::Result<Login, String>>,
+}
+
+/// The login in use, as queuing sees it offline.
+#[derive(Debug, Clone, Default)]
+struct Login {
+    /// As [`login_of`] names it.
+    name: String,
+    /// The account ID saved with an OAuth login's tokens, if it has one.
+    account_id: Option<String>,
+}
+
+impl Login {
+    fn of(credentials: &AtlassianCredentials) -> Self {
+        Self {
+            name: login_of(credentials),
+            account_id: match &credentials.auth {
+                AtlassianAuth::OAuth(oauth) => oauth.account_id.clone(),
+                _ => None,
+            },
+        }
+    }
 }
 
 impl Config {
@@ -271,7 +297,7 @@ impl Config {
                 .and_then(|scope| scope.instance_url),
             login: Box::new(|| {
                 auth::load_credentials()
-                    .map(|credentials| login_of(&credentials))
+                    .map(|credentials| Login::of(&credentials))
                     .map_err(|err| format!("{err:#}"))
             }),
         }
@@ -414,7 +440,7 @@ fn queue(
 }
 
 /// Who is queuing for the site at `instance`: the configured login, and the
-/// account it last synced as.
+/// account saved with it, else the one it last synced as.
 fn author(store: &Store, instance: &str, config: &Config) -> Result<Author> {
     let unknown = |why: String| {
         anyhow::anyhow!(
@@ -423,7 +449,11 @@ fn author(store: &Store, instance: &str, config: &Config) -> Result<Author> {
         )
     };
     let login = (config.login)().map_err(unknown)?;
-    let account_id = store.account(instance, &login);
+    let Login {
+        name: login,
+        account_id: saved,
+    } = login;
+    let account_id = saved.or_else(|| store.account(instance, &login));
     // An email names a person by itself; anything else needs the account.
     if login.starts_with("basic:") {
         return Ok(Author {
@@ -433,8 +463,9 @@ fn author(store: &Store, instance: &str, config: &Config) -> Result<Author> {
     }
     if account_id.is_none() {
         return Err(unknown(
-            "this login has not synced the site since it was made or its tokens were last \
-             refreshed: run `jiraiya confluence sync` while online, then queue again"
+            "no account is saved for this login, and it has not synced the site with these \
+             tokens: run `jiraiya confluence sync` while online, then queue again (a new \
+             `jiraiya login` saves the account)"
                 .to_string(),
         ));
     }
@@ -667,7 +698,12 @@ mod tests {
         let config = Config {
             selected: None,
             configured: Some(SITE.to_string()),
-            login: Box::new(|| Ok("basic:me@x.org".to_string())),
+            login: Box::new(|| {
+                Ok(Login {
+                    name: "basic:me@x.org".to_string(),
+                    account_id: None,
+                })
+            }),
         };
         run(command(args), store, &config, &mut out)?;
         Ok(String::from_utf8(out).unwrap())
@@ -729,7 +765,12 @@ mod tests {
         let config = Config {
             selected: None,
             configured: None,
-            login: Box::new(|| Ok("oauth:abc".to_string())),
+            login: Box::new(|| {
+                Ok(Login {
+                    name: "oauth:abc".to_string(),
+                    account_id: None,
+                })
+            }),
         };
         let error = author(&store, SITE, &config).unwrap_err().to_string();
         assert!(error.contains("confluence sync"), "{error}");
@@ -737,6 +778,35 @@ mod tests {
         store.record_account(SITE, "oauth:abc", "me").unwrap();
         let known = author(&store, SITE, &config).unwrap();
         assert_eq!((known.login, known.account_id), (None, Some("me".into())));
+    }
+
+    #[test]
+    fn an_account_saved_with_the_login_is_used_with_nothing_synced() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path());
+        // One a sync recorded under this name does not override it.
+        store.record_account(SITE, "oauth:abc", "stale").unwrap();
+        let config = Config {
+            selected: None,
+            configured: None,
+            login: Box::new(|| {
+                Ok(Login {
+                    name: "oauth:abc".to_string(),
+                    account_id: Some("me".to_string()),
+                })
+            }),
+        };
+        let known = author(&store, SITE, &config).unwrap();
+        assert_eq!((known.login, known.account_id), (None, Some("me".into())));
+    }
+
+    #[test]
+    fn an_oauth_login_is_named_by_both_of_its_tokens() {
+        let (a, b, r) = (Secret::new("a"), Secret::new("b"), Secret::new("r"));
+        assert_ne!(
+            oauth_login_of(Some(&a), Some(&r)),
+            oauth_login_of(Some(&b), Some(&r))
+        );
     }
 
     #[test]

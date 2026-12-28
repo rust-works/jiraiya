@@ -30,7 +30,9 @@ use crate::atlassian::error::AtlassianError;
 use crate::atlassian::instance_url::validate_instance_url;
 use crate::atlassian::oauth::store::{self, StoredTokens};
 use crate::atlassian::oauth::token::{AuthServer, TokenGrant};
-use crate::atlassian::oauth::{now_unix, OAuthCredentials, OAuthRuntime, TokenHome};
+use crate::atlassian::oauth::{
+    now_unix, OAuthCredentials, OAuthRuntime, TokenHome, ACCOUNT_ID_VAR, ACCOUNT_TOKENS_VAR,
+};
 use crate::utils::env::EnvSource;
 use crate::utils::secret::Secret;
 use crate::utils::settings::Settings;
@@ -156,6 +158,13 @@ impl Session {
             runtime: credentials.runtime.clone(),
             lock_wait: refresh_lock_wait(),
         }
+    }
+
+    /// The access and refresh tokens as the session holds them now: the ones
+    /// the next request is made with.
+    pub(crate) async fn tokens(&self) -> (Option<Secret>, Option<Secret>) {
+        let state = self.state.lock().await;
+        (state.access.clone(), state.refresh.clone())
     }
 
     /// Whether the session could refresh its tokens at all: it has a refresh
@@ -428,6 +437,9 @@ impl Refresh {
             .map_err(|error| anyhow::anyhow!("cannot refresh the Atlassian token: {error}"))?
         };
         let server = AuthServer::new(self.runtime.endpoints.clone())?;
+        // Read before the tokens change: the account saved for the ones being
+        // spent is the account of the ones they are exchanged for.
+        let account = store::account_of(&settings, profile, stored.access.as_ref(), Some(&refresh));
         let grant = server
             .refresh(&app, &refresh)
             .await
@@ -435,7 +447,14 @@ impl Refresh {
 
         // The old refresh token is spent now. Save the new one before anything
         // uses the new access token.
-        if let Err(error) = Self::save(&lock, &self.path, profile, &grant, &refresh) {
+        if let Err(error) = Self::save(
+            &lock,
+            &self.path,
+            profile,
+            &grant,
+            &refresh,
+            account.as_deref(),
+        ) {
             let why = error.to_string();
             UNSAVED
                 .lock()
@@ -460,10 +479,23 @@ impl Refresh {
         profile: Option<&str>,
         grant: &TokenGrant,
         previous_refresh: &Secret,
+        account: Option<&str>,
     ) -> Result<()> {
-        let pairs = store::grant_pairs(grant, Some(previous_refresh));
+        let mut pairs = store::grant_pairs(grant, Some(previous_refresh));
+        // A saved account that was not of the spent tokens is removed.
+        let remove: &[&str] = match account {
+            Some(account) => {
+                pairs.extend(store::account_pairs(
+                    account,
+                    Some(&grant.access_token),
+                    Some(grant.refresh_token.as_ref().unwrap_or(previous_refresh)),
+                ));
+                &[]
+            }
+            None => &[ACCOUNT_ID_VAR, ACCOUNT_TOKENS_VAR],
+        };
         let borrowed: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        Settings::replace_env_vars_locked(lock, path, profile, &borrowed, &[]).map_err(|error| {
+        Settings::replace_env_vars_locked(lock, path, profile, &borrowed, remove).map_err(|error| {
             anyhow::anyhow!(
                 "Atlassian issued new tokens but they could not be saved to {} ({error:#}), and \
                  the previous refresh token no longer works; run `jiraiya login` to sign in again",
@@ -536,6 +568,7 @@ mod tests {
                 expires_at,
                 cloud_id: "cloud-1".to_string(),
                 scopes: Vec::new(),
+                account_id: None,
                 home: TokenHome {
                     settings_path: Some(self.path()),
                     profile: None,
@@ -890,6 +923,7 @@ mod tests {
             expires_at: Some(now_unix() - 5),
             cloud_id: "c".to_string(),
             scopes: Vec::new(),
+            account_id: None,
             home: TokenHome {
                 settings_path: Some(fx.path()),
                 profile: None,
@@ -936,6 +970,7 @@ mod tests {
             expires_at: None,
             cloud_id: "c".to_string(),
             scopes: Vec::new(),
+            account_id: None,
             home: TokenHome::default(),
             runtime: OAuthRuntime::default(),
         };
@@ -1006,6 +1041,7 @@ mod tests {
             expires_at: Some(now_unix() - 5),
             cloud_id: "c".to_string(),
             scopes: Vec::new(),
+            account_id: None,
             home: TokenHome {
                 settings_path: Some(fx.path()),
                 profile: Some("work".to_string()),
@@ -1113,5 +1149,54 @@ mod tests {
         // A new session adopts what was saved, with no second request.
         let next = fx.session("a1", Some("r1"), Some(now_unix() - 5));
         assert_eq!(next.token().await.unwrap().secret.expose_secret(), "a2");
+    }
+
+    /// Saves `account` for the stored tokens `access` and `refresh`.
+    fn save_account(fx: &Fixture, account: &str, access: &str, refresh: &str) {
+        let pairs = store::account_pairs(
+            account,
+            Some(&Secret::new(access)),
+            Some(&Secret::new(refresh)),
+        );
+        let borrowed: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        Settings::replace_env_vars_in(&fx.path(), None, &borrowed, &[]).unwrap();
+    }
+
+    fn stored_account(fx: &Fixture, access: &str, refresh: &str) -> Option<String> {
+        store::account_of(
+            &Settings::load_from_path(fx.path()).unwrap(),
+            None,
+            Some(&Secret::new(access)),
+            Some(&Secret::new(refresh)),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_refresh_carries_the_saved_account_to_the_new_tokens() {
+        let fx = Fixture::new().await;
+        fx.write("a1", "r1", now_unix() + 10);
+        save_account(&fx, "acct-1", "a1", "r1");
+        fx.mount_refresh("r1", "a2", "r2", 1).await;
+        let session = fx.session("a1", Some("r1"), Some(now_unix() + 10));
+        session.token().await.unwrap();
+        assert_eq!(stored_account(&fx, "a2", "r2").as_deref(), Some("acct-1"));
+        assert_eq!(stored_account(&fx, "a1", "r1"), None);
+        let (access, refresh) = session.tokens().await;
+        assert_eq!(access.unwrap().expose_secret(), "a2");
+        assert_eq!(refresh.unwrap().expose_secret(), "r2");
+    }
+
+    #[tokio::test]
+    async fn a_refresh_drops_an_account_saved_for_other_tokens() {
+        let fx = Fixture::new().await;
+        fx.write("a1", "r1", now_unix() + 10);
+        // As after tokens pasted into the file by hand.
+        save_account(&fx, "somebody-else", "a0", "r0");
+        fx.mount_refresh("r1", "a2", "r2", 1).await;
+        let session = fx.session("a1", Some("r1"), Some(now_unix() + 10));
+        session.token().await.unwrap();
+        let env = &fx.stored()["env"];
+        assert!(env.get("ATLASSIAN_OAUTH_ACCOUNT_ID").is_none(), "{env}");
+        assert!(env.get("ATLASSIAN_OAUTH_ACCOUNT_TOKENS").is_none(), "{env}");
     }
 }

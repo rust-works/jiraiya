@@ -37,6 +37,7 @@ use crate::atlassian::oauth::scopes;
 use crate::atlassian::oauth::session::{Session, Token};
 use crate::atlassian::oauth::OAuthCredentials;
 use crate::utils::http::NotResent;
+use crate::utils::secret::Secret;
 
 /// Marks a response that was sent with an OAuth login, in its extensions, so
 /// that an error made from it can say how an OAuth login is renewed.
@@ -73,6 +74,11 @@ impl OAuthTransport {
     /// The scopes the login records it was granted.
     pub(crate) fn granted(&self) -> &[String] {
         &self.granted
+    }
+
+    /// The access and refresh tokens requests are being made with.
+    pub(crate) async fn tokens(&self) -> (Option<Secret>, Option<Secret>) {
+        self.session.tokens().await
     }
 
     /// The transport for `credentials` on the site at `site_url`.
@@ -324,6 +330,7 @@ mod tests {
                 expires_at: Some(now_unix() + expires_in),
                 cloud_id: CLOUD.to_string(),
                 scopes: scopes.iter().map(ToString::to_string).collect(),
+                account_id: None,
                 home: TokenHome {
                     settings_path: Some(settings),
                     profile: None,
@@ -859,6 +866,7 @@ mod tests {
             expires_at: None,
             cloud_id: "../x".to_string(),
             scopes: Vec::new(),
+            account_id: None,
             home: TokenHome::default(),
             runtime: OAuthRuntime::default(),
         };

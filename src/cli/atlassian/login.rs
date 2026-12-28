@@ -33,6 +33,9 @@ use crate::utils::secret_env::secret_vars_set;
 use crate::utils::settings::{active_profile_from, profile_suffix, Settings};
 use crate::utils::terminal::{self, safe_write, safe_writeln};
 
+/// The longest the login waits to learn which account it is, retries included.
+const ACCOUNT_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// How long to wait for the browser to come back, unless `--timeout` says.
 const DEFAULT_TIMEOUT_SECONDS: u64 = 300;
 
@@ -305,7 +308,8 @@ async fn finish(
     }
     warn_of_missing_scopes(requested, grant, err)?;
 
-    let before = save(setup, grant, &site_url, &site.id)?;
+    let account = look_up_account(server, grant, &site_url, &site.id, err).await?;
+    let before = save(setup, grant, &site_url, &site.id, account.as_deref())?;
     let signed = Signed {
         site_url,
         cloud_id: site.id.clone(),
@@ -314,6 +318,36 @@ async fn finish(
         replaced: before.is_some(),
     };
     Ok((signed, site, before))
+}
+
+/// Which account the login is, saved with its tokens so that a comment can be
+/// queued offline. A lookup that fails does not stop the login: queuing then
+/// goes by what a `confluence sync` has seen.
+async fn look_up_account(
+    server: &AuthServer,
+    grant: &TokenGrant,
+    site_url: &str,
+    cloud_id: &str,
+    err: &mut (dyn Write + Send),
+) -> Result<Option<String>> {
+    let looked_up = tokio::time::timeout(
+        ACCOUNT_TIMEOUT,
+        server.current_account_id(&grant.access_token, site_url, cloud_id),
+    )
+    .await
+    .unwrap_or_else(|_| Err(anyhow::anyhow!("no answer in time")));
+    match looked_up {
+        Ok(account) => Ok(Some(account)),
+        Err(error) => {
+            safe_writeln!(
+                err,
+                "Note: could not look up which account this is ({}), so run `jiraiya confluence \
+                 sync` while online before queuing comments offline.",
+                terminal::line(&format!("{error:#}"))
+            )?;
+            Ok(None)
+        }
+    }
 }
 
 /// Revokes tokens that were issued and not saved, as far as Atlassian allows,
@@ -583,6 +617,7 @@ fn save(
     grant: &TokenGrant,
     site_url: &str,
     cloud_id: &str,
+    account: Option<&str>,
 ) -> Result<Option<Settings>> {
     let mut vars: Vec<(String, String)> = vec![
         (
@@ -596,6 +631,16 @@ fn save(
             .into_iter()
             .map(|(key, value)| (key.to_string(), value)),
     );
+    if let Some(account) = account {
+        vars.extend(
+            store::account_pairs(
+                account,
+                Some(&grant.access_token),
+                grant.refresh_token.as_ref(),
+            )
+            .map(|(key, value)| (key.to_string(), value)),
+        );
+    }
     let mut remove: Vec<&str> = vec![
         auth::ATLASSIAN_EMAIL,
         auth::ATLASSIAN_API_TOKEN,
@@ -2115,5 +2160,102 @@ mod tests {
         assert!(a
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+    }
+
+    async fn mount_user(fx: &Fixture, route: &str, response: ResponseTemplate) {
+        Mock::given(method("GET"))
+            .and(path(format!("/ex/{route}")))
+            .and(header("authorization", format!("Bearer {ACCESS}").as_str()))
+            .respond_with(response)
+            .mount(&fx.server)
+            .await;
+    }
+
+    const CONFLUENCE_USER: &str = "confluence/cloud-1/wiki/rest/api/user/current";
+    const JIRA_USER: &str = "jira/cloud-1/rest/api/3/myself";
+
+    fn saved_account(fx: &Fixture) -> Option<String> {
+        store::account_of(
+            &Settings::load_from_path(fx.path()).unwrap(),
+            None,
+            Some(&crate::utils::secret::Secret::new(ACCESS)),
+            Some(&crate::utils::secret::Secret::new(REFRESH)),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_login_saves_which_account_it_is() {
+        let fx = Fixture::new().await;
+        mount_user(
+            &fx,
+            CONFLUENCE_USER,
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"type": "known", "accountId": "acct-1"})),
+        )
+        .await;
+        let browser = Browser::new(Visit::Approve);
+        fx.login(&fx.options(), &MapEnv::new(), None, &browser, None)
+            .await
+            .unwrap();
+        assert_eq!(saved_account(&fx).as_deref(), Some("acct-1"));
+    }
+
+    #[tokio::test]
+    async fn a_site_without_confluence_is_asked_of_jira() {
+        let fx = Fixture::new().await;
+        mount_user(&fx, CONFLUENCE_USER, ResponseTemplate::new(404)).await;
+        mount_user(
+            &fx,
+            JIRA_USER,
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"accountId": "acct-2"})),
+        )
+        .await;
+        let browser = Browser::new(Visit::Approve);
+        fx.login(&fx.options(), &MapEnv::new(), None, &browser, None)
+            .await
+            .unwrap();
+        assert_eq!(saved_account(&fx).as_deref(), Some("acct-2"));
+    }
+
+    #[tokio::test]
+    async fn a_login_whose_account_is_not_named_is_saved_without_the_earlier_one() {
+        let fx = Fixture::new().await;
+        // An account saved by an earlier login, for these very tokens.
+        let mut before = an_earlier_login();
+        for (key, value) in store::account_pairs(
+            "earlier",
+            Some(&crate::utils::secret::Secret::new(ACCESS)),
+            Some(&crate::utils::secret::Secret::new(REFRESH)),
+        ) {
+            before["env"][key] = value.into();
+        }
+        fx.write_settings(&before);
+        mount_user(
+            &fx,
+            CONFLUENCE_USER,
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"type": "anonymous", "accountId": "nobody"})),
+        )
+        .await;
+        mount_user(&fx, JIRA_USER, ResponseTemplate::new(401)).await;
+        mount_revoke(&fx, 200).await;
+        let browser = Browser::new(Visit::Approve);
+        fx.login(&fx.options(), &MapEnv::new(), None, &browser, None)
+            .await
+            .unwrap();
+        let env = &fx.stored()["env"];
+        assert_eq!(env["ATLASSIAN_OAUTH_ACCESS_TOKEN"], ACCESS);
+        assert!(env.get("ATLASSIAN_OAUTH_ACCOUNT_ID").is_none(), "{env}");
+        assert!(env.get("ATLASSIAN_OAUTH_ACCOUNT_TOKENS").is_none(), "{env}");
+        assert!(fx.err.text().contains("which account"), "{}", fx.err.text());
+        fx.assert_no_secrets_shown();
+    }
+
+    #[test]
+    fn the_default_scopes_cover_the_account_lookup() {
+        let scopes = scopes::default_scopes();
+        for scope in ["read:confluence-user", "read:jira-user"] {
+            assert!(scopes.iter().any(|s| s == scope), "{scope}");
+        }
     }
 }

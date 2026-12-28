@@ -28,6 +28,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
+use serde::de::{Deserializer, MapAccess, Visitor};
+use serde::ser::Serializer;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -360,20 +362,28 @@ impl Store {
     /// The account ID login `login` last synced the site at `instance_url`
     /// as; `None` when none did, or the record cannot be read.
     pub fn account(&self, instance_url: &str, login: &str) -> Option<String> {
-        self.accounts(instance_url).ok()?.remove(login)
+        let accounts = self.accounts(instance_url).ok()?;
+        let held = accounts.0.into_iter().find(|(held, _)| held == login);
+        held.map(|(_, account_id)| account_id)
     }
 
     /// Records that login `login` syncs the site at `instance_url` as account
     /// `account_id`, so that a change queued offline can name its account.
+    ///
+    /// A login named by its tokens gets a new name with each refresh, so only
+    /// the `MAX_TOKEN_LOGINS` recorded last are kept of those.
     pub fn record_account(&self, instance_url: &str, login: &str, account_id: &str) -> Result<()> {
         if self.repo.is_some() {
             bail!("a repository store holds no accounts");
         }
         let mut accounts = self.accounts(instance_url).unwrap_or_default();
-        if accounts.get(login).is_some_and(|held| held == account_id) {
+        let last = accounts.0.last();
+        if last.is_some_and(|(held, id)| held == login && id == account_id) {
             return Ok(());
         }
-        accounts.insert(login.to_string(), account_id.to_string());
+        accounts.0.retain(|(held, _)| held != login);
+        accounts.0.push((login.to_string(), account_id.to_string()));
+        accounts.prune();
         let site = self.root.join(site_folder(instance_url)?);
         refuse_link(&site)?;
         ensure_dir_0700(&self.root)?;
@@ -382,7 +392,7 @@ impl Store {
         write_atomic_0600(&site.join("accounts.json"), &bytes)
     }
 
-    fn accounts(&self, instance_url: &str) -> Result<BTreeMap<String, String>> {
+    fn accounts(&self, instance_url: &str) -> Result<Accounts> {
         let site = self.root.join(site_folder(instance_url)?);
         refuse_link(&site)?;
         let path = site.join("accounts.json");
@@ -412,6 +422,62 @@ impl Store {
             shared: self.repo.is_some(),
             above,
         })
+    }
+}
+
+/// The most logins named by a token that `accounts.json` keeps.
+const MAX_TOKEN_LOGINS: usize = 32;
+
+/// `accounts.json`: an object from login to account ID, in the order recorded,
+/// the latest last.
+#[derive(Debug, Default)]
+struct Accounts(Vec<(String, String)>);
+
+impl Accounts {
+    /// Forgets the oldest logins named by a token over [`MAX_TOKEN_LOGINS`].
+    /// An email stays.
+    fn prune(&mut self) {
+        let by_token = |login: &str| !login.starts_with("basic:");
+        let count = self.0.iter().filter(|(login, _)| by_token(login)).count();
+        let mut excess = count.saturating_sub(MAX_TOKEN_LOGINS);
+        self.0.retain(|(login, _)| {
+            let drop = excess > 0 && by_token(login);
+            excess -= usize::from(drop);
+            !drop
+        });
+    }
+}
+
+impl Serialize for Accounts {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_map(self.0.iter().map(|(login, id)| (login, id)))
+    }
+}
+
+impl<'de> Deserialize<'de> for Accounts {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct InOrder;
+
+        impl<'de> Visitor<'de> for InOrder {
+            type Value = Accounts;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an object from login to account ID")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Accounts, A::Error> {
+                let mut accounts = Vec::new();
+                while let Some(entry) = map.next_entry()? {
+                    accounts.push(entry);
+                }
+                Ok(Accounts(accounts))
+            }
+        }
+
+        deserializer.deserialize_map(InOrder)
     }
 }
 
@@ -1237,6 +1303,28 @@ impl PageState {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_latest_logins_named_by_a_token_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path());
+        let site = "https://org.atlassian.net";
+        store.record_account(site, "basic:me@x.org", "me").unwrap();
+        store.record_account(site, "oauth:kept", "me").unwrap();
+        for n in 0..MAX_TOKEN_LOGINS - 1 {
+            store
+                .record_account(site, &format!("oauth:{n}"), "me")
+                .unwrap();
+        }
+        // Recording it again makes it the latest.
+        store.record_account(site, "oauth:kept", "me").unwrap();
+        store.record_account(site, "oauth:new", "me").unwrap();
+        assert_eq!(store.account(site, "oauth:0"), None);
+        for login in ["basic:me@x.org", "oauth:1", "oauth:kept", "oauth:new"] {
+            assert_eq!(store.account(site, login).as_deref(), Some("me"), "{login}");
+        }
+        assert_eq!(store.accounts(site).unwrap().0.len(), MAX_TOKEN_LOGINS + 1);
+    }
     use crate::test_support::env::MapEnv;
     use serde_json::json;
 

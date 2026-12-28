@@ -18,13 +18,14 @@ use crate::atlassian::confluence_sync::{sync_page, SyncReport};
 use crate::atlassian::confluence_types::ConfluenceContentType;
 use crate::atlassian::confluence_write::same_site;
 use crate::atlassian::document::{JfmDocument, JfmFrontmatter};
-use crate::cli::atlassian::confluence::queue::login_of;
+use crate::cli::atlassian::confluence::queue::{login_of, oauth_login_of};
 use crate::cli::atlassian::format::{
     print_listing, Cell, JsonlSerialize, Listing, OutputFormat, Table,
 };
 use crate::cli::atlassian::helpers::create_client_from;
 use crate::cli::atlassian::pasted_url;
 use crate::cli::confirm::{ask, stdin_reader};
+use crate::utils::secret::Secret;
 use crate::utils::terminal::{safe_eprintln, safe_writeln};
 
 /// Copies the comments and version history of a page into the local store.
@@ -134,9 +135,8 @@ impl SyncCommand {
             );
         }
         let mut report = run_sync(&api, target.clone(), &store, shared.as_ref()).await?;
-        // Loaded again: the requests may have refreshed an OAuth login's tokens.
-        let current = auth::load_credentials().map_or_else(|_| login.clone(), |c| login_of(&c));
-        remember_account(&api, &store, &current).await;
+        let mut recorded = None;
+        remember_account(&api, &store, &login, &mut recorded).await;
         // At once, so that nothing that fails later leaves it unsaid.
         note_shared(&settings, &report, report.shared_files_added.unwrap_or(0));
         let page = store.page(api.instance_url(), &report.page_id)?;
@@ -175,8 +175,10 @@ impl SyncCommand {
             dry_run: sending.dry_run,
             force: sending.unasked,
         };
-        let outcomes =
-            run_send(&api, &page, &options, &mut stdin_reader(), writer.as_mut()).await?;
+        let sent = run_send(&api, &page, &options, &mut stdin_reader(), writer.as_mut()).await;
+        // Again, whatever became of it: sending may have refreshed the tokens.
+        remember_account(&api, &store, &options.login, &mut recorded).await;
+        let outcomes = sent?;
         let changed = outcomes
             .iter()
             .any(|o| matches!(o.result, Verdict::Sent | Verdict::Completed));
@@ -209,16 +211,53 @@ impl SyncCommand {
     }
 }
 
-/// Records which account `login` is, for changes queued offline later. A
-/// failure only leaves them to be bound to an account when first sent.
-async fn remember_account(api: &ConfluenceApi, store: &Store, login: &str) {
-    let recorded = match api.current_account_id().await {
-        Ok(account) => store.record_account(api.instance_url(), login, &account),
-        Err(err) => Err(err),
-    };
-    if let Err(err) = recorded {
+/// Records which account the login is, for changes queued offline later.
+/// `login` names it where it is not an OAuth login, and `recorded` holds what
+/// was last recorded, so that unchanged tokens are not asked about again. A
+/// failure is only logged.
+async fn remember_account(
+    api: &ConfluenceApi,
+    store: &Store,
+    login: &str,
+    recorded: &mut Option<String>,
+) {
+    if let Err(err) = try_remember_account(api, store, login, recorded).await {
         tracing::debug!(error = %err, "could not record which account synced");
     }
+}
+
+/// [`remember_account`]. An OAuth login is named by the tokens the client
+/// holds, never by ones read from `settings.json` again, which another login
+/// may have written meanwhile. They must be the same before and after the
+/// account is asked for, so that it is the account of those tokens.
+async fn try_remember_account(
+    api: &ConfluenceApi,
+    store: &Store,
+    login: &str,
+    recorded: &mut Option<String>,
+) -> Result<()> {
+    for _ in 0..3 {
+        let before = api.oauth_tokens().await;
+        let name = |tokens: &Option<(Option<Secret>, Option<Secret>)>| {
+            tokens.as_ref().map_or_else(
+                || login.to_string(),
+                |(access, refresh)| oauth_login_of(access.as_ref(), refresh.as_ref()),
+            )
+        };
+        if recorded.as_ref() == Some(&name(&before)) {
+            return Ok(());
+        }
+        let account = api.current_account_id().await?;
+        let after = api.oauth_tokens().await;
+        // Else the request refreshed them: ask again.
+        if before == after {
+            let login = name(&after);
+            store.record_account(api.instance_url(), &login, &account)?;
+            *recorded = Some(login);
+            return Ok(());
+        }
+    }
+    anyhow::bail!("the tokens kept changing")
 }
 
 /// How many changes are queued for `page`, ones that cannot be read included.
@@ -420,6 +459,7 @@ fn sync_listing(report: &SyncReport) -> Listing {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::atlassian::auth::{AtlassianAuth, AtlassianCredentials};
     use crate::atlassian::client::AtlassianClient;
     use crate::atlassian::confluence_queue::{enqueue, Author, Origin, Request};
     use crate::atlassian::confluence_queue::{Action, Attempt, Member, Queued};
@@ -736,5 +776,92 @@ mod tests {
             );
             assert_eq!(page.queue().unwrap().items.is_empty(), removed, "{said}");
         }
+    }
+
+    #[tokio::test]
+    async fn an_oauth_sync_records_the_tokens_the_account_was_asked_with() {
+        use crate::atlassian::oauth::{
+            now_unix, Endpoints, OAuthCredentials, OAuthRuntime, TokenHome,
+        };
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let settings = dir.path().join("settings.json");
+        let site = "https://org.atlassian.net";
+        std::fs::write(
+            &settings,
+            serde_json::json!({"env": {
+                "ATLASSIAN_INSTANCE_URL": site,
+                "ATLASSIAN_OAUTH_ACCESS_TOKEN": "a1",
+                "ATLASSIAN_OAUTH_REFRESH_TOKEN": "r1",
+                "ATLASSIAN_OAUTH_CLOUD_ID": "cloud-1",
+                "JIRAIYA_OAUTH_CLIENT_ID": "client-1",
+                "JIRAIYA_OAUTH_CLIENT_SECRET": "shh",
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        // The request for the account finds the token stale and refreshes it.
+        let user = "/ex/confluence/cloud-1/wiki/rest/api/user/current";
+        Mock::given(method("GET"))
+            .and(path(user))
+            .and(header("authorization", "Bearer a1"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(user))
+            .and(header("authorization", "Bearer a2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"type": "known", "accountId": "me", "displayName": "Me"}),
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "a2", "refresh_token": "r2", "expires_in": 3600,
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let credentials = AtlassianCredentials {
+            instance_url: site.to_string(),
+            auth: AtlassianAuth::OAuth(Box::new(OAuthCredentials {
+                access_token: Some(Secret::new("a1")),
+                refresh_token: Some(Secret::new("r1")),
+                expires_at: Some(now_unix() + 3600),
+                cloud_id: "cloud-1".to_string(),
+                scopes: Vec::new(),
+                account_id: None,
+                home: TokenHome {
+                    settings_path: Some(settings),
+                    profile: None,
+                    read_only: None,
+                },
+                runtime: OAuthRuntime {
+                    endpoints: Endpoints {
+                        auth_base: server.uri(),
+                        api_base: server.uri(),
+                    },
+                    env: std::sync::Arc::new(crate::test_support::env::MapEnv::new()),
+                },
+            })),
+        };
+        let (client, _) = create_client_from(credentials).unwrap();
+        let api = ConfluenceApi::new(client);
+        let store = Store::at(dir.path().join("store"));
+        let mut recorded = None;
+        remember_account(&api, &store, "unused", &mut recorded).await;
+        let new = oauth_login_of(Some(&Secret::new("a2")), Some(&Secret::new("r2")));
+        assert_eq!(store.account(site, &new).as_deref(), Some("me"));
+        let old = oauth_login_of(Some(&Secret::new("a1")), Some(&Secret::new("r1")));
+        assert_eq!(store.account(site, &old), None);
+        // Unchanged tokens are not asked about again.
+        let requests = server.received_requests().await.unwrap().len();
+        remember_account(&api, &store, "unused", &mut recorded).await;
+        assert_eq!(server.received_requests().await.unwrap().len(), requests);
     }
 }

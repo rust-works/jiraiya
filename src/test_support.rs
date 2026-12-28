@@ -3357,6 +3357,7 @@ pub(crate) mod oauth_site {
                 expires_at: Some(now_unix() + lifetime),
                 cloud_id: CLOUD.to_string(),
                 scopes: scopes.iter().map(ToString::to_string).collect(),
+                account_id: None,
                 home: TokenHome {
                     settings_path: Some(settings),
                     profile: None,

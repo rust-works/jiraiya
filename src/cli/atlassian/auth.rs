@@ -1974,6 +1974,7 @@ mod tests {
                 expires_at: expires_in.map(|seconds| now_unix() + seconds),
                 cloud_id: "cloud-1".to_string(),
                 scopes: vec!["read:jira-work".to_string(), "offline_access".to_string()],
+                account_id: None,
                 home: TokenHome {
                     settings_path: None,
                     profile: None,

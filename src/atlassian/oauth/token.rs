@@ -21,6 +21,7 @@ use reqwest::Client;
 use serde::Deserialize;
 use thiserror::Error;
 
+use crate::atlassian::oauth::gateway::Gateway;
 use crate::atlassian::oauth::Endpoints;
 use crate::atlassian::request_url::query_value;
 use crate::request_log;
@@ -173,6 +174,15 @@ pub(crate) fn authorize_url(
     )
 }
 
+/// What is read of the current user.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CurrentUser {
+    account_id: Option<String>,
+    #[serde(rename = "type")]
+    user_type: Option<String>,
+}
+
 /// The authorization server, over an HTTP client that follows no redirect.
 pub(crate) struct AuthServer {
     http: Client,
@@ -313,6 +323,57 @@ impl AuthServer {
             status,
             reason: reason_text(code.as_deref(), description.as_deref()),
         })
+    }
+
+    /// The account ID `access_token` is of, asked of Confluence on the site
+    /// with cloud ID `cloud_id`, else of Jira: a site may have only one.
+    pub(crate) async fn current_account_id(
+        &self,
+        access_token: &Secret,
+        site_url: &str,
+        cloud_id: &str,
+    ) -> anyhow::Result<String> {
+        const WHAT: &str = "account lookup";
+        let gateway = Gateway::new(&self.endpoints.api_base, site_url, cloud_id)?;
+        let mut refused = anyhow::anyhow!("no account was returned");
+        for path in ["/wiki/rest/api/user/current", "/rest/api/3/myself"] {
+            let url = gateway.route(&format!("{}{path}", site_url.trim_end_matches('/')))?;
+            let url = url.as_str();
+            let response = send_with_retry(
+                || {
+                    self.http
+                        .get(url)
+                        .bearer_auth(access_token.expose_secret())
+                        .header("Accept", "application/json")
+                },
+                Capture::default(),
+                |attempt| log_attempt("GET", url, attempt),
+            )
+            .await
+            .map_err(|error| failed(WHAT, &error))?;
+            let status = response.status().as_u16();
+            let account = response
+                .text()
+                .await
+                .ok()
+                .filter(|_| (200..300).contains(&status))
+                .and_then(|text| serde_json::from_str::<CurrentUser>(&text).ok())
+                .filter(|user| user.user_type.as_deref() != Some("anonymous"))
+                .and_then(|user| user.account_id)
+                .filter(|id| !id.trim().is_empty());
+            match account {
+                Some(account) => return Ok(account.trim().to_string()),
+                None => {
+                    refused = TokenError::Refused {
+                        what: WHAT,
+                        status,
+                        reason: String::new(),
+                    }
+                    .into();
+                }
+            }
+        }
+        Err(refused)
     }
 
     /// The sites `access_token` reaches, repeats removed.

@@ -693,6 +693,17 @@ fn attach_tokens_home(
 ) -> AtlassianCredentials {
     if let AtlassianAuth::OAuth(login) = &mut credentials.auth {
         login.home = oauth_store::home_for(settings, raw, profile);
+        // Tokens supplied from elsewhere have no saved account.
+        login.account_id = if login.home.read_only.is_none() {
+            oauth_store::account_of(
+                settings,
+                profile,
+                login.access_token.as_ref(),
+                login.refresh_token.as_ref(),
+            )
+        } else {
+            None
+        };
     }
     credentials
 }
@@ -3686,6 +3697,7 @@ mod tests {
             expires_at: None,
             cloud_id: String::new(),
             scopes: Vec::new(),
+            account_id: None,
             home: oauth::TokenHome::default(),
             runtime: oauth::OAuthRuntime::default(),
         }));
@@ -4038,5 +4050,72 @@ mod tests {
         assert!(<AuthMode as clap::ValueEnum>::value_variants()
             .iter()
             .all(|mode| *mode != AuthMode::OAuth));
+    }
+
+    #[test]
+    fn a_saved_account_is_loaded_only_with_the_tokens_it_is_of() {
+        let pairs = oauth_store::account_pairs(
+            "acct-1",
+            Some(&Secret::new(OAUTH_ACCESS)),
+            Some(&Secret::new(OAUTH_REFRESH)),
+        );
+        let mut env = serde_json::json!({
+            "ATLASSIAN_INSTANCE_URL": OAUTH_SITE,
+            "ATLASSIAN_OAUTH_ACCESS_TOKEN": OAUTH_ACCESS,
+            "ATLASSIAN_OAUTH_REFRESH_TOKEN": OAUTH_REFRESH,
+            "ATLASSIAN_OAUTH_CLOUD_ID": "cloud-1",
+        });
+        for (key, value) in pairs {
+            env[key] = value.into();
+        }
+        let saved = settings(
+            &serde_json::json!({"env": env, "profiles": {"work": {"env": env}}}).to_string(),
+        );
+        let account = |raw: &MapEnv, profile: Option<&str>| {
+            let call = target(profile, None);
+            let loaded = load_credentials_for_target(&saved, raw, &call).unwrap();
+            oauth_login(&loaded).account_id.clone()
+        };
+        assert_eq!(account(&MapEnv::new(), None).as_deref(), Some("acct-1"));
+        assert_eq!(
+            account(&MapEnv::new(), Some("work")).as_deref(),
+            Some("acct-1")
+        );
+        // Tokens from the environment, another's or even the same.
+        for value in ["another-token", OAUTH_ACCESS] {
+            let raw = MapEnv::new().with("ATLASSIAN_OAUTH_ACCESS_TOKEN", value);
+            assert_eq!(account(&raw, None), None, "{value}");
+            // A profile does not read the process environment.
+            assert_eq!(account(&raw, Some("work")).as_deref(), Some("acct-1"));
+        }
+        // An account named in the environment is never read.
+        let raw = MapEnv::new().with("ATLASSIAN_OAUTH_ACCOUNT_ID", "from-env");
+        assert_eq!(account(&raw, None).as_deref(), Some("acct-1"));
+
+        // A `_FILE` form beside the saved tokens.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("token");
+        crate::utils::fs::write_atomic_0600(&file, OAUTH_REFRESH.as_bytes()).unwrap();
+        let mut from_file = env.clone();
+        from_file
+            .as_object_mut()
+            .unwrap()
+            .remove("ATLASSIAN_OAUTH_REFRESH_TOKEN");
+        from_file["ATLASSIAN_OAUTH_REFRESH_TOKEN_FILE"] = file.to_str().unwrap().into();
+        let from_file = settings(&serde_json::json!({"env": from_file}).to_string());
+        let loaded =
+            load_credentials_for_target(&from_file, &MapEnv::new(), &target(None, None)).unwrap();
+        assert_eq!(oauth_login(&loaded).account_id, None);
+    }
+
+    #[test]
+    fn a_logout_removes_the_saved_account() {
+        for key in [
+            "ATLASSIAN_OAUTH_ACCOUNT_ID",
+            "ATLASSIAN_OAUTH_ACCOUNT_TOKENS",
+        ] {
+            assert!(credential_keys().contains(&key));
+            assert!(oauth_login_keys().contains(&key));
+        }
     }
 }
