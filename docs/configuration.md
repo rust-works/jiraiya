@@ -1,7 +1,8 @@
 # Configuration
 
 jiraiya is configured through environment variables, with a per-user
-`settings.json` file as a fallback. There is no per-repository configuration.
+`settings.json` file as a fallback. The only per-repository configuration is the
+[`comments` settings](#comment-settings).
 
 ## `settings.json`
 
@@ -42,11 +43,12 @@ loaded](mcp.md#a-settings-file-that-cannot-be-loaded).
 }
 ```
 
-| Key        | Meaning                                                                  |
-|------------|--------------------------------------------------------------------------|
-| `env`      | Fallback values for environment variables when no profile is active      |
-| `profiles` | Named `env` bundles; see [Profiles](#profiles)                           |
-| `mcp`      | Defaults for the `jiraiya-mcp` server; see [MCP settings](#mcp-settings) |
+| Key        | Meaning                                                                                  |
+|------------|------------------------------------------------------------------------------------------|
+| `env`      | Fallback values for environment variables when no profile is active                      |
+| `profiles` | Named `env` bundles; see [Profiles](#profiles)                                           |
+| `mcp`      | Defaults for the `jiraiya-mcp` server; see [MCP settings](#mcp-settings)                 |
+| `comments` | How `confluence sync` keeps and sends comments; see [Comment settings](#comment-settings) |
 
 Because the `env` maps hold credentials, `jiraiya auth login` and
 `jiraiya auth logout` write the file `0600` inside a `0700` `~/.jiraiya/`
@@ -485,6 +487,38 @@ email address) last synced as. All of it is readable by you alone.
 | `JIRAIYA_STORE_DIR` | Keep the store in this folder instead. It must be an absolute path. |
 
 It is read from the process environment only.
+
+## Comment settings
+
+```json
+{ "comments": { "store": "repo", "sync": "manual", "send": "ask" } }
+```
+
+| Key     | Values                        | Meaning                                                                 |
+|---------|-------------------------------|-------------------------------------------------------------------------|
+| `store` | `private` (default), `repo`   | Whether comments are also [kept in the repository](user-guide.md#sharing-comments-through-git) |
+| `sync`  | `manual` (default), `background` | For editors that sync by themselves; jiraiya checks it and does nothing with it |
+| `send`  | `ask` (default), `auto`       | Whether `confluence sync` sends what is queued without `--send` or asking |
+
+They are read from `~/.jiraiya/settings.json`, which holds for you everywhere, and from
+`.jiraiya/settings.json` at the root of the git repository the command is run in (the
+nearest folder, from the current one up, that holds `.git`), which you can commit for
+everyone who works there.
+
+A repository's file is written by whoever wrote the repository, so it can do little:
+
+- Only `comments` and its three keys are taken from it. It cannot set a site, a credential,
+  an environment variable, a command or a path. Anything else in it, and a value that is
+  not one of the above, is reported on stderr and has no effect. So is a file that is not a
+  JSON object, is over 64 KiB, or is a link.
+- `"send": "auto"` **is taken only from your own file.** In a repository's it is reported and
+  ignored. A repository may say `"send": "ask"`, and then you are asked there although your
+  own file says `auto`.
+- For `store`, what your own file says wins over the repository's. Set
+  `"store": "private"` there to keep your comments out of every repository.
+
+If your home folder is itself a git repository, it has no repository file: its
+`.jiraiya/settings.json` is your own.
 
 ## MCP settings
 

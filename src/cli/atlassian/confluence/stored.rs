@@ -1,5 +1,6 @@
-//! CLI command that prints a page's comments from the local store. It sends no
-//! request and loads no credentials.
+//! CLI command that prints a page's comments from the local store, and from
+//! the repository's when `comments.store` says so. It sends no request and
+//! loads no credentials.
 
 use std::io::Read as _;
 
@@ -7,6 +8,7 @@ use anyhow::{bail, Context, Result};
 use clap::Parser;
 
 use crate::atlassian::auth;
+use crate::atlassian::confluence_comment_settings::CommentSettings;
 use crate::atlassian::confluence_store::{check_page_id, Store};
 use crate::atlassian::confluence_stored::{stored_page, Against, StoredPage};
 use crate::atlassian::confluence_write::same_site;
@@ -101,8 +103,17 @@ pub(crate) fn resolve_instance(
 }
 
 /// The stored comments of `target`.
-fn run_stored(target: &Target, instance: &str, store: &Store) -> Result<StoredPage> {
-    let state = store.page(instance, &target.page_id)?.read()?;
+fn run_stored(
+    target: &Target,
+    instance: &str,
+    store: &Store,
+    shared: Option<&Store>,
+) -> Result<StoredPage> {
+    let page = store.page(instance, &target.page_id)?;
+    let state = match shared {
+        Some(shared) => page.read_with(&shared.page(instance, &target.page_id)?)?,
+        None => page.read()?,
+    };
     Ok(stored_page(
         &state,
         &target.page_id,
@@ -121,7 +132,8 @@ impl StoredCommand {
         })?;
         // A URL given for the page must be of the site being read.
         crate::atlassian::pasted_url::check_pasted_urls(&instance)?;
-        let page = run_stored(&target, &instance, &Store::private()?)?;
+        let shared = CommentSettings::load().repo_store();
+        let page = run_stored(&target, &instance, &Store::private()?, shared.as_ref())?;
         let json = if self.compact {
             serde_json::to_string(&page)
         } else {
@@ -190,8 +202,37 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("store");
         let target = document_target("f.md", PAGE).unwrap();
-        let page = run_stored(&target, "https://a.atlassian.net", &Store::at(&root)).unwrap();
+        let page = run_stored(&target, "https://a.atlassian.net", &Store::at(&root), None).unwrap();
         assert!(!page.synced);
         assert!(!root.exists());
+    }
+
+    #[test]
+    fn what_only_the_repository_holds_is_marked_so() {
+        use crate::atlassian::confluence_store::{CommentFact, Fact};
+        use crate::atlassian::confluence_types::CommentKind;
+
+        let (mine, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let shared = Store::in_repo(repo.path());
+        shared
+            .page("https://a.atlassian.net", "9")
+            .unwrap()
+            .put(&Fact::Comment(CommentFact {
+                comment_id: "1".into(),
+                comment_kind: CommentKind::Footer,
+                parent_id: None,
+                author_id: "them".into(),
+                created_at: "2026-01-01T00:00:00Z".into(),
+                page_version: Some(1),
+                anchor: None,
+                original_selection: None,
+            }))
+            .unwrap();
+        let target = document_target("f.md", PAGE).unwrap();
+        let store = Store::at(mine.path().join("store"));
+        let read = |shared| run_stored(&target, "https://a.atlassian.net", &store, shared).unwrap();
+        assert!(read(None).threads.is_empty());
+        let page = read(Some(&shared));
+        assert!(page.synced && page.threads[0].comment.shared_only);
     }
 }

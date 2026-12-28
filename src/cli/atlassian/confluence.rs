@@ -355,7 +355,14 @@ pub enum ConfluenceSubcommands {
     /// Nothing is sent to Confluence without `--send`, which lists the comment
     /// changes queued for the page (`confluence comment queue`) and asks
     /// before sending them. Anything unclear is held in the queue with the
-    /// reason, to be dropped or queued again.
+    /// reason, to be dropped or queued again. With `comments.send` set to
+    /// `auto` in `~/.jiraiya/settings.json`, and only there, a sync sends what
+    /// is queued without `--send` and without asking; `--no-send` only syncs.
+    ///
+    /// With `comments.store` set to `repo`, in that file or in the
+    /// `.jiraiya/settings.json` of the git repository the command is run in,
+    /// comments are also written to `.jiraiya/confluence` in the repository,
+    /// to be committed. Page texts and the queue stay private.
     ///
     /// Confluence Cloud only.
     Sync(sync::SyncCommand),

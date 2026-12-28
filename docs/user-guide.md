@@ -5177,8 +5177,9 @@ jiraiya confluence sync 23456789 --blog                            # a blog post
 
 `confluence sync` copies one page's footer and inline comments, replies, resolution
 statuses, version history and the page texts needed to place comments into a
-[local store](configuration.md#comment-store). Without `--send` it only reads Confluence, and
-it never changes a file given as the page. Confluence Cloud only.
+[local store](configuration.md#comment-store). Without `--send` (or
+[`send: auto`](configuration.md#comment-settings)) it only reads Confluence, and it never
+changes a file given as the page. Confluence Cloud only.
 
 The report says what is new since the last sync. A comment that is no longer on Confluence
 (deleted, or hidden from you) is kept in the store and listed under `NO LONGER LISTED` once.
@@ -5236,7 +5237,12 @@ Only the account that queued a change sends it. With an email and API token the 
 who that is. An OAuth login or a personal access token does not say offline, so it can queue
 only after `confluence sync` has seen which account it is; OAuth replaces its tokens from
 time to time, and then needs a sync again before it can queue. A change that cannot be sent
-safely stays queued, with the reason shown by `queue list`:
+safely stays queued, with the reason shown by `queue list`.
+
+If you would rather not be asked, set `"comments": {"send": "auto"}` in your own
+`~/.jiraiya/settings.json`: then `confluence sync PAGE` sends what is queued for the page
+without `--send` and without a question, with every check below, and `--no-send` only syncs.
+A [repository's settings](configuration.md#comment-settings) cannot turn this on.
 
 | Queued                   | Meanwhile on Confluence   | Result                                    |
 |--------------------------|---------------------------|-------------------------------------------|
@@ -5325,6 +5331,8 @@ is changed.
       "text_version": 7,
       "quote": "end of March",
       "original_selection": "end of March",
+      "shared_only": false,
+      "shared_text": false,
       "placement": {
         "state": "on_this_text",
         "reason": "diff",
@@ -5362,6 +5370,10 @@ change raises it, so ignore fields you do not know.
 - `on_confluence` is `false` for a comment no longer on Confluence (deleted, or hidden from
   you), and `gone_since` says when a sync first saw that. `deleted_by_jiraiya` is `true`
   when `sync --send` deleted it from here.
+- `shared_only` is `true` for a comment that only the
+  [repository store](#sharing-comments-through-git) holds: no sync of yours has seen it.
+  `shared_text` is `true` when the text shown is one only the repository holds, as a later
+  version than your own sync saw.
 - `quote` is `null` for footer comments and replies. `quote` and `original_selection` are
   what was stored, not what the file says now.
 - `placement` is `null` when no file was given. Replies go where their thread does.
@@ -5404,6 +5416,45 @@ with the frontmatter, and `start` and `end` points in the ADF that
 `content` indices from the document to a node, and `offset` counts UTF-16 code units in a
 text node's text; on any other node, such as a mention, `0` is before it and `1` after.
 `end` is after the last character. Columns in the source are not given.
+
+### Sharing comments through git
+
+To give teammates a page's comments with the repository, commit a
+`.jiraiya/settings.json` at its root:
+
+```json
+{ "comments": { "store": "repo" } }
+```
+
+or set the same in your own [settings](configuration.md#comment-settings). Then
+`confluence sync`, run anywhere in the repository, also writes the page's comments to
+`.jiraiya/confluence/<site>/<page ID>/`, and says how many files it added for you to
+`git add` and commit. `comment stored`, run there, shows them together with your own.
+Two people can sync the same page and merge without conflicts, since each file holds one
+fact and is named by what it holds.
+
+**What is committed** can be read by everyone who can read the repository, also people who
+cannot see the page, and stays in git history after the comment is deleted: comment texts,
+the words highlighted with up to 80 characters on each side, statuses, account IDs, and page
+version numbers, dates and edit messages. Page texts, your queue of unsent comments, your
+login and credentials stay private.
+
+**What you get from the repository** was written by whoever committed it, and jiraiya cannot
+tell whether Confluence ever said it. So it is only shown:
+
+- Queuing and sending go by your private store alone. To reply to, edit, resolve or delete a
+  comment you have only through git (`shared_only` in `comment stored`), run
+  `confluence sync` first.
+- Where your own store and the repository's disagree on who made a comment or what one
+  version of it says, yours is shown. A later version, and a later status or deletion,
+  from the repository does show, as a teammate's newer knowledge would: someone who can
+  commit can make `comment stored` show these although Confluence has none of it.
+  `shared_text` marks such a text.
+
+**Switching** loses nothing: a sync always writes your private store. The first sync with
+`repo` writes the comments Confluence lists then, not the earlier texts or the deleted
+comments you hold privately. After switching back to `private`, the files already committed
+stay in the repository and are no longer read or written.
 
 ### Version history and comparison
 

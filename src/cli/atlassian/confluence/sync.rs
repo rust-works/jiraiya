@@ -1,5 +1,7 @@
 //! CLI command that copies a page's comments and history into the local store,
-//! and with `--send` sends the comment changes queued for it.
+//! and into the repository's when `comments.store` says so, and with `--send`
+//! (or `comments.send: auto` in the user's settings) sends the comment changes
+//! queued for it.
 
 use std::io::{BufRead, Write};
 use std::path::Path;
@@ -9,6 +11,7 @@ use clap::Parser;
 
 use crate::atlassian::auth;
 use crate::atlassian::confluence_api::{ConfluenceApi, BLOG_FLAG_CLI};
+use crate::atlassian::confluence_comment_settings::{CommentSettings, StoreChoice};
 use crate::atlassian::confluence_send::{plan, send, Outcome, Sender, Verdict};
 use crate::atlassian::confluence_store::{check_page_id, PageStore, Store};
 use crate::atlassian::confluence_sync::{sync_page, SyncReport};
@@ -48,6 +51,10 @@ pub struct SyncCommand {
     /// Sends without asking.
     #[arg(long, requires = "send")]
     pub force: bool,
+
+    /// Only syncs, when `comments.send` is `auto` and a sync would send.
+    #[arg(long, conflicts_with_all = ["send", "dry_run", "force"])]
+    pub no_send: bool,
 
     /// Output format.
     #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table)]
@@ -98,6 +105,17 @@ fn resolve_target(target: &str, blog: bool) -> Result<Target> {
 }
 
 impl SyncCommand {
+    /// How to send, if at all: `auto` is the user's `comments.send`, and
+    /// `queued` how many changes wait.
+    fn sending(&self, auto: bool, queued: usize) -> Option<Sending> {
+        let auto = auto && !self.no_send;
+        (self.send || (auto && queued > 0)).then_some(Sending {
+            dry_run: self.dry_run,
+            unasked: self.force || auto,
+            by_setting: auto && !self.force && !self.dry_run,
+        })
+    }
+
     /// Executes the command.
     pub async fn execute(self) -> Result<()> {
         // Before credentials are loaded, so a bad file is reported first.
@@ -107,15 +125,25 @@ impl SyncCommand {
         let (client, _instance_url) = create_client_from(credentials)?;
         let api = ConfluenceApi::new(client);
         let store = Store::private()?;
-        let mut report = run_sync(&api, target.clone(), &store).await?;
+        let settings = CommentSettings::load();
+        let shared = settings.repo_store();
+        if settings.store == StoreChoice::Repo && shared.is_none() {
+            safe_eprintln!(
+                "note: comments.store is repo, but this is not in a git repository, so the \
+                 comments are kept in the private store only"
+            );
+        }
+        let mut report = run_sync(&api, target.clone(), &store, shared.as_ref()).await?;
         // Loaded again: the requests may have refreshed an OAuth login's tokens.
         let current = auth::load_credentials().map_or_else(|_| login.clone(), |c| login_of(&c));
         remember_account(&api, &store, &current).await;
         let page = store.page(api.instance_url(), &report.page_id)?;
         report.queued = queued_count(&page)?;
         let table = matches!(self.output, OutputFormat::Table);
-        if !self.send {
+        let mut added = report.shared_files_added.unwrap_or(0);
+        let Some(sending) = self.sending(settings.send_auto, report.queued) else {
             print_listing(&report, &self.output, || sync_listing(&report))?;
+            note_shared(&settings, &report, added);
             if report.queued > 0 {
                 safe_eprintln!(
                     "{} queued comment change(s) were not sent; see `jiraiya confluence comment \
@@ -125,7 +153,7 @@ impl SyncCommand {
                 );
             }
             return Ok(());
-        }
+        };
         // In another format than a table, stdout holds one document: the
         // report, last. The list and the question then go to stderr.
         if table {
@@ -136,10 +164,16 @@ impl SyncCommand {
         } else {
             Box::new(std::io::stderr())
         };
+        if sending.by_setting {
+            safe_eprintln!(
+                "comments.send is auto in ~/.jiraiya/settings.json, so what is queued is sent \
+                 without asking; --no-send only syncs."
+            );
+        }
         let options = SendOptions {
             login,
-            dry_run: self.dry_run,
-            force: self.force,
+            dry_run: sending.dry_run,
+            force: sending.unasked,
         };
         let outcomes =
             run_send(&api, &page, &options, &mut stdin_reader(), writer.as_mut()).await?;
@@ -148,10 +182,15 @@ impl SyncCommand {
             .any(|o| matches!(o.result, Verdict::Sent | Verdict::Completed));
         if changed {
             // So that the store, and what `comment stored` shows, has them.
-            if let Err(err) = run_sync(&api, target, &store).await {
-                safe_eprintln!("warning: could not sync after sending: {err:#}");
+            match run_sync(&api, target, &store, shared.as_ref()).await {
+                Ok(after) => added += after.shared_files_added.unwrap_or(0),
+                Err(err) => safe_eprintln!("warning: could not sync after sending: {err:#}"),
             }
         }
+        if report.shared_files_added.is_some() {
+            report.shared_files_added = Some(added);
+        }
+        note_shared(&settings, &report, added);
         report.queued = queued_count(&page)?;
         let unsent = outcomes
             .iter()
@@ -184,6 +223,32 @@ async fn remember_account(api: &ConfluenceApi, store: &Store, login: &str) {
 fn queued_count(page: &PageStore) -> Result<usize> {
     let queue = page.queue()?;
     Ok(queue.items.len() + queue.unreadable.len())
+}
+
+/// Whether and how a [`SyncCommand`] sends.
+#[derive(Debug, PartialEq, Eq)]
+struct Sending {
+    dry_run: bool,
+    unasked: bool,
+    /// Unasked because the setting says so, and no flag.
+    by_setting: bool,
+}
+
+/// Says that `added` files now wait to be committed.
+fn note_shared(settings: &CommentSettings, report: &SyncReport, added: usize) {
+    let Some(folder) = report.shared_store.as_deref().filter(|_| added > 0) else {
+        return;
+    };
+    let why = if settings.store_from_repo {
+        " (the repository's .jiraiya/settings.json asks for this; `\"comments\": {\"store\": \
+         \"private\"}` in ~/.jiraiya/settings.json keeps your comments out of it)"
+    } else {
+        ""
+    };
+    safe_eprintln!(
+        "{added} new file(s) in {}, to be committed for others to read{why}.",
+        crate::utils::terminal::line(folder)
+    );
 }
 
 /// How [`run_send`] is to send.
@@ -283,8 +348,13 @@ async fn run_send(
     Ok(outcomes)
 }
 
-/// Syncs `target` into `store`.
-async fn run_sync(api: &ConfluenceApi, target: Target, store: &Store) -> Result<SyncReport> {
+/// Syncs `target` into `store`, and into the repository store `shared`.
+async fn run_sync(
+    api: &ConfluenceApi,
+    target: Target,
+    store: &Store,
+    shared: Option<&Store>,
+) -> Result<SyncReport> {
     if let Some(instance) = &target.instance {
         if !same_site(instance, api.instance_url()) {
             bail!(
@@ -299,6 +369,7 @@ async fn run_sync(api: &ConfluenceApi, target: Target, store: &Store) -> Result<
         target.content_type,
         &target.page_id,
         store,
+        shared,
         jiff::Timestamp::now(),
     )
     .await;
@@ -318,7 +389,7 @@ fn sync_listing(report: &SyncReport) -> Listing {
     let version = report
         .page_version
         .map_or_else(String::new, |v| v.to_string());
-    let rows: [(&str, String); 12] = [
+    let mut rows = vec![
         ("PAGE", format!("{} ({})", report.title, report.page_id)),
         ("VERSION", version),
         ("COMMENTS", report.comments.to_string()),
@@ -332,6 +403,11 @@ fn sync_listing(report: &SyncReport) -> Listing {
         ("QUEUED", report.queued.to_string()),
         ("STORE", report.store.clone()),
     ];
+    if let Some(shared) = &report.shared_store {
+        let added = report.shared_files_added.unwrap_or(0);
+        rows.push(("REPOSITORY STORE", shared.clone()));
+        rows.push(("FILES ADDED THERE", added.to_string()));
+    }
     Listing::new(Table::fields(
         rows.into_iter()
             .map(|(name, value)| (Cell::new(name), Cell::new(value))),
@@ -351,6 +427,33 @@ mod tests {
         let path = dir.join("page.md");
         std::fs::write(&path, text).unwrap();
         path.display().to_string()
+    }
+
+    #[test]
+    fn what_is_sent_unasked_takes_the_setting_or_force() {
+        let sending = |flags: &[&str], auto: bool, queued: usize| {
+            let args = ["sync", "9"].iter().chain(flags);
+            SyncCommand::try_parse_from(args)
+                .unwrap()
+                .sending(auto, queued)
+                .map(|s| (s.dry_run, s.unasked, s.by_setting))
+        };
+        assert_eq!(sending(&[], false, 2), None);
+        assert_eq!(sending(&["--send"], false, 2), Some((false, false, false)));
+        assert_eq!(
+            sending(&["--send", "--force"], false, 2),
+            Some((false, true, false))
+        );
+        assert_eq!(sending(&[], true, 2), Some((false, true, true)));
+        assert_eq!(sending(&[], true, 0), None);
+        assert_eq!(sending(&["--no-send"], true, 2), None);
+        assert_eq!(
+            sending(&["--send", "--dry-run"], true, 2),
+            Some((true, true, false))
+        );
+        for flag in ["--send", "--force"] {
+            assert!(SyncCommand::try_parse_from(["sync", "9", "--no-send", flag]).is_err());
+        }
     }
 
     #[test]
@@ -408,7 +511,7 @@ mod tests {
             instance: Some("https://other.atlassian.net".into()),
         };
         let dir = tempfile::tempdir().unwrap();
-        let error = run_sync(&api, target, &Store::at(dir.path()))
+        let error = run_sync(&api, target, &Store::at(dir.path()), None)
             .await
             .unwrap_err();
         assert!(error.to_string().contains("--instance"), "{error}");

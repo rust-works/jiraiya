@@ -14,6 +14,11 @@
 //! The private store also holds the queue of changes not yet sent
 //! (`confluence_queue`), which is no part of a page's facts.
 //!
+//! A repository store ([`Store::in_repo`]) is committed, so **other people
+//! write it**: it holds no page text and no queue, its files are read within
+//! limits and checked, and what it says is only ever shown, never acted on
+//! ([`PageStore::read_with`]).
+//!
 //! The page ID comes from the server and the site from settings, so neither is
 //! used in a path unchecked ([`Store::page`]); nothing else in a fact is ever
 //! part of a path.
@@ -47,6 +52,26 @@ const LOCK_WAIT: Duration = Duration::from_secs(120);
 
 /// The longest site folder name.
 const MAX_SITE_NAME: usize = 80;
+
+/// The folders, below a repository's root, that hold its store.
+const REPO_STORE: [&str; 2] = [".jiraiya", "confluence"];
+
+/// The largest file read from, or written to, a repository store.
+const MAX_SHARED_FACT_BYTES: u64 = 2 * 1024 * 1024;
+
+/// The most files read of one page of a repository store.
+const MAX_SHARED_FACTS: usize = 10_000;
+
+/// The most bytes read of one page of a repository store.
+const MAX_SHARED_PAGE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The most entries of one folder of a repository store that are looked at.
+const MAX_SHARED_ENTRIES: usize = 100_000;
+
+/// The longest quote, and the longest text beside it, a repository store may
+/// give for where a comment stands. A sync writes far shorter ones.
+const MAX_SHARED_QUOTE: usize = 32 * 1024;
+const MAX_SHARED_CONTEXT: usize = 2 * 1024;
 
 /// One thing learned about a page.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -271,6 +296,8 @@ fn site_folder(instance_url: &str) -> Result<String> {
 #[derive(Debug, Clone)]
 pub struct Store {
     root: PathBuf,
+    /// The root of the repository that holds it, when it is one.
+    repo: Option<PathBuf>,
 }
 
 impl Store {
@@ -304,7 +331,24 @@ impl Store {
     /// The store in `root`.
     #[must_use]
     pub fn at(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            repo: None,
+        }
+    }
+
+    /// The store committed with the repository whose root is `repo_root`, in
+    /// its `.jiraiya/confluence`. Always there: nothing a repository holds can
+    /// move it.
+    #[must_use]
+    pub fn in_repo(repo_root: impl Into<PathBuf>) -> Self {
+        let repo_root = repo_root.into();
+        Self {
+            root: REPO_STORE
+                .iter()
+                .fold(repo_root.clone(), |at, part| at.join(part)),
+            repo: Some(repo_root),
+        }
     }
 
     /// The folder the store is in.
@@ -322,6 +366,9 @@ impl Store {
     /// Records that login `login` syncs the site at `instance_url` as account
     /// `account_id`, so that a change queued offline can name its account.
     pub fn record_account(&self, instance_url: &str, login: &str, account_id: &str) -> Result<()> {
+        if self.repo.is_some() {
+            bail!("a repository store holds no accounts");
+        }
         let mut accounts = self.accounts(instance_url).unwrap_or_default();
         if accounts.get(login).is_some_and(|held| held == account_id) {
             return Ok(());
@@ -350,10 +397,20 @@ impl Store {
     pub fn page(&self, instance_url: &str, page_id: &str) -> Result<PageStore> {
         check_page_id(page_id)?;
         let site = self.root.join(site_folder(instance_url)?);
+        let mut above = Vec::new();
+        if let Some(repo) = &self.repo {
+            let mut at = repo.clone();
+            for part in REPO_STORE {
+                at.push(part);
+                above.push(at.clone());
+            }
+        }
         Ok(PageStore {
             dir: site.join(page_id),
             lock: site.join(format!("{page_id}.lock")),
             site,
+            shared: self.repo.is_some(),
+            above,
         })
     }
 }
@@ -373,6 +430,10 @@ pub struct PageStore {
     site: PathBuf,
     dir: PathBuf,
     lock: PathBuf,
+    /// Whether it is part of a repository store.
+    shared: bool,
+    /// The folders above [`Self::site`] that may not be links either.
+    above: Vec<PathBuf>,
 }
 
 impl PageStore {
@@ -385,7 +446,14 @@ impl PageStore {
             site: site.to_path_buf(),
             dir: dir.to_path_buf(),
             lock: lock.into(),
+            shared: false,
+            above: Vec::new(),
         }
+    }
+
+    /// Whether it is part of a repository store.
+    pub(crate) fn is_shared(&self) -> bool {
+        self.shared
     }
 
     /// The folder holding the page's facts.
@@ -406,6 +474,10 @@ impl PageStore {
     }
 
     fn lock_at(&self, lock: &Path) -> Result<FileLock> {
+        // Locks and the queue are the private store's alone.
+        if self.shared {
+            bail!("a repository store is never locked and holds no queue");
+        }
         refuse_link(&self.site)?;
         if std::fs::symlink_metadata(lock).is_ok_and(|meta| !meta.is_file()) {
             bail!("{} is not a regular file", lock.display());
@@ -415,12 +487,27 @@ impl PageStore {
 
     /// Writes `fact`, unless it is already there. Returns whether it was
     /// written.
+    ///
+    /// A repository store takes no page text, and no file it would not read
+    /// back.
     pub fn put(&self, fact: &Fact) -> Result<bool> {
         let folder = match fact {
             Fact::PageText { .. } => "texts",
             _ => "facts",
         };
         let bytes = encode(fact)?;
+        if self.shared {
+            if matches!(fact, Fact::PageText { .. }) {
+                bail!("a repository store holds no page text");
+            }
+            if bytes.len() as u64 > MAX_SHARED_FACT_BYTES || !is_shareable(fact) {
+                warnings::report(format!(
+                    "something too large or malformed for {} was left out of it",
+                    self.dir.display()
+                ));
+                return Ok(false);
+            }
+        }
         let folder = self.folder(folder)?;
         let path = folder.join(format!("{}.json", digest(&bytes)));
         match std::fs::symlink_metadata(&path) {
@@ -428,8 +515,21 @@ impl PageStore {
                 bail!("{} is not a regular file", path.display())
             }
             // A file that does not hold what its name says is written again.
-            Ok(_) if std::fs::read(&path).is_ok_and(|held| held == bytes) => return Ok(false),
+            Ok(meta)
+                if meta.len() == bytes.len() as u64
+                    && std::fs::read(&path).is_ok_and(|held| held == bytes) =>
+            {
+                return Ok(false)
+            }
             _ => {}
+        }
+        if self.shared {
+            std::fs::create_dir_all(&folder)
+                .with_context(|| format!("failed to create {}", folder.display()))?;
+            // Again, now that they all exist.
+            self.folder("facts")?;
+            write_atomic_shared(&path, &bytes)?;
+            return Ok(true);
         }
         ensure_dir_0700(&self.dir)?;
         ensure_dir_0700(&folder)?;
@@ -442,7 +542,8 @@ impl PageStore {
     /// read and written stays inside the store.
     pub(crate) fn folder(&self, name: &str) -> Result<PathBuf> {
         let folder = self.dir.join(name);
-        for path in [&self.site, &self.dir, &folder] {
+        let own = [&self.site, &self.dir, &folder];
+        for path in self.above.iter().chain(own) {
             refuse_link(path)?;
         }
         Ok(folder)
@@ -451,24 +552,184 @@ impl PageStore {
     /// Everything the store holds on the page.
     pub fn read(&self) -> Result<PageState> {
         let mut state = PageState::default();
+        let (facts, skipped) = self.facts()?;
+        for (name, fact) in facts {
+            state.add(&name, fact);
+        }
+        self.note_unreadable(&mut state, skipped);
+        Ok(state)
+    }
+
+    /// What this store and the repository store `shared` hold on the page,
+    /// for showing. Where both speak of one comment as made, or of one version
+    /// of its text, this store's own word stands.
+    ///
+    /// Never what to queue or send by: what is in `shared` is what other
+    /// people wrote.
+    pub fn read_with(&self, shared: &Self) -> Result<PageState> {
+        let mut state = self.read()?;
+        let own = state.own();
+        let (facts, skipped) = shared.facts()?;
+        for (name, fact) in facts {
+            state.add_shared(&own, &name, fact);
+        }
+        for (id, comment) in &mut state.comments {
+            comment.shared_only = comment.fact.is_some() && !own.comments.contains(id);
+            comment.shared_text =
+                comment
+                    .versions
+                    .iter()
+                    .next_back()
+                    .is_some_and(|(number, text)| {
+                        text.body_adf.is_some() && !own.versions.contains(&(id.clone(), *number))
+                    });
+        }
+        shared.note_unreadable(&mut state, skipped);
+        Ok(state)
+    }
+
+    /// The facts the store holds, with their file names, and how many files
+    /// could not be used.
+    fn facts(&self) -> Result<(Vec<(String, Fact)>, usize)> {
+        let mut found = Vec::new();
         let mut skipped = 0usize;
-        for folder in ["facts", "texts"] {
-            for (name, bytes) in read_folder(&self.folder(folder)?, &mut skipped)? {
-                match decode(&bytes) {
-                    Some(fact) => state.add(&name, fact),
+        // A repository store's page texts are not looked at.
+        let folders: &[&str] = if self.shared {
+            &["facts"]
+        } else {
+            &["facts", "texts"]
+        };
+        for folder in folders {
+            let folder = self.folder(folder)?;
+            let files = if self.shared {
+                read_shared_folder(&folder, &mut skipped)?
+            } else {
+                read_folder(&folder, &mut skipped)?
+            };
+            for (name, bytes) in files {
+                match decode(&bytes).filter(|fact| !self.shared || is_shareable(fact)) {
+                    Some(fact) => found.push((name, fact)),
                     None => skipped += 1,
                 }
             }
         }
-        state.unreadable = skipped;
+        Ok((found, skipped))
+    }
+
+    fn note_unreadable(&self, state: &mut PageState, skipped: usize) {
+        state.unreadable += skipped;
         if skipped > 0 {
             warnings::report(format!(
                 "{skipped} file(s) in {} could not be used: damaged, or written by a newer jiraiya",
                 self.dir.display()
             ));
         }
-        Ok(state)
     }
+}
+
+/// Whether `id` can be a comment's: a number, as Confluence's are. A
+/// repository store's IDs go into requests.
+fn is_comment_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 32 && id.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Whether `fact` is one a repository store may hold.
+fn is_shareable(fact: &Fact) -> bool {
+    match fact {
+        Fact::Page { .. } | Fact::PageVersion { .. } => true,
+        Fact::Comment(comment) => {
+            is_comment_id(&comment.comment_id)
+                && comment.parent_id.as_deref().is_none_or(is_comment_id)
+                && comment.anchor.as_ref().is_none_or(|anchor| {
+                    anchor.quote.len() <= MAX_SHARED_QUOTE
+                        && anchor.before.len() <= MAX_SHARED_CONTEXT
+                        && anchor.after.len() <= MAX_SHARED_CONTEXT
+                        && anchor.marker_ref.len() <= MAX_SHARED_CONTEXT
+                })
+        }
+        Fact::CommentVersion { comment_id, .. }
+        | Fact::Resolution { comment_id, .. }
+        | Fact::Listing { comment_id, .. } => is_comment_id(comment_id),
+        Fact::PageText { .. } => false,
+    }
+}
+
+/// Replaces `path` in one step, with the permissions any new file of the
+/// repository has. A link at `path` is replaced, not followed.
+fn write_atomic_shared(path: &Path, contents: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+    let folder = path.parent().unwrap_or_else(|| Path::new("."));
+    let temp = folder.join(format!(".{:016x}.tmp", rand::random::<u64>()));
+    let written = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        file.write_all(contents)?;
+        file.sync_all()?;
+        std::fs::rename(&temp, path)
+    })();
+    if written.is_err() {
+        // Best effort: nothing more can be done if the cleanup fails too.
+        let _ = std::fs::remove_file(&temp);
+    }
+    written.with_context(|| format!("failed to write {}", path.display()))
+}
+
+/// As [`read_folder`], for a folder other people write: only so many files and
+/// so many bytes are read.
+fn read_shared_folder(folder: &Path, skipped: &mut usize) -> Result<Vec<(String, Vec<u8>)>> {
+    let entries = match std::fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed to read {}", folder.display()))
+        }
+    };
+    let mut names = Vec::new();
+    for (seen, entry) in entries.enumerate() {
+        if seen == MAX_SHARED_ENTRIES {
+            warnings::report(format!(
+                "{} holds too many files, so some were not read",
+                folder.display()
+            ));
+            break;
+        }
+        let entry = entry.with_context(|| format!("failed to read {}", folder.display()))?;
+        if let Some(name) = entry.file_name().to_str().and_then(fact_name) {
+            names.push(name.to_string());
+        }
+    }
+    names.sort();
+    let mut found = Vec::new();
+    let mut total = 0u64;
+    for (read, name) in names.iter().enumerate() {
+        let path = folder.join(format!("{name}.json"));
+        let length = std::fs::symlink_metadata(&path)
+            .ok()
+            .filter(|meta| meta.is_file() && meta.len() <= MAX_SHARED_FACT_BYTES)
+            .map(|meta| meta.len());
+        let Some(length) = length else {
+            *skipped += 1;
+            continue;
+        };
+        total += length;
+        if read >= MAX_SHARED_FACTS || total > MAX_SHARED_PAGE_BYTES {
+            warnings::report(format!(
+                "{} holds more than jiraiya reads of a page, so some was not read",
+                folder.display()
+            ));
+            break;
+        }
+        match std::fs::read(&path)
+            .ok()
+            .filter(|bytes| digest(bytes) == *name)
+        {
+            Some(bytes) => found.push((name.clone(), bytes)),
+            None => *skipped += 1,
+        }
+    }
+    Ok(found)
 }
 
 /// Refuses `path` when something other than a folder is there, a link
@@ -483,6 +744,13 @@ fn refuse_link(path: &Path) -> Result<()> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(err).with_context(|| format!("failed to read {}", path.display())),
     }
+}
+
+/// The name without `.json` of a file that is named as a fact is.
+fn fact_name(file_name: &str) -> Option<&str> {
+    file_name
+        .strip_suffix(".json")
+        .filter(|name| name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// The name (without `.json`) and bytes of each sound fact file in `folder`,
@@ -501,11 +769,7 @@ fn read_folder(folder: &Path, skipped: &mut usize) -> Result<Vec<(String, Vec<u8
     for entry in entries {
         let entry = entry.with_context(|| format!("failed to read {}", folder.display()))?;
         let file_name = entry.file_name();
-        let Some(name) = file_name
-            .to_str()
-            .and_then(|name| name.strip_suffix(".json"))
-            .filter(|name| name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit()))
-        else {
+        let Some(name) = file_name.to_str().and_then(fact_name) else {
             continue;
         };
         // Of the entry itself, so a link is not followed.
@@ -630,6 +894,12 @@ pub struct CommentState {
     listing: Observed<bool>,
     /// The listing observations that record a delete by jiraiya.
     deletions: BTreeSet<String>,
+    /// Whether only a repository store says the comment was made
+    /// ([`PageStore::read_with`]).
+    pub shared_only: bool,
+    /// Whether the latest text of the comment is one only a repository store
+    /// holds.
+    pub shared_text: bool,
 }
 
 impl CommentState {
@@ -678,6 +948,13 @@ impl CommentState {
     }
 }
 
+/// The comments and versions a private store holds itself.
+#[derive(Debug, Default)]
+struct Own {
+    comments: BTreeSet<String>,
+    versions: BTreeSet<(String, u32)>,
+}
+
 /// A page's facts, resolved into what is current.
 #[derive(Debug, Clone, Default)]
 pub struct PageState {
@@ -716,6 +993,48 @@ impl PageState {
             .get(&version)
             .into_iter()
             .chain(self.current_texts.get(&version).into_iter().flatten())
+    }
+
+    /// What this state holds that a repository store may not overrule.
+    fn own(&self) -> Own {
+        let mut own = Own::default();
+        for (id, comment) in &self.comments {
+            if comment.fact.is_some() {
+                own.comments.insert(id.clone());
+            }
+            for (number, text) in &comment.versions {
+                if text.body_adf.is_some() {
+                    own.versions.insert((id.clone(), *number));
+                }
+            }
+        }
+        own
+    }
+
+    /// [`Self::add`] for a fact of a repository store.
+    fn add_shared(&mut self, own: &Own, name: &str, fact: Fact) {
+        match &fact {
+            Fact::Page { .. } if self.content_type.is_some() => return,
+            Fact::Comment(new) if own.comments.contains(&new.comment_id) => {
+                // Only the thread of a reply a deleted one left behind, which
+                // this copy first saw without it.
+                if let Some(held) = self
+                    .comments
+                    .get_mut(&new.comment_id)
+                    .and_then(|comment| comment.fact.as_mut())
+                    .filter(|held| held.parent_id.is_none() && new.parent_id.is_some())
+                {
+                    held.parent_id.clone_from(&new.parent_id);
+                    held.created_at.clone_from(&new.created_at);
+                }
+                return;
+            }
+            Fact::CommentVersion {
+                comment_id, number, ..
+            } if own.versions.contains(&(comment_id.clone(), *number)) => return,
+            _ => {}
+        }
+        self.add(name, fact);
     }
 
     fn add(&mut self, name: &str, fact: Fact) {
