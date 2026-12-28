@@ -23100,6 +23100,15 @@ impl AtlassianClient {
         }
     }
 
+    /// Under OAuth, from now on sends requests only as the account
+    /// `account_id`: a token that replaces the current one is asked about
+    /// before it is used. Other credentials never change in a client.
+    pub(crate) fn require_account(&self, account_id: &str) {
+        if let Some(oauth) = &self.oauth {
+            oauth.require_account(account_id);
+        }
+    }
+
     /// Verifies authentication by fetching the current user
     /// (`GET /rest/api/3/myself`, or `/rest/api/2/myself` on Server and Data
     /// Center, where the user has a `name` and `key` and no account ID).

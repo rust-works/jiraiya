@@ -27,6 +27,8 @@ use crate::atlassian::comment_body::render_comment_body_jfm;
 use crate::atlassian::confluence_api::{CommentNow, ConfluenceApi, OnReplies};
 use crate::atlassian::confluence_placement::{place, State};
 use crate::atlassian::confluence_queue::{Action, Attempt, Member, Queued, Selection};
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::atlassian::confluence_store::{Anchor, CommentState, Fact, PageStore};
 use crate::atlassian::confluence_types::{CommentKind, ConfluenceComment, InlineAnchor};
 use crate::atlassian::error::AtlassianError;
@@ -45,11 +47,13 @@ pub struct Sender {
 
 impl Sender {
     /// The sender `api` makes requests as, with login `login`.
+    ///
+    /// From here on `api` sends requests only as that account, so tokens that
+    /// another login writes to `settings.json` meanwhile are not used.
     pub async fn of(api: &ConfluenceApi, login: Option<String>) -> Result<Self> {
-        Ok(Self {
-            login,
-            account_id: api.current_account_id().await?,
-        })
+        let account_id = api.current_account_id().await?;
+        api.require_account(&account_id);
+        Ok(Self { login, account_id })
     }
 }
 
@@ -783,7 +787,12 @@ fn record_delete(store: &PageStore, id: &str, now: jiff::Timestamp) -> Result<()
 
 /// Makes the request `ready` stands for; returns the comment made, if one was
 /// and Confluence named it.
-async fn carry_out(api: &ConfluenceApi, item: &Queued, ready: &Ready) -> Result<Option<String>> {
+async fn carry_out(
+    api: &ConfluenceApi,
+    item: &Queued,
+    ready: &Ready,
+    submitting_delete: &(dyn Fn() -> Result<()> + Send + Sync),
+) -> Result<Option<String>> {
     let content_type = item.content_type;
     let page_id = item.page_id.as_str();
     match (ready, &item.action) {
@@ -821,8 +830,14 @@ async fn carry_out(api: &ConfluenceApi, item: &Queued, ready: &Ready) -> Result<
                 ..
             },
         ) => {
-            api.delete_page_comment(comment_id, *comment_kind, *on_replies)
-                .await?;
+            api.delete_page_comment_telling(
+                comment_id,
+                *comment_kind,
+                *on_replies,
+                None,
+                submitting_delete,
+            )
+            .await?;
             Ok(None)
         }
         _ => anyhow::bail!("the queued change and what was checked do not agree"),
@@ -846,6 +861,7 @@ fn failure(error: &anyhow::Error) -> Failure {
                     status: 400..=499,
                     ..
                 } | AtlassianError::CredentialsRejected { .. }
+                    | AtlassianError::OAuthAccountUnverified(_)
             )
         );
     if refused {
@@ -853,6 +869,19 @@ fn failure(error: &anyhow::Error) -> Failure {
     } else {
         Failure::Unclear
     }
+}
+
+/// Whether a request that was handed over and failed with `error` may have
+/// been carried out: no answer to it arrived, or a server error did.
+fn maybe_carried_out(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<reqwest::Error>().is_some()
+        || matches!(
+            error.downcast_ref::<AtlassianError>(),
+            Some(AtlassianError::ApiRequestFailed {
+                status: 500..=599,
+                ..
+            })
+        )
 }
 
 /// Sends one change. Returns its outcome, and whether to go on to the next.
@@ -888,11 +917,8 @@ async fn send_one(
                 ready,
                 Ready::Footer(_) | Ready::Inline(..) | Ready::Reply(_)
             );
-            // A delete is recorded too: when its answer is lost, the comment
-            // found gone later is one jiraiya deleted.
-            let recorded = creates || matches!(ready, Ready::Delete(_));
-            let first_attempt = recorded && item.attempt.is_none();
-            if recorded {
+            let first_attempt = creates && item.attempt.is_none();
+            if creates {
                 // Written before the request, so that an answer that never
                 // comes, or a crash, leaves the attempt on record.
                 item.attempt.get_or_insert_with(|| Attempt {
@@ -903,7 +929,28 @@ async fn send_one(
             item.author.account_id = Some(who.account_id.clone());
             item.held = None;
             store.save_queued(&item)?;
-            match carry_out(api, &item, &ready).await {
+            // A delete is recorded too, so that a comment found gone after a
+            // lost answer is one jiraiya deleted: but only once the DELETE
+            // itself goes out, and only kept when its own answer is what was
+            // lost.
+            let earlier = item.attempt.clone();
+            let deleting = AtomicBool::new(false);
+            let marked = matches!(ready, Ready::Delete(_)).then(|| {
+                let mut marked = item.clone();
+                marked.attempt.get_or_insert_with(|| Attempt {
+                    at: now.to_string(),
+                    known_ids: BTreeSet::new(),
+                });
+                marked
+            });
+            let submitting = || -> Result<()> {
+                if let Some(marked) = &marked {
+                    store.save_queued(marked)?;
+                    deleting.store(true, Ordering::Relaxed);
+                }
+                Ok(())
+            };
+            match carry_out(api, &item, &ready, &submitting).await {
                 Ok(made) => {
                     if let Action::Delete { comment_id, .. } = &item.action {
                         record_delete(store, comment_id, now)?;
@@ -926,7 +973,10 @@ async fn send_one(
                             }
                             let rejected = matches!(
                                 err.downcast_ref::<AtlassianError>(),
-                                Some(AtlassianError::CredentialsRejected { .. })
+                                Some(
+                                    AtlassianError::CredentialsRejected { .. }
+                                        | AtlassianError::OAuthAccountUnverified(_)
+                                )
                             );
                             (Verdict::Failed, !rejected)
                         }
@@ -934,6 +984,11 @@ async fn send_one(
                         // nothing more is sent.
                         Failure::Unclear => (Verdict::Unknown, false),
                     };
+                    if deleting.load(Ordering::Relaxed) && maybe_carried_out(&err) {
+                        item.attempt = marked.and_then(|marked| marked.attempt);
+                    } else if matches!(ready, Ready::Delete(_)) {
+                        item.attempt = earlier;
+                    }
                     let reason = format!("{err:#}");
                     item.held = Some(reason.clone());
                     store.save_queued(&item)?;
@@ -988,6 +1043,8 @@ pub async fn send(
     let _lock = tokio::task::spawn_blocking(move || locked.lock_queue())
         .await
         .context("the lock task failed")??;
+    // Also for a sender that was not made by `Sender::of`.
+    api.require_account(&who.account_id);
     let mut outcomes = Vec::new();
     let mut stopped = false;
     for planned in agreed {

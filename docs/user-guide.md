@@ -5249,6 +5249,10 @@ account from what is on this machine:
 
 A change that cannot be sent safely stays queued, with the reason shown by `queue list`.
 
+A send goes out only as the account checked at its start. When an OAuth token changes while
+it runs (a refresh, or a `jiraiya login` elsewhere, say at the question), the new one is
+asked which account it is before it is used, and a change is not sent with another's.
+
 If you would rather not be asked, set `"comments": {"send": "auto"}` in your own
 `~/.jiraiya/settings.json`: then `confluence sync PAGE` sends what is queued for the page
 without `--send` and without a question, with every check below, and `--no-send` only syncs.

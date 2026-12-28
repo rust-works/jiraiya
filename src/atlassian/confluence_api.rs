@@ -1651,6 +1651,11 @@ impl ConfluenceApi {
         self.client
     }
 
+    /// See [`AtlassianClient::require_account`].
+    pub(crate) fn require_account(&self, account_id: &str) {
+        self.client.require_account(account_id);
+    }
+
     /// The OAuth tokens requests are being made with; see
     /// [`AtlassianClient::oauth_tokens`].
     pub(crate) async fn oauth_tokens(&self) -> Option<(Option<Secret>, Option<Secret>)> {
@@ -7062,6 +7067,24 @@ impl ConfluenceApi {
         on_replies: OnReplies,
         asked: Option<&CommentDeleteTarget>,
     ) -> Result<CommentDeleteTarget> {
+        self.delete_page_comment_telling(comment_id, kind, on_replies, asked, || Ok(()))
+            .await
+    }
+
+    /// [`Self::delete_page_comment_as_asked`], calling `submitting` just
+    /// before the `DELETE` is handed on to be sent, after every read and
+    /// check. When that fails, it is not sent.
+    pub(crate) async fn delete_page_comment_telling<S>(
+        &self,
+        comment_id: &str,
+        kind: CommentKind,
+        on_replies: OnReplies,
+        asked: Option<&CommentDeleteTarget>,
+        submitting: S,
+    ) -> Result<CommentDeleteTarget>
+    where
+        S: Fn() -> Result<()> + Send + Sync,
+    {
         let read = self.read_comment_delete_target(comment_id, kind).await;
         let target = match asked {
             Some(_) => read.context(UNREAD_AFTER_ANSWER)?,
@@ -7083,10 +7106,17 @@ impl ConfluenceApi {
         };
         check()?;
         if self.client.is_confluence_server_dc() {
+            submitting()?;
             self.v1_delete_comment(comment_id).await?;
         } else {
             let url = self.comment_delete_url(comment_id, kind)?;
-            let response = self.client.delete_checked(&url, check).await?;
+            let response = self
+                .client
+                .delete_checked(&url, || {
+                    check()?;
+                    submitting()
+                })
+                .await?;
             AtlassianClient::ensure_success(response).await?;
         }
         Ok(target)

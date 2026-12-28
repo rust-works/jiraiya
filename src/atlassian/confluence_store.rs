@@ -370,8 +370,8 @@ impl Store {
     /// Records that login `login` syncs the site at `instance_url` as account
     /// `account_id`, so that a change queued offline can name its account.
     ///
-    /// A login named by its tokens gets a new name with each refresh, so only
-    /// the `MAX_TOKEN_LOGINS` recorded last are kept of those.
+    /// An OAuth login gets a new name with each refresh, so only the
+    /// `MAX_TOKEN_LOGINS` recorded last are kept of those.
     pub fn record_account(&self, instance_url: &str, login: &str, account_id: &str) -> Result<()> {
         if self.repo.is_some() {
             bail!("a repository store holds no accounts");
@@ -425,7 +425,7 @@ impl Store {
     }
 }
 
-/// The most logins named by a token that `accounts.json` keeps.
+/// The most OAuth logins that `accounts.json` keeps.
 const MAX_TOKEN_LOGINS: usize = 32;
 
 /// `accounts.json`: an object from login to account ID, in the order recorded,
@@ -434,10 +434,10 @@ const MAX_TOKEN_LOGINS: usize = 32;
 struct Accounts(Vec<(String, String)>);
 
 impl Accounts {
-    /// Forgets the oldest logins named by a token over [`MAX_TOKEN_LOGINS`].
-    /// An email stays.
+    /// Forgets the oldest OAuth logins over [`MAX_TOKEN_LOGINS`]: their names
+    /// change with each refresh. An email or a personal access token stays.
     fn prune(&mut self) {
-        let by_token = |login: &str| !login.starts_with("basic:");
+        let by_token = |login: &str| login.starts_with("oauth:");
         let count = self.0.iter().filter(|(login, _)| by_token(login)).count();
         let mut excess = count.saturating_sub(MAX_TOKEN_LOGINS);
         self.0.retain(|(login, _)| {
@@ -1310,6 +1310,7 @@ mod tests {
         let store = Store::at(dir.path());
         let site = "https://org.atlassian.net";
         store.record_account(site, "basic:me@x.org", "me").unwrap();
+        store.record_account(site, "pat:abc", "me").unwrap();
         store.record_account(site, "oauth:kept", "me").unwrap();
         for n in 0..MAX_TOKEN_LOGINS - 1 {
             store
@@ -1320,10 +1321,16 @@ mod tests {
         store.record_account(site, "oauth:kept", "me").unwrap();
         store.record_account(site, "oauth:new", "me").unwrap();
         assert_eq!(store.account(site, "oauth:0"), None);
-        for login in ["basic:me@x.org", "oauth:1", "oauth:kept", "oauth:new"] {
+        for login in [
+            "basic:me@x.org",
+            "pat:abc",
+            "oauth:1",
+            "oauth:kept",
+            "oauth:new",
+        ] {
             assert_eq!(store.account(site, login).as_deref(), Some("me"), "{login}");
         }
-        assert_eq!(store.accounts(site).unwrap().0.len(), MAX_TOKEN_LOGINS + 1);
+        assert_eq!(store.accounts(site).unwrap().0.len(), MAX_TOKEN_LOGINS + 2);
     }
     use crate::test_support::env::MapEnv;
     use serde_json::json;

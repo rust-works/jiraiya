@@ -39,6 +39,8 @@ struct Held {
 
 #[derive(Debug, Default)]
 struct Site {
+    /// Which read of a footer comment, counted from 0, fails.
+    fail_read: Option<usize>,
     comments: BTreeMap<String, Held>,
     page: Value,
     next: u32,
@@ -203,6 +205,14 @@ impl Respond for Fake {
         let path: Vec<&str> = request.url.path().trim_matches('/').split('/').collect();
         let method = request.method.as_str();
         if method == "GET" {
+            if path.len() == 5 && path[3] == "footer-comments" {
+                if let Some(n) = site.fail_read {
+                    site.fail_read = n.checked_sub(1);
+                    if n == 0 {
+                        return ResponseTemplate::new(500);
+                    }
+                }
+            }
             return self.get(&site, &path);
         }
         let body: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
@@ -1010,4 +1020,29 @@ async fn a_comment_someone_else_deleted_after_a_refused_delete_is_not_recorded_a
     world.site().comments.remove("4");
     assert_eq!(verdicts(&world.send().await), [Verdict::Completed]);
     assert!(!world.store.read().unwrap().comments["4"].deleted_by_jiraiya());
+}
+
+#[tokio::test]
+async fn a_delete_that_was_never_sent_is_not_recorded_as_ours() {
+    // Each of the reads before the DELETE fails in turn.
+    for fail_read in 0..8 {
+        let world = World::new().await;
+        world.existing("4", false, None, "bye");
+        world.delete("4");
+        let planned = world.plan().await;
+        world.site().fail_read = Some(fail_read);
+        world.carry_out(&planned).await;
+        if world.writes() > 0 {
+            assert!(fail_read >= 2, "too few reads were failed");
+            return;
+        }
+        let kept = world.store.queue().unwrap().items.remove(0);
+        assert!(kept.attempt.is_none(), "read {fail_read}: {kept:?}");
+        // Someone else deletes it.
+        world.site().fail_read = None;
+        world.site().comments.remove("4");
+        assert_eq!(verdicts(&world.send().await), [Verdict::Completed]);
+        assert!(!world.store.read().unwrap().comments["4"].deleted_by_jiraiya());
+    }
+    panic!("the DELETE was never sent");
 }
