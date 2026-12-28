@@ -104,6 +104,11 @@ pub struct Comment {
     /// `true` when the text shown is one only the repository store holds: a
     /// later version than this copy has seen, or all of a comment it has not.
     pub shared_text: bool,
+    /// `true` when only the repository store says which thread it is in.
+    pub shared_parent: bool,
+    /// `true` when `status`, `on_confluence` or `deleted_by_jiraiya` is the
+    /// repository store's word, and not what this copy saw.
+    pub shared_status: bool,
 }
 
 /// Where a thread stands in the file.
@@ -231,25 +236,47 @@ fn comment(id: &str, held: &CommentState) -> Option<Comment> {
         original_selection: fact.original_selection.clone(),
         shared_only: held.shared_only,
         shared_text: held.shared_text,
+        shared_parent: held.shared_parent,
+        shared_status: held.shared_status,
     })
 }
 
-/// The ID of the first comment of the thread `id` is in: the furthest parent
-/// that is shown. A loop of parents has no first, and `id` is then its own.
-fn root<'a>(id: &'a str, shown: &'a BTreeMap<String, Comment>) -> &'a str {
-    let mut at = id;
-    let mut seen = BTreeSet::new();
-    while let Some(parent) = shown
-        .get(at)
-        .and_then(|comment| comment.parent_id.as_deref())
-        .filter(|parent| shown.contains_key(*parent))
-    {
-        if !seen.insert(at) {
-            return id;
-        }
-        at = parent;
+/// The ID of the first comment of the thread each of `shown` is in: the
+/// furthest parent that is shown. A loop of parents has no first, and what
+/// leads into one is then its own.
+///
+/// Each parent is followed once, however long the chains a repository store
+/// gives.
+fn roots_of(shown: &BTreeMap<String, Comment>) -> BTreeMap<&str, &str> {
+    // `None` for one that leads into a loop.
+    let mut known: BTreeMap<&str, Option<&str>> = BTreeMap::new();
+    for id in shown.keys() {
+        let mut path = Vec::new();
+        let mut on_path = BTreeSet::new();
+        let mut at = id.as_str();
+        let root = loop {
+            if let Some(found) = known.get(at) {
+                break *found;
+            }
+            if !on_path.insert(at) {
+                break None;
+            }
+            path.push(at);
+            match shown
+                .get(at)
+                .and_then(|comment| comment.parent_id.as_deref())
+                .filter(|parent| shown.contains_key(*parent))
+            {
+                Some(parent) => at = parent,
+                None => break Some(at),
+            }
+        };
+        known.extend(path.into_iter().map(|id| (id, root)));
     }
-    at
+    known
+        .into_iter()
+        .map(|(id, root)| (id, root.unwrap_or(id)))
+        .collect()
 }
 
 /// The parsed copies of the text of each version a comment's quote was read
@@ -295,15 +322,14 @@ pub fn stored_page(
         .collect();
     let mut replies: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut roots = Vec::new();
-    for id in shown.keys() {
-        let first = root(id, &shown);
+    for (id, first) in roots_of(&shown) {
         if first == id {
-            roots.push(id.clone());
+            roots.push(id.to_string());
         } else {
             replies
                 .entry(first.to_string())
                 .or_default()
-                .push(id.clone());
+                .push(id.to_string());
         }
     }
 
@@ -519,6 +545,35 @@ mod tests {
         let threads = out["threads"].as_array().unwrap();
         assert_eq!(threads.len(), 3);
         assert_eq!(threads[0]["placement"]["reason"], "no_anchor");
+    }
+
+    #[test]
+    fn a_long_chain_of_parents_and_one_into_a_loop_are_followed_once() {
+        let mut state = PageState::default();
+        for n in 0..50_000u32 {
+            let parent = (n > 0).then(|| format!("{:05}", n - 1));
+            state.comments.entry(format!("{n:05}")).or_default().fact = Some(
+                match fact(&format!("{n:05}"), parent.as_deref(), "", None) {
+                    Fact::Comment(fact) => fact,
+                    _ => unreachable!(),
+                },
+            );
+        }
+        for (id, parent) in [("a", "b"), ("b", "a"), ("c", "a")] {
+            state.comments.entry(id.into()).or_default().fact =
+                Some(match fact(id, Some(parent), "", None) {
+                    Fact::Comment(fact) => fact,
+                    _ => unreachable!(),
+                });
+        }
+        let started = std::time::Instant::now();
+        let out = stored_page(&state, "9", "https://org.atlassian.net", None);
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+        assert_eq!(out.threads.len(), 4);
+        assert_eq!(
+            out.threads.iter().map(|t| t.replies.len()).max(),
+            Some(49_999)
+        );
     }
 
     #[test]

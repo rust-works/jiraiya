@@ -511,6 +511,14 @@ impl PageStore {
         let folder = self.folder(folder)?;
         let path = folder.join(format!("{}.json", digest(&bytes)));
         match std::fs::symlink_metadata(&path) {
+            // Committed by someone: it must not stop a sync.
+            Ok(meta) if self.shared && !meta.is_file() => {
+                warnings::report(format!(
+                    "{} is not a regular file, so what belongs there was not written",
+                    path.display()
+                ));
+                return Ok(false);
+            }
             Ok(meta) if !meta.is_file() => {
                 bail!("{} is not a regular file", path.display())
             }
@@ -552,11 +560,12 @@ impl PageStore {
     /// Everything the store holds on the page.
     pub fn read(&self) -> Result<PageState> {
         let mut state = PageState::default();
-        let (facts, skipped) = self.facts()?;
-        for (name, fact) in facts {
+        let held = self.facts()?;
+        for (name, fact) in held.facts {
             state.add(&name, fact);
         }
-        self.note_unreadable(&mut state, skipped);
+        state.truncated = held.truncated;
+        self.note_unreadable(&mut state, held.skipped);
         Ok(state)
     }
 
@@ -569,10 +578,12 @@ impl PageStore {
     pub fn read_with(&self, shared: &Self) -> Result<PageState> {
         let mut state = self.read()?;
         let own = state.own();
-        let (facts, skipped) = shared.facts()?;
-        for (name, fact) in facts {
+        let theirs = shared.facts()?;
+        for (name, fact) in theirs.facts {
             state.add_shared(&own, &name, fact);
         }
+        state.truncated = theirs.truncated;
+        let unseen = Seen::default();
         for (id, comment) in &mut state.comments {
             comment.shared_only = comment.fact.is_some() && !own.comments.contains(id);
             comment.shared_text =
@@ -581,18 +592,25 @@ impl PageStore {
                     .iter()
                     .next_back()
                     .is_some_and(|(number, text)| {
-                        text.body_adf.is_some() && !own.versions.contains(&(id.clone(), *number))
+                        text.body_adf.is_some()
+                            && own.versions.get(&(id.clone(), *number)) != Some(&true)
                     });
+            let seen = own.seen.get(id).unwrap_or(&unseen);
+            // When this copy saw it go, that is when it is said to have gone.
+            comment.own_gone_since = seen.gone_since;
+            comment.shared_status = comment.resolution() != seen.status.as_deref()
+                || comment.listed() != seen.listed
+                || comment.deleted_by_jiraiya() != seen.deleted;
         }
-        shared.note_unreadable(&mut state, skipped);
+        shared.note_unreadable(&mut state, theirs.skipped);
         Ok(state)
     }
 
-    /// The facts the store holds, with their file names, and how many files
-    /// could not be used.
-    fn facts(&self) -> Result<(Vec<(String, Fact)>, usize)> {
+    /// The facts the store holds.
+    fn facts(&self) -> Result<Facts> {
         let mut found = Vec::new();
         let mut skipped = 0usize;
+        let mut truncated = false;
         // A repository store's page texts are not looked at.
         let folders: &[&str] = if self.shared {
             &["facts"]
@@ -602,7 +620,7 @@ impl PageStore {
         for folder in folders {
             let folder = self.folder(folder)?;
             let files = if self.shared {
-                read_shared_folder(&folder, &mut skipped)?
+                read_shared_folder(&folder, &mut skipped, &mut truncated)?
             } else {
                 read_folder(&folder, &mut skipped)?
             };
@@ -613,7 +631,11 @@ impl PageStore {
                 }
             }
         }
-        Ok((found, skipped))
+        Ok(Facts {
+            facts: found,
+            skipped,
+            truncated,
+        })
     }
 
     fn note_unreadable(&self, state: &mut PageState, skipped: usize) {
@@ -625,6 +647,16 @@ impl PageStore {
             ));
         }
     }
+}
+
+/// What reading a store's folders gave.
+struct Facts {
+    /// Each fact with its file name.
+    facts: Vec<(String, Fact)>,
+    /// How many files could not be used.
+    skipped: usize,
+    /// Whether a repository store's limits left some unread.
+    truncated: bool,
 }
 
 /// Whether `id` can be a comment's: a number, as Confluence's are. A
@@ -678,7 +710,11 @@ fn write_atomic_shared(path: &Path, contents: &[u8]) -> Result<()> {
 
 /// As [`read_folder`], for a folder other people write: only so many files and
 /// so many bytes are read.
-fn read_shared_folder(folder: &Path, skipped: &mut usize) -> Result<Vec<(String, Vec<u8>)>> {
+fn read_shared_folder(
+    folder: &Path,
+    skipped: &mut usize,
+    truncated: &mut bool,
+) -> Result<Vec<(String, Vec<u8>)>> {
     let entries = match std::fs::read_dir(folder) {
         Ok(entries) => entries,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -693,6 +729,7 @@ fn read_shared_folder(folder: &Path, skipped: &mut usize) -> Result<Vec<(String,
                 "{} holds too many files, so some were not read",
                 folder.display()
             ));
+            *truncated = true;
             break;
         }
         let entry = entry.with_context(|| format!("failed to read {}", folder.display()))?;
@@ -719,6 +756,7 @@ fn read_shared_folder(folder: &Path, skipped: &mut usize) -> Result<Vec<(String,
                 "{} holds more than jiraiya reads of a page, so some was not read",
                 folder.display()
             ));
+            *truncated = true;
             break;
         }
         match std::fs::read(&path)
@@ -900,6 +938,13 @@ pub struct CommentState {
     /// Whether the latest text of the comment is one only a repository store
     /// holds.
     pub shared_text: bool,
+    /// Whether only a repository store names the thread it is in.
+    pub shared_parent: bool,
+    /// Whether the status, or whether it is still on Confluence, is not what
+    /// this copy saw, but what a repository store says.
+    pub shared_status: bool,
+    /// When this copy itself saw it gone, over a repository store's date.
+    own_gone_since: Option<jiff::Timestamp>,
 }
 
 impl CommentState {
@@ -932,7 +977,7 @@ impl CommentState {
         self.listing
             .current_at()
             .filter(|(_, listed)| !**listed)
-            .and_then(|(at, _)| at)
+            .and_then(|(at, _)| self.own_gone_since.or(at))
     }
 
     /// The status observations a new one replaces.
@@ -952,7 +997,42 @@ impl CommentState {
 #[derive(Debug, Default)]
 struct Own {
     comments: BTreeSet<String>,
-    versions: BTreeSet<(String, u32)>,
+    /// Each version of a comment's text, and whether it has the body.
+    versions: BTreeMap<(String, u32), bool>,
+    /// What it saw of each comment's status and listing.
+    seen: BTreeMap<String, Seen>,
+}
+
+/// A comment's status and listing as one store has them.
+#[derive(Debug)]
+struct Seen {
+    status: Option<String>,
+    listed: bool,
+    deleted: bool,
+    gone_since: Option<jiff::Timestamp>,
+}
+
+impl Default for Seen {
+    /// Of a comment nothing was seen of.
+    fn default() -> Self {
+        Self {
+            status: None,
+            listed: true,
+            deleted: false,
+            gone_since: None,
+        }
+    }
+}
+
+impl Seen {
+    fn of(comment: &CommentState) -> Self {
+        Self {
+            status: comment.resolution().map(str::to_string),
+            listed: comment.listed(),
+            deleted: comment.deleted_by_jiraiya(),
+            gone_since: comment.unlisted_since(),
+        }
+    }
 }
 
 /// A page's facts, resolved into what is current.
@@ -961,6 +1041,9 @@ pub struct PageState {
     /// How many files could not be used: damaged, or of a format or kind this
     /// build does not know.
     pub unreadable: usize,
+    /// Whether a repository store held more than is read of one page, so that
+    /// what it says is not all known.
+    pub truncated: bool,
     /// Whether it is a page or a blog post; `None` when no fact says.
     pub content_type: Option<ConfluenceContentType>,
     /// Each comment and reply, by ID.
@@ -995,7 +1078,8 @@ impl PageState {
             .chain(self.current_texts.get(&version).into_iter().flatten())
     }
 
-    /// What this state holds that a repository store may not overrule.
+    /// What this state, a private store's, holds that a repository store may
+    /// not overrule unmarked.
     fn own(&self) -> Own {
         let mut own = Own::default();
         for (id, comment) in &self.comments {
@@ -1003,10 +1087,10 @@ impl PageState {
                 own.comments.insert(id.clone());
             }
             for (number, text) in &comment.versions {
-                if text.body_adf.is_some() {
-                    own.versions.insert((id.clone(), *number));
-                }
+                own.versions
+                    .insert((id.clone(), *number), text.body_adf.is_some());
             }
+            own.seen.insert(id.clone(), Seen::of(comment));
         }
         own
     }
@@ -1016,25 +1100,55 @@ impl PageState {
         match &fact {
             Fact::Page { .. } if self.content_type.is_some() => return,
             Fact::Comment(new) if own.comments.contains(&new.comment_id) => {
-                // Only the thread of a reply a deleted one left behind, which
-                // this copy first saw without it.
-                if let Some(held) = self
-                    .comments
-                    .get_mut(&new.comment_id)
-                    .and_then(|comment| comment.fact.as_mut())
-                    .filter(|held| held.parent_id.is_none() && new.parent_id.is_some())
-                {
-                    held.parent_id.clone_from(&new.parent_id);
-                    held.created_at.clone_from(&new.created_at);
-                }
+                self.add_thread(own, new);
                 return;
             }
             Fact::CommentVersion {
-                comment_id, number, ..
-            } if own.versions.contains(&(comment_id.clone(), *number)) => return,
+                comment_id,
+                number,
+                body_adf,
+                ..
+            } => {
+                if let Some(has_body) = own.versions.get(&(comment_id.clone(), *number)) {
+                    // Only a text this copy could not read, and nothing else
+                    // of it.
+                    if let Some(held) = self
+                        .comments
+                        .get_mut(comment_id)
+                        .and_then(|comment| comment.versions.get_mut(number))
+                        .filter(|held| !has_body && held.body_adf.is_none())
+                    {
+                        held.body_adf.clone_from(body_adf);
+                    }
+                    return;
+                }
+            }
             _ => {}
         }
         self.add(name, fact);
+    }
+
+    /// Takes the thread a repository store names for a reply that a deleted
+    /// thread left behind, which this copy first saw without it, and marks it
+    /// so. Such a reply is an inline comment with no highlight, of a thread
+    /// this copy never saw; nothing else of this copy's own comment changes.
+    fn add_thread(&mut self, own: &Own, new: &CommentFact) {
+        let Some(parent) = &new.parent_id else { return };
+        if own.comments.contains(parent) || new.comment_kind != CommentKind::Inline {
+            return;
+        }
+        let Some(comment) = self.comments.get_mut(&new.comment_id) else {
+            return;
+        };
+        let Some(held) = comment.fact.as_mut().filter(|held| {
+            held.comment_kind == CommentKind::Inline
+                && held.parent_id.is_none()
+                && held.anchor.is_none()
+        }) else {
+            return;
+        };
+        held.parent_id = Some(parent.clone());
+        comment.shared_parent = true;
     }
 
     fn add(&mut self, name: &str, fact: Fact) {
