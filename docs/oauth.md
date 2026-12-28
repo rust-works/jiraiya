@@ -104,8 +104,13 @@ What happens:
    a site listed once per product counting once. One site is used without asking.
    With several, `--site` chooses; without it a terminal is asked, and with no
    terminal the login stops and names the sites.
-5. The login is saved: `ATLASSIAN_INSTANCE_URL` (the site), the cloud ID, the
-   tokens, when the access token expires and the scopes granted. It replaces an
+5. The account the login is for is looked up (`/wiki/rest/api/user/current`, or
+   Jira's `/rest/api/3/myself` when that fails), with the default scopes
+   `read:confluence-user` or `read:jira-user`. This is what lets a Confluence
+   comment be [queued offline](user-guide.md#commenting-offline-and-sending-later).
+   If neither answers within 30 seconds or at all, `login` says so and carries on.
+6. The login is saved: `ATLASSIAN_INSTANCE_URL` (the site), the cloud ID, the
+   tokens, when the access token expires, the scopes granted and the account ID. It replaces an
    API token, a PAT or an earlier OAuth login saved in the same map (an earlier
    login is then [revoked](#replacing-a-login)). The app's client ID and secret
    are not written.
@@ -132,10 +137,19 @@ Atlassian does not publish.
 ### Where the login lives
 
 The keys are `ATLASSIAN_OAUTH_ACCESS_TOKEN`, `ATLASSIAN_OAUTH_REFRESH_TOKEN`,
-`ATLASSIAN_OAUTH_EXPIRES_AT` (Unix seconds), `ATLASSIAN_OAUTH_CLOUD_ID` and
-`ATLASSIAN_OAUTH_SCOPES`, beside `ATLASSIAN_INSTANCE_URL`. The file is `0600`. An OAuth
+`ATLASSIAN_OAUTH_EXPIRES_AT` (Unix seconds), `ATLASSIAN_OAUTH_CLOUD_ID`,
+`ATLASSIAN_OAUTH_SCOPES`, `ATLASSIAN_OAUTH_ACCOUNT_ID` and
+`ATLASSIAN_OAUTH_ACCOUNT_TOKENS`, beside `ATLASSIAN_INSTANCE_URL`. The file is `0600`. An OAuth
 login and an API token or a PAT in the same map conflict, as an API token and a
 PAT do. `auth login` replaces an OAuth login, and `login` replaces the others.
+
+`ATLASSIAN_OAUTH_ACCOUNT_TOKENS` is a digest of the access and refresh tokens
+the account ID was saved with. The account ID is used only while the tokens in
+use are those two, read from `settings.json`: not after they are edited by hand,
+supplied by the environment or a `_FILE`, `_COMMAND` or `_ENV` form, or taken
+from another profile. A refresh writes the new digest beside the new tokens.
+A login, `auth login` and `logout` replace or remove both keys. Neither is read
+from the environment or from a repository's settings.
 
 The cloud ID and the site are only meaningful together, so the site is read
 from where the cloud ID is: both from the process environment, or both from the

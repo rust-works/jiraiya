@@ -888,8 +888,11 @@ async fn send_one(
                 ready,
                 Ready::Footer(_) | Ready::Inline(..) | Ready::Reply(_)
             );
-            let first_attempt = creates && item.attempt.is_none();
-            if creates {
+            // A delete is recorded too: when its answer is lost, the comment
+            // found gone later is one jiraiya deleted.
+            let recorded = creates || matches!(ready, Ready::Delete(_));
+            let first_attempt = recorded && item.attempt.is_none();
+            if recorded {
                 // Written before the request, so that an answer that never
                 // comes, or a crash, leaves the attempt on record.
                 item.attempt.get_or_insert_with(|| Attempt {
@@ -939,6 +942,9 @@ async fn send_one(
             }
         }
         Step::Done { reason, made } => {
+            if let (Action::Delete { comment_id, .. }, Some(_)) = (&item.action, &item.attempt) {
+                record_delete(store, comment_id, now)?;
+            }
             store.remove_queued(&item.id)?;
             if let Some(effect) = effect(&item, made.as_deref()) {
                 tell_others(store, &effect)?;

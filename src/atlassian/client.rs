@@ -87,6 +87,7 @@ use crate::utils::http::{
     connect_timeout, read_timeout, send_with_retry_rebuilt, Attempt, Capture, RetryError, SentBody,
 };
 use crate::utils::path::display_path;
+use crate::utils::secret::Secret;
 
 /// Service used for an authentication probe.
 #[derive(Debug, Clone, Copy, clap::ValueEnum, Default)]
@@ -23090,6 +23091,15 @@ impl AtlassianClient {
         Ok(identity)
     }
 
+    /// Under OAuth, the access and refresh tokens requests are being made
+    /// with, which a refresh replaces; `None` for other credentials.
+    pub(crate) async fn oauth_tokens(&self) -> Option<(Option<Secret>, Option<Secret>)> {
+        match &self.oauth {
+            Some(oauth) => Some(oauth.tokens().await),
+            None => None,
+        }
+    }
+
     /// Verifies authentication by fetching the current user
     /// (`GET /rest/api/3/myself`, or `/rest/api/2/myself` on Server and Data
     /// Center, where the user has a `name` and `key` and no account ID).
@@ -25619,6 +25629,7 @@ mod oauth_tests {
                 expires_at: Some(now_unix() + 3600),
                 cloud_id: CLOUD.to_string(),
                 scopes: scopes.iter().map(ToString::to_string).collect(),
+                account_id: None,
                 home: TokenHome {
                     settings_path: Some(self.dir.path().join("settings.json")),
                     profile: None,

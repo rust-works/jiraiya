@@ -74,6 +74,14 @@ pub const CLOUD_ID_VAR: &str = "ATLASSIAN_OAUTH_CLOUD_ID";
 /// spaces.
 pub const SCOPES_VAR: &str = "ATLASSIAN_OAUTH_SCOPES";
 
+/// `settings.json` key of the account ID of the login, looked up with its
+/// tokens. Read only beside [`ACCOUNT_TOKENS_VAR`].
+pub const ACCOUNT_ID_VAR: &str = "ATLASSIAN_OAUTH_ACCOUNT_ID";
+
+/// `settings.json` key of a digest of the tokens [`ACCOUNT_ID_VAR`] is of: with
+/// other tokens, the account ID is not used.
+pub const ACCOUNT_TOKENS_VAR: &str = "ATLASSIAN_OAUTH_ACCOUNT_TOKENS";
+
 /// Where the two servers are. Production uses [`Endpoints::default`]; tests
 /// point both at mock servers.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -161,6 +169,9 @@ pub struct OAuthCredentials {
     pub cloud_id: String,
     /// The scopes the token was issued with, if recorded.
     pub scopes: Vec<String>,
+    /// The account ID saved for exactly these tokens, when they are the ones
+    /// `settings.json` holds (see `store::account_of`).
+    pub account_id: Option<String>,
     /// Where the tokens live.
     pub home: TokenHome,
     /// Where the servers are, and the environment to refresh in.

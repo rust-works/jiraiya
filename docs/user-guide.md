@@ -5194,7 +5194,8 @@ its space and its version history. To these it adds:
 - one for each edited comment or reply, to read who first wrote it and when
 - two for each earlier page version whose text it needs
 - one for each comment the store holds that is no longer listed, and two more if any is gone
-- one to read which account you are, so that changes queued later can name it
+- one to read which account you are, so that changes queued later can name it (one more if
+  an OAuth token is refreshed during that request or while sending)
 - more for long listings, which Confluence returns in pages
 
 The store's format is described in [ADR-0014](adrs/adr-0014.md).
@@ -5233,11 +5234,20 @@ is sent or removed without a `y`, or `--force`** for use without a terminal. `--
 the queue. Each change is checked against Confluence again just before it is sent, and is
 removed from the queue once done.
 
-Only the account that queued a change sends it. With an email and API token the email says
-who that is. An OAuth login or a personal access token does not say offline, so it can queue
-only after `confluence sync` has seen which account it is; OAuth replaces its tokens from
-time to time, and then needs a sync again before it can queue. A change that cannot be sent
-safely stays queued, with the reason shown by `queue list`.
+Only the account that queued a change sends it. Queuing is offline, so it has to know your
+account from what is on this machine:
+
+- With an email and API token, the email says who you are.
+- With an [OAuth login](oauth.md), `jiraiya login` looks up your account and saves it with
+  the tokens, and a refresh keeps it, so you can queue at any time. A login made by an
+  earlier jiraiya has no saved account: run `jiraiya login` again. So does one whose lookup
+  failed, which `login` says.
+- Otherwise (no saved account, or tokens supplied by the environment or a `_FILE`,
+  `_COMMAND` or `_ENV` form), queuing works only after a `confluence sync` has seen which
+  account the tokens in use are. New tokens need a new sync, so a `_COMMAND` that returns
+  a different token each time cannot queue.
+
+A change that cannot be sent safely stays queued, with the reason shown by `queue list`.
 
 If you would rather not be asked, set `"comments": {"send": "auto"}` in your own
 `~/.jiraiya/settings.json`: then `confluence sync PAGE` sends what is queued for the page
@@ -5273,7 +5283,10 @@ before: if there is one, the change is done. For an inline comment the place is 
 highlight stands on the page, not only the words highlighted. If you have made some other comment there
 since, the change is held, since that may be it; check, then `drop` it or `post-as-new` it.
 After an outcome that is unknown, the rest of the queue is not sent in that run. An edit,
-resolve or delete whose answer was lost is checked against the comment itself.
+resolve or delete whose answer was lost is checked against the comment itself. A comment
+found gone after such a delete is taken as deleted by you, so a later sync does not report
+it as deleted or hidden. A sync made before the delete is sent again still lists it as no
+longer listed.
 
 `sync --send` exits with an error when a change failed or its outcome is unknown; a held
 change is not an error. With `-o json` or another format, the list and the question go to

@@ -12,12 +12,16 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::Result;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64;
+use base64::Engine as _;
+use sha2::{Digest, Sha256};
 
 use crate::atlassian::auth::ATLASSIAN_INSTANCE_URL;
 use crate::atlassian::oauth::token::{AppCredentials, TokenGrant};
 use crate::atlassian::oauth::{
-    now_unix, OAuthCredentials, OAuthRuntime, TokenHome, ACCESS_TOKEN_VAR, CLIENT_ID_VAR,
-    CLIENT_SECRET_VAR, CLOUD_ID_VAR, EXPIRES_AT_VAR, REFRESH_TOKEN_VAR, SCOPES_VAR,
+    now_unix, OAuthCredentials, OAuthRuntime, TokenHome, ACCESS_TOKEN_VAR, ACCOUNT_ID_VAR,
+    ACCOUNT_TOKENS_VAR, CLIENT_ID_VAR, CLIENT_SECRET_VAR, CLOUD_ID_VAR, EXPIRES_AT_VAR,
+    REFRESH_TOKEN_VAR, SCOPES_VAR,
 };
 use crate::utils::env::EnvSource;
 use crate::utils::secret::Secret;
@@ -26,13 +30,59 @@ use crate::utils::settings::Settings;
 
 /// Every key a login writes, and a logout removes, for the tokens and the
 /// site.
-pub(crate) const LOGIN_KEYS: [&str; 5] = [
+pub(crate) const LOGIN_KEYS: [&str; 7] = [
     ACCESS_TOKEN_VAR,
     REFRESH_TOKEN_VAR,
     EXPIRES_AT_VAR,
     CLOUD_ID_VAR,
     SCOPES_VAR,
+    ACCOUNT_ID_VAR,
+    ACCOUNT_TOKENS_VAR,
 ];
+
+/// A digest naming exactly this pair of tokens, without revealing either.
+pub(crate) fn tokens_digest(access: Option<&Secret>, refresh: Option<&Secret>) -> String {
+    let mut hash = Sha256::new();
+    for token in [access, refresh] {
+        let token = token.map_or("", |secret| secret.expose_secret());
+        // Each with its length, so that no two pairs read the same.
+        hash.update((token.len() as u64).to_le_bytes());
+        hash.update(token.as_bytes());
+    }
+    BASE64.encode(&hash.finalize()[..16])
+}
+
+/// The account ID `settings.json` holds for the tokens `access` and `refresh`
+/// in the `env` map `profile` selects. `None` when it holds none, or holds it
+/// for other tokens: ones edited by hand, supplied from elsewhere, or rotated
+/// by a process that did not carry it over.
+///
+/// Read from that map alone, never from the process environment or a
+/// repository's settings.
+pub(crate) fn account_of(
+    settings: &Settings,
+    profile: Option<&str>,
+    access: Option<&Secret>,
+    refresh: Option<&Secret>,
+) -> Option<String> {
+    let map = env_map(settings, profile)?;
+    let id = map.get(ACCOUNT_ID_VAR)?.trim();
+    let same = map.get(ACCOUNT_TOKENS_VAR)? == &tokens_digest(access, refresh);
+    (same && !id.is_empty()).then(|| id.to_string())
+}
+
+/// The `settings.json` pairs that record `account_id` as the account of the
+/// tokens `access` and `refresh`.
+pub(crate) fn account_pairs(
+    account_id: &str,
+    access: Option<&Secret>,
+    refresh: Option<&Secret>,
+) -> [(&'static str, String); 2] {
+    [
+        (ACCOUNT_ID_VAR, account_id.to_string()),
+        (ACCOUNT_TOKENS_VAR, tokens_digest(access, refresh)),
+    ]
+}
 
 /// The `env` map `profile` selects, or the base one.
 pub(crate) fn env_map<'a>(
@@ -232,6 +282,7 @@ pub(crate) fn credentials_from(env: &impl EnvSource) -> Result<Option<OAuthCrede
         expires_at,
         cloud_id,
         scopes,
+        account_id: None,
         home: TokenHome::default(),
         runtime: OAuthRuntime::default(),
     }))
@@ -619,5 +670,32 @@ mod tests {
         let home = home_for(&Settings::default(), &MapEnv::new(), Some("work"));
         assert_eq!(home.profile.as_deref(), Some("work"));
         assert_eq!(home.read_only, None);
+    }
+
+    #[test]
+    fn a_saved_account_is_of_exactly_the_tokens_it_was_saved_with() {
+        let (access, refresh, other) = (Secret::new("a"), Secret::new("r"), Secret::new("x"));
+        let pairs = account_pairs("acct-1", Some(&access), Some(&refresh));
+        let env: serde_json::Map<String, serde_json::Value> = pairs
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value.into()))
+            .collect();
+        let s = settings(&serde_json::json!({"profiles": {"work": {"env": env}}}).to_string());
+        let of = |access, refresh| account_of(&s, Some("work"), access, refresh);
+        assert_eq!(of(Some(&access), Some(&refresh)).as_deref(), Some("acct-1"));
+        assert_eq!(of(Some(&other), Some(&refresh)), None);
+        assert_eq!(of(Some(&access), Some(&other)), None);
+        assert_eq!(of(Some(&access), None), None);
+        // Another profile, and the base map, hold none.
+        assert_eq!(account_of(&s, None, Some(&access), Some(&refresh)), None);
+        // One token is not taken for the other.
+        assert_ne!(
+            tokens_digest(Some(&access), None),
+            tokens_digest(None, Some(&access))
+        );
+        assert_ne!(
+            tokens_digest(Some(&Secret::new("ab")), Some(&Secret::new("c"))),
+            tokens_digest(Some(&Secret::new("a")), Some(&Secret::new("bc")))
+        );
     }
 }

@@ -352,7 +352,9 @@ jiraiya --profile self-hosted auth status
 - **OAuth 2.0 (3LO).** `jiraiya login` saves `ATLASSIAN_OAUTH_ACCESS_TOKEN`,
   `ATLASSIAN_OAUTH_REFRESH_TOKEN` (both secrets, with the usual `_FILE`,
   `_COMMAND` and `_ENV` forms), `ATLASSIAN_OAUTH_EXPIRES_AT`,
-  `ATLASSIAN_OAUTH_CLOUD_ID` and `ATLASSIAN_OAUTH_SCOPES` beside
+  `ATLASSIAN_OAUTH_CLOUD_ID`, `ATLASSIAN_OAUTH_SCOPES`,
+  `ATLASSIAN_OAUTH_ACCOUNT_ID` and `ATLASSIAN_OAUTH_ACCOUNT_TOKENS` (see
+  [oauth.md](oauth.md#where-the-login-lives)) beside
   `ATLASSIAN_INSTANCE_URL`. The app's `JIRAIYA_OAUTH_CLIENT_ID` and
   `JIRAIYA_OAUTH_CLIENT_SECRET` are read, never written. An OAuth login counts as a third token mode:
   with `ATLASSIAN_API_TOKEN` or `ATLASSIAN_PAT` in the same place it is a

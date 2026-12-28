@@ -986,3 +986,28 @@ async fn a_delete_sent_from_here_is_recorded_as_one() {
     let state = world.store.read().unwrap();
     assert!(state.comments["4"].deleted_by_jiraiya() && !state.comments["4"].listed());
 }
+
+#[tokio::test]
+async fn a_delete_whose_answer_is_lost_is_still_recorded_as_one() {
+    let world = World::new().await;
+    world.existing("4", false, None, "bye");
+    world.delete("4");
+    world.fault(Fault::AnswerLost);
+    assert_eq!(verdicts(&world.send().await), [Verdict::Unknown]);
+    assert_eq!(verdicts(&world.send().await), [Verdict::Completed]);
+    assert_eq!((world.writes(), world.queued()), (1, 0));
+    let state = world.store.read().unwrap();
+    assert!(state.comments["4"].deleted_by_jiraiya() && !state.comments["4"].listed());
+}
+
+#[tokio::test]
+async fn a_comment_someone_else_deleted_after_a_refused_delete_is_not_recorded_as_ours() {
+    let world = World::new().await;
+    world.existing("4", false, None, "bye");
+    world.delete("4");
+    world.fault(Fault::Refused(403));
+    assert_eq!(verdicts(&world.send().await), [Verdict::Failed]);
+    world.site().comments.remove("4");
+    assert_eq!(verdicts(&world.send().await), [Verdict::Completed]);
+    assert!(!world.store.read().unwrap().comments["4"].deleted_by_jiraiya());
+}

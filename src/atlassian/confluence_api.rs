@@ -149,6 +149,7 @@ use crate::atlassian::unconfirmed_create::Create;
 use crate::atlassian::warnings;
 use crate::utils::checked_file::CheckedFile;
 use crate::utils::path::display_path;
+use crate::utils::secret::Secret;
 
 mod access;
 mod analytics;
@@ -1648,6 +1649,12 @@ impl ConfluenceApi {
     #[must_use]
     pub fn into_client(self) -> AtlassianClient {
         self.client
+    }
+
+    /// The OAuth tokens requests are being made with; see
+    /// [`AtlassianClient::oauth_tokens`].
+    pub(crate) async fn oauth_tokens(&self) -> Option<(Option<Secret>, Option<Secret>)> {
+        self.client.oauth_tokens().await
     }
 
     /// Base URL of the Confluence instance this client targets.
